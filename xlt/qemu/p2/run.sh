@@ -17,9 +17,11 @@ die() { echo "run.sh: $*" >&2; exit 1; }
 mmu="$repo/xlt/build/fixtures/p2/mmu.elf"
 semihost="$repo/xlt/build/fixtures/p2/semihost.elf"
 exc="$repo/xlt/build/fixtures/p2/exc.elf"
+irq="$repo/xlt/build/fixtures/p2/irq.elf"
 [ -f "$mmu" ] || "$repo/xlt/tests/fixtures/p2/mmu/build.sh" >/dev/null
 [ -f "$semihost" ] || "$repo/xlt/tests/fixtures/p2/semihost/build.sh" >/dev/null
 [ -f "$exc" ] || "$repo/xlt/tests/fixtures/p2/exc/build.sh" >/dev/null
+[ -f "$irq" ] || "$repo/xlt/tests/fixtures/p2/irq/build.sh" >/dev/null
 
 # run_qemu <out> <err> <qemu> <machine> <accel> <elf> [extra...]
 run_qemu() {
@@ -71,4 +73,16 @@ exc_rc="$(run_qemu "$exc_tcg_out" "$exc_tcg_err" "$tcg" virt tcg "$exc")"
 [ ! -s "$exc_tcg_err" ] || { cat "$exc_tcg_err" >&2; die "p2-exc under TCG wrote to stderr"; }
 check_xlt p2-exc "$exc" "$exc_tcg_out"
 
-echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting and P2.2 exception parity)"
+# P2.3 GICv3 + generic timer + IRQ fixture. The TCG side must use GICv3
+# explicitly (virt defaults to GICv2 and the fixture then hangs).
+irq_tcg_out="$tmp/p2-irq.tcg"
+irq_tcg_err="$tmp/p2-irq.tcg.err"
+irq_rc="$(run_qemu "$irq_tcg_out" "$irq_tcg_err" "$tcg" virt,gic-version=3 tcg "$irq")"
+[ "$irq_rc" -eq 0 ] || die "p2-irq under TCG failed (rc=$irq_rc)"
+[ ! -s "$irq_tcg_err" ] || { cat "$irq_tcg_err" >&2; die "p2-irq under TCG wrote to stderr"; }
+[ "$(wc -c <"$irq_tcg_out")" -eq 316 ] || die "p2-irq TCG oracle is not 316 bytes"
+[ "$(sha256sum <"$irq_tcg_out" | cut -d' ' -f1)" = "f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893" ] ||
+    die "p2-irq TCG oracle hash changed"
+check_xlt p2-irq "$irq" "$irq_tcg_out"
+
+echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity)"

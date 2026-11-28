@@ -40,6 +40,13 @@ class P2Engine
     /* Used by the ERET trap helper from generated code. */
     void eret();
 
+    /* GIC MMIO intercepted on the flat JIT path (MMU off) as well as in the interpreter. */
+    bool mmio_read(uint64_t addr, unsigned size, uint64_t *value) const;
+    bool mmio_write(uint64_t addr, unsigned size, uint64_t value);
+
+    /* Device IRQ input: level-sensitive INTID injection from the machine model. */
+    bool set_irq(unsigned intid, bool level);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -49,6 +56,9 @@ class P2Engine
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate);
+bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value);
+bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value);
+bool p2_set_irq(unsigned intid, bool level);
 
 } // namespace xlt
 

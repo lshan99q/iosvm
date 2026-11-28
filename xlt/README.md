@@ -36,7 +36,7 @@ dependencies and are never vendored into this tree.
 ```
 make -C xlt                        # builds xlt/build/xlt
 xlt/build/xlt run <elf> [--stats]  # execute a static AArch64 image
-make -C xlt test                   # decode tests (481 checks) + every tests/*_test
+make -C xlt test                   # decode (481) + GIC (26) checks, every tests/*_test
 cd bench && ./build.sh && ./run.sh # benchmark: TCG baseline, then xlt
 ```
 

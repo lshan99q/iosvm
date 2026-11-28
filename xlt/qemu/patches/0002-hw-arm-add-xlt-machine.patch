@@ -2,7 +2,7 @@ diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/arm/xltm.c
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,339 @@
 +/*
 + * xlt machine: map guest RAM/PL011, load an AArch64 ELF and run it through libxlt.
 + *
@@ -229,6 +229,13 @@ new file mode 100644
 +
 +static void xltm_irq_handler(void *opaque, int n, int level)
 +{
++    XltMachineState *s = opaque;
++
++    (void)n;
++    if (s->engine != NULL) {
++        /* PL011 is virt SPI 1 -> INTID 33; other devices can use the same ABI. */
++        xlt_engine_set_irq(s->engine, 33, level);
++    }
 +}
 +
 +static void xltm_init(MachineState *machine)

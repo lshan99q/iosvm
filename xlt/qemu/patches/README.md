@@ -13,8 +13,9 @@ done
   its mandatory `xlt-accel-ops` object, `CONFIG_XLT` wiring and the PL011
   dependency.
 - `0002-hw-arm-add-xlt-machine.patch`: the `xlt-machine` board, PL011, ELF
-  loader, host callbacks, and the P2.1 `ArmSysRegs`/MMIO/BQL/semihosting
-  handshake used by the MMU and semihosting fixtures.
+  loader, host callbacks, the P2.1 `ArmSysRegs`/MMIO/BQL/semihosting
+  handshake used by the MMU and semihosting fixtures, and the P2.3
+  PL011 IRQ callback (`xltm_irq_handler` -> `xlt_engine_set_irq`, INTID 33).
 
 `xlt/qemu/build-xlt.sh` performs this sequence on a disposable copy in
 `$QEMU_WORK_DIR/qemu-8.2.2-xlt`, so the pristine tree stays untouched. On a

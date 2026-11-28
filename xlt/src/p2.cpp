@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <string>
 
@@ -115,11 +116,419 @@ struct P2Engine::Impl {
     TlbEntry tlb[512];
     uint32_t generation = 1;
 
+    /* Minimal single-CPU GICv3 model for the P2.3 oracle. QEMU's GICv3 CPU
+     * interface is tied to a real ARMCPU's sysreg environment, which the xlt
+     * execution engine does not have; the distributor/redistributor register
+     * semantics needed by the fixture are therefore modelled here. */
+    static constexpr unsigned kGicIntids = 256; /* GICD_TYPER ITLinesNumber=7 */
+    static constexpr unsigned kGicWords = kGicIntids / 32;
+    uint32_t gicd_ctlr = 0;
+    bool gic_active = false;
+    uint32_t gicd_igroupr[kGicWords] = {};
+    uint32_t gicd_ienabler[kGicWords] = {};
+    mutable uint32_t gicd_ispendr[kGicWords] = {};
+    mutable uint32_t gicd_iactiver[kGicWords] = {};
+    uint32_t gicd_icfgr[16] = {};
+    uint64_t gicd_irouter[kGicIntids] = {};
+    uint32_t gicr_ctlr = 0;
+    uint32_t gicr_waker = 0x6;
+    uint32_t gicr_igroupr0 = 0;
+    uint32_t gicr_ienabler0 = 0;
+    mutable uint32_t gicr_ispendr0 = 0;
+    mutable uint32_t gicr_iactiver0 = 0;
+    uint8_t gic_priority[kGicIntids] = {};
+    uint32_t icc_sre = 0x7;
+    uint32_t icc_pmr = 0;
+    uint32_t icc_bpr1 = 0;
+    uint32_t icc_ctlr = 0x8c00;
+    uint32_t icc_igrpen1 = 0;
+    mutable uint32_t icc_rpr = 0xff;
+    mutable uint32_t active_priority[kGicIntids] = {};
+    mutable bool active[kGicIntids] = {};
+    mutable bool timer_active = false;
+
+    Impl()
+    {
+        for (unsigned i = 0; i < kGicWords; i++)
+            gicd_igroupr[i] = 0xffffffffu; /* DS=1: all SPIs Group 1 by default */
+    }
+
+    bool gic_pending(unsigned id) const
+    {
+        if (id < 32)
+            return (gicr_ispendr0 & (1u << id)) != 0;
+        const unsigned w = (id - 32) / 32;
+        return (gicd_ispendr[w] & (1u << ((id - 32) % 32))) != 0;
+    }
+
+    bool gic_enabled(unsigned id) const
+    {
+        if (id < 32)
+            return (gicr_ienabler0 & (1u << id)) != 0;
+        const unsigned w = (id - 32) / 32;
+        return (gicd_ienabler[w] & (1u << ((id - 32) % 32))) != 0;
+    }
+
+    bool gic_group1(unsigned id) const
+    {
+        if (id < 32)
+            return (gicr_igroupr0 & (1u << id)) != 0;
+        const unsigned w = (id - 32) / 32;
+        return (gicd_igroupr[w] & (1u << ((id - 32) % 32))) != 0;
+    }
+
+    void gic_set_active(unsigned id, bool value) const
+    {
+        if (id < 32) {
+            if (value)
+                gicr_iactiver0 |= 1u << id;
+            else
+                gicr_iactiver0 &= ~(1u << id);
+            return;
+        }
+        const unsigned w = (id - 32) / 32;
+        const uint32_t bit = 1u << ((id - 32) % 32);
+        if (value)
+            gicd_iactiver[w] |= bit;
+        else
+            gicd_iactiver[w] &= ~bit;
+    }
+
+    void gic_clear_pending(unsigned id) const
+    {
+        if (id < 32) {
+            gicr_ispendr0 &= ~(1u << id);
+            return;
+        }
+        const unsigned w = (id - 32) / 32;
+        gicd_ispendr[w] &= ~(1u << ((id - 32) % 32));
+    }
+
+    void gic_set_pending(unsigned id, bool value) const
+    {
+        if (id < 32) {
+            if (value)
+                gicr_ispendr0 |= 1u << id;
+            else
+                gicr_ispendr0 &= ~(1u << id);
+            return;
+        }
+        const unsigned w = (id - 32) / 32;
+        const uint32_t bit = 1u << ((id - 32) % 32);
+        if (value)
+            gicd_ispendr[w] |= bit;
+        else
+            gicd_ispendr[w] &= ~bit;
+    }
+
+    /* Generic timer: 62.5 MHz, monotonic 16 ns ticks. */
+    uint64_t cntfrq = 62500000;
+    uint32_t cntp_ctl = 0;
+    uint64_t cntp_cval = 0;
+    uint32_t cntv_ctl = 0;
+    uint64_t cntv_cval = 0;
+    uint64_t cntkctl = 0;
+
     bool has_exception = false;
     uint64_t cur_pc = 0;
 
+    static uint64_t monotonic_ticks()
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+                static_cast<uint64_t>(ts.tv_nsec)) /
+               16ull;
+    }
+
+    void timer_update()
+    {
+        const uint64_t now = monotonic_ticks();
+        if (timer_active)
+            return;
+        if ((cntp_ctl & 1u) != 0 && (cntp_ctl & 2u) == 0 && now >= cntp_cval)
+            gicr_ispendr0 |= 1u << 30;
+        if ((cntv_ctl & 1u) != 0 && (cntv_ctl & 2u) == 0 && now >= cntv_cval)
+            gicr_ispendr0 |= 1u << 27;
+    }
+
+    uint32_t gic_highest_pending() const
+    {
+        uint32_t best = 1023;
+        uint32_t best_prio = 0x100;
+        for (unsigned id = 0; id < kGicIntids; id++) {
+            if (!gic_pending(id) || !gic_enabled(id) || !gic_group1(id))
+                continue;
+            const uint32_t prio = gic_priority[id];
+            if (prio >= icc_pmr)
+                continue;
+            if (prio < best_prio) {
+                best_prio = prio;
+                best = id;
+            }
+        }
+        return best;
+    }
+
+    bool gic_irq_pending(uint32_t *id) const
+    {
+        if ((gicd_ctlr & 0x10u) == 0 || (icc_igrpen1 & 1u) == 0)
+            return false;
+        const uint32_t best = gic_highest_pending();
+        if (best == 1023)
+            return false;
+        *id = best;
+        return true;
+    }
+
+    uint32_t gic_ack() const
+    {
+        const uint32_t id = gic_highest_pending();
+        if (id == 1023)
+            return 1023;
+        gic_clear_pending(id);
+        gic_set_active(id, true);
+        active[id] = true;
+        if (id == 30 || id == 27)
+            timer_active = true;
+        active_priority[id] = gic_priority[id];
+        icc_rpr = gic_priority[id];
+        return id;
+    }
+
+    void gic_eoi(uint32_t id)
+    {
+        if (id < kGicIntids) {
+            active[id] = false;
+            if (id == 30 || id == 27)
+                timer_active = false;
+            gic_set_active(id, false);
+        }
+        uint32_t rpr = 0xff;
+        for (unsigned i = 0; i < kGicIntids; i++) {
+            if (active[i] && gic_priority[i] < rpr)
+                rpr = gic_priority[i];
+        }
+        icc_rpr = rpr;
+    }
+
+    void gic_send_sgi(uint64_t value)
+    {
+        const unsigned intid = (value >> 24) & 0xf;
+        const bool irm = ((value >> 40) & 1) != 0;
+        const uint16_t target_list = value & 0xffff;
+        if (intid >= 16)
+            return;
+        if (irm || (target_list & 1u) != 0)
+            gicr_ispendr0 |= 1u << intid;
+    }
+
+    bool gic_read(uint64_t addr, unsigned size, uint64_t *out) const
+    {
+        if (size != 1 && size != 2 && size != 4 && size != 8)
+            return false;
+        uint64_t value = 0;
+        if (addr >= 0x08000000ull && addr < 0x08010000ull) {
+            const uint64_t off = addr - 0x08000000ull;
+            if (off == 0x0000) {
+                value = gicd_ctlr;
+            } else if (off == 0x0004) {
+                value = 0x03780007u; /* ITLines=255, CPUNumber=0, SecurityExtn=0, IDbits=15 */
+            } else if (off == 0x0008) {
+                value = 0x0000043bu;
+            } else if (off >= 0x0080 && off < 0x00a0) {
+                value = gicd_igroupr[(off - 0x0080) / 4];
+            } else if (off >= 0x0100 && off < 0x0120) {
+                value = gicd_ienabler[(off - 0x0100) / 4];
+            } else if (off >= 0x0180 && off < 0x01a0) {
+                value = gicd_ienabler[(off - 0x0180) / 4];
+            } else if (off >= 0x0200 && off < 0x0220) {
+                value = gicd_ispendr[(off - 0x0200) / 4];
+            } else if (off >= 0x0280 && off < 0x02a0) {
+                value = gicd_ispendr[(off - 0x0280) / 4];
+            } else if (off >= 0x0300 && off < 0x0320) {
+                value = gicd_iactiver[(off - 0x0300) / 4];
+            } else if (off >= 0x0380 && off < 0x03a0) {
+                value = gicd_iactiver[(off - 0x0380) / 4];
+            } else if (off >= 0x0400 && off < 0x0500) {
+                for (unsigned i = 0; i < size && off + i < 0x0500; i++)
+                    value |= static_cast<uint64_t>(gic_priority[off - 0x0400 + i]) << (8 * i);
+            } else if (off >= 0x0c00 && off < 0x0c40) {
+                value = gicd_icfgr[(off - 0x0c00) / 4];
+            } else if (off >= 0x6000 && off < 0x6800) {
+                const unsigned id = static_cast<unsigned>((off - 0x6000) / 8);
+                if (id < kGicIntids)
+                    value = (off & 4u) != 0 ? (gicd_irouter[id] >> 32) : gicd_irouter[id];
+            } else {
+                value = 0; /* RAZ/WI reserved offsets inside the 64 KiB frame */
+            }
+        } else if (addr >= 0x080a0000ull && addr < 0x080c0000ull) {
+            const uint64_t off = addr - 0x080a0000ull;
+            if (off < 0x10000ull) {
+                switch (off) {
+                case 0x0000:
+                    value = gicr_ctlr;
+                    break;
+                case 0x0004:
+                    value = 0x0000043bu;
+                    break;
+                case 0x0008:
+                    value = 0x0000000000000001ull; /* TYPER: last redistributor */
+                case 0x0010:
+                    value = 0;
+                    break;
+                case 0x0014:
+                    value = gicr_waker;
+                    break;
+                default:
+                    value = 0;
+                    break;
+                }
+            } else {
+                const uint64_t sgi = off - 0x10000ull;
+                if (sgi == 0x0080) {
+                    value = gicr_igroupr0;
+                } else if (sgi == 0x0100 || sgi == 0x0180) {
+                    value = gicr_ienabler0;
+                } else if (sgi == 0x0200 || sgi == 0x0280) {
+                    value = gicr_ispendr0;
+                } else if (sgi == 0x0300 || sgi == 0x0380) {
+                    value = gicr_iactiver0;
+                } else if (sgi >= 0x0400 && sgi < 0x0420) {
+                    const unsigned base = static_cast<unsigned>(sgi - 0x0400);
+                    for (unsigned i = 0; i < size && base + i < 32; i++)
+                        value |= static_cast<uint32_t>(gic_priority[base + i]) << (8 * i);
+                } else if (sgi >= 0x0c00 && sgi < 0x0c08) {
+                    value = 0; /* ICFGR0/1: two bits per interrupt, all level by default */
+                } else {
+                    value = 0;
+                }
+            }
+        } else {
+            return false;
+        }
+        if (size == 8 && addr >= 0x08000000ull && addr < 0x08010000ull &&
+            (addr - 0x08000000ull) >= 0x6000 && (addr - 0x08000000ull) < 0x6800) {
+            const unsigned id = static_cast<unsigned>((addr - 0x08000000ull - 0x6000) / 8);
+            value = id < kGicIntids ? gicd_irouter[id] : 0;
+        } else if (size == 8) {
+            value |= (value & 0x8000000000000000ull)
+                         ? 0
+                         : 0; /* 32-bit banked registers are zero-extended */
+        }
+        *out = value;
+        return true;
+    }
+
+    bool gic_write(uint64_t addr, unsigned size, uint64_t value)
+    {
+        if (size != 1 && size != 2 && size != 4 && size != 8)
+            return false;
+        const uint32_t v = static_cast<uint32_t>(value);
+        if (addr >= 0x08000000ull && addr < 0x08010000ull) {
+            const uint64_t off = addr - 0x08000000ull;
+            if (off == 0x0000) {
+                gicd_ctlr = v;
+                gic_active = (gicd_ctlr & 0x10u) != 0;
+            } else if (off >= 0x0080 && off < 0x00a0) {
+                gicd_igroupr[(off - 0x0080) / 4] = v;
+            } else if (off >= 0x0100 && off < 0x0120) {
+                gicd_ienabler[(off - 0x0100) / 4] |= v;
+            } else if (off >= 0x0180 && off < 0x01a0) {
+                gicd_ienabler[(off - 0x0180) / 4] &= ~v;
+            } else if (off >= 0x0200 && off < 0x0220) {
+                gicd_ispendr[(off - 0x0200) / 4] |= v;
+            } else if (off >= 0x0280 && off < 0x02a0) {
+                gicd_ispendr[(off - 0x0280) / 4] &= ~v;
+            } else if (off >= 0x0300 && off < 0x0320) {
+                gicd_iactiver[(off - 0x0300) / 4] |= v;
+            } else if (off >= 0x0380 && off < 0x03a0) {
+                gicd_iactiver[(off - 0x0380) / 4] &= ~v;
+            } else if (off >= 0x0400 && off < 0x0500) {
+                for (unsigned i = 0; i < size && off + i < 0x0500; i++)
+                    gic_priority[off - 0x0400 + i] = static_cast<uint8_t>(value >> (8 * i));
+            } else if (off >= 0x0c00 && off < 0x0c40) {
+                gicd_icfgr[(off - 0x0c00) / 4] = v;
+            } else if (off >= 0x6000 && off < 0x6800) {
+                const unsigned id = static_cast<unsigned>((off - 0x6000) / 8);
+                if (id < kGicIntids) {
+                    if ((off & 4u) != 0)
+                        gicd_irouter[id] = (gicd_irouter[id] & 0x00000000ffffffffull) |
+                                           (static_cast<uint64_t>(v) << 32);
+                    else
+                        gicd_irouter[id] = (gicd_irouter[id] & 0xffffffff00000000ull) | v;
+                }
+            }
+            return true;
+        }
+        if (addr >= 0x080a0000ull && addr < 0x080c0000ull) {
+            const uint64_t off = addr - 0x080a0000ull;
+            if (off < 0x10000ull) {
+                switch (off) {
+                case 0x0000:
+                    gicr_ctlr = v;
+                    break;
+                case 0x0014:
+                    /* QEMU 8.2.2 models ProcessorSleep at bit 1 (reset 0x6); the
+                     * fixture clears both bits and polls ChildrenAsleep bit 2. */
+                    gicr_waker = (gicr_waker & ~0x7u) | (v & 0x4u);
+                    break;
+                default:
+                    break;
+                }
+            } else {
+                const uint64_t sgi = off - 0x10000ull;
+                if (sgi == 0x0080) {
+                    gicr_igroupr0 = v;
+                } else if (sgi == 0x0100) {
+                    gicr_ienabler0 |= v;
+                } else if (sgi == 0x0180) {
+                    gicr_ienabler0 &= ~v;
+                } else if (sgi == 0x0200) {
+                    gicr_ispendr0 |= v;
+                } else if (sgi == 0x0280) {
+                    gicr_ispendr0 &= ~v;
+                } else if (sgi == 0x0300) {
+                    gicr_iactiver0 |= v;
+                } else if (sgi == 0x0380) {
+                    gicr_iactiver0 &= ~v;
+                } else if (sgi >= 0x0400 && sgi < 0x0420) {
+                    const unsigned base = static_cast<unsigned>(sgi - 0x0400);
+                    for (unsigned i = 0; i < size && base + i < 32; i++)
+                        gic_priority[base + i] = static_cast<uint8_t>(value >> (8 * i));
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool mmio_read(uint64_t addr, unsigned size, uint64_t *value) const
+    {
+        return gic_read(addr, size, value);
+    }
+
+    bool set_irq(unsigned intid, bool level)
+    {
+        if (intid >= kGicIntids)
+            return false;
+        gic_set_pending(intid, level);
+        return true;
+    }
+
+    bool mmio_write(uint64_t addr, unsigned size, uint64_t value)
+    {
+        return gic_write(addr, size, value);
+    }
+
     uint64_t read_phys(uint64_t addr, unsigned size, uint8_t *out) const
     {
+        uint64_t gic_value = 0;
+        if (gic_read(addr, size, &gic_value)) {
+            for (unsigned i = 0; i < size; i++)
+                out[i] = static_cast<uint8_t>(gic_value >> (8 * i));
+            return size;
+        }
         if (addr >= kRamBase && addr <= kRamBase + kRamSize && size <= kRamBase + kRamSize - addr &&
             host != nullptr && host->ram != nullptr) {
             std::memcpy(out, host->ram + (addr - kRamBase), size);
@@ -139,6 +548,8 @@ struct P2Engine::Impl {
 
     void write_phys(uint64_t addr, unsigned size, uint64_t value)
     {
+        if (gic_write(addr, size, value))
+            return;
         if (addr >= kRamBase && addr <= kRamBase + kRamSize && size <= kRamBase + kRamSize - addr &&
             host != nullptr && host->ram != nullptr) {
             for (unsigned i = 0; i < size; i++)
@@ -487,6 +898,24 @@ struct P2Engine::Impl {
         take_exception(0x0e, 0, pc, 0, false);
     }
 
+    /* Asynchronous IRQ entry at the current-EL-with-SPx vector (+0x280). */
+    void take_irq()
+    {
+        const unsigned from_el = current_el();
+        spsr = pack_spsr();
+        elr = regs->pc;
+        if (from_el == 0) {
+            save_active_sp();
+            pstate = 0x3c0u | 0x5u;
+            load_active_sp();
+            regs->pc = (vbar & ~0x7ffULL) + 0x480;
+        } else {
+            pstate |= 0x3c0u;
+            regs->pc = (vbar & ~0x7ffULL) + (uses_sp_elx() ? 0x280 : 0x200);
+        }
+        has_exception = true;
+    }
+
     bool read_data(uint64_t address, unsigned size, uint64_t *value)
     {
         uint64_t result = 0;
@@ -597,7 +1026,8 @@ struct P2Engine::Impl {
 
     void set_flags(bool n, bool z, bool c, bool v)
     {
-        regs->nzcv = (n ? kN : 0) | (z ? kZ : 0) | (c ? kC : 0) | (v ? kV : 0);
+        regs->nzcv = (n ? static_cast<uint32_t>(kN) : 0u) | (z ? static_cast<uint32_t>(kZ) : 0u) |
+                     (c ? static_cast<uint32_t>(kC) : 0u) | (v ? static_cast<uint32_t>(kV) : 0u);
     }
 
     bool condition(Cond cond) const
@@ -753,6 +1183,73 @@ struct P2Engine::Impl {
         case 0xc039:
             *value = 0;
             return true;
+        case 0xc665: /* ICC_SRE_EL1 */
+            *value = icc_sre;
+            return true;
+        case 0xc230: /* ICC_PMR_EL1 */
+            *value = icc_pmr;
+            return true;
+        case 0xc663: /* ICC_BPR1_EL1 */
+            *value = icc_bpr1;
+            return true;
+        case 0xc664: /* ICC_CTLR_EL1 */
+            *value = icc_ctlr;
+            return true;
+        case 0xc667: /* ICC_IGRPEN1_EL1 */
+            *value = icc_igrpen1;
+            return true;
+        case 0xc660: /* ICC_IAR1_EL1 */
+            *value = gic_ack();
+            return true;
+        case 0xc662: /* ICC_HPPIR1_EL1 */
+            *value = gic_highest_pending();
+            return true;
+        case 0xc65b: /* ICC_RPR_EL1 */
+            *value = icc_rpr;
+            return true;
+        case 0xdf00: /* CNTFRQ_EL0 */
+            *value = cntfrq;
+            return true;
+        case 0xdf02: /* CNTVCT_EL0 */
+            *value = monotonic_ticks();
+            return true;
+        case 0xdf11: { /* CNTP_CTL_EL0 */
+            uint64_t ctl = cntp_ctl;
+            if ((ctl & 1u) != 0 && (ctl & 2u) == 0 && monotonic_ticks() >= cntp_cval)
+                ctl |= 4u;
+            else
+                ctl &= ~4u;
+            *value = ctl;
+            return true;
+        }
+        case 0xdf10: { /* CNTP_TVAL_EL0 */
+            const uint64_t now = monotonic_ticks();
+            *value = static_cast<uint32_t>(static_cast<int32_t>(cntp_cval - now));
+            return true;
+        }
+        case 0xdf12: /* CNTP_CVAL_EL0 */
+            *value = cntp_cval;
+            return true;
+        case 0xdf19: { /* CNTV_CTL_EL0 */
+            uint64_t ctl = cntv_ctl;
+            if ((ctl & 1u) != 0 && (ctl & 2u) == 0 && monotonic_ticks() >= cntv_cval)
+                ctl |= 4u;
+            else
+                ctl &= ~4u;
+            *value = ctl;
+            return true;
+        }
+        case 0xdf18: { /* CNTV_TVAL_EL0 */
+            const uint64_t now = monotonic_ticks();
+            *value = static_cast<uint32_t>(static_cast<int32_t>(cntv_cval - now));
+            return true;
+        }
+        case 0xdf1a: /* CNTV_CVAL_EL0 */
+            *value = cntv_cval;
+            return true;
+        case 0xc708: /* CNTKCTL_EL1 */
+            *value = cntkctl;
+            return true;
         default:
             return false;
         }
@@ -820,6 +1317,50 @@ struct P2Engine::Impl {
         case 0xc038:
         case 0xc039:
             return true;
+        case 0xc665: /* ICC_SRE_EL1: system-register access is always enabled */
+            icc_sre = 7;
+            return true;
+        case 0xc230: /* ICC_PMR_EL1 */
+            icc_pmr = static_cast<uint32_t>(value) & 0xffu;
+            return true;
+        case 0xc663: /* ICC_BPR1_EL1 */
+            icc_bpr1 = static_cast<uint32_t>(value) & 7u;
+            return true;
+        case 0xc664: /* ICC_CTLR_EL1 */
+            icc_ctlr = static_cast<uint32_t>(value);
+            return true;
+        case 0xc667: /* ICC_IGRPEN1_EL1 */
+            icc_igrpen1 = static_cast<uint32_t>(value) & 1u;
+            return true;
+        case 0xc661: /* ICC_EOIR1_EL1 */
+            gic_eoi(static_cast<uint32_t>(value) & 0xffffffu);
+            return true;
+        case 0xc65d: /* ICC_SGI1R_EL1 */
+            gic_send_sgi(value);
+            return true;
+        case 0xdf11: /* CNTP_CTL_EL0 */
+            cntp_ctl = static_cast<uint32_t>(value) & 7u;
+            return true;
+        case 0xdf10: /* CNTP_TVAL_EL0: signed 32-bit tick delta */
+            cntp_cval = monotonic_ticks() +
+                        static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
+            return true;
+        case 0xdf12: /* CNTP_CVAL_EL0 */
+            cntp_cval = value;
+            return true;
+        case 0xdf19: /* CNTV_CTL_EL0 */
+            cntv_ctl = static_cast<uint32_t>(value) & 7u;
+            return true;
+        case 0xdf18: /* CNTV_TVAL_EL0 */
+            cntv_cval = monotonic_ticks() +
+                        static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
+            return true;
+        case 0xdf1a: /* CNTV_CVAL_EL0 */
+            cntv_cval = value;
+            return true;
+        case 0xc708: /* CNTKCTL_EL1 */
+            cntkctl = value;
+            return true;
         default:
             return false;
         }
@@ -850,6 +1391,12 @@ struct P2Engine::Impl {
         unsigned fault_streak = 0;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
+            timer_update();
+            uint32_t irq = 0;
+            if ((pstate & 0x80u) == 0 && gic_irq_pending(&irq)) {
+                take_irq();
+                continue;
+            }
             uint32_t word = 0;
             if (!fetch(cur_pc, &word)) {
                 if (++fault_streak > 4) {
@@ -895,7 +1442,9 @@ struct P2Engine::Impl {
 
     bool enabled() const
     {
-        return (sctlr & 1) != 0;
+        /* The JIT fast path stays in use until the guest configures the GIC; from that point
+         * the interpreter handles the flat (M=0) image too so IRQs can be delivered. */
+        return (sctlr & 1) != 0 || gic_active;
     }
 };
 
@@ -945,6 +1494,21 @@ void P2Engine::eret()
     impl_->eret();
 }
 
+bool P2Engine::mmio_read(uint64_t addr, unsigned size, uint64_t *value) const
+{
+    return impl_->mmio_read(addr, size, value);
+}
+
+bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return impl_->mmio_write(addr, size, value);
+}
+
+bool P2Engine::set_irq(unsigned intid, bool level)
+{
+    return impl_->set_irq(intid, level);
+}
+
 bool p2_sysreg_read(uint32_t reg, uint64_t *value)
 {
     return g_engine != nullptr && g_engine->sysreg_read(reg, value);
@@ -958,6 +1522,21 @@ bool p2_sysreg_write(uint32_t reg, uint64_t value)
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate)
 {
     return g_engine != nullptr && g_engine->pstate_write(pstate, immediate);
+}
+
+bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->mmio_read(addr, size, value);
+}
+
+bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->mmio_write(addr, size, value);
+}
+
+bool p2_set_irq(unsigned intid, bool level)
+{
+    return g_engine != nullptr && g_engine->set_irq(intid, level);
 }
 
 bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)

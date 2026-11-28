@@ -4,6 +4,8 @@
  */
 #include "libxlt_c.h"
 
+#include "p2.h"
+
 #include "libxlt.h"
 
 #include <cstring>
@@ -169,6 +171,12 @@ extern "C" int xlt_engine_run(xlt_engine *engine, xlt_cpu_regs *regs, uint64_t m
         copy_error(error, error_size, message);
     }
     return rc;
+}
+
+extern "C" void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level)
+{
+    (void)engine;
+    (void)xlt::p2_set_irq(intid, level != 0);
 }
 
 extern "C" uint64_t xlt_engine_dispatches(const xlt_engine *engine)

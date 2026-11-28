@@ -70,6 +70,9 @@ const HostOps *host_ops()
 
 extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size)
 {
+    uint64_t p2_value = 0;
+    if (xlt::p2_mmio_read(addr, static_cast<unsigned>(size), &p2_value))
+        return p2_value;
     const xlt::HostOps *ops = xlt::host_ops();
     if (ops == nullptr || ops->read_mem == nullptr) {
         xlt::host_fatal("xlt: unsupported guest MMIO read at " + xlt::hex_value(addr), 70);
@@ -79,6 +82,8 @@ extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size)
 
 extern "C" void xlt_host_write(uint64_t addr, uint64_t value, uint64_t size)
 {
+    if (xlt::p2_mmio_write(addr, static_cast<unsigned>(size), value))
+        return;
     const xlt::HostOps *ops = xlt::host_ops();
     if (ops == nullptr || ops->write_mem == nullptr) {
         xlt::host_fatal("xlt: unsupported guest MMIO write at " + xlt::hex_value(addr), 70);

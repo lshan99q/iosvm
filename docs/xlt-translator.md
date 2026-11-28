@@ -5,8 +5,9 @@
 > [`reports/xlt-m1-report.md`](../reports/xlt-m1-report.md) (verdict PASS). **M2/P1 is delivered**:
 > `-accel xlt` and the `-M xlt` machine run bare-metal images with byte-identical TCG parity,
 > verified in [`reports/xlt-m2-p1-report.md`](../reports/xlt-m2-p1-report.md). **M2/P2.1 (stage-1
-> MMU) and P2.2 (exceptions)** are also in the branch (`601930d`, `01523b6`), with their own oracle
-> parity; see [M2/P2: stage-1 MMU and exceptions](#m2p2-stage-1-mmu-and-exceptions). The rest of M2
+> MMU), P2.2 (exceptions) and P2.3 (GICv3/timer IRQ)** are also in the branch (`601930d`,
+> `01523b6`, plus the P2.3 commit), with their own oracle parity; see
+> [M2/P2: stage-1 MMU and exceptions](#m2p2-stage-1-mmu-and-exceptions). The rest of M2
 > is staged in [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
@@ -171,8 +172,8 @@ unsupported instruction); 2 on a command-line mistake. `make -C xlt clean` remov
 including a built benchmark image.
 
 `make -C xlt test` runs `xlt/tests/decode_test` (481 checks over the instruction forms the lifter
-supports) and then `xlt/tests/run_tests.sh`, which executes every `*_test` binary in `tests/` and
-`build/tests/`.
+supports) and `xlt/tests/p2_irq_test` (26 checks for the engine GIC/device-IRQ ABI), then
+`xlt/tests/run_tests.sh`, which executes every `*_test` binary in `tests/` and `build/tests/`.
 
 The benchmark is a separate, self-checking harness:
 
@@ -280,7 +281,7 @@ the P1 limits (one vCPU, no MMU/interrupts/GIC/flash, four host-emulated system 
 **Measured.** On the 32-thread build host: patched QEMU build 92 s (1,971/1,971 targets, 0
 warnings), parity suite ≈1 s, accelerator fixture run 0.05–0.09 s against TCG's 0.05 s — the
 micro-fixtures pay JIT startup, so throughput only shows on the benchmark. M1 is unaffected:
-`make -C xlt` 25 s, 481 decode checks, 5/5 benchmark checksums, overall 9.68–10.02× in the two P1
+`make -C xlt` 25 s, 481 decode checks + 26 GIC checks, 5/5 benchmark checksums, overall 9.68–10.02× in the two P1
 verification runs (load 5.9–8.5), consistent with the 10.08× table above (load 3.63–5.93).
 
 **What P1 is missing.** No MMU/page tables or exceptions, no interrupts/GIC/timers, no pflash or
@@ -291,7 +292,7 @@ trying to make `-M virt -accel xlt` execute — the t15 spike showed that bounde
 QEMU accept that combination but nothing runs, because the accelerator's only execution hook is
 `create_vcpu_thread` and QEMU's ARM CPU state is not bridged.
 
-## M2/P2: stage-1 MMU and exceptions
+## M2/P2: stage-1 MMU, exceptions and interrupts
 
 P2.1 and P2.2 keep the CPU-less `-M xlt` machine and grow the engine's architectural state:
 SCTLR/TTBR/TCR/MAIR/VBAR/ESR/FAR/ELR/SPSR/DAIF/SP_EL0/SP_EL1, 4 KiB-granule EL1 translation with
@@ -300,11 +301,13 @@ classes (`VBAR+0x200`/`+0x400`), SVC, lower-EL data aborts, ERET validation and 
 HLT semihosting. The QEMU machine mirrors the sysreg block and takes the BQL only around MMIO; the
 guest thread runs without it.
 
-`xlt/qemu/p2/run.sh` compares TCG and xlt byte-for-byte: P2.1 MMU (259 B), semihosting (19 B) and
-P2.2 exceptions (419 B) are identical, and the same images run through `xlt run` with the same
-stdout and exit 0. P2.2's oracle covers `svc #0x42` (`esr=0x56000042`), a lower-EL permission data
-abort (`esr=0x9200000f`), DAIF round-trip and an illegal-ERET trap (`esr=0x3a000000`, IL=1).
-Fixtures and hashes are in [`xlt/qemu/p2/NOTES.md`](../xlt/qemu/p2/NOTES.md).
+`xlt/qemu/p2/run.sh` compares TCG and xlt byte-for-byte: P2.1 MMU (259 B), semihosting (19 B),
+P2.2 exceptions (419 B) and P2.3 timer/SGI (316 B) are identical, and the same images run through
+`xlt run` with the same stdout and exit 0. P2.2's oracle covers `svc #0x42`
+(`esr=0x56000042`), a lower-EL permission data abort (`esr=0x9200000f`), DAIF round-trip and an
+illegal-ERET trap (`esr=0x3a000000`, IL=1). P2.3's oracle covers `CNTFRQ=0x3b9aca0`, three EL1
+timer ticks with `ISTATUS=1`, a self SGI, and `HPPIR1/RPR` after EOI. Fixtures and hashes are in
+[`xlt/qemu/p2/NOTES.md`](../xlt/qemu/p2/NOTES.md).
 
 ### M2/P2.2: exceptions and privilege
 
@@ -355,16 +358,36 @@ the EL0 `ldr` from `0x40203000` a permission fault rather than a silent EL1 writ
 `c9b4c53d1ca74104df2695fc405cecaa86c235fbb9e044fe7f52e2a4a6f723ae`). `xlt/qemu/p2/run.sh` diffs
 TCG against xlt for all three P2 images (259 / 19 / 419 bytes) and prints `run.sh: PASS`.
 
-**Not yet.** Interrupt delivery, the GIC, the virtual timer, PL011 RX and the failure-mode wiring
-(P2.3); pflash/virtio/FDT and the first real payload boot (P2.4); boot parity to SpringBoard
-(P2.5, checklist in [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md)). The machine
-target for those steps is specified in
-[`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md), and the firmware/FDT contract in
-[`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT-NOTES.md).
+### M2/P2.3: GICv3, generic timer and IRQ delivery
 
-**Still missing.** Interrupt delivery, GICD/GICR/ICC, virtual timer, PL011 RX, EL2/EL3, FP/SIMD,
-atomics, SMP, pflash/virtio/FDT; these belong to P2.3 and later. The P2.5 acceptance checklist for
-the real payload boot is [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md).
+P2.3 adds the first asynchronous exception path. The distributor/redistributor and CPU interface live
+in the engine (`xlt/src/p2.cpp`), not as a QEMU device: `TYPE_ARM_GICV3` requires a `CPUARMState` in
+its CPU interface (`hw/intc/arm_gicv3_common.c:395,401`, `hw/intc/arm_gicv3.c:403`,
+`hw/intc/arm_gicv3_cpuif.c:2807`), and the xlt machine has no vCPU. The engine model covers GICD
+`CTLR/TYPER/IIDR/IGROUPR/ISENABLER/ICENABLER/ISPENDR/ICPENDR/ISACTIVER/ICACTIVER/IPRIORITYR/ICFGR/IROUTER`,
+GICR `CTLR/TYPER/WAKER` and SGI-frame enable/pending/active/priority/config, and ICC
+`SRE/PMR/BPR1/CTLR/IGRPEN1/IAR1/EOIR1/HPPIR1/RPR/SGI1R`. `GICD_TYPER=0x03780007`, `ICC_CTLR=0x8C00`.
+Delivery is gated by DAIF.I, PMR and `ICC_IGRPEN1`; `ICC_IAR1` acknowledges and `ICC_EOIR1` drops the
+active state and recomputes `RPR`. IRQ entry is `VBAR_EL1 + 0x280`, EL1h with DAIF masked.
+
+The generic timer uses the host `CLOCK_MONOTONIC` at 62.5 MHz (`CNTVCT` in 16 ns ticks; a deliberate
+deviation from the PLAN's `QEMU_CLOCK_VIRTUAL` wording, since the oracle matches exactly), with
+`CNTP/V_CTL/TVAL/CVAL`, `CNTKCTL_EL1`, PPI 30/27 and CTL.ISTATUS. The QEMU machine wires PL011's
+level IRQ (TX and RX share the line) to `xlt_engine_set_irq(..., 33, level)`; timer PPIs are
+asserted internally. P2.4 must wire virtio-mmio SPI 48+i to the same callback. The full coverage table and the
+`TYPE_ARM_GICV3` justification are in [`xlt/qemu/p2/NOTES.md`](../xlt/qemu/p2/NOTES.md).
+
+The P2.3 oracle (`xlt/tests/fixtures/p2/irq/`, ELF sha256 `6c37156d…`) prints the 316-byte stream
+ending in `xlt-p2.3-ok`; its sha256 is
+`f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893`. TCG must use
+`-M virt,gic-version=3`; default `virt` is GICv2 and hangs. GICD/GICR are at 0x08000000 (64 KiB) and
+0x080A0000 (128 KiB); accesses outside the two windows go to the host MMIO path and fail cleanly.
+
+**Not yet.** Device IRQ wiring beyond PL011 SPI 33 (virtio-mmio SPI 48+i is P2.4),
+EL2/EL3, FP/SIMD, atomics, SMP, pflash/virtio/FDT and the first real payload boot (P2.4); boot parity
+to SpringBoard (P2.5, checklist in [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md)).
+The machine target is specified in [`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md),
+and the firmware/FDT contract in [`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT-NOTES.md).
 
 ## Limitations
 
@@ -432,6 +455,7 @@ risks — is [`xlt/qemu/INTEGRATION.md`](../xlt/qemu/INTEGRATION.md).
 | `xlt/src/libxlt.h`, `xlt/src/libxlt_c.h` | the host-neutral engine facade and the C ABI QEMU links against |
 | [`reports/xlt-m1-report.md`](../reports/xlt-m1-report.md) | the independent M1 verification report |
 | [`reports/xlt-m2-p1-report.md`](../reports/xlt-m2-p1-report.md) | the independent M2/P1 verification report |
+| [`reports/xlt-m2-p2-report.md`](../reports/xlt-m2-p2-report.md) | the P2.1–P2.3 evidence report (MMU, exceptions, GICv3/timer) |
 | [`docs/phases.md`](phases.md) | the milestone list and its acceptance commands |
 | [`docs/adr/ADR-001-qemu-fork.md`](adr/ADR-001-qemu-fork.md) | the QEMU fork decision, and the "core changes at zero" rule M2 has to negotiate |
 

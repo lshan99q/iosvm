@@ -146,7 +146,7 @@ All of these must pass on the candidate build, in this order:
 | P2.1 MMU | `xlt/qemu/p2/run.sh` | `p2-mmu: TCG/xlt identical (259 bytes)` |
 | P2.1 semihosting | same | `p2-semihost: ... (19 bytes)` |
 | P2.2 exceptions | same | `p2-exc: ... (419 bytes)`, sha256 `b9eef314…` for the xlt output too |
-| P2.3 oracles | same script once the fixtures land | **TODO(P2.3):** fill in fixture name, byte count and sha256 when the GIC/timer oracle is committed |
+| P2.3 oracles | `xlt/qemu/p2/run.sh` | `p2-irq: ... (316 bytes)`, sha256 `f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893`; TCG uses `-M virt,gic-version=3` |
 | fixtures under `-M xlt` | p1 + p2 runs | exit 0, no QEMU assertion, `-M xlt` alone still rc 1 |
 | provenance | `python3 tools/provenance-check.py --root .` | clean on tracked files; no new SPDX gaps |
 | links | `python3 tools/check-links.py` | no new FAIL lines from touched files (repo baseline is already red) |

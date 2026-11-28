@@ -52,6 +52,7 @@ xlt_block_fn xlt_engine_get(xlt_engine *engine, uint64_t pc, char *error, size_t
 int xlt_engine_run(xlt_engine *engine, xlt_cpu_regs *regs, uint64_t max_instructions, char *error,
                    size_t error_size);
 
+void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 uint64_t xlt_engine_dispatches(const xlt_engine *engine);
 uint64_t xlt_engine_translate_ns(const xlt_engine *engine);
 uint64_t xlt_engine_opt_jit_ns(const xlt_engine *engine);

@@ -33,8 +33,8 @@ brief are called out explicitly.
 |---|---|---|---|
 | pflash bank 0 (code) | `0x00000000` | 64 MiB | `-drive if=pflash,readonly=on,file=$AAVMF_CODE.fd`; reset vector and EDK2 code live here |
 | pflash bank 1 (vars) | `0x04000000` | 64 MiB | `-drive if=pflash,format=raw,file=$vars.fd`; UEFI variable store |
-| GIC distributor | `0x08000000` | 64 KiB | `arm,gic-v3` first reg entry; mirrors `virt`'s `VIRT_GIC_DIST` |
-| GIC redistributor | `0x080A0000` | 128 KiB per vCPU | one vCPU in P2.4, so 128 KiB; `virt` reserves `0xF60000` for 123 vCPUs, xlt does not need that |
+| GIC distributor | `0x08000000` | 64 KiB | engine-owned GICv3 model; DT `arm,gic-v3` first reg entry; mirrors `virt`'s `VIRT_GIC_DIST`. No QEMU `TYPE_ARM_GICV3` device is created. |
+| GIC redistributor | `0x080A0000` | 128 KiB per vCPU | engine-owned; one vCPU in P2.4, so 128 KiB; `virt` reserves `0xF60000` for 123 vCPUs, xlt does not need that |
 | PL011 UART | `0x09000000` | 4 KiB | serial console, `-serial stdio` |
 | fw_cfg | `0x09020000` | 0x18 | data `+0x00`, selector `+0x08`, DMA `+0x10` (`virt` uses the same layout, hw/arm/virt.c:1283-1302: `fw_cfg_init_mem_wide(base + 8, base, 8, base + 16)`) |
 | virtio-mmio transports | `0x0A000000` | 32 × `0x200` | slot *i* at `0x0A000000 + i*0x200`, same as `virt` (hw/arm/virt.c:1052-1090) |
@@ -76,13 +76,13 @@ boots with the DTB inside RAM, and so do the reduced-DT runs T2/T3.)
 
 ## 2. Device wiring
 
-| Device | MMIO | IRQ (DT form) | INTID | GIC line (QEMU convention) |
-|---|---|---|---|---|
-| PL011 | `0x09000000` 4 KiB | `<0 1 4>` (SPI 1, level-high) | 33 | line 1 (SPI index) |
-| virtio-mmio slot *i* | `0x0A000000 + i*0x200` | `<0 16+i 1>` (SPI 16+i, edge) | 48+i | line 16+i |
-| generic timer, secure EL1 physical | — | `<1 13 4>` (PPI 13) | 29 | `(num_irq-32) + 29` |
-| generic timer, NS EL1 physical | — | `<1 14 4>` (PPI 14) | 30 | `(num_irq-32) + 30` |
-| generic timer, virtual | — | `<1 11 4>` (PPI 11) | 27 | `(num_irq-32) + 27` |
+| Device | MMIO | IRQ (DT form) | INTID |
+|---|---|---|---|
+| PL011 | `0x09000000` 4 KiB | `<0 1 4>` (SPI 1, level-high) | 33 |
+| virtio-mmio slot *i* | `0x0A000000 + i*0x200` | `<0 16+i 1>` (SPI 16+i, edge) | 48+i |
+| generic timer, secure EL1 physical | — | `<1 13 4>` (PPI 13) | 29 |
+| generic timer, NS EL1 physical | — | `<1 14 4>` (PPI 14) | 30 |
+| generic timer, virtual | — | `<1 11 4>` (PPI 11) | 27 |
 | generic timer, NS EL2 physical | — | `<1 10 4>` (PPI 10) | 26 | `(num_irq-32) + 26` |
 
 Notes:
@@ -90,10 +90,14 @@ Notes:
 * DT `interrupts` cells are `<type number flags>`: type 0 = SPI (INTID = number + 32), type 1 = PPI
   (INTID = number + 16); flags 4 = level-high, 1 = edge-rising. This is the standard GIC binding
   and matches QEMU's own nodes (hw/arm/virt.c:862-905 and 1052-1120).
-* Inside QEMU, GIC input lines are **not** INTIDs: `gicv3_set_irq()` maps line *L* <
-  `num_irq - 32` to SPI `L + 32`, and the remaining lines to per-CPU PPIs (hw/intc/arm_gicv3.c:324-350).
-  So a device is connected with the SPI index (UART → line 1), while the DT records SPI 1 for it.
-  xlt's own GIC model should keep INTIDs internally and translate at the edge.
+* The xlt engine GIC model lives in `xlt/src/p2.cpp`, not as a QEMU device. Devices deliver
+  through `xlt_engine_set_irq(engine, intid, level)` (`xlt/src/libxlt_c.h:55`), which takes the
+  architectural INTID directly. PL011 is wired as INTID 33 (SPI 1) by `xltm_irq_handler()` at
+  `hw/arm/xltm.c:225`/`:232`; TX and RX share the PL011 line. virtio-mmio slot *i* must use
+  INTID 48+i in P2.4. There is no
+  `gicv3_set_irq()` line-number translation in xlt. The engine GIC still keeps INTIDs internally;
+  QEMU `TYPE_ARM_GICV3` must not be instantiated because its CPU interface needs a real ARMCPU
+  (`hw/intc/arm_gicv3_common.c:395,401`, `hw/intc/arm_gicv3_cpuif.c:2807`).
 * The four timer PPIs are exactly what EDK2's `ArmVirtTimerFdtClientLib` expects: it reads four
   `<type number flags>` triples and sets `PcdArmArchTimerSecIntrNum/IntrNum/VirtIntrNum/HypIntrNum`
   (ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.c:46-104). The virtual timer

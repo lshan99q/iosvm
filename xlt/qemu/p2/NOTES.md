@@ -1,4 +1,4 @@
-# P2.1-P2.2: stage-1 MMU, synchronous aborts and exceptions
+# P2.1-P2.3: stage-1 MMU, synchronous aborts, exceptions and interrupts
 
 P2.1 keeps the P1 contract (`-M xlt` only with `-accel xlt`, CPU-less machine, PL011, PSCI
 SYSTEM_OFF/RESET) and adds the minimum EL1 architectural state and translation path needed by the
@@ -46,7 +46,9 @@ Run both engines and compare bytes:
 xlt/qemu/p2/run.sh
 # ok: p2-mmu: TCG/xlt identical (259 bytes)
 # ok: p2-semihost: TCG/xlt identical (19 bytes)
-# run.sh: PASS (P2.1 MMU/fault/ERET and semihosting parity)
+# ok: p2-exc: TCG/xlt identical (419 bytes)
+# ok: p2-irq: TCG/xlt identical (316 bytes)
+# run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity)
 ```
 
 The CLI path (`xlt run <elf>`) models the PL011 FR/DR registers and PSCI SYSTEM_OFF/RESET, so the
@@ -72,16 +74,93 @@ still owns the authoritative sysreg block, while `p2.cpp` applies the EL/vector/
   P2.2 oracle: SVC `esr=0x56000042`, lower-EL data abort `esr=0x9200000f` at
   `far=0x40203000`, DAIF `0x3c0/0x0/0x3c0`, and illegal-ERET `esr=0x3a000000`,
   `spsr=0x1003c5`, `il=1`. P2.1 MMU and semihosting output remain byte-identical.
-- `xlt/qemu/p2/run.sh` now compares P2.1 MMU (259 B), semihosting (19 B) and P2.2 exceptions
-  (419 B) between TCG and xlt; the same P2.2 image also runs through `xlt run` with identical
-  stdout and exit 0.
+- `xlt/qemu/p2/run.sh` compares P2.1 MMU (259 B), semihosting (19 B), P2.2 exceptions (419 B)
+  and P2.3 GIC/timer (316 B) between TCG and xlt; the same images also run through `xlt run`
+  with identical stdout and exit 0.
 
 ## Known limits / next stage
 
-- Single vCPU, no GIC, no IRQ delivery, no WFI wake-up, no virtual timer interrupt, no
-  `ICC_*` system registers. P2.3 adds GICD/GICR MMIO, ICC sysregs, IRQ vector 0x280 and PPI30;
-  the engine loop's slice boundary is where that poll hook belongs.
-- The xlt accelerator now runs the guest without holding the BQL; MMIO callbacks take it only
-  around `address_space_rw`. Timer/IRQ/QMP progress must be re-checked when P2.3 adds interrupts.
+- Single vCPU and single GIC cluster; SGI affinity routing only targets CPU0, no 1-of-N, no
+  GICv2, no secure state, no LPIs/ITS. WFI/WFE do not yet block (the engine returns to the host
+  loop, which is enough for the P2.3 oracle but not a power model).
+- Device IRQ input beyond PL011 SPI 33 (virtio-mmio SPI 48+i, PL011 RX) is P2.4 work; the
+  `xlt_engine_set_irq` ABI is ready. PL011 RX and virtio interrupts are not exercised by P2.3.
+- The xlt accelerator runs the guest without holding the BQL; MMIO callbacks take it only around
+  `address_space_rw`. Timer/IRQ/QMP progress was re-checked for P2.3; P2.4 device models must keep
+  the same callback discipline.
 - `-M xlt` remains a CPU-less machine, not `-M virt`: the t15 spike showed that making `virt`
   legal without TCG needs CPUARMState/libxlt state synchronisation and is not a bounded change.
+- The engine GIC is not a QEMU device; P2.4 must not instantiate `TYPE_ARM_GICV3`.
+
+## P2.3: GICv3, generic timer and IRQ delivery
+
+P2.3 moves interrupt delivery into the engine. The P2 engine owns a single-cluster GICv3
+distributor/redistributor and CPU-interface model, because QEMU's real `TYPE_ARM_GICV3` CPU
+interface is bound to a `CPUARMState`: `arm_gicv3_common_realize()` calls `qemu_get_cpu(i)` and
+`gicv3_set_gicv3state()` (`hw/intc/arm_gicv3_common.c:395,401`), and `arm_gicv3_realize()` calls
+`gicv3_init_cpuif()` (`hw/intc/arm_gicv3.c:403`), which takes `ARM_CPU(qemu_get_cpu(i))`
+(`hw/intc/arm_gicv3_cpuif.c:2799,2807`). The xlt machine has no vCPU, so instantiating that device
+would require a fake ARMCPU or invasive QEMU changes. The fallback was accepted by the captain; the
+machine must not create a GIC device in P2.4. The engine model is in `xlt/src/p2.cpp:326`
+(`gic_read`)/`:423` (`gic_write`), with the IRQ entry at `:902` (`take_irq`).
+
+Exact address map: GICD `0x08000000` 64 KiB, GICR `0x080A0000` 128 KiB, redistributor SGI frame at
+`0x080A0000 + 0x10000`; accesses outside these ranges are not treated as RAM and reach the host
+MMIO path (which fails cleanly). `GICD_TYPER` reads `0x03780007` (256 INTIDs) and `ICC_CTLR_EL1`
+resets to `0x8C00` in the engine model.
+
+Implemented coverage (all single-security-state Group 1):
+- GICD: `CTLR`, `TYPER`, `IIDR`, `IGROUPR<n>`, `ISENABLER<n>`, `ICENABLER<n>`, `ISPENDR<n>`,
+  `ICPENDR<n>`, `ISACTIVER<n>`, `ICACTIVER<n>`, `IPRIORITYR`, `ICFGR`, `IROUTER`.
+- GICR: redistributor `CTLR`, `TYPER`, `WAKER`; SGI frame `IGROUPR0`, `ISENABLER0`, `ICENABLER0`,
+  `ISPENDR0`, `ICPENDR0`, `ISACTIVER0`, `ICACTIVER0`, `IPRIORITYR0..7`, `ICFGR0/1`.
+- ICC: `SRE`, `PMR`, `BPR1`, `CTLR`, `IGRPEN1`, `IAR1`, `EOIR1`, `HPPIR1`, `RPR`, `SGI1R`.
+- Timer: `CNTFRQ_EL0=62.5 MHz`, `CNTVCT_EL0` from `CLOCK_MONOTONIC` (16 ns ticks), `CNTP/V_CTL`,
+  `TVAL`, `CVAL`, `CNTKCTL_EL1`; PPI 30 (EL1 physical) and PPI 27 (virtual), ISTATUS in CTL bit 2.
+  This is a deliberate deviation from the PLAN's `QEMU_CLOCK_VIRTUAL` wording: the engine is also
+  usable outside QEMU and the oracle matches TCG exactly with the host clock. P2.4 should decide
+  whether deterministic replay needs a virtual-clock injection point.
+- IRQ entry at `VBAR_EL1 + 0x280`, EL1h, DAIF masked; `ICC_IAR1` acknowledges, `ICC_EOIR1` drops
+  the active state and recomputes `RPR`. DAIF.I, PMR and `ICC_IGRPEN1` gate delivery; a pending
+  interrupt is also visible in `ICC_HPPIR1`.
+
+The GICR_WAKER quirk is QEMU 8.2.2-specific: `ProcessorSleep` is bit 1 (reset `0x6`); the fixture
+writes zero and polls `ChildrenAsleep` bit 2. GICR MMIO is intercepted before the machine callback.
+
+### Device IRQ input
+
+The C ABI exposes `xlt_engine_set_irq(engine, intid, level)` (`xlt/src/libxlt_c.h:55`), implemented
+by `P2Engine::set_irq()` (`xlt/src/p2.cpp:1507`) which sets/clears the distributor or redistributor
+pending bit. The machine wires PL011's level IRQ to it: `xltm_irq_handler()` at
+`hw/arm/xltm.c:225` calls `xlt_engine_set_irq(..., 33, level)` at `:232` (PL011 is virt SPI 1).
+Timer PPIs are asserted internally from the timer model. PL011 TX and RX share the same level line,
+so both are wired through INTID 33; P2.4 must wire virtio-mmio SPI 48+i to the same callback. No
+QEMU `TYPE_ARM_GICV3` device will exist.
+
+### Fixture and oracle
+
+`xlt/tests/fixtures/p2/irq/` is exp's t23 image (ELF SHA-256 `6c37156db61eba89035be2994f722ffe12aa9b958caeab0d8be61a16ab885e11`). TCG must run with `-M virt,gic-version=3`.
+The exact 316-byte serial output (SHA-256 `f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893`) is:
+
+```text
+xlt-p2.3-start
+cntfrq=0x0000000003b9aca0
+gic: ok
+timer: count=0x0000000000000001 istatus=0x0000000000000001
+timer: count=0x0000000000000002 istatus=0x0000000000000001
+timer: count=0x0000000000000003 istatus=0x0000000000000001
+sgi: count=0x0000000000000001
+hppir=0x00000000000003ff rpr=0x00000000000000ff
+xlt-p2.3-ok
+```
+
+Both `xlt/qemu/p2/run.sh` (TCG `virt,gic-version=3` vs `-M xlt -accel xlt`) and `xlt run
+xlt/build/fixtures/p2/irq.elf` reproduce it byte-for-byte. P2.1 (259 B), semihosting (19 B), and
+P2.2 (419 B) stay identical.
+
+### P2.4 follow-ups
+
+- Wire virtio-mmio SPI 48+i and PL011 RX to `xlt_engine_set_irq`; add a device-IRQ fixture.
+- The engine GIC is single-cluster and does not model SGI affinity routing beyond CPU0; SMP belongs
+  to a later stage.
+- No GICv2, no secure state, no LPIs/ITS; pflash/virtio/FDT remain out of scope for P2.3.
