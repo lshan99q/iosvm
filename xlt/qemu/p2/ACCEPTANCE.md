@@ -129,9 +129,10 @@ Two capture modes exist and they mean different things:
 * **ramfb mode (`-device ramfb` + fw_cfg)** — the mode P2.5 needs for screenshot parity. The
   machine spec already creates fw_cfg with DMA (MACHINE-SPEC §3), so `-device ramfb` attaches
   without machine changes; EDK2's `QemuRamfbDxe` exposes a GOP and the loader repoints it at
-  1125×2436 XR24. The QMP capture has exactly the guest-programmed size — QEMU does not scale — so
-  a different guest resolution (750×1624 is exactly 1125×2436 ÷ 1.5) is not comparable and must not
-  be substituted; see MACHINE-SPEC §10.4.
+  1125×2436 XR24. The QMP capture has exactly the guest-programmed *panel* size — QEMU does not
+  scale — so a different panel resolution is not comparable and must not be substituted. (The
+  750×1624 size seen in the guest GL path is a separate IOSurface that the guest composites into
+  the panel; it is P3 context, not an alternative capture size — see MACHINE-SPEC §10.4.)
 
 Capture with the existing harness, not by hand:
 

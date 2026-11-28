@@ -522,12 +522,20 @@ directory are already there (`hw/nvram/fw_cfg.c:1177-1205`).
   `flags`, `width`, `height`, `stride`) to `etc/ramfb`; QEMU maps that guest RAM and creates a
   `DisplaySurface` with **exactly** the requested width, height and stride — there is no scaling or
   letterboxing anywhere in the path (`hw/display/ramfb.c:22-31`, `:47-104`, `:106-120`).
-* **Resolution.** The reference recipe programs `1125×2436` XR24 (`xnuloader/loader.c:4080-4081`,
-  `ramfb_phone_screen()`), and the captured reference frame is 1,125×2,436. The harness crops the
-  top-left `min(1125, w) × min(2436, h)` of whatever QEMU returns, so a larger surface loses its
-  margins but a *smaller or different* surface cannot be compared byte-for-byte. A 750×1624 surface
-  is exactly 1125×2436 ÷ 1.5 and was not observed in any run; if a guest ever programs it, the
-  screendump is 750×1624 (not a scaled 1125×2436), so it fails parity rather than needing rescaling.
+* **Resolution.** Three distinct things must not be conflated. **Panel:** the reference recipe
+  programs the ramfb panel to `1125×2436` XR24 (`xnuloader/loader.c:4080-4081`,
+  `ramfb_phone_screen()`), and the captured reference frame is 1,125×2,436; QMP `screendump`
+  returns exactly this guest-programmed size, QEMU never scales. **Guest GL client:** the
+  guest-side GL path draws into its own `750×1624` IOSurface (`host/metalwire/README.md:16`,
+  `host/metalwire/PROTOCOL.md:23` and `:154`, `docs/gpu-acceleration-stage13-plan.md:142`,
+  `docs/zh/stage29-metal-translation.md:77`); the guest composites that surface into the
+  1125×2436 panel, so the two sizes differ by design and the ratio is not a coincidence. **Parity
+  rule:** P2.5 byte/size parity is against the ramfb 1,125×2,436 capture from
+  [BOOT-BASELINE.md](BOOT-BASELINE.md); the harness crops the top-left
+  `min(1125, w) × min(2436, h)` of whatever QEMU returns, so a different *panel* resolution —
+  including 750×1624 — is not comparable byte-for-byte (it fails parity rather than being
+  rescaled). The 750×1624 client size is context for P3 host-GL replay, not for the P2.5 ramfb
+  gate.
 * **QMP `screendump` preconditions** (`ui/ui-qmp-cmds.c:331-397`): console 0 must exist (the
   `ramfb` device registers it with `graphic_console_init(dev, 0, …)`,
   `hw/display/ramfb-standalone.c:41`); the console must have a surface, i.e. the guest must have
