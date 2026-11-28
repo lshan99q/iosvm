@@ -7,9 +7,9 @@ the machine can be written and reviewed against a fixed target. [PLAN.md](PLAN.m
 plan; [ARM-DETAILS.md](ARM-DETAILS.md) is the register-level reference for exceptions, the GIC and
 the timer.
 
-Every choice below is either copied from QEMU 8.2.2 `virt` (`/home/lshan/xlt/qemu-8.2.2`) or was
-verified with the boot experiments recorded in FDT-NOTES.md §4. Values that differ from the task
-brief are called out explicitly.
+Every choice below is either copied from QEMU 8.2.2 `virt` (`hw/arm/virt.c` in a QEMU 8.2.2 tree)
+or was verified with the boot experiments recorded in FDT-NOTES.md §4. Values that differ from the
+task brief are called out explicitly.
 
 ## 0. Decisions at a glance
 
@@ -34,7 +34,7 @@ brief are called out explicitly.
 | pflash bank 0 (code) | `0x00000000` | 64 MiB | `-drive if=pflash,readonly=on,file=$AAVMF_CODE.fd`; reset vector and EDK2 code live here |
 | pflash bank 1 (vars) | `0x04000000` | 64 MiB | `-drive if=pflash,format=raw,file=$vars.fd`; UEFI variable store |
 | GIC distributor | `0x08000000` | 64 KiB | engine-owned GICv3 model; DT `arm,gic-v3` first reg entry; mirrors `virt`'s `VIRT_GIC_DIST`. No QEMU `TYPE_ARM_GICV3` device is created. |
-| GIC redistributor | `0x080A0000` | 128 KiB per vCPU | engine-owned; one vCPU in P2.4, so 128 KiB; `virt` reserves `0xF60000` for 123 vCPUs, xlt does not need that |
+| GIC redistributor | `0x080A0000` | 128 KiB per vCPU | engine-owned; the delivered P2.3 model is single-vCPU (128 KiB), but the HomeScreen baseline boots `-smp 4`, which needs 4 × 128 KiB = 0x80000 (`0x080A0000`–`0x080A7FFF`) — see TODO(vCPU count) below. The `0xF60000` window `virt` reserves has room for 123 frames |
 | PL011 UART | `0x09000000` | 4 KiB | serial console, `-serial stdio` |
 | fw_cfg | `0x09020000` | 0x18 | data `+0x00`, selector `+0x08`, DMA `+0x10` (`virt` uses the same layout, hw/arm/virt.c:1283-1302: `fw_cfg_init_mem_wide(base + 8, base, 8, base + 16)`) |
 | virtio-mmio transports | `0x0A000000` | 32 × `0x200` | slot *i* at `0x0A000000 + i*0x200`, same as `virt` (hw/arm/virt.c:1052-1090) |
@@ -47,6 +47,35 @@ Ordering matters: the pflash banks are below the GIC, the GIC and UART sit in th
 the address space, and RAM starts at 1 GiB exactly as on `virt`. Keeping the same map is what makes
 the xnuloader's compiled platform table (`gic_dist 0x08000000`, `gic_redist 0x080A0000`,
 `uart 0x09000000`) work unchanged.
+
+### TODO(vCPU count): one vCPU vs the baseline's four
+
+P2.3 delivered a single-vCPU engine GIC. The captured HomeScreen baseline (`-smp 4`, guest
+`cpus=4`) reaches the UI that this spec is meant to reproduce, while the single-vCPU probe only
+reached the boot logo; HakiOS also expects four processor entries, and with one it runs its clock
+about 8× slow. P2.4 must therefore decide, before implementing more devices, between:
+
+* **Four vCPUs, time-sliced cooperatively on one host thread** (recommended to evaluate first for
+  P2.5 parity). The guest sees four CPUs; the engine switches between them at block or timer
+  boundaries. No true concurrency, so no atomic-ordering exposure and no TCG-style HMP races.
+  Cost: four GICR frames, four CPU contexts (x0–x30/SP/EL/DAIF), four timer instances, PSCI
+  `CPU_ON`/`AFFINITY_INFO` answers per CPU, and a scheduler that keeps the guest from starving.
+* **Four vCPUs as real parallel engine threads** (P3, not P2.5). Closest to hardware, but it
+  re-introduces exactly the TCG HMP-style races that produced iosvm's `_pset0` panic; it needs
+  per-vCPU block caches, explicit memory-ordering barriers and a real interrupt/shootdown protocol
+  before it can be trusted.
+
+Whichever is chosen, the address map changes the same way: four GICR frames are
+`4 × 128 KiB = 0x80000` bytes, so the redistributor range grows from `0x080A0000` + 128 KiB to
+`0x080A0000`–`0x080A7FFF` (still inside `virt`'s `0xF60000` REDIST window — 123 frames fit), and
+the DT needs four `/cpus/cpu@0..3` nodes (each with `reg` = its MPIDR affinity) plus the `/psci`
+capability cells `cpu_on = 0xC4000003`, `cpu_off = 0x84000002`, `migrate`, which is the node shape
+`virt` emits and EDK2 + HakiOS already accept for four CPUs. The alternative — convincing
+XNU/HakiOS to run with one processor — is cheaper to build but must be validated against the ~8×
+clock slowdown before it can be called parity.
+
+Until that decision the address map is written for one vCPU and is marked provisional. This is a
+scope question, not a bug in P2.3.
 
 ### The DTB-vs-RAM-base conflict
 
@@ -74,6 +103,24 @@ placement contract above. (Unverified detail, not load-bearing: whether ArmVirt 
 DTB or the firmware simply never reuses the first pages. The empirical evidence is that `virt`
 boots with the DTB inside RAM, and so do the reduced-DT runs T2/T3.)
 
+### Device deltas vs the reference capture
+
+The reference capture ([`BOOT-BASELINE.md`](BOOT-BASELINE.md) §7) ran on stock `virt`, which has
+more devices than `-M xlt`. The ones that differ, and why they are safe to omit:
+
+| `virt` device | Address | `-M xlt` | Why / risk |
+|---|---|---|---|
+| GICv3 ITS | `0x08080000` + 128 KiB | **not provided** | only needed for MSI (PCIe/virtio-pci); EDK2 boots without it and the firmware path uses virtio-mmio. **P2.5+ risk**, not a P2.4 gate |
+| PL031 RTC | `0x09010000` + 4 KiB | **not provided** | EDK2's RTC driver uses the `pl031` DT node and falls back to the generic timer when absent; add only if a boot stage stalls on RTC/date access |
+| PCIe host bridge + ECAM | ECAM `0x10000000` (low) / `0x4010000000` (high, RAM > 3 GiB) | **not provided** | the ESP is virtio-mmio; PCIe would drag in ECAM, ranges, INTx/MSI and an ITS model (§8) |
+| ITS `msi-map`, PIO window | — | **not provided** | same PCIe bucket |
+| `fw_cfg` ACPI tables (`etc/table-loader`) | via fw_cfg | **not provided** (fw_cfg exists only for ramfb) | EDK2's `PlatformHasAcpiDtDxe` then installs the DeviceTree protocol instead of ACPI; firmware-side discovery is DT-driven in ArmVirtQemu either way, and XNU gets its DT from xnuloader, so DT-only is the intended P2.4/P2.5 configuration. Verify on the first full boot |
+| `ramfb` | via fw_cfg DMA | provided option | needed for screenshot parity, not for serial markers (§3) |
+| 12 GiB RAM at `0x40000000`, file-backed | `0x40000000` | same (with `-m 12G`) | the payload and the APFS image assume the documented RAM size |
+
+The GIC redistributor also grows with the vCPU count (`0x80000` for four vCPUs), see
+TODO(vCPU count) above.
+
 ## 2. Device wiring
 
 | Device | MMIO | IRQ (DT form) | INTID |
@@ -83,21 +130,26 @@ boots with the DTB inside RAM, and so do the reduced-DT runs T2/T3.)
 | generic timer, secure EL1 physical | — | `<1 13 4>` (PPI 13) | 29 |
 | generic timer, NS EL1 physical | — | `<1 14 4>` (PPI 14) | 30 |
 | generic timer, virtual | — | `<1 11 4>` (PPI 11) | 27 |
-| generic timer, NS EL2 physical | — | `<1 10 4>` (PPI 10) | 26 | `(num_irq-32) + 26` |
+| generic timer, NS EL2 physical | — | `<1 10 4>` (PPI 10) | 26 |
 
 Notes:
 
 * DT `interrupts` cells are `<type number flags>`: type 0 = SPI (INTID = number + 32), type 1 = PPI
   (INTID = number + 16); flags 4 = level-high, 1 = edge-rising. This is the standard GIC binding
   and matches QEMU's own nodes (hw/arm/virt.c:862-905 and 1052-1120).
-* The xlt engine GIC model lives in `xlt/src/p2.cpp`, not as a QEMU device. Devices deliver
-  through `xlt_engine_set_irq(engine, intid, level)` (`xlt/src/libxlt_c.h:55`), which takes the
-  architectural INTID directly. PL011 is wired as INTID 33 (SPI 1) by `xltm_irq_handler()` at
-  `hw/arm/xltm.c:225`/`:232`; TX and RX share the PL011 line. virtio-mmio slot *i* must use
-  INTID 48+i in P2.4. There is no
-  `gicv3_set_irq()` line-number translation in xlt. The engine GIC still keeps INTIDs internally;
-  QEMU `TYPE_ARM_GICV3` must not be instantiated because its CPU interface needs a real ARMCPU
-  (`hw/intc/arm_gicv3_common.c:395,401`, `hw/intc/arm_gicv3_cpuif.c:2807`).
+* **The GIC is engine-owned; the machine only routes IRQ lines.** The distributor, the
+  redistributor (including `WAKER`) and the entire `ICC_*` CPU interface are modelled inside
+  `xlt/src/p2.cpp`, reached through the GICD/GICR MMIO windows above and through trapped system
+  registers. The machine implements no GIC register and creates no GIC device: QEMU
+  `TYPE_ARM_GICV3` must not be instantiated because its CPU interface needs a real ARMCPU
+  (`hw/intc/arm_gicv3_common.c:395,401`, `hw/intc/arm_gicv3_cpuif.c:2807`), and `-M xlt` has none.
+  Devices deliver through the QEMU-side ABI `xlt_engine_set_irq(engine, intid, level)`
+  (`xlt/src/libxlt_c.h:55`), which takes the architectural INTID directly. PL011 is wired as
+  INTID 33 (SPI 1) by `xltm_irq_handler()` at `hw/arm/xltm.c:225`/`:232`; TX and RX share the PL011
+  line. virtio-mmio slot *i* must use INTID 48+i in P2.4. There is no `gicv3_set_irq()`
+  line-number translation in xlt — the SPI→INTID conversion (`+32`) happens at the call site. The
+  delivered P2.3 model and its quirks are summarised in
+  [`docs/xlt-translator.md`](../../../docs/xlt-translator.md) and in [NOTES.md](NOTES.md).
 * The four timer PPIs are exactly what EDK2's `ArmVirtTimerFdtClientLib` expects: it reads four
   `<type number flags>` triples and sets `PcdArmArchTimerSecIntrNum/IntrNum/VirtIntrNum/HypIntrNum`
   (ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.c:46-104). The virtual timer
@@ -252,7 +304,7 @@ values are the ones the reduced-DT experiments validated. `RAMSIZE` is the `-m` 
         #address-cells = <0x2>;
         #size-cells = <0x2>;
         reg = <0x0 0x08000000 0x0 0x10000>,
-              <0x0 0x080a0000 0x0 0x20000>;   /* 128 KiB, one vCPU */
+              <0x0 0x080a0000 0x0 0x20000>;   /* 128 KiB, one vCPU; 4 vCPU => 0x80000 */
         #redistributor-regions = <0x1>;
     };
 
@@ -324,6 +376,7 @@ during the t26 research and will do the same here.
 
 ```
 cp /usr/share/AAVMF/AAVMF_VARS.fd /tmp/vars.fd
+# single-vCPU variant shown; the HomeScreen baseline uses -smp 4 (see TODO(vCPU count))
 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -smp 1 -m 7G \
   -accel tcg,tb-size=384 -dtb /tmp/xlt-m24.dtb \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
@@ -393,6 +446,8 @@ xlt`; and the `-M xlt` help string should name the firmware recipe.
   `ArmVirtPsciResetSystemLib.c`, `NorFlashQemuLib.c`, `VirtioFdtDxe.c`,
   `FdtSerialPortAddressLib.c`, `QemuRamfbDxe/QemuRamfb.c`.
 * Local: [PLAN.md](PLAN.md) phases P2.4/P2.5, [FDT-NOTES.md](FDT-NOTES.md) experiments and
-  per-node table, [ARM-DETAILS.md](ARM-DETAILS.md) GIC/timer/PSCI encodings,
+  per-node table, [BOOT-BASELINE.md](BOOT-BASELINE.md) the TCG reference capture this machine must
+  reproduce, [ACCEPTANCE.md](ACCEPTANCE.md) the P2.5 gate,
+  [ARM-DETAILS.md](ARM-DETAILS.md) GIC/timer/PSCI encodings,
   [../INTEGRATION.md](../INTEGRATION.md) accelerator hooks, `xlt/qemu/p1/NOTES.md` for the current
   machine, `xnuloader/loader.c` (payload magic, platform table, ramfb path) in the XNU tree.

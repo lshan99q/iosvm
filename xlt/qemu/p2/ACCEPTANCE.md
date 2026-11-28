@@ -13,25 +13,33 @@ not part of this acceptance.
 
 All of the following, on one machine, with one command line and a fresh variable store:
 
-1. the five serial markers appear in the same order as the TCG baseline;
+1. the serial anchors (loader, kernel banner, VM up, `frames in`) appear in the same order as
+   the TCG baseline;
 2. a screenshot of the guest frame is byte-identical (sha256) to the TCG capture;
 3. the image md5 list is unchanged;
 4. cold boot wall time is ≤ the TCG baseline, same host load, median of three runs;
-5. zero guest panics, zero QEMU assertions/aborts, `-smp 1` throughout.
+5. zero guest panics, zero QEMU assertions/aborts, with the same vCPU count as the baseline it is
+   compared against (the captured HomeScreen baseline is `-smp 4`; see the vCPU-count caveat in §1).
 
 Anything else — frame rate, cache behaviour, SMP — is reported but not gated until P3/P4.
 
 ## 1. Boot markers and expected serial lines
 
-The markers are the ones the TCG harness already uses (`tools/qemu-open.sh:166-174`):
+The HomeScreen marker set comes from exp's captured baseline
+([`BOOT-BASELINE.md`](BOOT-BASELINE.md) §5, run6). It supersedes the five M0 smoke markers in
+`tools/qemu-open.sh:166-174`
+(`== XNULOADER v3 ==`, `Darwin Kernel Version`, `vm_page_bootstrap`,
+`MAC Framework successfully`, `initproc failed to start`): those stay useful for a run that never
+reaches userspace, but `initproc failed to start` is the *expected* launchd panic for a payload
+without user space and says nothing about HomeScreen readiness.
 
-| # | Marker | Emitted by | Meaning |
-|---|---|---|---|
-| 1 | `== XNULOADER v3 ==` | xnuloader | firmware ran the ESP's `BOOTAA64.EFI` and the loader started |
-| 2 | `Darwin Kernel Version` | XNU | the loader built `boot_args`, jumped, and the kernel's early console is up |
-| 3 | `vm_page_bootstrap` | XNU | kernel memory management initialised |
-| 4 | `MAC Framework successfully` | XNU | security framework init passed (late boot) |
-| 5 | `initproc failed to start` | XNU/launchd | userspace reached the point the port's baseline records |
+| # | Marker | Emitted by | Meaning | run6 time |
+|---|---|---|---|---|
+| 1 | `== XNULOADER v3 ==` | xnuloader | firmware ran the ESP's `BOOTAA64.EFI` and the loader started | 8 s |
+| 2 | `Darwin Kernel Version` | XNU | the loader built `boot_args`, jumped, and the kernel's early console is up | 10 s |
+| 3 | `vm_page_bootstrap` | XNU | kernel memory management initialised | 10 s |
+| 4 | `MiniIOMobileFramebuffer` … `frames in` | XNU display driver | framebuffer alive and presenting (example `3 frames in 297524 ms`) | 346.15 s |
+| 5 | home-screen screendump | guest UI | 1,125×2,436, lit-pixel fraction ≥ 0.5%, sha256 equal to the baseline capture | 486.96 s |
 
 For a full P2.5 diff, the log must additionally contain the EDK2 and loader preamble in the same
 order as the baseline. Expected sequence, from QEMU start:
@@ -49,23 +57,37 @@ Keep the baseline log under `reports/` (or the harness's `logs/`) and diff again
 anchor script below rather than eyeballing.
 
 ```sh
-# markers, in order; exits 0 only if all five appear exactly once and ordered
+# serial anchors, in order; exits 0 only if all four appear and are ordered.
+# Marker 5 is the screendump check in section 2, not a serial line.
 last=0
-for m in "== XNULOADER v3 ==" "Darwin Kernel Version" "vm_page_bootstrap" \
-         "MAC Framework successfully" "initproc failed to start"; do
+for m in "== XNULOADER v3 ==" "Darwin Kernel Version" "vm_page_bootstrap" "frames in"; do
   n=$(grep -cF -- "$m" "$LOG")
   [ "$n" -ge 1 ] || { echo "MISSING: $m"; exit 1; }
   ln=$(grep -nF -- "$m" "$LOG" | head -1 | cut -d: -f1)
   [ "$ln" -gt "$last" ] || { echo "OUT OF ORDER: $m"; exit 1; }
   last=$ln
 done
-echo "markers: 5/5 in order"
+echo "serial anchors: 4/4 in order; now do the screenshot gate"
 ```
 
-**TODO(baseline):** exp's formal boot baseline (full serial log, its sha256, and the exact
-per-line expectations) is not in the tree yet. When it lands, replace the "preamble" paragraph
-above with a link to it and add its sha256 next to each run under test; until then the marker
-check above plus the five-marker order is the gate.
+**Baseline captured.** The canonical reference is now [`BOOT-BASELINE.md`](BOOT-BASELINE.md)
+(repo copy of exp's capture; the scratch directory is not needed to reproduce it). Reference run
+`run6` reached the home screen **486.96 s** after QEMU launch on the documented 4-vCPU recipe
+(`-smp 4 -m 12G -accel tcg,tb-size=1536`, EDK2 2024.02 pflash pair, vvfat ESP, `-device loader`
+payload at `0xF0000000`, `cpus=4 fb_beat=0`, `loader_return_after=1440`). Serial log: 627,800 B /
+5,314 lines, sha256 `1ba31f2a7bcffcfad5566cacd0cffbdac213541a23cdfc1e06fa18034c578790`.
+Screenshot `home-screen-run6.png`: 1,125×2,436, 322,078 B, sha256
+`08fd041d5a87a2cebeca2eb98ac52a9b9c43623a562427163140887bba5186b3`, lit fraction 0.4339. Marker
+times: loader 8 s, `Darwin Kernel Version` 10 s, `vm_page_bootstrap` 10 s, first `frames in`
+346.15 s, home screen 486.96 s; host load 2.88 → 7.43.
+
+**Caveats carried from the capture.** (i) A single run is not evidence: the HomeScreen timing race
+is real (documented at ~40 % of boots; 3 of the 6 capture attempts lost it at spinner/black), so
+acceptance uses the **median of three** `-M xlt` runs and records every attempt. (ii) A screenshot
+passes only if it is at least 30,000 bytes **and** has a lit-pixel fraction ≥ 0.5 % — a black frame
+with dither noise reached 67,975 B and still failed. (iii) The captured TCG side is still one
+passing run (`run6`); the pair must be re-measured TCG-vs-xlt on the same host and load band, and
+two more good TCG runs are owed before the TCG median itself is trustworthy.
 
 ### Timing measurement
 
@@ -73,12 +95,26 @@ Wall clock from `qemu-system-aarch64` start to the moment the last marker is flu
 screenshot, whichever the team standardises). Record `uptime`/load average for each run. Use the
 median of three; a single run is not a measurement on a shared host.
 
-| Metric | TCG baseline | P2.5 requirement |
+| Metric | TCG baseline (run6) | P2.5 requirement |
 |---|---|---|
-| cold boot to the 5th marker | ≈8 min (`docs/gpu-acceleration-stage13-plan.md:29`) | ≤ baseline, median of 3, same load band |
-| stretch target | — | < 50% of baseline (≤4 min) |
-| boot to the loader marker | not recorded yet | record it; it isolates firmware+loader cost from XNU |
+| cold boot to the home-screen capture | 486.96 s (8.1 min), 4 vCPU, `-m 12G`, `tb-size=1536`, load 2.88 → 7.43 | ≤ 486.96 s, median of 3, same load band |
+| stretch target | — | < 50 % of baseline (≤ 244 s) |
+| boot to the loader marker | 8 s (`== XNULOADER v3 ==`) | record paired; isolates firmware+loader cost |
+| kernel banner / VM up | 10 s / 10 s | record paired |
+| first `frames in` (display alive) | 346.15 s | record paired; the long pole after userspace starts |
 | steady-state fps (reported, not gated) | 13.9 fps / 75 ms at load 5.5–8; 11.7 fps / 87 ms at load 10–15.5 | ≥ 13.9 fps at comparable load, zero panics (frame pacing is P3) |
+
+Because the race is timing-based, a failing run must be reported (with its screenshot and serial
+tail), not silently retried: "three attempts, one home screen" is a useful result, "one attempt,
+success" is not.
+
+**vCPU-count caveat.** The captured HomeScreen baseline uses `-smp 4` (`cpus=4` in the guest
+command line); the single-vCPU probe only reached the boot logo, and HakiOS expects four processor
+entries (with one it runs its clock about 8× slow). The parity run must therefore use the same
+vCPU count and device set as the baseline it is compared against (§0 item 5). MACHINE-SPEC
+§TODO(vCPU count) scopes the two honest options (cooperative time-sliced 4-vCPU engine on one host
+thread first; real parallel engine threads in P3). TODO(p25-smp): captain/exp re-decision; the rest
+of this checklist is independent of that choice.
 
 The TCG baseline must be re-measured on the same host and load band as the `-M xlt` run; the
 recorded 8 min is the reference, not a substitute for a paired run. Record the kernel's own
@@ -89,7 +125,7 @@ timestamps too (`[ <sec> ]:` lines) so the comparison does not depend on host sc
 Two capture modes exist and they mean different things:
 
 * **Serial-only acceptance (`-display none`)** — the mode P2.4/P2.5 use until ramfb is enabled.
-  It gates the five markers and boot time; it cannot check the frame.
+  It gates the four serial anchors and boot time; it cannot check the frame.
 * **ramfb mode (`-device ramfb` + fw_cfg)** — the mode P2.5 needs for screenshot parity. The
   machine spec already creates fw_cfg with DMA (MACHINE-SPEC §3), so `-device ramfb` attaches
   without machine changes; EDK2's `QemuRamfbDxe` exposes a GOP and the loader repoints it at
@@ -123,9 +159,11 @@ it on a real run.
 | pflash code bank | `0x0`, 64 MiB, 256 KiB sectors | EDK2 banner appears at all; without it the CPU executes nothing |
 | pflash vars bank | `0x04000000`, 64 MiB | EDK2 boot menu stores/keeps a boot entry; a second boot with the same vars file skips rediscovery |
 | GICv3 distributor | `0x08000000` + 64 KiB | firmware proceeds past `ArmGicDxe`; no GIC assert |
-| GICv3 redistributor | `0x080A0000` + 128 KiB (1 vCPU) | ICC_* sysregs present; `ArmGicArchLib` does not error |
+| GICv3 redistributor | `0x080A0000` + 128 KiB per vCPU | ICC_* sysregs present; `ArmGicArchLib` does not error; with four vCPUs the frame grows to 0x80000 (`0x080A0000–0x080A7FFF`) |
+| GICv3 ITS (delta vs `virt`) | `0x08080000` + 128 KiB on `virt` | **not provided by `-M xlt` in P2.4**; EDK2 boots without it (FDT-NOTES §4 removed `/its`). Only needed for MSI/PCIe; treat as a P2.5+ risk, not a P2.4 gate |
+| PL031 RTC (delta vs `virt`) | `0x09010000` + 4 KiB on `virt` | **not provided by `-M xlt`**; optional — add only if a boot stage stalls on RTC/date access (EDK2 falls back to the generic timer) |
 | PL011 | `0x09000000`, SPI 1 → INTID 33 | all serial output; RX needed only when the guest reads input |
-| generic timer | PPIs 26/27/29/30 | XNU's timer calibration and the `[ <sec> ]:` timestamps advance |
+| generic timer | INTIDs 27/30 delivered at EL1; 26/29 appear in the DT for the firmware | XNU's timer calibration and the `[ <sec> ]:` timestamps advance |
 | virtio-mmio ESP | `0x0A000000 + 0x200*i`, SPI 16+i → INTID 48+i | `FS0:` in EDK2's mapping table, then `BOOTAA64.EFI` starts |
 | payload loader | RAM at `0xF0000000` | loader finds the `XNUP` payload; without it prints its "no payload" error |
 | fw_cfg + ramfb | `0x09020000`, fw_cfg DMA | GOP installed, `-device ramfb` window shows the frame, screenshot non-black |
@@ -140,8 +178,8 @@ All of these must pass on the candidate build, in this order:
 
 | Check | Command | Expected |
 |---|---|---|
-| M1 engine | `make -C xlt clean && make -C xlt && make -C xlt test` | build ok; decode tests 481+ checks; no new warnings |
-| M1 benchmark | `xlt/bench/build.sh`, `xlt/bench/run.sh` | 5/5 checksums, overall ≈10× vs TCG |
+| M1 engine | `make -C xlt clean && make -C xlt && make -C xlt test` | build ok; `decode_test: 481 checks passed` + `p2_irq_test: 26 checks passed`; no new warnings |
+| M1 benchmark | `xlt/bench/build.sh`, `xlt/bench/run.sh` | 5/5 checksums, overall `10.04×` on the P2.3 tree (spread 9.46–10.04× across runs) |
 | P1 accelerator | `xlt/qemu/p1/run.sh` | `run.sh: PASS`; fixtures `xlt-p1-fixture*` byte-identical |
 | P2.1 MMU | `xlt/qemu/p2/run.sh` | `p2-mmu: TCG/xlt identical (259 bytes)` |
 | P2.1 semihosting | same | `p2-semihost: ... (19 bytes)` |
@@ -181,13 +219,16 @@ finding.
 
 ## 6. Reproduction and evidence
 
-A verifier reproduces the run with the command below (values from MACHINE-SPEC §7 and the project
-recipe; substitute the payload paths used by the build):
+The parity run must match the reference capture's vCPU count and device set
+([`BOOT-BASELINE.md`](BOOT-BASELINE.md) §3): four vCPUs, EDK2 2024.02 pflash pair, vvfat ESP,
+`-device loader` payload at `0xF0000000`, 12 GiB file-backed RAM, `-device ramfb`, and a fresh vars
+store. The command below is the `-M xlt` form of that recipe; substitute the payload paths used by
+the build:
 
 ```sh
 cp /usr/share/AAVMF/AAVMF_VARS.fd /tmp/vars.fd     # fresh every time
-QEMU=/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64
-$QEMU -M xlt -accel xlt -cpu cortex-a76 -smp 1 -m 12G \
+QEMU=<build>/qemu-system-aarch64                   # printed by xlt/qemu/build-xlt.sh
+$QEMU -M xlt -accel xlt -cpu cortex-a76 -smp 4 -m 12G \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
   -drive if=pflash,format=raw,file=/tmp/vars.fd \
   -drive file=fat:rw:/tmp/esp,format=raw,if=none,id=esp0 \
@@ -197,18 +238,23 @@ $QEMU -M xlt -accel xlt -cpu cortex-a76 -smp 1 -m 12G \
   -monitor tcp:127.0.0.1:4454,server,nowait -no-reboot
 ```
 
+The vCPU count is part of the acceptance, not a convenience: the reference capture used `-smp 4`
+(`cpus=4` in the payload), because the single-vCPU probe only reached the boot logo. Until the
+machine implements four vCPUs (MACHINE-SPEC §TODO(vCPU count)), a `-smp 1` run is a diagnostic and
+cannot satisfy marker 5; it must not be reported as a P2.5 pass.
+
 Evidence to attach to the acceptance report:
 
 * `git rev-parse HEAD`, the two patch files' sha256, and the QEMU binary's size/sha256;
-* the full serial log, plus the marker script's output;
-* paired TCG and xlt timings (three runs each) with load averages;
-* the TCG and xlt screenshots (or their sha256s) and the dimensions;
+* the full serial log, plus the marker script's output (`== XNULOADER v3 ==`, `Darwin Kernel
+  Version`, `vm_page_bootstrap`, `frames in`), and a diff against [`BOOT-BASELINE.md`](BOOT-BASELINE.md);
+* paired TCG and xlt timings (three runs each) with load averages, against the 486.96 s reference;
+* the TCG and xlt screenshots (or their sha256s) and the dimensions; the reference hash is
+  `08fd041d5a87a2cebeca2eb98ac52a9b9c43623a562427163140887bba5186b3` (1,125×2,436, 322,078 B,
+  lit fraction 0.4339), and each xlt capture must also show lit fraction ≥ 0.5 %;
 * the image md5 list before/after (unchanged expected);
 * the regression table from §4 with pass/fail per row;
 * any deviation from MACHINE-SPEC/FDT-NOTES, with the observed behaviour that justified it.
-
-`-smp 1` is part of the acceptance, not a convenience: multi-core XNU panics and P4 owns SMP. A run
-with `-smp 2` is a diagnostic, never an acceptance run.
 
 ## 7. Sign-off
 

@@ -5,8 +5,8 @@
 > [`reports/xlt-m1-report.md`](../reports/xlt-m1-report.md) (verdict PASS). **M2/P1 is delivered**:
 > `-accel xlt` and the `-M xlt` machine run bare-metal images with byte-identical TCG parity,
 > verified in [`reports/xlt-m2-p1-report.md`](../reports/xlt-m2-p1-report.md). **M2/P2.1 (stage-1
-> MMU), P2.2 (exceptions) and P2.3 (GICv3/timer IRQ)** are also in the branch (`601930d`,
-> `01523b6`, plus the P2.3 commit), with their own oracle parity; see
+> MMU), P2.2 (exceptions) and P2.3 (GICv3, timer and interrupts)** are also in the branch
+> (`601930d`, `01523b6`, `23ab73e`), with their own oracle parity; see
 > [M2/P2: stage-1 MMU and exceptions](#m2p2-stage-1-mmu-and-exceptions). The rest of M2
 > is staged in [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
@@ -358,30 +358,67 @@ the EL0 `ldr` from `0x40203000` a permission fault rather than a silent EL1 writ
 `c9b4c53d1ca74104df2695fc405cecaa86c235fbb9e044fe7f52e2a4a6f723ae`). `xlt/qemu/p2/run.sh` diffs
 TCG against xlt for all three P2 images (259 / 19 / 419 bytes) and prints `run.sh: PASS`.
 
-### M2/P2.3: GICv3, generic timer and IRQ delivery
+### M2/P2.3: GICv3, generic timer and interrupts
 
-P2.3 adds the first asynchronous exception path. The distributor/redistributor and CPU interface live
-in the engine (`xlt/src/p2.cpp`), not as a QEMU device: `TYPE_ARM_GICV3` requires a `CPUARMState` in
-its CPU interface (`hw/intc/arm_gicv3_common.c:395,401`, `hw/intc/arm_gicv3.c:403`,
-`hw/intc/arm_gicv3_cpuif.c:2807`), and the xlt machine has no vCPU. The engine model covers GICD
+P2.3 adds the first asynchronous exception path. The distributor, the redistributor and the CPU
+interface live in the engine (`xlt/src/p2.cpp`), **not** as a QEMU device: `TYPE_ARM_GICV3` requires
+an `ARMCPU`/`CPUARMState` for its CPU interface (`hw/intc/arm_gicv3_common.c:395,401` calls
+`qemu_get_cpu(i)` and `gicv3_set_gicv3state()`; `hw/intc/arm_gicv3.c:403` calls `gicv3_init_cpuif()`,
+which does `ARM_CPU(qemu_get_cpu(i))` in `hw/intc/arm_gicv3_cpuif.c:2807`), and the `-M xlt` machine
+has no vCPU. Instantiating the device would need a fake ARMCPU; the engine model is the accepted
+fallback.
+
+The engine model covers GICD
 `CTLR/TYPER/IIDR/IGROUPR/ISENABLER/ICENABLER/ISPENDR/ICPENDR/ISACTIVER/ICACTIVER/IPRIORITYR/ICFGR/IROUTER`,
-GICR `CTLR/TYPER/WAKER` and SGI-frame enable/pending/active/priority/config, and ICC
-`SRE/PMR/BPR1/CTLR/IGRPEN1/IAR1/EOIR1/HPPIR1/RPR/SGI1R`. `GICD_TYPER=0x03780007`, `ICC_CTLR=0x8C00`.
-Delivery is gated by DAIF.I, PMR and `ICC_IGRPEN1`; `ICC_IAR1` acknowledges and `ICC_EOIR1` drops the
-active state and recomputes `RPR`. IRQ entry is `VBAR_EL1 + 0x280`, EL1h with DAIF masked.
+GICR `CTLR/TYPER/WAKER` plus the SGI-frame enable/pending/active/priority/config registers, and ICC
+`SRE/PMR/BPR1/CTLR/IGRPEN1/IAR1/EOIR1/HPPIR1/RPR/SGI1R`. `GICD_TYPER=0x03780007` (256 INTIDs, no
+security extensions — a single security state, all interrupts Group 1) and `ICC_CTLR=0x8C00` (5
+implemented priority bits, `EOImode=0`) are the resets an EDK2-class guest expects.
 
-The generic timer uses the host `CLOCK_MONOTONIC` at 62.5 MHz (`CNTVCT` in 16 ns ticks; a deliberate
-deviation from the PLAN's `QEMU_CLOCK_VIRTUAL` wording, since the oracle matches exactly), with
-`CNTP/V_CTL/TVAL/CVAL`, `CNTKCTL_EL1`, PPI 30/27 and CTL.ISTATUS. The QEMU machine wires PL011's
-level IRQ (TX and RX share the line) to `xlt_engine_set_irq(..., 33, level)`; timer PPIs are
-asserted internally. P2.4 must wire virtio-mmio SPI 48+i to the same callback. The full coverage table and the
-`TYPE_ARM_GICV3` justification are in [`xlt/qemu/p2/NOTES.md`](../xlt/qemu/p2/NOTES.md).
+Delivery is gated by PSTATE.I, the priority threshold (`priority < ICC_PMR`), `ICC_IGRPEN1.EnableGrp1`
+and `GICD_CTLR.ARE` — the engine only takes an interrupt once the guest has enabled the distributor
+(`GICD_CTLR.ARE`) and Group 1 (`ICC_IGRPEN1`). `ICC_IAR1` acknowledges and returns the INTID (1023 when
+idle), `ICC_HPPIR1` reports the highest pending INTID without acknowledging, and `ICC_EOIR1` clears
+the active state and recomputes `RPR` from the priorities still active. IRQ entry is
+`VBAR_EL1 + 0x280` (current EL, SPx), EL1h with DAIF masked.
 
-The P2.3 oracle (`xlt/tests/fixtures/p2/irq/`, ELF sha256 `6c37156d…`) prints the 316-byte stream
+**The GICR_WAKER quirk.** The redistributor resets to `0x6`
+(`ProcessorSleep` bit 1 | `ChildrenAsleep` bit 2), matching QEMU 8.2.2; firmware writes `0` to clear
+`ProcessorSleep` and then polls `ChildrenAsleep` until it drops. The engine mirrors the guest's bit 2
+and clears bits 0–1 on every write. The reset value still reports `ProcessorSleep` set, so firmware
+performs the wake-up write, but sleep is never honoured: a write that sets bit 1 still leaves the
+redistributor awake and the CPU-interface registers accessible. There is no real sleep/wake state
+machine — the handshake completes because the redistributor is permanently awake, which is the
+state the P2.3 fixture (`xlt/tests/fixtures/p2/irq/`) and EDK2 both poll for. GICR MMIO is
+intercepted before the machine's MMIO callback, so the model is self-contained.
+
+**The generic timer.** It runs from the host `CLOCK_MONOTONIC` at 62.5 MHz — `CNTFRQ_EL0 = 0x3b9aca0`
+and `CNTVCT_EL0` in 16 ns ticks; a deliberate deviation from the PLAN's `QEMU_CLOCK_VIRTUAL` wording,
+because the engine is also usable outside QEMU and the oracle is byte-identical to TCG. `CNTP/V_CTL`,
+`TVAL`, `CVAL` and `CNTKCTL_EL1` are modelled with `ISTATUS` in `CTL` bit 2; when a timer is enabled,
+not masked and the counter passes `CVAL`, the engine asserts its interrupt. Only **INTID 30**
+(non-secure EL1 physical timer) and **INTID 27** (virtual timer) can fire at EL1-only; the DT still
+lists all four timer interrupts (PPI 13/14/11/10 → INTIDs 29/30/27/26) because EDK2's
+`ArmVirtTimerFdtClientLib` reads four triples, but the secure (29) and EL2 (26) timers stay
+unreachable.
+
+**Wiring device lines.** The machine's `xltm_irq_handler()` calls
+`xlt_engine_set_irq(engine, 33, level)` for PL011 (SPI 1, TX and RX share the level line) — the
+architectural INTID is passed directly, so there is no QEMU line-number translation (`virt`'s
+`gicv3_set_irq()` convention does not apply because no GIC device exists). Timer PPIs are asserted
+from inside the timer model. P2.4 must route virtio-mmio slot *i* to INTID 48+i through the same
+callback. The full coverage table and the `TYPE_ARM_GICV3` justification are in
+[`xlt/qemu/p2/NOTES.md`](../xlt/qemu/p2/NOTES.md).
+
+The P2.3 oracle (`xlt/tests/fixtures/p2/irq/`, ELF sha256
+`6c37156db61eba89035be2994f722ffe12aa9b958caeab0d8be61a16ab885e11`) prints the 316-byte stream
 ending in `xlt-p2.3-ok`; its sha256 is
 `f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893`. TCG must use
 `-M virt,gic-version=3`; default `virt` is GICv2 and hangs. GICD/GICR are at 0x08000000 (64 KiB) and
 0x080A0000 (128 KiB); accesses outside the two windows go to the host MMIO path and fail cleanly.
+`xlt/qemu/p2/run.sh` diffs TCG against xlt byte-for-byte and hard-codes the 316-byte length and the
+hash, so behaviour drift fails the regression rather than silently redefining the oracle. The engine
+side is covered by `make -C xlt test` (`p2_irq_test`, 26 checks).
 
 **Not yet.** Device IRQ wiring beyond PL011 SPI 33 (virtio-mmio SPI 48+i is P2.4),
 EL2/EL3, FP/SIMD, atomics, SMP, pflash/virtio/FDT and the first real payload boot (P2.4); boot parity
@@ -451,6 +488,7 @@ risks — is [`xlt/qemu/INTEGRATION.md`](../xlt/qemu/INTEGRATION.md).
 | [`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md) | the P2.4 machine contract: address map, devices, pflash, DTB, PSCI answers |
 | [`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT-NOTES.md) | what EDK2 reads from the device tree and the minimal FDT for `-M xlt` |
 | [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md) | the P2.5 boot-parity checklist: markers, timing, screenshot, triage |
+| [`xlt/qemu/p2/BOOT-BASELINE.md`](../xlt/qemu/p2/BOOT-BASELINE.md) | the TCG reference capture: recipe, markers, 486.96 s home screen, screenshot hash |
 | [`xlt/qemu/build-qemu.sh`](../xlt/qemu/build-qemu.sh), [`xlt/qemu/build-xlt.sh`](../xlt/qemu/build-xlt.sh), [`xlt/qemu/patches/`](../xlt/qemu/patches/) | pristine-tree build, patched-tree build, the two patches |
 | `xlt/src/libxlt.h`, `xlt/src/libxlt_c.h` | the host-neutral engine facade and the C ABI QEMU links against |
 | [`reports/xlt-m1-report.md`](../reports/xlt-m1-report.md) | the independent M1 verification report |
