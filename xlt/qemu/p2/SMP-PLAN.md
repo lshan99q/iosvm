@@ -120,10 +120,13 @@ The smallest change that keeps generated code and the C ABI intact:
 
 ## 4. Exclusive monitor and atomics
 
-The decoder has **no** load/store-exclusive, LSE or `CAS/CASP` (`xlt/src/xlt_insn.h:276-289`; 106
-decoded instructions). HakiOS needs at least `LDXR/STXR` for spinlocks, and this CPU model
-advertises LSE (`ID_AA64ISAR0.ATOMIC = 0b0010`, `target/arm/tcg/cpu64.c:245-246`, gated by
-`isar_feature_aa64_atomics()`, `target/arm/cpu-features.h:403-406`), so both must be added.
+The decoder has **no** exclusive, LSE or `CAS/CASP` (`xlt/src/xlt_insn.h:276-289`). The payload
+audit ([`../../../reports/xlt-payload-isa-audit.md`](../../../reports/xlt-payload-isa-audit.md))
+settles what to add: over 2,575,131 instructions there are **0 LSE/CASP/PAC/SVE, 2 BTI hints,
+2,232 exclusives and 438 `LDAR/STLR`** — so SMP-0 needs the exclusives and acquire/release
+families only. The model still advertises LSE (`ID_AA64ISAR0.ATOMIC = 0b0010`,
+`target/arm/tcg/cpu64.c:245-246`, `isar_feature_aa64_atomics()`), so an unexpected image could
+reach it; trap it (below) rather than skip it silently.
 
 **Monitor model**: one per vCPU, `{valid, granule, size, value}` with `granule = PA >> 6` (64 B — the
 model's cache line, `CTR_EL0.DminLine = 4`, `target/arm/tcg/cpu64.c:365`; the architectural block
@@ -138,14 +141,14 @@ size is implementation-defined).
   and admits its model is not architecturally precise (`:2408-2421`). Ours may be stricter: a
   spurious `STXR` failure is always legal and guest lock loops retry.
 
-**LSE atomics**: since one instruction is one execution step, an RMW is atomic to the guest and needs
-no host `__atomic_*` builtins (that changes only in P3). The lifter adds B/H/W/X forms, with and
-without acquire/release: `LDADD`, `LDCLR`, `LDSET`, `LDEOR`, `LDSMAX`, `LDSMIN`, `LDUMAX`, `LDUMIN`,
-`STADD`, `SWP`, `CAS`, `CASP`. Semantics: `t = [addr]; [addr] = f(t, Rs)`, result in `Rt` = old
-value (`STADD` discards it, `Rt = 31`; `CAS`/`CASP` write `Rt`/`Rt+1` only on equality). Reference:
-`do_atomic_ld` (`target/arm/tcg/translate-a64.c:3286-3294`), `trans_CAS`/`trans_CASP`
-(`:2778-2830`); TCG's note that its atomics are full barriers (`:3261-3264`) is exactly the
-cooperative engine's justification.
+**LSE atomics — deferred (audit).** None in the payload, so SMP-0 decodes an LSE encoding to an
+illegal-instruction trap that names it (the P2.2 EC 0x00 path, [`ARM-DETAILS.md`](ARM-DETAILS.md)
+§2), so an unexpected image fails loudly instead of corrupting a lock. If P3 needs them: one
+instruction is one execution step, so an RMW is guest-atomic — add B/H/W/X `LDADD/LDCLR/LDSET/
+LDEOR/LDSMAX/LDSMIN/LDUMAX/LDUMIN/STADD/SWP/CAS/CASP` with `a`/`l` forms, `t=[addr]; [addr]=f(t,Rs)`,
+`Rt` = old value (`STADD` discards; `CAS`/`CASP` write the pair only on equality); reference
+`translate-a64.c:3286-3294`, `:2778-2830`, `:3261-3264`. PAC/BTI arrive only with an arm64e image
+(the cache is `arm64`) → decode as NOPs; SVE is out of scope (0 occurrences, no SVE in the model).
 
 Atomic and exclusive instructions are then sequentially consistent with every other vCPU
 instruction without host fences.
@@ -298,8 +301,9 @@ wall time `≤ 486.96 s` median of three at comparable load — the gate in
 
 ## 12. Landing plan
 
-1. **SMP-0 — decode + monitor**: LDXR/STXR/CLREX/LDAXR/STLXR, LSE set, `CAS/CASP`, `SEV` and
-   `WFE` blocking; unit fixtures for monitor semantics under one vCPU; `decode_test` coverage.
+1. **SMP-0 — decode + monitor**: LDXR/STXR/CLREX/LDAXR/STLXR and LDAR/STLR (all B/H/W/X forms),
+   `SEV`/`WFE` blocking and an LSE/PAC/BTI trap; monitor fixtures under one vCPU, `decode_test`
+   coverage. The audit resolved size: decoder + semantics work, no multi-week LSE lifter.
 2. **SMP-1 — per-vCPU state**: split `P2Engine::Impl` per vCPU, GICR frames, ICC and timer
    per-vCPU, ABI additions, block cache moved into `Impl`; all P2.1-P2.3 oracles must still pass
    with one vCPU.
@@ -312,8 +316,11 @@ wall time `≤ 486.96 s` median of three at comparable load — the gate in
 
 ## 13. Open questions (unverified)
 
-* Whether HakiOS's kernel uses LSE atomics or only `LDXR/STXR` — answer by disassembling the kernel
-  in the payload; one `LDADD`/`CAS` is enough to make LSE mandatory and resize SMP-0.
+* ~~Whether HakiOS's kernel uses LSE atomics or only `LDXR/STXR`~~ — **resolved**: no LSE/CASP in
+  the audited payload ([audit](../../../reports/xlt-payload-isa-audit.md)). Caveat: the audit
+  covers the kernel and on-disk executables; `libsystem_kernel`, `libdispatch`, `libobjc` and UIKit
+  are in the ~3.4 GB split dyld cache (unaudited), and an arm64e image (jailbreak debs are fat
+  `arm64`+`arm64e`) stays open — audit §6-§7.
 * Whether EDK2 brings secondary CPUs up with PSCI before handing over (ArmVirtQemu's
   `ArmPsciMpCoreInfoLib` suggests it does; not verified here).
 * Whether XNU's idle path uses `WFI` on secondaries or a spin loop; this drives R1/R3.
@@ -323,8 +330,9 @@ wall time `≤ 486.96 s` median of three at comparable load — the gate in
 
 ## 14. Three decisions most likely to change scope
 
-1. **Exclusives/LSE are a prerequisite, not a detail.** If the kernel uses LSE or `CASP`, SMP-0 grows
-   from a week to a multi-week decoder/lifter task — the biggest schedule risk.
+1. ~~Exclusives/LSE are a prerequisite~~ — **resolved**: exclusives (2,232) + `LDAR/STLR` (438) are
+   required and are exactly SMP-0's scope; no LSE/CASP means no multi-week lifter. Watch items: an
+   unexpected LSE image (the trap covers it) and the unaudited cache libraries (audit §6-§7).
 2. **Cooperative vs parallel.** If the boot path spins on a lock held by a WFI-blocked CPU (R1) in a
    way the wake rules cannot break, the fallback is P3-style parallel engines — a redesign, not a
    tuning change.
@@ -341,6 +349,8 @@ wall time `≤ 486.96 s` median of three at comparable load — the gate in
   `target/arm/tcg/psci.c`, `target/arm/arm-powerctl.c`,
   `target/arm/tcg/translate-a64.c` (exclusives/atomics), `target/arm/tcg/op_helper.c` (WFI/WFE),
   `hw/intc/arm_gicv3_cpuif.c`, `hw/intc/gicv3_internal.h`.
+* Payload audit: [`reports/xlt-payload-isa-audit.md`](../../../reports/xlt-payload-isa-audit.md)
+  (ISA counts, method, unaudited cache).
 * Repo: [`MACHINE-SPEC.md`](MACHINE-SPEC.md), [`ARM-DETAILS.md`](ARM-DETAILS.md),
   [`BOOT-BASELINE.md`](BOOT-BASELINE.md), [`ACCEPTANCE.md`](ACCEPTANCE.md), [`PLAN.md`](PLAN.md),
   [`NOTES.md`](NOTES.md), [`../../../docs/stage25-multicore.md`](../../../docs/stage25-multicore.md),

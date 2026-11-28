@@ -129,7 +129,9 @@ Two capture modes exist and they mean different things:
 * **ramfb mode (`-device ramfb` + fw_cfg)** — the mode P2.5 needs for screenshot parity. The
   machine spec already creates fw_cfg with DMA (MACHINE-SPEC §3), so `-device ramfb` attaches
   without machine changes; EDK2's `QemuRamfbDxe` exposes a GOP and the loader repoints it at
-  1125×2436 XR24.
+  1125×2436 XR24. The QMP capture has exactly the guest-programmed size — QEMU does not scale — so
+  a different guest resolution (750×1624 is exactly 1125×2436 ÷ 1.5) is not comparable and must not
+  be substituted; see MACHINE-SPEC §10.4.
 
 Capture with the existing harness, not by hand:
 
@@ -167,6 +169,7 @@ it on a real run.
 | virtio-mmio ESP | `0x0A000000 + 0x200*i`, SPI 16+i → INTID 48+i | `FS0:` in EDK2's mapping table, then `BOOTAA64.EFI` starts |
 | payload loader | RAM at `0xF0000000` | loader finds the `XNUP` payload; without it prints its "no payload" error |
 | fw_cfg + ramfb | `0x09020000`, fw_cfg DMA | GOP installed, `-device ramfb` window shows the frame, screenshot non-black |
+| virtio tablet + keyboard | virtio-mmio slots, SPI 16+i → INTID 48+i | the guest accepts input through the virtio input devices (QMP `input-send-event` reaches SpringBoard); the frame still comes up without them — hypothesis, verify at the first full boot |
 | PSCI (HVC) | n/a | reset/shutdown behave; no `unknown PSCI` panic |
 
 The IRQ numbers are the DT values from MACHINE-SPEC §2; the GIC's internal line indices differ and

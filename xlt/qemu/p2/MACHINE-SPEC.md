@@ -205,7 +205,7 @@ with `base = 0x09020000` (data at +0, selector at +8, 8-byte data port, DMA at +
 cheap, matches `virt`, and makes the display path work later without touching the machine:
 
 * QEMU's `ramfb` device finds the fw_cfg through `fw_cfg_find()`, requires DMA to be enabled, and
-  publishes the `etc/ramfb` file (hw/display/ramfb.c:140-155). `-device ramfb` therefore attaches
+  publishes the `etc/ramfb` file (hw/display/ramfb.c:138-155). `-device ramfb` therefore attaches
   to `-M xlt` with no additional machine code.
 * EDK2's `QemuRamfbDxe` turns that file into a GOP (OvmfPkg/QemuRamfbDxe/QemuRamfb.c:255-260), and
   the xnuloader writes its own 1125×2436 configuration through the same file.
@@ -433,14 +433,163 @@ Acceptance for P2.4 itself, beyond the payload: `make test-open` must not depend
 (INTEGRATION.md rule); the machine must still boot the P1 fixtures unchanged under `-M xlt -accel
 xlt`; and the `-M xlt` help string should name the firmware recipe.
 
-## 10. References
+## 10. P2.5 device plan and boot sequence
+
+P2.4 proves that EDK2 and the xnuloader boot on serial. P2.5 adds the devices the home screen needs
+and then checks the frame, so this section fixes the device set, the exact command line, the fw_cfg
+and framebuffer contracts, and the boot timeline. Everything below is either already implemented in
+the P2.4 machine (`hw/arm/xltm.c` in the patched tree) or is the delta P2.5 must add.
+
+### 10.1 Needed for the first full payload boot, versus deferred
+
+| Component | Status | Why it is in that column |
+|---|---|---|
+| pflash code + vars, generated DTB | **needed** (already in P2.4) | the CPU resets at `0x0` into EDK2; the DTB at `0x40000000` is EDK2's memory/GIC/timer contract (§1, §5) |
+| virtio-mmio ESP | **needed** | EDK2 finds the disk only through `virtio,mmio` DT nodes (`OvmfPkg/Fdt/VirtioFdtDxe`) |
+| PL011 | **needed** | all serial markers, and the harness reads them |
+| GICv3 + generic timer | **needed** | `ArmGicDxe`/`TimerDxe` and XNU's clock |
+| fw_cfg with DMA | **needed** | `-device ramfb` refuses to work without it (`hw/display/ramfb.c:138-155`); EDK2 reads it too |
+| ramfb | **needed for parity, not for boot** | GOP + QMP screendump; without it the loader prints `no display (QEMU without -device ramfb)` and the kernel still boots |
+| virtio tablet + keyboard | **needed for the input path** | the reference recipe passes both; SpringBoard's touch/idle behaviour is part of the home-screen target |
+| virtio-mmio bus, 32 slots | **needed** | transports for the ESP and both input devices |
+| PCIe/ECAM | deferred | ESP is virtio-mmio; the drag-in list is §9 |
+| GICv3 ITS | deferred | MSI/PCIe only; EDK2 boots without `/its` ([FDT-NOTES.md](FDT-NOTES.md) §4) |
+| PL031 RTC | deferred | optional; EDK2 falls back to the generic timer |
+| virtio-gpu + host GL/metal replay | deferred to P3 | ramfb is the parity path; real GPU replay is ADR-013 work |
+| virtio-net | deferred | nothing in the boot path needs it; the baseline recipe passes no NIC |
+
+### 10.2 Per-device command line, transport and interrupt
+
+The machine creates the transports, PL011 and fw_cfg itself; the command line only adds the drives,
+the payload and the optional display/input devices.
+
+| Device | How it is created | Transport / window | IRQ → INTID | Engine injection |
+|---|---|---|---|---|
+| firmware code | `-drive if=pflash,format=raw,readonly=on,file=<EDK2 CODE>` | `cfi.pflash01`, `0x00000000` + 64 MiB | — | — |
+| firmware vars | `-drive if=pflash,format=raw,file=<vars.fd>` | `cfi.pflash01`, `0x04000000` + 64 MiB | — | — |
+| DTB | machine-generated, no CLI | RAM `0x40000000`, ≤512 KiB | — | — |
+| ESP disk | `-drive file=fat:rw:<tree>/esp,format=raw,if=none,id=esp0` + `-device virtio-blk-device,drive=esp0` | `virtio-mmio` slot, `0x0a000000 + 0x200*i` | SPI 16+i → INTID 48+i, edge | `xltm_virtio_irq_handler()` → `xlt_engine_set_irq(engine, 48 + n, level)` |
+| serial | `-serial stdio` or `-serial file:<run>/serial.log` supplies the chardev; `serial_hd(0)` | `pl011_create()` sysbus, `0x09000000` + 4 KiB | SPI 1 → INTID 33, level | `xltm_pl011_irq_handler()` → `xlt_engine_set_irq(engine, 33, level)` |
+| GICv3 | no QEMU device; engine model | GICD `0x08000000` + 64 KiB, GICR `0x080A0000` + 128 KiB per vCPU | PPIs 27/30 delivered at EL1; 26/29 in the DT | internal to the engine (no QEMU line) |
+| generic timer | no QEMU device; engine model | — (CNTFRQ 62.5 MHz) | PPI 27 (virtual), PPI 30 (NS-EL1 physical) | internal to the engine |
+| fw_cfg | machine: `fw_cfg_init_mem_wide(base + 8, base, 8, base + 16, &address_space_memory)` | sysbus MMIO regions: data `0x09020000`, selector `+0x08`, DMA `+0x10` | — | — |
+| ramfb | `-device ramfb` | sysbus device, no MMIO; registers QEMU console 0 | — | — |
+| tablet | `-device virtio-tablet-device` | `virtio-mmio` slot | SPI 16+i → INTID 48+i | same handler as the ESP |
+| keyboard | `-device virtio-keyboard-device` | `virtio-mmio` slot | SPI 16+i → INTID 48+i | same handler as the ESP |
+
+Notes that matter in practice:
+
+* **`-global virtio-mmio.force-legacy=false` is part of the reference command line.** QEMU's default
+  is `true` (`hw/virtio/virtio-mmio.c:750`); `virt` never sets it, the project recipe overrides it.
+  Keep the override on `-M xlt` until a run proves the payload accepts the legacy transport —
+  **hypothesis — verify at first boot** (the EDK2 driver reads the version field and accepts both,
+  but the guest-side driver is what the recipe was tuned for).
+* **Virtio slot numbering is allocation order, not address order.** `virt` creates the transports
+  forwards but `qbus_realize()` prepends, so the first `-device` lands on a transport with a
+  *higher* base address (`hw/arm/virt.c:1058-1072`). The machine must therefore put the matching
+  IRQ in the DT node for every slot (SPI `16+i` for node `i`), which it does; do not assume the ESP
+  is slot 0. **Hypothesis — verify at first boot** with `info qtree` or a `virtio*` trace.
+* The PL011 is a `pl011_create()` sysbus device, not a machine-coded UART; RX and TX share one line
+  and the engine only needs the INTID-33 injection. Input events reach the guest from QMP
+  `input-send-event` (or a real display frontend); the harness does not need to send any to reach
+  the home screen.
+* The four timer PPIs are described in §2; the engine owns both counter and comparator state, so no
+  QEMU timer device exists.
+
+### 10.3 fw_cfg contract
+
+The machine keeps the standard QEMU fw_cfg device; it is not hand-rolled, because `ramfb_setup()`
+does `fw_cfg_find()` and rejects a machine without one, and because the DMA protocol and the file
+directory are already there (`hw/nvram/fw_cfg.c:1177-1205`).
+
+* Registers: data port at `0x09020000` (8 bytes wide), selector at `+0x08` (16-bit, big-endian),
+  DMA address register at `+0x10` (16 bytes, little-endian descriptor). Passing a DMA address space
+  is what sets `dma_enabled` (the machine does, matching `virt`'s `create_fw_cfg()`,
+  `hw/arm/virt.c:1283-1302`).
+* Files that matter: `etc/ramfb`, published by the `ramfb` device itself and written by EDK2's
+  `QemuRamfbDxe` and again by the xnuloader; `FW_CFG_NB_CPUS`, which the machine sets (today `1`,
+  must become the vCPU count); and the standard `FW_CFG_RAM_SIZE`/`FW_CFG_FILE_DIR` the device adds.
+  `etc/table-loader` is intentionally absent, which is what puts EDK2's `PlatformHasAcpiDtDxe` on
+  the DeviceTree path instead of ACPI ([FDT-NOTES.md](FDT-NOTES.md) §7). `etc/system-states` is
+  only for S3 and `etc/e820` is x86-only; neither is needed.
+* The fw_cfg DT node is optional: EDK2's `QemuFwCfgLib` and the ramfb device use the fixed MMIO
+  base, and the reduced-DT boots in [FDT-NOTES.md](FDT-NOTES.md) §4 ran without the node. Add it
+  only if a future driver starts probing by DT.
+
+### 10.4 Framebuffer and screendump
+
+* **Programming the display.** The guest writes a 32-byte big-endian `RAMFBCfg` (`addr`, `fourcc`,
+  `flags`, `width`, `height`, `stride`) to `etc/ramfb`; QEMU maps that guest RAM and creates a
+  `DisplaySurface` with **exactly** the requested width, height and stride — there is no scaling or
+  letterboxing anywhere in the path (`hw/display/ramfb.c:22-31`, `:47-104`, `:106-120`).
+* **Resolution.** The reference recipe programs `1125×2436` XR24 (`xnuloader/loader.c:4080-4081`,
+  `ramfb_phone_screen()`), and the captured reference frame is 1,125×2,436. The harness crops the
+  top-left `min(1125, w) × min(2436, h)` of whatever QEMU returns, so a larger surface loses its
+  margins but a *smaller or different* surface cannot be compared byte-for-byte. A 750×1624 surface
+  is exactly 1125×2436 ÷ 1.5 and was not observed in any run; if a guest ever programs it, the
+  screendump is 750×1624 (not a scaled 1125×2436), so it fails parity rather than needing rescaling.
+* **QMP `screendump` preconditions** (`ui/ui-qmp-cmds.c:331-397`): console 0 must exist (the
+  `ramfb` device registers it with `graphic_console_init(dev, 0, …)`,
+  `hw/display/ramfb-standalone.c:41`); the console must have a surface, i.e. the guest must have
+  written `etc/ramfb` already (otherwise QMP returns `no surface`); the VM must be running and QMP
+  must be in the `qmp_capabilities` state. No `device` argument is needed. The default output is PPM;
+  `-display none` is fine because the console is software-only — no host window is required.
+* **Harness check** ([BOOT-HARNESS.md](BOOT-HARNESS.md)): capture PPM via QMP, convert to PNG, crop,
+  then require both PNG ≥ 30,000 bytes and a lit fraction ≥ 0.5 %, where "lit" means a pixel whose
+  maximum channel is > 32. The size test alone false-positived on a 67,975-byte black-noise frame,
+  so both conditions are the gate; the reference home screen is 322,078 bytes with lit 0.4339.
+
+### 10.5 P2.5 boot sequence
+
+1. **Machine init** (QEMU, before the guest): RAM from `-m`, pflash pair, 32 virtio-mmio transports,
+   PL011, fw_cfg; the generated DTB blob is written at `0x40000000`; `-device loader` writes the
+   payload at `0xF0000000` during the device reset (`hw/core/loader.c:1250-1300`).
+2. **Guest start**: the accelerator's `setup_post` starts the engine at PC `0x0` (the pflash reset
+   vector). EDK2's `QemuVirtMemInfo` reads the DTB at `0x40000000`, takes RAM size from `/memory`,
+   and its GIC/timer/serial/virtio drivers consume the DT nodes from §5.
+3. **EDK2 shell/BDS**: no ACPI tables (no `etc/table-loader`), so the DeviceTree protocol is
+   installed and PCIe is not enumerated; the virtio-mmio ESP appears as a block device, the FAT
+   driver reads `EFI/BOOT/BOOTAA64.EFI`, which is the xnuloader.
+4. **XNULOADER**: finds the `XNUP` payload (loader device at `0xF0000000` or the ESP in
+   `QEMU_ESP=1` mode), programs ramfb to 1125×2436, builds the Apple device tree and `boot_args`,
+   copies the Mach-O kernel to its physical range, brings secondary CPUs up with PSCI `CPU_ON`
+   (P2.5 SMP work), and jumps to XNU at EL1 with the MMU off.
+5. **XNU**: early boot and `vm_page_bootstrap`, IOKit drivers, `MAC Framework successfully`, `lsd`
+   (informational), framebuffer frames, home screen — the markers and timings are captured in
+   [BOOT-BASELINE.md](BOOT-BASELINE.md) §5.
+
+Deltas against `virt` and whether P2.5 accepts them:
+
+| Delta | Acceptable? | Evidence / action |
+|---|---|---|
+| no ACPI tables, DT-only firmware | yes | EDK2 picks the DeviceTree protocol without `etc/table-loader`; FDT-NOTES §4 T2 boots this way |
+| ESP on virtio-mmio instead of virtio-pci | yes | FDT-NOTES §4 T2 boots to XNULOADER; the PCIe/ITS drag-in is deferred (§10.1) |
+| no ITS, no PL031 | yes for now | both are absent from the reduced-DT boots; add PL031 only if a boot stage stalls |
+| fw_cfg DT node absent | yes | fixed MMIO base is what drivers use |
+| 32 virtio-mmio slots | yes | same count and layout as `virt` |
+| virtio tablet/keyboard present | required | part of the reference recipe; verify SpringBoard accepts input once the frame is up |
+
+### 10.6 Hypotheses to verify at the first full boot
+
+* `force-legacy=false` is truly required by the guest virtio drivers (if not, the flag can go).
+* The first `-device` lands on a transport whose DT node carries the matching IRQ (all nodes do, so
+  the payload should work either way; confirm the ESP's slot in `info qtree`).
+* SpringBoard needs the virtio tablet/keyboard before the home screen is usable; if the frame comes
+  up without them, they can move to P3 with the input path.
+* Four vCPUs require four GICR frames (`0x080A0000–0x080A7FFF`) and `FW_CFG_NB_CPUS = 4`; both are
+  pending the vCPU-count decision in §"TODO(vCPU count)".
+
+## 11. References
 
 * QEMU 8.2.2: `hw/arm/virt.c` (memmap 136-167, GIC node 536-612, timer 323-379, PL011 862-905,
   virtio 1052-1120, pflash 1119-1187, fw_cfg 1283-1302, machine_done 1668-1686, bootinfo
   2329-2336), `hw/arm/boot.c` (firmware path 1145-1200, PSCI node 435-508, memory node 412-437),
   `hw/core/loader.c` (rom_reset 1250-1300), `system/vl.c` (ordering 2621/2713/3764),
   `hw/intc/arm_gicv3.c` (input-line convention 324-350), `include/hw/intc/arm_gicv3_common.h:45`
-  (`GICV3_REDIST_SIZE 0x20000`).
+  (`GICV3_REDIST_SIZE 0x20000`), `hw/display/ramfb.c` (fw_cfg contract 140-155, surface 59-130),
+  `hw/display/ramfb-standalone.c` (console registration 41), `hw/nvram/fw_cfg.c` (mem-wide init
+  1177-1205), `hw/virtio/virtio-mmio.c` (force-legacy default 750), `hw/input/virtio-input-hid.c`
+  (tablet/keyboard types 317/535), `ui/ui-qmp-cmds.c` (screendump 331-397).
 * EDK2 `edk2-stable202402`: `ArmVirtQemu.dsc:204` (DTB address), `QemuVirtMemInfoPeiLibConstructor.c`
   (memory node asserts), `ArmVirtTimerFdtClientLib.c`, `ArmVirtGicArchLib.c`,
   `ArmVirtPsciResetSystemLib.c`, `NorFlashQemuLib.c`, `VirtioFdtDxe.c`,
