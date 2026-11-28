@@ -38,6 +38,8 @@
 
 using namespace llvm;
 
+extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size);
+
 namespace xlt
 {
 namespace
@@ -282,9 +284,9 @@ Value *evalCond(Region &r, Cond cond)
     case Cond::kLs:
         return r.B.CreateOr(r.B.CreateXor(c, one), z);
     case Cond::kGe:
-        return r.B.CreateXor(n, v);
-    case Cond::kLt:
         return r.B.CreateXor(r.B.CreateXor(n, v), one);
+    case Cond::kLt:
+        return r.B.CreateXor(n, v);
     case Cond::kGt:
         return r.B.CreateAnd(r.B.CreateXor(z, one), r.B.CreateXor(n, v));
     case Cond::kLe:
@@ -960,8 +962,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             Value *old = read(0);
             if (w)
                 old = trunc32(r, old);
-            Value *t =
-                b.CreateAnd(b.CreateLShr(a, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb)), vm);
+            Value *t = b.CreateAnd(a, vm);
             t = b.CreateShl(t, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb));
             uint64_t keep = ~(vmask << lsb);
             if (w)
@@ -1122,11 +1123,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             if (w)
                 src = trunc32(r, src);
             if (insn.opcode == Opcode::kCinc)
-                res = b.CreateSelect(cond, src, b.CreateAdd(src, one));
+                res = b.CreateSelect(cond, b.CreateAdd(src, one), src);
             else if (insn.opcode == Opcode::kCinv)
-                res = b.CreateSelect(cond, src, b.CreateNot(src));
+                res = b.CreateSelect(cond, b.CreateNot(src), src);
             else
-                res = b.CreateSelect(cond, src, b.CreateNeg(src));
+                res = b.CreateSelect(cond, b.CreateNeg(src), src);
         }
         write(0, res);
         return false;
@@ -1439,15 +1440,16 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 r.B.CreateBr(r.bbs[p]);
                 break;
             }
-            if (p < r.ram_base_addr || p + 4 > r.ram_base_addr + r.ram_size_addr) {
-                Function *f =
-                    declFn(r, "xlt_unsupported", r.B.getVoidTy(), {i64T(r), i64T(r)}, true);
-                r.B.CreateCall(f, {c64(r, p), c64(r, 0)});
-                emitExit(r, c64(r, 0));
-                break;
-            }
             uint32_t word = 0;
-            std::memcpy(&word, ram + (p - r.ram_base_addr), 4);
+            if (p >= r.ram_base_addr && p + 4 <= r.ram_base_addr + r.ram_size_addr) {
+                std::memcpy(&word, ram + (p - r.ram_base_addr), 4);
+            } else {
+                /* Firmware can execute from pflash or another MMIO-backed region.
+                 * Ask the host for the instruction word instead of rejecting the
+                 * region; generated loads/stores already use the same path.
+                 */
+                word = static_cast<uint32_t>(xlt_host_read(p, 4));
+            }
             Insn insn = decode(p, word);
             ++count;
             ended = lift(r, insn, p);

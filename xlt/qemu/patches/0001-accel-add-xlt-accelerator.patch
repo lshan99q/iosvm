@@ -176,10 +176,12 @@ diff --git a/configs/targets/aarch64-softmmu.mak b/configs/targets/aarch64-softm
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -1,1 +1,6 @@
+@@ -0,0 +1,8 @@
 +config XLT
 +    bool
 +    depends on ARM
 +    select PL011
++    select PFLASH_CFI01
++    select VIRTIO_MMIO
++    select FW_CFG_DMA
 +
- config ARM_VIRT

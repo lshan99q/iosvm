@@ -14,8 +14,10 @@ done
   dependency.
 - `0002-hw-arm-add-xlt-machine.patch`: the `xlt-machine` board, PL011, ELF
   loader, host callbacks, the P2.1 `ArmSysRegs`/MMIO/BQL/semihosting
-  handshake used by the MMU and semihosting fixtures, and the P2.3
-  PL011 IRQ callback (`xltm_irq_handler` -> `xlt_engine_set_irq`, INTID 33).
+  handshake used by the MMU and semihosting fixtures, the P2.3 PL011 IRQ
+  callback (`xltm_irq_handler` -> `xlt_engine_set_irq`, INTID 33), and the
+  P2.4 firmware-mode pflash/DTB/fw_cfg/virtio-mmio devices.  The P2.4 EDK2
+  boot gate is not yet met; see `xlt/qemu/p2/P2.4-STATUS.md`.
 
 `xlt/qemu/build-xlt.sh` performs this sequence on a disposable copy in
 `$QEMU_WORK_DIR/qemu-8.2.2-xlt`, so the pristine tree stays untouched. On a

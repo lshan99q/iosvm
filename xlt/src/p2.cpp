@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <ctime>
 #include <limits>
 #include <string>
@@ -94,6 +95,7 @@ struct P2Engine::Impl {
     uint64_t spsr = 0;
     uint64_t sp_el0 = 0;
     uint64_t sp_el1 = 0;
+    uint64_t tpidr_el0 = 0;
     uint64_t mdscr = 0;
     /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
     uint32_t pstate = 0x3c5;
@@ -740,11 +742,11 @@ struct P2Engine::Impl {
     int start_level() const
     {
         const unsigned va_bits = 64 - static_cast<unsigned>(tcr & 0x3f);
-        if (va_bits >= 48)
+        if (va_bits >= 40)
             return 0;
-        if (va_bits >= 39)
+        if (va_bits >= 31)
             return 1;
-        if (va_bits >= 30)
+        if (va_bits >= 22)
             return 2;
         return 3;
     }
@@ -1165,6 +1167,9 @@ struct P2Engine::Impl {
         case 0xc208:
             *value = sp_el0;
             return true;
+        case 0xde82:
+            *value = tpidr_el0;
+            return true;
         case 0xe208:
             *value = sp_el1;
             return true;
@@ -1178,10 +1183,13 @@ struct P2Engine::Impl {
             *value = mdscr;
             return true;
         case 0xc038:
-            *value = 0;
+            *value = 0x1122; /* cortex-a76: PARange 40-bit, 4K/16K/64K granule, ASID 16-bit */
             return true;
         case 0xc039:
-            *value = 0;
+            *value = 0x11212100; /* cortex-a76 MMFR1 */
+            return true;
+        case 0xc03a:
+            *value = 0x1011; /* cortex-a76 MMFR2 */
             return true;
         case 0xc665: /* ICC_SRE_EL1 */
             *value = icc_sre;
@@ -1302,6 +1310,9 @@ struct P2Engine::Impl {
             if (!uses_sp_elx())
                 regs->sp = value;
             return true;
+        case 0xde82:
+            tpidr_el0 = value;
+            return true;
         case 0xe208:
             sp_el1 = value;
             if (uses_sp_elx())
@@ -1389,6 +1400,10 @@ struct P2Engine::Impl {
     {
         uint64_t count = 0;
         unsigned fault_streak = 0;
+        const bool trace = getenv("XLT_TRACE") != nullptr;
+        const uint64_t trace_limit = getenv("XLT_TRACE_LIMIT") != nullptr
+                                         ? strtoull(getenv("XLT_TRACE_LIMIT"), nullptr, 0)
+                                         : 200000u;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             timer_update();
@@ -1401,7 +1416,12 @@ struct P2Engine::Impl {
             if (!fetch(cur_pc, &word)) {
                 if (++fault_streak > 4) {
                     if (error != nullptr)
-                        *error = "instruction abort loop at a vector";
+                        *error = "instruction abort loop at a vector pc=" + std::to_string(cur_pc) +
+                                 " vbar=" + std::to_string(vbar) +
+                                 " sctlr=" + std::to_string(sctlr) + " esr=" + std::to_string(esr) +
+                                 " far=" + std::to_string(far) + " ttbr0=" + std::to_string(ttbr0) +
+                                 " tcr=" + std::to_string(tcr) +
+                                 " el=" + std::to_string(current_el());
                     return -1;
                 }
                 continue;
@@ -1412,6 +1432,13 @@ struct P2Engine::Impl {
                 continue;
             }
             const Insn insn = decode(cur_pc, word);
+            if (trace && count < trace_limit) {
+                fprintf(stderr, "XLTTRACE pc=%016llx insn=%08x", (unsigned long long)cur_pc,
+                        insn.raw);
+                for (unsigned i = 0; i < 31; i++)
+                    fprintf(stderr, " x%u=%016llx", i, (unsigned long long)regs->x[i]);
+                fprintf(stderr, " sp=%016llx pstate=%08x\n", (unsigned long long)regs->sp, pstate);
+            }
             if (insn.unsupported) {
                 if (error != nullptr) {
                     char buf[64];
@@ -1751,20 +1778,11 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const uint64_t mask = bits == 32 ? 0xffffffffULL : ~0ULL;
         uint64_t result = 0;
         if (insn.opcode == Opcode::kBfm) {
+            /* Decode presents the BFI/BFXIL aliases as lsb/width. */
             const uint64_t dst = read(0);
-            unsigned width;
-            unsigned shift;
-            if (imms >= immr) {
-                width = imms - immr + 1;
-                shift = immr;
-                result =
-                    (dst & ~(mask_width(width) << shift)) | ((src & mask_width(width)) << shift);
-            } else {
-                width = imms + 1;
-                shift = bits - immr;
-                result =
-                    (dst & ~(mask_width(width) << shift)) | ((src & mask_width(width)) << shift);
-            }
+            const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm) & (bits - 1);
+            const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
+            result = (dst & ~(mask_width(width) << lsb)) | ((src & mask_width(width)) << lsb);
         } else {
             unsigned width;
             if (imms >= immr) {
@@ -1881,7 +1899,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kCinv:
     case Opcode::kCneg: {
         uint64_t value = read(1);
-        if (!condition(insn.cond)) {
+        if (condition(insn.cond)) {
             if (insn.opcode == Opcode::kCinc)
                 value += 1;
             else if (insn.opcode == Opcode::kCinv)
@@ -2090,6 +2108,18 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kTlbi:
     case Opcode::kDc:
     case Opcode::kIc:
+        /* dc zva is architecturally a 64-byte zeroing store; firmware relies on
+         * it to clear page tables and pool memory. Other cache maintenance
+         * operations are no-ops for the single-vCPU interpreter. */
+        if (insn.opcode == Opcode::kDc && (insn.raw & 0xffffffe0u) == 0xd50b7420u) {
+            const uint64_t addr = read(0);
+            for (unsigned off = 0; off < 64; off += 8) {
+                if (!write_data(addr + off, 8, 0)) {
+                    *pc_written = true;
+                    return true;
+                }
+            }
+        }
         invalidate_tlb();
         return true;
     case Opcode::kSvc: {

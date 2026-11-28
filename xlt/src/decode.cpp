@@ -323,6 +323,7 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SBFM:
         return Opcode::kSbfm;
     case ARM64_INS_BFM:
+    case ARM64_INS_BFI:
         return Opcode::kBfm;
     case ARM64_INS_UBFX:
         return Opcode::kUbfx;
@@ -612,6 +613,70 @@ void set_flag_usage(Insn *insn, bool capstone_update_flags)
 
 } // namespace
 
+static bool decode_bitfield_alias(uint32_t word, Insn *out)
+{
+    unsigned sf;
+    unsigned opc;
+    unsigned immr;
+    unsigned imms;
+    unsigned lsb;
+    unsigned width;
+    unsigned bits;
+
+    if ((word & 0x1f800000u) != 0x13000000u) {
+        return false;
+    }
+    sf = word >> 31;
+    opc = (word >> 29) & 0x3u;
+    /* Capstone 4.0.2 lacks table entries for several BFM/SBFM/UBFM
+     * aliases (notably BFI and SXTW). Decode the underlying encoding. */
+    if (opc == 3u) {
+        return false;
+    }
+    bits = sf ? 64u : 32u;
+    immr = (word >> 16) & (bits - 1u);
+    imms = (word >> 10) & (bits - 1u);
+    if (opc == 1u) {
+        if (immr > imms) {
+            lsb = (bits - immr) & (bits - 1u);
+            width = imms + 1u;
+            out->mnemonic = "bfi";
+        } else {
+            lsb = immr;
+            width = imms - immr + 1u;
+            out->mnemonic = "bfxil";
+        }
+        out->opcode = Opcode::kBfm;
+    } else {
+        /* UBFM/SBFM: sign/zero extensions have immr == 0; UBFIZ/SBFIZ
+         * insertions have immr > imms. Other forms (extract/shift) are
+         * handled by Capstone. */
+        if (immr == 0u) {
+            lsb = 0;
+            width = imms + 1u;
+        } else if (immr > imms) {
+            lsb = (bits - immr) & (bits - 1u);
+            width = imms + 1u;
+        } else {
+            return false;
+        }
+        out->opcode = opc == 0u ? Opcode::kSbfm : Opcode::kUbfm;
+        out->mnemonic = opc == 0u ? "sbfm" : "ubfm";
+    }
+    out->operand_count = 4;
+    out->operands[0].kind = OperandKind::kReg;
+    out->operands[0].reg =
+        RegRef{static_cast<Gpr>((word >> 0) & 0x1fu), static_cast<uint8_t>(bits)};
+    out->operands[1].kind = OperandKind::kReg;
+    out->operands[1].reg =
+        RegRef{static_cast<Gpr>((word >> 5) & 0x1fu), static_cast<uint8_t>(bits)};
+    out->operands[2].kind = OperandKind::kImm;
+    out->operands[2].imm = lsb;
+    out->operands[3].kind = OperandKind::kImm;
+    out->operands[3].imm = width;
+    return true;
+}
+
 Insn decode(uint64_t pc, uint32_t word)
 {
     Insn out;
@@ -623,7 +688,6 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
-
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),
         static_cast<uint8_t>(word >> 8),
@@ -635,6 +699,9 @@ Insn decode(uint64_t pc, uint32_t word)
     uint64_t address = pc;
     if (cs_disasm_iter(state.handle, &code, &size, &address, state.insn) == 0 ||
         state.insn->size != 4) {
+        if (decode_bitfield_alias(word, &out)) {
+            return out;
+        }
         out.unsupported = true;
         return out;
     }
