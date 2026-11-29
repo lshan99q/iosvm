@@ -810,7 +810,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kEor:
     case Opcode::kOrn:
     case Opcode::kBic: {
-        bool w = op(0).reg.width == 32;
+        bool w = op(0).reg.valid() ? op(0).reg.width == 32
+                                   : (op(1).reg.valid() && op(1).reg.width == 32);
         Value *a = read(1);
         Value *bv = opValue(r, op(2), w);
         if (w) {
@@ -949,8 +950,18 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *vm = w ? (Value *)c32(r, (uint32_t)vmask) : (Value *)c64(r, vmask);
         Value *res;
         bool sign = insn.opcode == Opcode::kSbfx || insn.opcode == Opcode::kSbfm;
-        bool insert = insn.opcode == Opcode::kBfxil || insn.opcode == Opcode::kBfm;
-        if (!insert) {
+        bool bfm = insn.opcode == Opcode::kBfxil || insn.opcode == Opcode::kBfm;
+        if (insn.bitfield_insert && !bfm) {
+            /* SBFIZ/UBFIZ/SXT* insert a field in zeros: sign/zero-extend the
+             * field first, then shift it into place. */
+            Value *t = b.CreateAnd(a, vm);
+            if (sign) {
+                unsigned top = bits - width;
+                t = b.CreateAShr(b.CreateShl(t, w ? (Value *)c32(r, top) : (Value *)c64(r, top)),
+                                 w ? (Value *)c32(r, top) : (Value *)c64(r, top));
+            }
+            res = b.CreateShl(t, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb));
+        } else if (!bfm) {
             res = b.CreateAnd(b.CreateLShr(a, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb)), vm);
             if (sign) {
                 unsigned top = bits - (lsb + width);
@@ -967,7 +978,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             uint64_t keep = ~(vmask << lsb);
             if (w)
                 keep &= 0xffffffffull;
-            res = b.CreateOr(b.CreateAnd(old, c64(r, keep)), b.CreateZExt(t, i64T(r)));
+            Value *kept =
+                b.CreateAnd(old, w ? (Value *)c32(r, (uint32_t)keep) : (Value *)c64(r, keep));
+            res = b.CreateOr(kept, b.CreateZExt(t, i64T(r)));
             if (w)
                 res = b.CreateTrunc(res, i32T(r));
         }

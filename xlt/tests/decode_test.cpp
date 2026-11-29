@@ -478,6 +478,39 @@ void test_unsupported()
     CHECK(i.raw == 0);
 }
 
+void test_bitfield_aliases()
+{
+    Insn i = at(0x937d7e73u);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kSbfm);
+    CHECK(i.bitfield_insert);
+    CHECK(i.operand_count == 4);
+    reg(i.operands[0], Gpr::k19, 64);
+    reg(i.operands[1], Gpr::k19, 64);
+    imm(i.operands[2], 3);
+    imm(i.operands[3], 32);
+
+    i = at(0x53181c00u);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kUbfm);
+    CHECK(i.bitfield_insert);
+    CHECK(i.operand_count == 4);
+    reg(i.operands[0], Gpr::k0, 32);
+    reg(i.operands[1], Gpr::k0, 32);
+    imm(i.operands[2], 8);
+    imm(i.operands[3], 8);
+
+    i = at(0x93407c21u);
+    CHECK(i.opcode == Opcode::kSbfm);
+    CHECK(i.bitfield_insert);
+    reg(i.operands[0], Gpr::k1, 64);
+    reg(i.operands[1], Gpr::k1, 32);
+
+    i = at(0xd3432800u);
+    CHECK(i.opcode == Opcode::kUbfx || i.opcode == Opcode::kUbfm);
+    CHECK(!i.bitfield_insert);
+}
+
 } // namespace
 
 int main()
@@ -489,6 +522,7 @@ int main()
     test_branches();
     test_memory();
     test_system();
+    test_bitfield_aliases();
     test_unsupported();
 
     if (g_failures != 0) {

@@ -164,3 +164,16 @@ P2.2 (419 B) stay identical.
 - The engine GIC is single-cluster and does not model SGI affinity routing beyond CPU0; SMP belongs
   to a later stage.
 - No GICv2, no secure state, no LPIs/ITS; pflash/virtio/FDT remain out of scope for P2.3.
+
+## P2.4 EDK2 bring-up notes
+
+`xlt/qemu/p2/P2.4-STATUS.md` is the authoritative status.  The machine-side work
+(pflash/DTB/fw_cfg/virtio-mmio/PL011/PSCI) and the engine-side fixes (A76 ID
+registers, MPIDR, TPIDR, missing exception/FP sysregs, pre-MMU SVC funnel,
+WFI/WFE yield, GICR_WAKER and HPPIR semantics) are in this commit.  EDK2 still
+stops after its banner at `Synchronous Exception at 0x167F4`; this is a
+translation fault (`far=0x48000000`, `esr=0x96000006`, `fsc=6`) and the boot gate
+is explicitly not claimed.  `xlt/bench` and the P1/P2.1/P2.2/P2.3 oracles remain
+green.  Reproduce the current stop with the recipe in `P2.4-STATUS.md`; use
+`XLT_TRACE=1 XLT_TRACE_START=0x4600 XLT_TRACE_LIMIT=5000` for the engine
+instruction stream.

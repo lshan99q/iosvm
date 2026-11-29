@@ -327,6 +327,10 @@ struct Insn {
     /* HLT/BRK/SVC raise a guest trap; the lifter decides whether it can resume. */
     bool trap = false;
 
+    /* SBFM/UBFM insertion forms (SBFIZ/UBFIZ/SXT*) insert a field in zeros;
+     * extract forms (SBFX/UBFX) shift the field down. */
+    bool bitfield_insert = false;
+
     bool unsupported = false;
 };
 

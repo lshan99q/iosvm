@@ -18,10 +18,14 @@ mmu="$repo/xlt/build/fixtures/p2/mmu.elf"
 semihost="$repo/xlt/build/fixtures/p2/semihost.elf"
 exc="$repo/xlt/build/fixtures/p2/exc.elf"
 irq="$repo/xlt/build/fixtures/p2/irq.elf"
+exc_off="$repo/xlt/build/fixtures/p2/exc-off.elf"
+sbfiz="$repo/xlt/build/fixtures/p2/sbfiz.elf"
 [ -f "$mmu" ] || "$repo/xlt/tests/fixtures/p2/mmu/build.sh" >/dev/null
 [ -f "$semihost" ] || "$repo/xlt/tests/fixtures/p2/semihost/build.sh" >/dev/null
 [ -f "$exc" ] || "$repo/xlt/tests/fixtures/p2/exc/build.sh" >/dev/null
 [ -f "$irq" ] || "$repo/xlt/tests/fixtures/p2/irq/build.sh" >/dev/null
+[ -f "$exc_off" ] || "$repo/xlt/tests/fixtures/p2/exc-off/build.sh" >/dev/null
+[ -f "$sbfiz" ] || "$repo/xlt/tests/fixtures/p2/sbfiz/build.sh" >/dev/null
 
 # run_qemu <out> <err> <qemu> <machine> <accel> <elf> [extra...]
 run_qemu() {
@@ -38,7 +42,7 @@ check_xlt() {
     local name="$1" elf="$2" reference="$3"
     local out="$tmp/$name.xlt" err="$tmp/$name.xlt.err"
     local rc
-    rc="$(run_qemu "$out" "$err" "$xlt" xlt xlt "$elf")"
+    rc="$(XLT_P2_FORCE=1 run_qemu "$out" "$err" "$xlt" xlt xlt "$elf")"
     [ "$rc" -eq 0 ] || die "$name under xlt failed (rc=$rc)"
     [ ! -s "$err" ] || { cat "$err" >&2; die "$name under xlt wrote to stderr"; }
     cmp -s "$reference" "$out" || {
@@ -85,4 +89,18 @@ irq_rc="$(run_qemu "$irq_tcg_out" "$irq_tcg_err" "$tcg" virt,gic-version=3 tcg "
     die "p2-irq TCG oracle hash changed"
 check_xlt p2-irq "$irq" "$irq_tcg_out"
 
-echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity)"
+# P2.3 pre-MMU exception funnel: SVC with MMU off must enter the P2 vector path.
+exc_off_tcg_out="$tmp/p2-exc-off.tcg"
+exc_off_tcg_err="$tmp/p2-exc-off.tcg.err"
+exc_off_rc="$(run_qemu "$exc_off_tcg_out" "$exc_off_tcg_err" "$tcg" virt,gic-version=3 tcg "$exc_off")"
+[ "$exc_off_rc" -eq 0 ] || die "p2-exc-off under TCG failed (rc=$exc_off_rc)"
+[ ! -s "$exc_off_tcg_err" ] || { cat "$exc_off_tcg_err" >&2; die "p2-exc-off under TCG wrote to stderr"; }
+check_xlt p2-exc-off "$exc_off" "$exc_off_tcg_out"
+
+# Insert-form bitfield regression (SBFIZ x19,x0,#3,#32 must yield 0x10).
+sbfiz_out="$tmp/p2-sbfiz.out"
+timeout 10 "$repo/xlt/build/xlt" run "$sbfiz" >"$sbfiz_out" 2>"$tmp/p2-sbfiz.err" ||
+    die "p2-sbfiz under xlt failed"
+grep -qx "sbfiz-ok" "$sbfiz_out" || die "p2-sbfiz: bad insert form"
+
+echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity + pre-MMU SVC funnel)"

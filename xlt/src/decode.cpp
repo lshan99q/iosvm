@@ -255,6 +255,9 @@ Opcode map_opcode(unsigned int id)
     switch (id) {
     case ARM64_INS_NOP:
         return Opcode::kNop;
+    case ARM64_INS_PRFM:
+    case ARM64_INS_PRFUM:
+        return Opcode::kNop;
 
     case ARM64_INS_MOV:
         return Opcode::kMov;
@@ -281,6 +284,7 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SBC:
         return Opcode::kSbc;
     case ARM64_INS_MUL:
+    case ARM64_INS_UMULL:
         return Opcode::kMul;
     case ARM64_INS_MADD:
         return Opcode::kMadd;
@@ -319,8 +323,16 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_ROR:
         return Opcode::kRor;
     case ARM64_INS_UBFM:
+    case ARM64_INS_UBFIZ:
+    case ARM64_INS_UXTB:
+    case ARM64_INS_UXTH:
+    case ARM64_INS_UXTW:
         return Opcode::kUbfm;
     case ARM64_INS_SBFM:
+    case ARM64_INS_SBFIZ:
+    case ARM64_INS_SXTB:
+    case ARM64_INS_SXTH:
+    case ARM64_INS_SXTW:
         return Opcode::kSbfm;
     case ARM64_INS_BFM:
     case ARM64_INS_BFI:
@@ -647,10 +659,30 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
             out->mnemonic = "bfxil";
         }
         out->opcode = Opcode::kBfm;
+    } else if (opc == 2u) {
+        /* UBFM: LSL #n has immr + imms == bits-1; leave it to Capstone so
+         * kLsl keeps its shift operand. UBFIZ has immr > imms (rotate form)
+         * or immr == 0 with imms < bits-1; other forms are extracts and are
+         * decoded correctly by Capstone. */
+        if (immr == 0u && imms == bits - 1u)
+            return false;
+        if (immr > imms) {
+            lsb = (bits - immr) & (bits - 1u);
+            width = imms + 1u;
+        } else if (immr == 0u) {
+            lsb = 0;
+            width = imms + 1u;
+        } else {
+            return false;
+        }
+        out->opcode = Opcode::kUbfm;
+        out->mnemonic = "ubfm";
+        out->bitfield_insert = true;
     } else {
-        /* UBFM/SBFM: sign/zero extensions have immr == 0; UBFIZ/SBFIZ
-         * insertions have immr > imms. Other forms (extract/shift) are
-         * handled by Capstone. */
+        /* SBFM: ASR #n has immr > 0 and imms == bits-1; leave it to
+         * Capstone. SXT{B,H,W} have immr == 0; SBFIZ has immr > imms. */
+        if (immr > 0u && imms == bits - 1u)
+            return false;
         if (immr == 0u) {
             lsb = 0;
             width = imms + 1u;
@@ -660,8 +692,9 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
         } else {
             return false;
         }
-        out->opcode = opc == 0u ? Opcode::kSbfm : Opcode::kUbfm;
-        out->mnemonic = opc == 0u ? "sbfm" : "ubfm";
+        out->opcode = Opcode::kSbfm;
+        out->mnemonic = "sbfm";
+        out->bitfield_insert = true;
     }
     out->operand_count = 4;
     out->operands[0].kind = OperandKind::kReg;
@@ -669,7 +702,8 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
         RegRef{static_cast<Gpr>((word >> 0) & 0x1fu), static_cast<uint8_t>(bits)};
     out->operands[1].kind = OperandKind::kReg;
     out->operands[1].reg =
-        RegRef{static_cast<Gpr>((word >> 5) & 0x1fu), static_cast<uint8_t>(bits)};
+        RegRef{static_cast<Gpr>((word >> 5) & 0x1fu),
+               static_cast<uint8_t>(bits == 64u && sf && immr == 0u && imms == 31u ? 32u : bits)};
     out->operands[2].kind = OperandKind::kImm;
     out->operands[2].imm = lsb;
     out->operands[3].kind = OperandKind::kImm;
@@ -697,6 +731,16 @@ Insn decode(uint64_t pc, uint32_t word)
     const uint8_t *code = bytes;
     size_t size = sizeof(bytes);
     uint64_t address = pc;
+    /* SXT{B,H,W} are SBFM with immr==0; Capstone emits only two operands for
+     * these aliases, while the neutral model (and P2) expect Rd,Rn,lsb,width. */
+    {
+        const unsigned sf = word >> 31;
+        const unsigned bits = sf ? 64u : 32u;
+        if (((word >> 29) & 0x3u) == 0u && ((word >> 16) & (bits - 1u)) == 0u &&
+            decode_bitfield_alias(word, &out)) {
+            return out;
+        }
+    }
     if (cs_disasm_iter(state.handle, &code, &size, &address, state.insn) == 0 ||
         state.insn->size != 4) {
         if (decode_bitfield_alias(word, &out)) {
@@ -720,6 +764,11 @@ Insn decode(uint64_t pc, uint32_t word)
     out.opcode = opcode;
     out.mnemonic = opcode_name(opcode);
     out.cond = map_cond(detail.cc);
+    if (ci->id == ARM64_INS_UBFIZ || ci->id == ARM64_INS_SBFIZ || ci->id == ARM64_INS_UXTB ||
+        ci->id == ARM64_INS_UXTH || ci->id == ARM64_INS_UXTW || ci->id == ARM64_INS_SXTB ||
+        ci->id == ARM64_INS_SXTH || ci->id == ARM64_INS_SXTW) {
+        out.bitfield_insert = true;
+    }
 
     if (detail.op_count > kMaxOperands) {
         out.unsupported = true;

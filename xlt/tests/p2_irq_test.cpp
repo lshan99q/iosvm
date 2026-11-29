@@ -68,7 +68,10 @@ int main()
     CHECK(p2.mmio_read(0x08000004, 4, &value));
     CHECK(value == 0x03780007ULL);
     CHECK(p2.mmio_read(0x080a0014, 4, &value));
-    CHECK(value == 0x6ULL); /* WAKER reset: ProcessorSleep|ChildrenAsleep */
+    CHECK(value == 0x6ULL);                 /* WAKER reset: ProcessorSleep|ChildrenAsleep */
+    CHECK(p2.mmio_write(0x080a0014, 4, 2)); /* ProcessorSleep set */
+    CHECK(p2.mmio_read(0x080a0014, 4, &value));
+    CHECK(value == 0x6ULL);
     CHECK(p2.mmio_write(0x080a0014, 4, 0));
     CHECK(p2.mmio_read(0x080a0014, 4, &value));
     CHECK(value == 0);
@@ -86,6 +89,13 @@ int main()
     CHECK(p2.set_irq(33, true));
     CHECK(p2.sysreg_read(0xc662, &value)); /* ICC_HPPIR1_EL1 */
     CHECK(value == 33);
+    /* HPPIR reports the highest pending INTID even when PMR blocks it; IAR does not. */
+    CHECK(p2.sysreg_write(0xc230, 0x10));
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 33);
+    CHECK(p2.sysreg_read(0xc660, &value));
+    CHECK(value == 1023);
+    CHECK(p2.sysreg_write(0xc230, 0xf0));
     CHECK(p2.sysreg_read(0xc660, &value)); /* ICC_IAR1_EL1 */
     CHECK(value == 33);
     CHECK(p2.sysreg_write(0xc661, 33)); /* ICC_EOIR1_EL1 */

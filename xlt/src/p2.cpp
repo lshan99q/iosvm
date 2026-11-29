@@ -24,6 +24,9 @@
 namespace xlt
 {
 
+__extension__ typedef __int128 int128_t;
+__extension__ typedef unsigned __int128 uint128_t;
+
 namespace
 {
 
@@ -97,6 +100,12 @@ struct P2Engine::Impl {
     uint64_t sp_el1 = 0;
     uint64_t tpidr_el0 = 0;
     uint64_t mdscr = 0;
+    uint64_t cpacr_el1 = 0;
+    uint64_t tpidr_el1 = 0;
+    uint64_t fpcr = 0;
+    uint64_t fpsr = 0;
+    uint64_t pan = 0;
+    uint64_t contextidr_el1 = 0;
     /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
     uint32_t pstate = 0x3c5;
     static constexpr uint32_t kPstateMask = 0x001003cf;
@@ -141,13 +150,14 @@ struct P2Engine::Impl {
     uint8_t gic_priority[kGicIntids] = {};
     uint32_t icc_sre = 0x7;
     uint32_t icc_pmr = 0;
-    uint32_t icc_bpr1 = 0;
+    uint32_t icc_bpr1 = 3;
     uint32_t icc_ctlr = 0x8c00;
     uint32_t icc_igrpen1 = 0;
     mutable uint32_t icc_rpr = 0xff;
     mutable uint32_t active_priority[kGicIntids] = {};
     mutable bool active[kGicIntids] = {};
     mutable bool timer_active = false;
+    bool wait_yield = false;
 
     Impl()
     {
@@ -254,7 +264,7 @@ struct P2Engine::Impl {
             gicr_ispendr0 |= 1u << 27;
     }
 
-    uint32_t gic_highest_pending() const
+    uint32_t gic_highest_pending(bool respect_pmr = true) const
     {
         uint32_t best = 1023;
         uint32_t best_prio = 0x100;
@@ -262,7 +272,7 @@ struct P2Engine::Impl {
             if (!gic_pending(id) || !gic_enabled(id) || !gic_group1(id))
                 continue;
             const uint32_t prio = gic_priority[id];
-            if (prio >= icc_pmr)
+            if (respect_pmr && prio >= icc_pmr)
                 continue;
             if (prio < best_prio) {
                 best_prio = prio;
@@ -376,6 +386,7 @@ struct P2Engine::Impl {
                     break;
                 case 0x0008:
                     value = 0x0000000000000001ull; /* TYPER: last redistributor */
+                    break;
                 case 0x0010:
                     value = 0;
                     break;
@@ -473,7 +484,7 @@ struct P2Engine::Impl {
                 case 0x0014:
                     /* QEMU 8.2.2 models ProcessorSleep at bit 1 (reset 0x6); the
                      * fixture clears both bits and polls ChildrenAsleep bit 2. */
-                    gicr_waker = (gicr_waker & ~0x7u) | (v & 0x4u);
+                    gicr_waker = (v & 0x2u) != 0 ? 0x6u : 0x0u;
                     break;
                 default:
                     break;
@@ -892,6 +903,15 @@ struct P2Engine::Impl {
     {
         const bool from_el0 = current_el() == 0;
         const uint32_t ec = instruction ? (from_el0 ? 0x20 : 0x21) : (from_el0 ? 0x24 : 0x25);
+        if (getenv("XLT_P2_FAULT") != nullptr) {
+            fprintf(stderr,
+                    "P2FAULT ec=%x pc=%llx far=%llx fsc=%x el=%u sctlr=%llx ttbr0=%llx "
+                    "ttbr1=%llx tcr=%llx vbar=%llx sp=%llx\n",
+                    ec, (unsigned long long)fault_pc, (unsigned long long)address, fsc,
+                    current_el(), (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                    (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
+                    (unsigned long long)regs->sp);
+        }
         take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
     }
 
@@ -1084,25 +1104,24 @@ struct P2Engine::Impl {
         b &= mask;
         const uint64_t carry = use_carry && carry_in ? 1 : 0;
         const uint64_t b2 = sub ? (mask - b + (use_carry && !carry_in ? 1 : 0)) & mask : b;
-        const unsigned __int128 ua = a;
-        const unsigned __int128 ub = b;
-        unsigned __int128 full;
+        const uint128_t ua = a;
+        const uint128_t ub = b;
+        uint128_t full;
         if (sub) {
-            const unsigned __int128 subtrahend = static_cast<unsigned __int128>(b) + carry;
-            full = (static_cast<unsigned __int128>(mask) + 1 + ua) - subtrahend;
+            const uint128_t subtrahend = static_cast<uint128_t>(b) + carry;
+            full = (static_cast<uint128_t>(mask) + 1 + ua) - subtrahend;
             *result = static_cast<uint64_t>(full) & mask;
         } else {
             full = ua + ub + carry;
             *result = static_cast<uint64_t>(full) & mask;
         }
-        const bool c =
-            sub ? (ua >= (static_cast<unsigned __int128>(b) + carry)) : ((full >> bits) != 0);
-        __int128 sa = static_cast<__int128>(sext(a, bits));
-        __int128 sb = static_cast<__int128>(sext(b, bits)) +
-                      (sub ? static_cast<__int128>(carry) : -static_cast<__int128>(carry));
+        const bool c = sub ? (ua >= (static_cast<uint128_t>(b) + carry)) : ((full >> bits) != 0);
+        int128_t sa = static_cast<int128_t>(sext(a, bits));
+        int128_t sb = static_cast<int128_t>(sext(b, bits)) +
+                      (sub ? static_cast<int128_t>(carry) : -static_cast<int128_t>(carry));
         if (!sub)
-            sb = static_cast<__int128>(sext(b, bits)) + static_cast<__int128>(carry);
-        const __int128 sres = static_cast<__int128>(sext(*result, bits));
+            sb = static_cast<int128_t>(sext(b, bits)) + static_cast<int128_t>(carry);
+        const int128_t sres = static_cast<int128_t>(sext(*result, bits));
         const bool v = (sa >= 0) != (sb >= 0) && (sres >= 0) != (sa >= 0);
         set_flags((*result >> (bits - 1)) & 1, *result == 0, c, v);
         (void)b2;
@@ -1182,14 +1201,90 @@ struct P2Engine::Impl {
         case 0x8012:
             *value = mdscr;
             return true;
-        case 0xc038:
-            *value = 0x1122; /* cortex-a76: PARange 40-bit, 4K/16K/64K granule, ASID 16-bit */
+        case 0xc082: /* CPACR_EL1 */
+            *value = cpacr_el1;
             return true;
-        case 0xc039:
-            *value = 0x11212100; /* cortex-a76 MMFR1 */
+        case 0xc684: /* TPIDR_EL1 */
+            *value = tpidr_el1;
             return true;
-        case 0xc03a:
-            *value = 0x1011; /* cortex-a76 MMFR2 */
+        case 0xda20: /* FPCR */
+            *value = fpcr;
+            return true;
+        case 0xda21: /* FPSR */
+            *value = fpsr;
+            return true;
+        case 0xc608: /* ISR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc213: /* PAN */
+            *value = pan;
+            return true;
+        case 0xc3a0: /* PAR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc081: /* ACTLR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc807: /* AIDR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc681: /* CONTEXTIDR_EL1 */
+            *value = contextidr_el1;
+            return true;
+        case 0xde83: /* TPIDRRO_EL0 */
+            *value = 0;
+            return true;
+        /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
+        case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31 */
+            *value = 0x80000000ull;
+            return true;
+        case 0xc020: /* ID_AA64PFR0_EL1 */
+            *value = 0x1100000011110012ull;
+            return true;
+        case 0xc021: /* ID_AA64PFR1_EL1 */
+            *value = 0x10;
+            return true;
+        case 0xc028: /* ID_AA64DFR0_EL1 */
+            *value = 0x10305408;
+            return true;
+        case 0xc029: /* ID_AA64DFR1_EL1 */
+            *value = 0;
+            return true;
+        case 0xc030: /* ID_AA64ISAR0_EL1 */
+            *value = 0x0000100010211120ull;
+            return true;
+        case 0xc031: /* ID_AA64ISAR1_EL1 */
+            *value = 0x100001;
+            return true;
+        case 0xc038: /* ID_AA64MMFR0_EL1: PARange 40-bit */
+            *value = 0x101122;
+            return true;
+        case 0xc039: /* ID_AA64MMFR1_EL1 */
+            *value = 0x10212122;
+            return true;
+        case 0xc03a: /* ID_AA64MMFR2_EL1 */
+            *value = 0x1011;
+            return true;
+        case 0xc03b: /* ID_AA64MMFR3_EL1 */
+            *value = 0;
+            return true;
+        case 0xc000: /* MIDR_EL1 */
+            *value = 0x414fd0b1;
+            return true;
+        case 0xc006: /* REVIDR_EL1 */
+            *value = 0;
+            return true;
+        case 0xd801: /* CTR_EL0 */
+            *value = 0x8444c004;
+            return true;
+        case 0xd807: /* DCZID_EL0 */
+            *value = 4;
+            return true;
+        case 0xc801: /* CLIDR_EL1 */
+            *value = 0x82000023;
+            return true;
+        case 0xc800: /* CCSIDR_EL1 (L1 data cache) */
+            *value = 0x701fe01a;
             return true;
         case 0xc665: /* ICC_SRE_EL1 */
             *value = icc_sre;
@@ -1209,8 +1304,8 @@ struct P2Engine::Impl {
         case 0xc660: /* ICC_IAR1_EL1 */
             *value = gic_ack();
             return true;
-        case 0xc662: /* ICC_HPPIR1_EL1 */
-            *value = gic_highest_pending();
+        case 0xc662: /* ICC_HPPIR1_EL1: highest pending, independent of PMR */
+            *value = gic_highest_pending(false);
             return true;
         case 0xc65b: /* ICC_RPR_EL1 */
             *value = icc_rpr;
@@ -1324,9 +1419,47 @@ struct P2Engine::Impl {
         case 0x8012:
             mdscr = value;
             return true;
-        case 0xc212:
+        case 0xc082:
+            cpacr_el1 = value;
+            return true;
+        case 0xc684:
+            tpidr_el1 = value;
+            return true;
+        case 0xda20:
+            fpcr = value;
+            return true;
+        case 0xda21:
+            fpsr = value;
+            return true;
+        case 0xc213:
+            pan = value & 1u;
+            return true;
+        case 0xc681:
+            contextidr_el1 = value;
+            return true;
+        case 0xc3a0:
+        case 0xc081:
+        case 0xc608:
+        case 0xc807:
+        case 0xde83:
+            return true;
+        case 0xc020:
+        case 0xc021:
+        case 0xc028:
+        case 0xc029:
+        case 0xc030:
+        case 0xc031:
         case 0xc038:
         case 0xc039:
+        case 0xc03a:
+        case 0xc03b:
+        case 0xc000:
+        case 0xc006:
+        case 0xd801:
+        case 0xd807:
+        case 0xc801:
+        case 0xc800:
+        case 0xc212:
             return true;
         case 0xc665: /* ICC_SRE_EL1: system-register access is always enabled */
             icc_sre = 7;
@@ -1404,6 +1537,12 @@ struct P2Engine::Impl {
         const uint64_t trace_limit = getenv("XLT_TRACE_LIMIT") != nullptr
                                          ? strtoull(getenv("XLT_TRACE_LIMIT"), nullptr, 0)
                                          : 200000u;
+        const uint64_t trace_start = getenv("XLT_TRACE_START") != nullptr
+                                         ? strtoull(getenv("XLT_TRACE_START"), nullptr, 0)
+                                         : 0;
+        const uint64_t trace_end = getenv("XLT_TRACE_END") != nullptr
+                                       ? strtoull(getenv("XLT_TRACE_END"), nullptr, 0)
+                                       : (~static_cast<uint64_t>(0));
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             timer_update();
@@ -1432,7 +1571,7 @@ struct P2Engine::Impl {
                 continue;
             }
             const Insn insn = decode(cur_pc, word);
-            if (trace && count < trace_limit) {
+            if (trace && count < trace_limit && cur_pc >= trace_start && cur_pc < trace_end) {
                 fprintf(stderr, "XLTTRACE pc=%016llx insn=%08x", (unsigned long long)cur_pc,
                         insn.raw);
                 for (unsigned i = 0; i < 31; i++)
@@ -1457,6 +1596,19 @@ struct P2Engine::Impl {
             if (!pc_written && regs->halted == 0)
                 regs->pc = cur_pc + 4;
             count++;
+            if (wait_yield) {
+                wait_yield = false;
+                timer_update();
+                uint32_t irq = 0;
+                if ((pstate & 0x80u) == 0 && gic_irq_pending(&irq))
+                    take_irq();
+                else {
+                    /* WFI/WFE with no pending interrupt is a bounded yield: let the outer
+                     * dispatcher run and try the GIC again shortly. */
+                    struct timespec delay = {0, 1000000};
+                    nanosleep(&delay, nullptr);
+                }
+            }
             if (max_instructions != 0 && count > max_instructions) {
                 if (error != nullptr)
                     *error = "P2 instruction limit exceeded";
@@ -1471,7 +1623,8 @@ struct P2Engine::Impl {
     {
         /* The JIT fast path stays in use until the guest configures the GIC; from that point
          * the interpreter handles the flat (M=0) image too so IRQs can be delivered. */
-        return (sctlr & 1) != 0 || gic_active;
+        static const bool force_flat = getenv("XLT_P2_FORCE") != nullptr;
+        return (sctlr & 1) != 0 || gic_active || (force_flat && vbar != 0);
     }
 };
 
@@ -1571,7 +1724,6 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     *pc_written = false;
     const bool w = is_reg(insn, 0) && op(insn, 0).reg.width == 32;
     const unsigned n = insn.operand_count;
-    auto rd = [&]() { return op(insn, 0).reg; };
     auto read = [&](unsigned i) { return read_reg(op(insn, i).reg); };
     auto write = [&](unsigned i, uint64_t value) { write_reg(op(insn, i).reg, value); };
     auto carry = [&]() { return read_flag_c(); };
@@ -1580,6 +1732,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kNop:
     case Opcode::kWfe:
     case Opcode::kWfi:
+        wait_yield = true;
+        return true;
     case Opcode::kSev:
     case Opcode::kSevl:
     case Opcode::kYield:
@@ -1783,6 +1937,15 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm) & (bits - 1);
             const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
             result = (dst & ~(mask_width(width) << lsb)) | ((src & mask_width(width)) << lsb);
+        } else if (insn.bitfield_insert) {
+            /* SBFIZ/UBFIZ/SXT*: insert a field in zeros. operands 2/3 are
+             * the alias lsb/width produced by decode. */
+            const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm) & (bits - 1);
+            const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
+            result = src & mask_width(width);
+            if (insn.opcode == Opcode::kSbfm)
+                result = sext(result, width);
+            result = (result << lsb) & mask;
         } else {
             unsigned width;
             if (imms >= immr) {
@@ -1842,12 +2005,11 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
     case Opcode::kSmulh:
     case Opcode::kUmulh: {
-        const __int128 product =
-            insn.opcode == Opcode::kSmulh
-                ? static_cast<__int128>(static_cast<int64_t>(read(1))) *
-                      static_cast<__int128>(static_cast<int64_t>(read(2)))
-                : static_cast<__int128>(static_cast<unsigned __int128>(read(1)) *
-                                        static_cast<unsigned __int128>(read(2)));
+        const int128_t product = insn.opcode == Opcode::kSmulh
+                                     ? static_cast<int128_t>(static_cast<int64_t>(read(1))) *
+                                           static_cast<int128_t>(static_cast<int64_t>(read(2)))
+                                     : static_cast<int128_t>(static_cast<uint128_t>(read(1)) *
+                                                             static_cast<uint128_t>(read(2)));
         write(0, static_cast<uint64_t>(product >> 64));
         return true;
     }
