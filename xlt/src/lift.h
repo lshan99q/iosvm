@@ -41,6 +41,7 @@ std::unique_ptr<llvm::Module> translate_region(llvm::LLVMContext &context, uint6
 extern "C" {
 void xlt_bad_mem(uint64_t addr, uint64_t size);
 void xlt_unsupported(uint64_t pc, uint64_t insn);
+void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_semihost(CpuRegs *regs);
 uint64_t xlt_cntvct();
 uint64_t xlt_host_read(uint64_t addr, uint64_t size);

@@ -10,12 +10,14 @@
 #include "lift.h"
 
 #include "decode.h"
+#include "exclusive.h"
 #include "xlt_insn.h"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -529,8 +531,24 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
     return phi;
 }
 
-void emitStore(Region &r, Value *addr, Value *val, unsigned size)
+void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_exclusive = true)
 {
+    if (notify_exclusive) {
+        GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
+        if (!active)
+            active = new GlobalVariable(*r.M, i32T(r), false, GlobalValue::ExternalLinkage, nullptr,
+                                        "xlt_excl_active");
+        Value *armed = r.B.CreateAlignedLoad(i32T(r), active, Align(4));
+        Value *need = r.B.CreateICmpNE(armed, c32(r, 0));
+        BasicBlock *invbb = BasicBlock::Create(r.C, "x.inv", r.F);
+        BasicBlock *contbb = BasicBlock::Create(r.C, "x.cont", r.F);
+        r.B.CreateCondBr(need, invbb, contbb);
+        r.B.SetInsertPoint(invbb);
+        Function *inv = declFn(r, "xlt_excl_invalidate", r.B.getVoidTy(), {i64T(r), i64T(r)});
+        r.B.CreateCall(inv, {addr, c64(r, size)});
+        r.B.CreateBr(contbb);
+        r.B.SetInsertPoint(contbb);
+    }
     Value *off = r.B.CreateSub(addr, c64(r, r.ram_base_addr));
     Value *ok = r.B.CreateICmpULE(off, c64(r, r.ram_size_addr - size));
     BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
@@ -547,6 +565,38 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size)
     r.B.CreateCall(host, {addr, val, c64(r, size)});
     r.B.CreateBr(donebb);
     r.B.SetInsertPoint(donebb);
+}
+
+void emitExclusiveReserve(Region &r, Value *addr, unsigned size)
+{
+    Function *f = declFn(r, "xlt_excl_reserve", r.B.getVoidTy(), {i64T(r), i64T(r)});
+    r.B.CreateCall(f, {addr, c64(r, size)});
+}
+
+Value *emitExclusiveClaim(Region &r, Value *addr, unsigned size, bool pair)
+{
+    Function *f =
+        declFn(r, pair ? "xlt_excl_claim_pair" : "xlt_excl_claim", i32T(r), {i64T(r), i64T(r)});
+    return r.B.CreateCall(f, {addr, c64(r, size)});
+}
+
+void emitExclusiveClear(Region &r)
+{
+    Function *f = declFn(r, "xlt_excl_clrex", r.B.getVoidTy(), {});
+    r.B.CreateCall(f, {});
+}
+
+Value *exclusiveAddress(Region &r, const Insn &insn)
+{
+    for (unsigned i = 0; i < insn.operand_count; ++i) {
+        if (insn.operands[i].kind == OperandKind::kMem) {
+            Value *addr = readRegRef(r, insn.operands[i].base);
+            if (insn.operands[i].disp)
+                addr = r.B.CreateAdd(addr, c64(r, (uint64_t)insn.operands[i].disp));
+            return addr;
+        }
+    }
+    return nullptr;
 }
 
 // blocks / exits -------------------------------------------------------------
@@ -1213,6 +1263,129 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             write(0, b.CreateOr(b.CreateShl(lo, c64(r, 32)), hi));
         }
         return false;
+    }
+
+    // --- exclusive / acquire-release -----------------------------------------
+    case Opcode::kLdxr:
+    case Opcode::kLdaxr: {
+        Value *addr = exclusiveAddress(r, insn);
+        unsigned size = insn.access_width;
+        if (!size)
+            size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
+        if (!addr)
+            return false;
+        Value *v = emitLoad(r, addr, size);
+        if (size < 8)
+            v = b.CreateZExt(v, i64T(r));
+        emitExclusiveReserve(r, addr, size);
+        write(0, v);
+        return false;
+    }
+    case Opcode::kLdxp:
+    case Opcode::kLdaxp: {
+        Value *addr = exclusiveAddress(r, insn);
+        unsigned size = insn.access_width;
+        if (!size)
+            size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
+        if (!addr || n < 3)
+            return false;
+        Value *v0 = emitLoad(r, addr, size);
+        Value *v1 = emitLoad(r, b.CreateAdd(addr, c64(r, size)), size);
+        if (size < 8) {
+            v0 = b.CreateZExt(v0, i64T(r));
+            v1 = b.CreateZExt(v1, i64T(r));
+        }
+        emitExclusiveReserve(r, addr, size * 2);
+        write(0, v0);
+        write(1, v1);
+        return false;
+    }
+    case Opcode::kStxr:
+    case Opcode::kStlxr: {
+        Value *addr = exclusiveAddress(r, insn);
+        unsigned size = insn.access_width;
+        if (!size)
+            size = is_reg(1) && op(1).reg.width == 32 ? 4 : 8;
+        if (!addr || n < 3)
+            return false;
+        Value *status = emitExclusiveClaim(r, addr, size, false);
+        Value *ok = b.CreateICmpNE(status, c32(r, 0));
+        BasicBlock *okbb = BasicBlock::Create(r.C, "x.ok", r.F);
+        BasicBlock *failbb = BasicBlock::Create(r.C, "x.fail", r.F);
+        BasicBlock *donebb = BasicBlock::Create(r.C, "x.done", r.F);
+        b.CreateCondBr(ok, okbb, failbb);
+        b.SetInsertPoint(okbb);
+        emitStore(r, addr, read(1), size, false);
+        BasicBlock *okend = b.GetInsertBlock();
+        b.CreateBr(donebb);
+        b.SetInsertPoint(failbb);
+        b.CreateBr(donebb);
+        b.SetInsertPoint(donebb);
+        PHINode *result = b.CreatePHI(i32T(r), 2);
+        result->addIncoming(c32(r, 0), okend);
+        result->addIncoming(c32(r, 1), failbb);
+        write(0, b.CreateZExt(result, i64T(r)));
+        return false;
+    }
+    case Opcode::kStxp:
+    case Opcode::kStlxp: {
+        Value *addr = exclusiveAddress(r, insn);
+        unsigned size = insn.access_width;
+        if (!size)
+            size = is_reg(1) && op(1).reg.width == 32 ? 4 : 8;
+        if (!addr || n < 4)
+            return false;
+        Value *status = emitExclusiveClaim(r, addr, size, true);
+        Value *ok = b.CreateICmpNE(status, c32(r, 0));
+        BasicBlock *okbb = BasicBlock::Create(r.C, "x.ok", r.F);
+        BasicBlock *failbb = BasicBlock::Create(r.C, "x.fail", r.F);
+        BasicBlock *donebb = BasicBlock::Create(r.C, "x.done", r.F);
+        b.CreateCondBr(ok, okbb, failbb);
+        b.SetInsertPoint(okbb);
+        emitStore(r, addr, read(1), size, false);
+        emitStore(r, b.CreateAdd(addr, c64(r, size)), read(2), size, false);
+        BasicBlock *okend = b.GetInsertBlock();
+        b.CreateBr(donebb);
+        b.SetInsertPoint(failbb);
+        b.CreateBr(donebb);
+        b.SetInsertPoint(donebb);
+        PHINode *result = b.CreatePHI(i32T(r), 2);
+        result->addIncoming(c32(r, 0), okend);
+        result->addIncoming(c32(r, 1), failbb);
+        write(0, b.CreateZExt(result, i64T(r)));
+        return false;
+    }
+    case Opcode::kLdar: {
+        Value *addr = exclusiveAddress(r, insn);
+        unsigned size = insn.access_width;
+        if (!size)
+            size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
+        if (!addr)
+            return false;
+        Value *v = emitLoad(r, addr, size);
+        if (size < 8)
+            v = b.CreateZExt(v, i64T(r));
+        write(0, v);
+        return false;
+    }
+    case Opcode::kStlr: {
+        Value *addr = exclusiveAddress(r, insn);
+        unsigned size = insn.access_width;
+        if (!size)
+            size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
+        if (!addr)
+            return false;
+        emitStore(r, addr, read(0), size);
+        return false;
+    }
+    case Opcode::kClrex:
+        emitExclusiveClear(r);
+        return false;
+    case Opcode::kLse: {
+        Function *f = declFn(r, "xlt_lse_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
+        b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});
+        b.CreateUnreachable();
+        return true;
     }
 
     // --- loads/stores -------------------------------------------------------

@@ -63,6 +63,7 @@ void xlt_semihost(CpuRegs *regs);
 uint64_t xlt_cntvct();
 void xlt_bad_mem(uint64_t addr, uint64_t size);
 void xlt_unsupported(uint64_t pc, uint64_t insn);
+void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 }
 
 /* A host-neutral translation engine over one flat guest RAM window. */

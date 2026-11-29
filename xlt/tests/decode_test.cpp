@@ -468,6 +468,66 @@ void test_system()
     CHECK(!i.unsupported);
 }
 
+void test_exclusive_and_barriers()
+{
+    Insn i = at(0xc85f7c20u); // ldxr x0, [x1]
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kLdxr);
+    CHECK(i.operand_count == 2);
+    reg(i.operands[0], Gpr::k0, 64);
+    mem(i.operands[1], Gpr::k1, 0);
+    CHECK(i.access_width == 8);
+    CHECK(!i.trap);
+
+    i = at(0x085f7ca4u); // ldxrb w4, [x5]
+    CHECK(i.opcode == Opcode::kLdxr);
+    CHECK(i.access_width == 1);
+
+    i = at(0xc8087d49u); // stxr w8, x9, [x10]
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kStxr);
+    CHECK(i.operand_count == 3);
+    reg(i.operands[0], Gpr::k8, 32);
+    reg(i.operands[1], Gpr::k9, 64);
+    mem(i.operands[2], Gpr::k10, 0);
+    CHECK(i.access_width == 8);
+
+    i = at(0x080e7e0fu); // stxrb w14, w15, [x16]
+    CHECK(i.opcode == Opcode::kStxr);
+    CHECK(i.access_width == 1);
+
+    i = at(0xc87f56d4u); // ldxp x20, x21, [x22]
+    CHECK(i.opcode == Opcode::kLdxp);
+    CHECK(i.operand_count == 3);
+    CHECK(i.access_width == 8);
+    CHECK(i.access_count == 2);
+
+    i = at(0xc83a73bbu); // stxp w26, x27, x28, [x29]
+    CHECK(i.opcode == Opcode::kStxp);
+    CHECK(i.operand_count == 4);
+    CHECK(i.access_width == 8);
+    CHECK(i.access_count == 2);
+
+    i = at(0xc8dffca4u); // ldar x4, [x5]
+    CHECK(i.opcode == Opcode::kLdar);
+    CHECK(i.access_width == 8);
+
+    i = at(0xc89ffd6au); // stlr x10, [x11]
+    CHECK(i.opcode == Opcode::kStlr);
+    CHECK(i.access_width == 8);
+
+    i = at(0xd5033f5fu); // clrex
+    CHECK(i.opcode == Opcode::kClrex);
+    CHECK(i.operand_count == 0);
+    CHECK(!i.trap);
+
+    i = at(0xb8200041u); // ldadd w0, w1, [x2] (LSE)
+    CHECK(i.opcode == Opcode::kLse);
+    CHECK(i.trap);
+    CHECK(!i.unsupported);
+    CHECK(std::strcmp(i.mnemonic, "lse") == 0);
+}
+
 void test_unsupported()
 {
     Insn i = at(0x00000000u);
@@ -523,6 +583,7 @@ int main()
     test_memory();
     test_system();
     test_bitfield_aliases();
+    test_exclusive_and_barriers();
     test_unsupported();
 
     if (g_failures != 0) {
@@ -531,4 +592,9 @@ int main()
     }
     std::printf("decode_test: %d checks passed\n", g_checks);
     return 0;
+    {
+        Insn ldapr = decode(0x1000, 0xb8bfc020u);
+        CHECK(ldapr.opcode != Opcode::kLse);
+    }
+
 }

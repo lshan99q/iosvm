@@ -445,6 +445,49 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_LDURSW:
         return Opcode::kLdursw;
 
+    case ARM64_INS_LDXR:
+        return Opcode::kLdxr;
+    case ARM64_INS_LDAXR:
+        return Opcode::kLdaxr;
+    case ARM64_INS_LDXRB:
+        return Opcode::kLdxr;
+    case ARM64_INS_LDAXRB:
+        return Opcode::kLdaxr;
+    case ARM64_INS_LDXRH:
+        return Opcode::kLdxr;
+    case ARM64_INS_LDAXRH:
+        return Opcode::kLdaxr;
+    case ARM64_INS_STXR:
+        return Opcode::kStxr;
+    case ARM64_INS_STLXR:
+        return Opcode::kStlxr;
+    case ARM64_INS_STXRB:
+        return Opcode::kStxr;
+    case ARM64_INS_STLXRB:
+        return Opcode::kStlxr;
+    case ARM64_INS_STXRH:
+        return Opcode::kStxr;
+    case ARM64_INS_STLXRH:
+        return Opcode::kStlxr;
+    case ARM64_INS_LDXP:
+        return Opcode::kLdxp;
+    case ARM64_INS_LDAXP:
+        return Opcode::kLdaxp;
+    case ARM64_INS_STXP:
+        return Opcode::kStxp;
+    case ARM64_INS_STLXP:
+        return Opcode::kStlxp;
+    case ARM64_INS_LDAR:
+    case ARM64_INS_LDARB:
+    case ARM64_INS_LDARH:
+        return Opcode::kLdar;
+    case ARM64_INS_STLR:
+    case ARM64_INS_STLRB:
+    case ARM64_INS_STLRH:
+        return Opcode::kStlr;
+    case ARM64_INS_CLREX:
+        return Opcode::kClrex;
+
     case ARM64_INS_MRS:
         return Opcode::kMrs;
     case ARM64_INS_MSR:
@@ -556,6 +599,35 @@ void set_access_width(Insn *insn)
     case Opcode::kLdrsw:
     case Opcode::kLdursw:
         insn->access_width = 4;
+        insn->access_count = 1;
+        break;
+    case Opcode::kLdxr:
+    case Opcode::kLdaxr:
+    case Opcode::kLdar:
+        insn->access_width = static_cast<uint8_t>(reg_width / 8);
+        insn->access_count = 1;
+        break;
+    case Opcode::kStxr:
+    case Opcode::kStlxr:
+        insn->access_width = insn->operand_count > 1 && insn->operands[1].kind == OperandKind::kReg
+                                 ? static_cast<uint8_t>(insn->operands[1].reg.width / 8)
+                                 : 8;
+        insn->access_count = 1;
+        break;
+    case Opcode::kLdxp:
+    case Opcode::kLdaxp:
+        insn->access_width = static_cast<uint8_t>(reg_width / 8);
+        insn->access_count = 2;
+        break;
+    case Opcode::kStxp:
+    case Opcode::kStlxp:
+        insn->access_width = insn->operand_count > 1 && insn->operands[1].kind == OperandKind::kReg
+                                 ? static_cast<uint8_t>(insn->operands[1].reg.width / 8)
+                                 : 8;
+        insn->access_count = 2;
+        break;
+    case Opcode::kStlr:
+        insn->access_width = static_cast<uint8_t>(reg_width / 8);
         insn->access_count = 1;
         break;
     default:
@@ -711,6 +783,19 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
     return true;
 }
 
+bool is_lse_encoding(uint32_t word)
+{
+    /* LSE atomics (LDADD/SWP/STADD/CAS families). Capstone 4.0.2 has no
+     * decoder for them; classify only after CSTONE fails. */
+    /* The 0x00400000 bit distinguishes the ARMv8.3 RCpc loads (LDAPR/LDAPUR)
+     * from true LSE atomics. Keep RCpc out of this trap class; it is currently
+     * reported as a generic unsupported instruction rather than an LSE atomic. */
+    if ((word & 0x00400000u) != 0)
+        return false;
+    uint32_t cls = word & 0x3b000000u;
+    return cls == 0x38000000u || cls == 0x08000000u;
+}
+
 Insn decode(uint64_t pc, uint32_t word)
 {
     Insn out;
@@ -744,6 +829,13 @@ Insn decode(uint64_t pc, uint32_t word)
     if (cs_disasm_iter(state.handle, &code, &size, &address, state.insn) == 0 ||
         state.insn->size != 4) {
         if (decode_bitfield_alias(word, &out)) {
+            return out;
+        }
+        if (is_lse_encoding(word)) {
+            out.opcode = Opcode::kLse;
+            out.mnemonic = "lse";
+            out.unsupported = false;
+            out.trap = true;
             return out;
         }
         out.unsupported = true;
@@ -846,6 +938,26 @@ Insn decode(uint64_t pc, uint32_t word)
     }
 
     set_access_width(&out);
+    switch (ci->id) {
+    case ARM64_INS_LDXRB:
+    case ARM64_INS_LDAXRB:
+    case ARM64_INS_STXRB:
+    case ARM64_INS_STLXRB:
+    case ARM64_INS_LDARB:
+    case ARM64_INS_STLRB:
+        out.access_width = 1;
+        break;
+    case ARM64_INS_LDXRH:
+    case ARM64_INS_LDAXRH:
+    case ARM64_INS_STXRH:
+    case ARM64_INS_STLXRH:
+    case ARM64_INS_LDARH:
+    case ARM64_INS_STLRH:
+        out.access_width = 2;
+        break;
+    default:
+        break;
+    }
     set_control_flow(&out);
     set_flag_usage(&out, detail.update_flags != 0);
 
@@ -881,7 +993,7 @@ Insn decode(uint64_t pc, uint32_t word)
     }
 
     if (out.opcode == Opcode::kHlt || out.opcode == Opcode::kBrk || out.opcode == Opcode::kSvc ||
-        out.opcode == Opcode::kHvc) {
+        out.opcode == Opcode::kHvc || out.opcode == Opcode::kLse) {
         out.trap = true;
     }
 
@@ -1065,6 +1177,30 @@ const char *opcode_name(Opcode opcode)
         return "ldursh";
     case Opcode::kLdursw:
         return "ldursw";
+    case Opcode::kLdxr:
+        return "ldxr";
+    case Opcode::kLdaxr:
+        return "ldaxr";
+    case Opcode::kStxr:
+        return "stxr";
+    case Opcode::kStlxr:
+        return "stlxr";
+    case Opcode::kLdxp:
+        return "ldxp";
+    case Opcode::kLdaxp:
+        return "ldaxp";
+    case Opcode::kStxp:
+        return "stxp";
+    case Opcode::kStlxp:
+        return "stlxp";
+    case Opcode::kLdar:
+        return "ldar";
+    case Opcode::kStlr:
+        return "stlr";
+    case Opcode::kClrex:
+        return "clrex";
+    case Opcode::kLse:
+        return "lse";
     case Opcode::kMrs:
         return "mrs";
     case Opcode::kMsr:

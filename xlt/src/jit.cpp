@@ -9,6 +9,7 @@
  */
 #include "jit.h"
 
+#include "exclusive.h"
 #include "libxlt.h"
 #include "lift.h"
 
@@ -111,6 +112,14 @@ bool Jit::init(std::string *error)
     add_symbol("xlt_sysreg_write", &xlt_sysreg_write);
     add_symbol("xlt_pstate_write", &xlt_pstate_write);
     add_symbol("xlt_hvc", &xlt_hvc);
+    add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
+    add_symbol("xlt_excl_reserve", &xlt_excl_reserve);
+    add_symbol("xlt_excl_claim", &xlt_excl_claim);
+    add_symbol("xlt_excl_claim_pair", &xlt_excl_claim_pair);
+    add_symbol("xlt_excl_invalidate", &xlt_excl_invalidate);
+    add_symbol("xlt_excl_clrex", &xlt_excl_clrex);
+    symbols[impl_->jit->mangleAndIntern("xlt_excl_active")] =
+        ExecutorSymbolDef(ExecutorAddr::fromPtr(&xlt_excl_active), JITSymbolFlags::Exported);
     if (auto err = impl_->jit->getMainJITDylib().define(absoluteSymbols(std::move(symbols)))) {
         if (error)
             *error = "define host symbols: " + toString(std::move(err));

@@ -158,6 +158,12 @@ extern "C" void xlt_unsupported(uint64_t pc, uint64_t insn)
     xlt::host_fatal("xlt: unsupported instruction at " + xlt::hex_value(pc), 71);
 }
 
+extern "C" void xlt_lse_unsupported(uint64_t pc, uint64_t insn)
+{
+    (void)insn;
+    xlt::host_fatal("xlt: unsupported LSE atomic at " + xlt::hex_value(pc), 72);
+}
+
 namespace xlt
 {
 

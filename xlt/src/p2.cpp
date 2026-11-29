@@ -10,6 +10,8 @@
 #include "p2.h"
 
 #include "decode.h"
+#include "exclusive.h"
+#include "libxlt.h"
 #include "xlt_insn.h"
 
 #include <algorithm>
@@ -2126,6 +2128,108 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
 
+    case Opcode::kLdxr:
+    case Opcode::kLdaxr:
+    case Opcode::kStxr:
+    case Opcode::kStlxr:
+    case Opcode::kLdxp:
+    case Opcode::kLdaxp:
+    case Opcode::kStxp:
+    case Opcode::kStlxp: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0)
+            return false;
+        const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+        const uint64_t addr = mem_addr(mem);
+        unsigned size = insn.access_width;
+        if (size == 0)
+            size = is_reg(insn, 1) && op(insn, 1).reg.width == 32 ? 4 : 8;
+        const bool load = insn.opcode == Opcode::kLdxr || insn.opcode == Opcode::kLdaxr ||
+                          insn.opcode == Opcode::kLdxp || insn.opcode == Opcode::kLdaxp;
+        const bool pair = insn.opcode == Opcode::kLdxp || insn.opcode == Opcode::kLdaxp ||
+                          insn.opcode == Opcode::kStxp || insn.opcode == Opcode::kStlxp;
+        if (load) {
+            uint64_t v0 = 0;
+            if (!read_data(addr, size, &v0)) {
+                *pc_written = true;
+                return true;
+            }
+            write_reg(op(insn, 0).reg, v0);
+            if (pair) {
+                uint64_t v1 = 0;
+                if (!read_data(addr + size, size, &v1)) {
+                    *pc_written = true;
+                    return true;
+                }
+                write_reg(op(insn, 1).reg, v1);
+                xlt_excl_reserve(addr, size * 2);
+            } else {
+                xlt_excl_reserve(addr, size);
+            }
+            return true;
+        }
+        const bool ok = pair ? xlt_excl_claim_pair(addr, size) : xlt_excl_claim(addr, size);
+        if (ok) {
+            if (!write_data(addr, size, read(1))) {
+                *pc_written = true;
+                return true;
+            }
+            if (pair && !write_data(addr + size, size, read(2))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        write_reg(op(insn, 0).reg, ok ? 0 : 1);
+        return true;
+    }
+
+    case Opcode::kLdar:
+    case Opcode::kStlr: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0)
+            return false;
+        const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+        const uint64_t addr = mem_addr(mem);
+        unsigned size = insn.access_width;
+        if (size == 0)
+            size = is_reg(insn, 0) && op(insn, 0).reg.width == 32 ? 4 : 8;
+        if (insn.opcode == Opcode::kLdar) {
+            uint64_t value = 0;
+            if (!read_data(addr, size, &value)) {
+                *pc_written = true;
+                return true;
+            }
+            write_reg(op(insn, 0).reg, value);
+        } else {
+            xlt_excl_invalidate(addr, size);
+            if (!write_data(addr, size, read(0))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    case Opcode::kClrex:
+        xlt_excl_clrex();
+        return true;
+
+    case Opcode::kLse:
+        xlt_lse_unsupported(regs->pc, insn.raw);
+        return true;
+
     case Opcode::kLdr:
     case Opcode::kStr:
     case Opcode::kLdrb:
@@ -2212,6 +2316,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             }
         } else {
             const uint64_t v0 = read(0);
+            xlt_excl_invalidate(addr, size);
             write_data(addr, size, v0);
             if (regs->pc != cur_pc && has_exception) {
                 *pc_written = true;
@@ -2219,6 +2324,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             }
             if (pair) {
                 const uint64_t v1 = read(1);
+                xlt_excl_invalidate(addr + size, size);
                 write_data(addr + size, size, v1);
             }
         }

@@ -267,6 +267,20 @@ enum class Opcode : uint16_t {
     kLdursh,
     kLdursw,
 
+    /* Exclusive, acquire/release and atomic memory operations. */
+    kLdxr,
+    kLdaxr,
+    kStxr,
+    kStlxr,
+    kLdxp,
+    kLdaxp,
+    kStxp,
+    kStlxp,
+    kLdar,
+    kStlr,
+    kClrex,
+    kLse,
+
     /* System and hints. */
     kMrs,
     kMsr,
