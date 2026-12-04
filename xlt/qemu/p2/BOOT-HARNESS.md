@@ -11,8 +11,13 @@ parity contract live in `BOOT-BASELINE.md`.
 ./xlt/qemu/p2/boot.sh --machine virt --dry-run
 # reference run (about 8 min when the boot race is won)
 ./xlt/qemu/p2/boot.sh --machine virt --timeout 900 --out /tmp/p25-virt
-# target run once P2.4 lands
+# target run once P2.4 lands (parity requires cooperative SMP-1)
 ./xlt/qemu/p2/boot.sh --machine xlt --timeout 900 --out /tmp/p25-xlt
+# P2.4 single-vCPU diagnostic: serial only, NOT parity evidence
+./xlt/qemu/p2/boot.sh --machine xlt --smp 1 --timeout 300 --out /tmp/p24-xlt
+# same, with 7G so the run reaches the FP stp d8,d9 diagnostics window
+./xlt/qemu/p2/boot.sh --machine xlt --smp 1 --mem 7G --efi /home/lshan/xlt/edk2-debug/QEMU_EFI_64M.fd \
+    --vars /home/lshan/xlt/edk2-debug/QEMU_VARS_64M.fd --timeout 240 --out /tmp/p24-fp
 ```
 
 Inputs default to `/home/lshan/xlt/p2-fixtures/boot` (override with `--assets` or
@@ -26,7 +31,7 @@ with `--qemu` or `P25_QEMU`).
 | EDK2 pflash | `$assets/images/efi64.fd` | EDK2 2024.02 ArmVirtQemu; an AAVMF_CODE image works via `--efi` |
 | vars seed | `$assets/images/vars-base.fd` | copied per run; `--vars-fresh` forces a new copy |
 | ESP | `$assets/esp` | must contain `EFI/BOOT/BOOTAA64.EFI` |
-| RAM image | `$assets/ram.img` | 12 GiB sparse, system.apfs at 0xBC000000; created from `$assets/system.apfs` when missing |
+| RAM image | `$assets/ram.img` | 12 GiB sparse file, system.apfs at 0xBC000000; the mapped memory-backend size follows `--mem` |
 
 The boot assets are large and stay outside the repository; only this script and this document are tracked here.
 ## Options
@@ -37,11 +42,31 @@ The boot assets are large and stay outside the repository; only this script and 
 | `--qemu PATH` | QEMU binary |
 | `--assets DIR` | input directory |
 | `--payload/--efi/--vars/--esp/--ram-img` | individual input overrides |
+| `--smp N` | guest CPUs (default 4 for virt; 1 for xlt until cooperative SMP-1 lands) |
+| `--allow-single-cpu` | shorthand for `--smp 1` (xlt P2.4 diagnostics) |
+| `--mem SIZE` | guest RAM passed as `-m` and as the memory-backend size (default 12G; `7G` reaches the FP diagnostics window sooner) |
 | `--timeout SECONDS` | hard cap (default 900) |
 | `--out DIR` | output directory (kept) |
 | `--keep` | keep the temporary output directory |
 | `--vars-fresh` | force a fresh AAVMF_VARS copy |
 | `--dry-run` | print inputs and the exact command, do not boot |
+## Single-vCPU P2.4 diagnostics
+
+Until the P2.4 machine gains cooperative SMP-1, `-M xlt` advertises `max_cpus = 1`, so the
+payload recipe (`-smp 4`, guest `cpus=4`) cannot run. `--machine xlt` therefore defaults to
+`--smp 1` and prints:
+
+```
+boot.sh: P2.4 diagnostic only: payload needs 4 guest CPUs for home-screen parity; single-vCPU results are not parity evidence
+```
+
+Such a run is valid only for "how far does the firmware get and which instruction blocks it"
+diagnostics. At the default 12G the single-vCPU firmware run stalls before the FP abort window;
+`--mem 7G` plus the DEBUG firmware assets reproduces the 3.5 KB serial / `stp d8,d9` stop. `-M xlt` has no ramfb, so the harness is serial-only for that machine (no
+screenshots) and a home-screen PASS is impossible. P2.5 parity evidence requires SMP-1
+(cooperative four-vCPU) to land and a `--smp 4` run with the same assets; until then, do not
+compare single-vCPU results against `BOOT-BASELINE.md`. `--machine virt` behaviour is unchanged.
+
 ## Outputs
 
 The run directory holds `command.txt`, `serial.log`, `qemu.err`, `qmp.err`, `vars.fd` and
@@ -61,7 +86,9 @@ as the home screen when the PNG is at least 30,000 bytes and its lit fraction is
 sufficient.
 ## Parity against `BOOT-BASELINE.md`
 
-Run `--machine virt` first, then `--machine xlt` with the same assets and options, and compare
+For xlt, parity requires the cooperative SMP-1 work (see above); a single-vCPU run is
+diagnostic only and must not be used for the comparison below. Run `--machine virt` first,
+then `--machine xlt` with the same assets and options, and compare
 the marker set and order (early markers are within seconds; frames and home are timing-race
 numbers, so one run is not evidence), the marker lines in the serial log, the screenshot byte
 size, sha256 and lit fraction against the reference values above, and the exit status. Serial
@@ -73,7 +100,8 @@ finding: keep the run directory and attach it to the report.
 - `-smp 4` plus guest `cpus=4` is required, otherwise the guest clock runs about 8x slow.
   `-M virt` defaults to GICv2 on TCG, hence the explicit `gic-version=3`.
 - Host load strongly affects the roughly 40% home-screen race; the summary records loadavg.
-- `--machine xlt` prints a clear "cannot boot the payload yet" diagnostic when QEMU exits
-  without a loader marker (expected until the P2.4 machine work lands).
+- `--machine xlt` defaults to `--smp 1` and prints the diagnostic quoted above; it runs
+  serial-only (no ramfb or virtio-input; the ESP is wired through virtio-mmio). Forcing
+  `--smp 4` against a single-vCPU build fails with `Invalid SMP CPUs`.
 - No binaries or run outputs are written into the repository; outputs go to `--out` or a
   temporary directory under `/tmp`.

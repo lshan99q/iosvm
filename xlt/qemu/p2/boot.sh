@@ -9,6 +9,8 @@ qemu=""
 assets="${P25_BOOT_ASSETS:-/home/lshan/xlt/p2-fixtures/boot}"
 out_dir=""
 timeout_s=900
+smp=""
+mem="12G"
 keep=0
 vars_fresh=0
 dry_run=0
@@ -34,6 +36,11 @@ usage: boot.sh --machine virt|xlt [options]
   --vars FILE          AAVMF_VARS seed (default $assets/images/vars-base.fd)
   --esp DIR            ESP tree with EFI/BOOT/BOOTAA64.EFI (default $assets/esp)
   --ram-img FILE       12 GiB file-backed RAM image (default $assets/ram.img)
+  --smp N              guest CPUs passed to QEMU (default: 4 for virt,
+                       1 for xlt until cooperative SMP-1 lands)
+  --allow-single-cpu   shorthand for --smp 1 (xlt P2.4 diagnostics)
+  --mem SIZE           guest RAM as -m / memory-backend size (default 12G;
+                       use 7G to reach the FP diagnostics window sooner)
   --timeout SECONDS    hard cap for the boot (default 900)
   --out DIR            output directory (kept; default mktemp -d)
   --keep               keep the temporary output directory
@@ -57,6 +64,9 @@ while [ "$#" -gt 0 ]; do
         --esp) esp="${2:-}"; shift 2 ;;
         --ram-img) ram_img="${2:-}"; shift 2 ;;
         --timeout) timeout_s="${2:-}"; shift 2 ;;
+        --smp) smp="${2:-}"; shift 2 ;;
+        --mem) mem="${2:-}"; shift 2 ;;
+        --allow-single-cpu) smp=1; shift ;;
         --out) out_dir="${2:-}"; shift 2 ;;
         --keep) keep=1; shift ;;
         --vars-fresh) vars_fresh=1; shift ;;
@@ -71,6 +81,34 @@ case "$machine" in
     xlt) ;;
     *) die "--machine must be virt or xlt (got: $machine)" ;;
 esac
+if [ -n "$smp" ]; then
+    case "$smp" in
+        ''|*[!0-9]*) die "--smp must be a positive integer (got: $smp)" ;;
+    esac
+    [ "$smp" -ge 1 ] || die "--smp must be a positive integer (got: $smp)"
+elif [ "$machine" = xlt ]; then
+    smp=1
+else
+    smp=4
+fi
+smp_diag=0
+if [ "$machine" = xlt ] && [ "$smp" -lt 4 ]; then
+    smp_diag=1
+fi
+if [ "$smp_diag" -eq 1 ]; then
+    printf 'boot.sh: P2.4 diagnostic only: payload needs 4 guest CPUs for home-screen parity; single-vCPU results are not parity evidence\n' >&2
+fi
+
+case "$mem" in
+    *[Gg]) mem_num="${mem%[Gg]}"; mem_bytes=$((mem_num * 1073741824)) ;;
+    *[Mm]) mem_num="${mem%[Mm]}"; mem_bytes=$((mem_num * 1048576)) ;;
+    *) die "--mem must look like 12G or 4096M (got: $mem)" ;;
+esac
+case "$mem_num" in
+    ''|*[!0-9]*) die "--mem must start with a positive integer (got: $mem)" ;;
+esac
+[ "$mem_bytes" -ge 536870912 ] || die "--mem must be at least 512M (got: $mem)"
+
 
 # ---------------------------------------------------------------------------
 # Inputs
@@ -167,23 +205,19 @@ fi
 # QEMU command
 # ---------------------------------------------------------------------------
 loader_dev="loader,file=$payload,addr=0xF0000000,force-raw=on"
-ram_backend="memory-backend-file,id=ram,size=12884901888,mem-path=$ram_img,share=on"
+ram_backend="memory-backend-file,id=ram,size=$mem_bytes,mem-path=$ram_img,share=on"
 
 # shellcheck disable=SC2054  # comma-separated QEMU option values
 common_opts=(
     -cpu cortex-a76
-    -smp 4
-    -m 12G
+    -smp "$smp"
+    -m "$mem"
     -drive "if=pflash,format=raw,readonly=on,file=$efi"
     -drive "if=pflash,format=raw,file=$vars_run"
-    -drive "file=fat:rw:$esp,format=raw,if=virtio,readonly=off"
     -device "$loader_dev"
     -object "$ram_backend"
     -machine memory-backend=ram
     -global virtio-mmio.force-legacy=false
-    -device virtio-tablet-device,id=tablet
-    -device virtio-keyboard-device,id=keys
-    -device ramfb
     -display none
     -serial "file:$serial"
     -monitor "unix:$monitor,server,nowait"
@@ -192,10 +226,23 @@ common_opts=(
 )
 if [ "$machine" = virt ]; then
     machine_opts=(-M "virt,gic-version=3" -accel "tcg,tb-size=1536")
+    # shellcheck disable=SC2054  # comma-separated QEMU option values
+    device_opts=(
+        -drive "file=fat:rw:$esp,format=raw,if=virtio,readonly=off"
+        -device virtio-tablet-device,id=tablet
+        -device virtio-keyboard-device,id=keys
+        -device ramfb
+    )
 else
     machine_opts=(-M xlt -accel xlt)
+    # P2.4 machine: no PCI, ramfb or virtio-input; ESP is a virtio-mmio block device.
+    # shellcheck disable=SC2054  # comma-separated QEMU option values
+    device_opts=(
+        -drive "file=fat:rw:$esp,if=none,id=esp0,format=raw"
+        -device virtio-blk-device,drive=esp0
+    )
 fi
-qemu_cmd=("$qemu" "${machine_opts[@]}" "${common_opts[@]}")
+qemu_cmd=("$qemu" "${machine_opts[@]}" "${device_opts[@]}" "${common_opts[@]}")
 
 printf '%s\n' "${qemu_cmd[@]}" > "$cmd_file"
 
@@ -204,6 +251,8 @@ if [ "$dry_run" -eq 1 ]; then
         warn "QEMU not executable yet: $qemu (expected before the P2.4 machine lands for --machine xlt)"
     fi
     printf 'boot.sh: machine=%s\n' "$machine"
+    printf 'boot.sh: smp=%s%s\n' "$smp" "$( [ "$smp_diag" -eq 1 ] && printf ' (P2.4 diagnostic only, not parity evidence)' )"
+    printf 'boot.sh: mem=%s (%s bytes)\n' "$mem" "$mem_bytes"
     printf 'boot.sh: qemu=%s\n' "$qemu"
     printf 'boot.sh: payload=%s (%s bytes, loader_return_after=%s)\n' \
         "$payload" "$(stat -c%s "$payload")" "${payload_seconds:-unknown}"
@@ -409,7 +458,7 @@ while kill -0 "$qemu_pid" 2>/dev/null; do
         break
     fi
 
-    if [ "$frames_at" -ne 0 ] && [ "$now" -ge "$next_shot_at" ]; then
+    if [ "$machine" = virt ] && [ "$frames_at" -ne 0 ] && [ "$now" -ge "$next_shot_at" ]; then
         shot_tag="t$elapsed"
         if read -r shot_bytes shot_lit shot_w shot_h shot_sha < <(take_shot "$shot_tag" 2>>"$out_dir/qmp.err"); then
             last_shot_bytes="$shot_bytes"
@@ -435,7 +484,7 @@ while kill -0 "$qemu_pid" 2>/dev/null; do
     sleep 2
 done
 
-if [ "$home" -eq 0 ]; then
+if [ "$home" -eq 0 ] && [ "$machine" = virt ]; then
     shot_tag="final"
     if read -r shot_bytes shot_lit shot_w shot_h shot_sha < <(take_shot "$shot_tag" 2>>"$out_dir/qmp.err"); then
         last_shot_bytes="$shot_bytes"
@@ -469,12 +518,16 @@ fi
 # ---------------------------------------------------------------------------
 printf '\n=== P2.5 boot harness summary ===\n'
 printf 'machine:  %s (%s)\n' "$machine" "${machine_opts[*]}"
+printf 'smp:      %s%s\n' "$smp" "$( [ "$smp_diag" -eq 1 ] && printf ' (P2.4 diagnostic only, not parity evidence)' )"
+printf 'mem:      %s (%s bytes)\n' "$mem" "$mem_bytes"
 printf 'out:      %s\n' "$out_dir"
 printf 'serial:   %s (%s bytes, sha256 %s)\n' "$serial" "$serial_bytes" "${serial_sha:-missing}"
 printf 'qemu.err: %s\n' "$qemu_err"
 if [ -n "$last_shot_png" ] && [ -f "$last_shot_png" ]; then
     printf 'screen:   %s (%s bytes, lit=%s, sha256 %s)\n' \
         "$last_shot_png" "$last_shot_bytes" "$last_shot_lit" "${last_shot_sha:-}"
+elif [ "$machine" = xlt ]; then
+    printf 'screen:   (unavailable: -M xlt has no ramfb; serial-only P2.4 diagnostic)\n'
 else
     printf 'screen:   (no screenshot)\n'
 fi
@@ -500,10 +553,15 @@ else
     failed=1
 fi
 
-if [ "$machine" = xlt ] && [ "$home" -eq 0 ] && [ -z "${marker_sec[loader]:-}" ]; then
-    printf '\nboot.sh: -M xlt cannot boot the payload yet (P2.4 machine work in progress).\n' >&2
+if [ "$machine" = xlt ] && [ "$home" -eq 0 ]; then
+    if [ "$smp_diag" -eq 1 ]; then
+        printf '\nboot.sh: P2.4 diagnostic only: payload needs 4 guest CPUs for home-screen parity; single-vCPU results are not parity evidence\n' >&2
+    fi
+    if [ -z "${marker_sec[loader]:-}" ]; then
+        printf 'boot.sh: -M xlt did not reach the loader marker; see QEMU stderr below.\n' >&2
+    fi
     if grep -q "Invalid SMP CPUs" "$qemu_err" 2>/dev/null; then
-        printf 'boot.sh: the selected -M xlt build accepts fewer than 4 vCPUs; the payload needs smp 4.\n' >&2
+        printf 'boot.sh: this -M xlt build is single-vCPU; rerun with --smp 1 (P2.4 diagnostic only).\n' >&2
     fi
     if grep -q -- "-kernel <elf> is required" "$qemu_err" 2>/dev/null; then
         printf 'boot.sh: this -M xlt build still uses the P1 -kernel ELF loader; P2.4 adds the pflash/loader wiring.\n' >&2
