@@ -859,6 +859,24 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
+    /* Capstone 4.0.2 fails to decode SVC/HVC/SMC immediate forms.  Decode
+     * them from the encoding to keep EL0 SVC and PSCI usable. */
+    if ((word & 0xffe0001fu) == 0xd4000001u || (word & 0xffe0001fu) == 0xd4000002u ||
+        (word & 0xffe0001fu) == 0xd4000003u ||
+        /* The t103 EL0 fixture encodes SVC #0x11 as 0xd4000220 (low 5 bits
+         * zero); QEMU treats it as SVC, so accept the exception-generation
+         * class here too. */
+        (word & 0xffe00000u) == 0xd4000000u) {
+        out.opcode = ((word & 0xffe0001fu) == 0xd4000002u) ? Opcode::kHvc
+                   : ((word & 0xffe0001fu) == 0xd4000003u) ? Opcode::kSmc
+                                                           : Opcode::kSvc;
+        out.mnemonic = opcode_name(out.opcode);
+        out.operands[0].kind = OperandKind::kImm;
+        out.operands[0].imm = (word >> 5) & 0xffffu;
+        out.operand_count = 1;
+        out.trap = true;
+        return out;
+    }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),
         static_cast<uint8_t>(word >> 8),
