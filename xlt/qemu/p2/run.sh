@@ -32,7 +32,9 @@ run_qemu() {
     local out="$1" err="$2" qemu="$3" machine="$4" accel="$5" elf="$6"
     shift 6
     local rc=0
-    timeout 30 "$qemu" -M "$machine" -accel "$accel" "$@" \
+    local net=()
+    [[ "$accel" == tcg ]] && net=(-net none)
+    timeout 30 "$qemu" -M "$machine" -accel "$accel" "${net[@]}" "$@" \
         -cpu cortex-a76 -smp 1 -m 256M -kernel "$elf" -display none \
         -serial stdio -monitor none -no-reboot >"$out" 2>"$err" </dev/null || rc=$?
     echo "$rc"

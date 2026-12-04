@@ -2282,6 +2282,45 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         xlt_lse_unsupported(regs->pc, insn.raw);
         return true;
 
+    case Opcode::kDup: {
+        if (n < 2 || op(insn, 0).kind != OperandKind::kVec || op(insn, 1).kind != OperandKind::kReg)
+            return false;
+        const unsigned eb = insn.access_width;
+        const unsigned lanes = insn.access_count;
+        if (eb == 0 || lanes == 0 || lanes * eb > 16)
+            return false;
+        const uint64_t mask = eb == 8 ? ~0ull : ((1ull << (eb * 8)) - 1ull);
+        uint64_t v = read(1) & mask;
+        if (eb == 1) {
+            v *= 0x0101010101010101ull;
+        } else if (eb == 2) {
+            v |= v << 16;
+            v |= v << 32;
+        } else if (eb == 4) {
+            v |= v << 32;
+        }
+        VecReg &dst = regs->v[op(insn, 0).vec];
+        dst.lo = v;
+        dst.hi = lanes * eb > 8 ? v : 0;
+        return true;
+    }
+    case Opcode::kVecMov:
+        if (n != 2 || !is_reg(insn, 0) || !is_vec(insn, 1))
+            return false;
+        write_reg(op(insn, 0).reg, regs->v[op(insn, 1).vec].lo);
+        return true;
+
+    case Opcode::kVecMovi:
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        {
+            const uint64_t v = (op(insn, 1).imm & 0xffull) * 0x0101010101010101ull;
+            VecReg &dst = regs->v[op(insn, 0).vec];
+            dst.lo = v;
+            dst.hi = insn.access_count > 8 ? v : 0;
+        }
+        return true;
+
     case Opcode::kVecLd:
     case Opcode::kVecSt: {
         int mem_index = -1;

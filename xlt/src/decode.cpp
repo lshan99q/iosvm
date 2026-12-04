@@ -271,6 +271,10 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_PRFM:
     case ARM64_INS_PRFUM:
         return Opcode::kNop;
+    case ARM64_INS_DUP:
+        return Opcode::kDup;
+    case ARM64_INS_MOVI:
+        return Opcode::kVecMovi;
 
     case ARM64_INS_MOV:
         return Opcode::kMov;
@@ -899,6 +903,8 @@ Insn decode(uint64_t pc, uint32_t word)
             if (vec >= 0) {
                 dst.kind = OperandKind::kVec;
                 dst.vec = static_cast<uint8_t>(vec);
+                dst.vas = static_cast<uint8_t>(src.vas);
+                dst.vec_index = static_cast<int8_t>(src.vector_index);
                 copy_shift_extend(&dst, src);
                 break;
             }
@@ -972,6 +978,75 @@ Insn decode(uint64_t pc, uint32_t word)
         ++out.operand_count;
     }
 
+    if (out.opcode == Opcode::kMov && out.operand_count == 2 &&
+        out.operands[0].kind == OperandKind::kReg && out.operands[1].kind == OperandKind::kVec) {
+        if (out.operands[1].vec_index != 0) {
+            out.unsupported = true;
+            return out;
+        }
+        out.opcode = Opcode::kVecMov;
+        out.mnemonic = opcode_name(out.opcode);
+        out.access_width = out.operands[0].reg.width / 8;
+        out.access_count = 1;
+        return out;
+    }
+    if (out.opcode == Opcode::kVecMovi) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kImm ||
+            (out.operands[0].vas != ARM64_VAS_8B && out.operands[0].vas != ARM64_VAS_16B)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = 1;
+        out.access_count = out.operands[0].vas == ARM64_VAS_16B ? 16 : 8;
+        return out;
+    }
+    if (out.opcode == Opcode::kDup) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kReg ||
+            (out.operands[1].reg.width != 32 && out.operands[1].reg.width != 64)) {
+            out.unsupported = true;
+            return out;
+        }
+        switch (out.operands[0].vas) {
+        case ARM64_VAS_8B:
+            out.access_width = 1;
+            out.access_count = 8;
+            break;
+        case ARM64_VAS_16B:
+            out.access_width = 1;
+            out.access_count = 16;
+            break;
+        case ARM64_VAS_4H:
+            out.access_width = 2;
+            out.access_count = 4;
+            break;
+        case ARM64_VAS_8H:
+            out.access_width = 2;
+            out.access_count = 8;
+            break;
+        case ARM64_VAS_2S:
+            out.access_width = 4;
+            out.access_count = 2;
+            break;
+        case ARM64_VAS_4S:
+            out.access_width = 4;
+            out.access_count = 4;
+            break;
+        case ARM64_VAS_1D:
+            out.access_width = 8;
+            out.access_count = 1;
+            break;
+        case ARM64_VAS_2D:
+            out.access_width = 8;
+            out.access_count = 2;
+            break;
+        default:
+            out.unsupported = true;
+            break;
+        }
+        return out;
+    }
     set_access_width(&out);
     bool vec_mem = out.operand_count >= 2 && out.operands[0].kind == OperandKind::kVec;
     if (vec_mem) {
@@ -1224,6 +1299,12 @@ const char *opcode_name(Opcode opcode)
         return "vecld";
     case Opcode::kVecSt:
         return "vecst";
+    case Opcode::kDup:
+        return "dup";
+    case Opcode::kVecMov:
+        return "vmov";
+    case Opcode::kVecMovi:
+        return "movi";
     case Opcode::kLdpsw:
         return "ldpsw";
     case Opcode::kLdur:

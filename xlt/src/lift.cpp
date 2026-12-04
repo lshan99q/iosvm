@@ -1458,6 +1458,43 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         emitExit(r, c64(r, pc + 4));
         return true;
     }
+    case Opcode::kDup: {
+        if (n < 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kReg)
+            return false;
+        const unsigned eb = insn.access_width;
+        const unsigned lanes = insn.access_count;
+        if (eb == 0 || lanes == 0 || lanes * eb > 16)
+            return false;
+        Value *src = read(1);
+        uint64_t mask = eb == 8 ? ~0ull : ((1ull << (eb * 8)) - 1ull);
+        Value *v = b.CreateAnd(src, c64(r, mask));
+        if (eb == 1) {
+            v = b.CreateMul(v, c64(r, 0x0101010101010101ull));
+        } else if (eb == 2) {
+            v = b.CreateOr(v, b.CreateShl(v, c64(r, 16)));
+            v = b.CreateOr(v, b.CreateShl(v, c64(r, 32)));
+        } else if (eb == 4) {
+            v = b.CreateOr(v, b.CreateShl(v, c64(r, 32)));
+        }
+        Value *lo = v;
+        Value *hi = lanes * eb > 8 ? v : c64(r, 0);
+        setVec(r, op(0).vec, lo, hi);
+        return false;
+    }
+    case Opcode::kVecMov: {
+        if (n != 2 || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kVec)
+            return false;
+        Value *v = getVlo(r, op(1).vec);
+        writeRegRef(r, op(0).reg, v);
+        return false;
+    }
+    case Opcode::kVecMovi: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kImm)
+            return false;
+        const uint64_t v = (op(1).imm & 0xffull) * 0x0101010101010101ull;
+        setVec(r, op(0).vec, c64(r, v), insn.access_count > 8 ? c64(r, v) : c64(r, 0));
+        return false;
+    }
     case Opcode::kVecLd: {
         const bool pair = insn.access_count == 2;
         if (n < 2 || op(0).kind != OperandKind::kVec ||

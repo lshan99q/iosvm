@@ -629,8 +629,42 @@ void test_vector_memory()
     CHECK(ldur.operands[0].vec == 6);
 
     const Insn movi = decode(0x1000, 0x4f00e400u); // movi v0.16b, #0
-    CHECK(movi.unsupported);
-    CHECK(movi.opcode == Opcode::kUnsupported || movi.opcode == Opcode::kNop);
+    CHECK(!movi.unsupported);
+    CHECK(movi.opcode == Opcode::kVecMovi);
+    CHECK(movi.operands[0].kind == OperandKind::kVec && movi.operands[0].vec == 0);
+    CHECK(movi.operands[1].kind == OperandKind::kImm && movi.operands[1].imm == 0);
+    CHECK(movi.access_width == 1 && movi.access_count == 16);
+
+    const Insn movi8 = decode(0x1000, 0x0f00e400u); // movi v0.8b, #0
+    CHECK(movi8.opcode == Opcode::kVecMovi && movi8.access_count == 8);
+
+    const Insn dup = decode(0x1000, 0x4e010c40u); // dup v0.16b, w2
+    CHECK(dup.opcode == Opcode::kDup);
+    CHECK(!dup.unsupported);
+    CHECK(dup.operand_count == 2);
+    CHECK(dup.operands[0].kind == OperandKind::kVec && dup.operands[0].vec == 0);
+    CHECK(dup.operands[1].kind == OperandKind::kReg);
+    CHECK(dup.access_width == 1 && dup.access_count == 16);
+
+    const Insn dup8 = decode(0x1000, 0x0e010c40u); // dup v0.8b, w2
+    CHECK(dup8.opcode == Opcode::kDup && dup8.access_width == 1 && dup8.access_count == 8);
+
+    const Insn dup4s = decode(0x1000, 0x4e040c80u); // dup v0.4s, w4
+    CHECK(dup4s.opcode == Opcode::kDup && dup4s.access_width == 4 && dup4s.access_count == 4);
+
+    const Insn dup2d = decode(0x1000, 0x4e080cc0u); // dup v0.2d, x6
+    CHECK(dup2d.opcode == Opcode::kDup && dup2d.access_width == 8 && dup2d.access_count == 2);
+
+    const Insn vmov = decode(0x1000, 0x4e083c02u); // mov x2, v0.d[0]
+    CHECK(vmov.opcode == Opcode::kVecMov);
+    CHECK(!vmov.unsupported);
+    CHECK(vmov.operand_count == 2);
+    CHECK(vmov.operands[0].kind == OperandKind::kReg && vmov.operands[0].reg.width == 64);
+    CHECK(vmov.operands[1].kind == OperandKind::kVec && vmov.operands[1].vec == 0);
+    CHECK(vmov.access_width == 8);
+
+    const Insn vmov32 = decode(0x1000, 0x0e043c02u); // mov w2, v0.s[0]
+    CHECK(vmov32.opcode == Opcode::kVecMov && vmov32.access_width == 4);
 
     const Insn prfm = decode(0x1000, 0xf9800020u); // prfm pldl1keep, [x1]
     CHECK(prfm.opcode == Opcode::kNop);

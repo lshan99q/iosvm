@@ -152,7 +152,9 @@ struct Operand {
     RegRef reg;
     RegRef base;
     RegRef index;
-    uint8_t vec = 0; /* kVec index 0..31 */
+    uint8_t vec = 0;       /* kVec index 0..31 */
+    uint8_t vas = 0;       /* capstone vector arrangement (kDup) */
+    int8_t vec_index = -1; /* capstone vector lane index, -1 if none */
     uint64_t imm = 0;
     int64_t disp = 0;
     ShiftType shift = ShiftType::kNone;
@@ -258,9 +260,12 @@ enum class Opcode : uint16_t {
     kLdrsw,
     kLdp,
     kStp,
-    kStzero, /* legacy zero-store alias; no longer produced for vector stores */
-    kVecLd,  /* q-register load; access_width 16, access_count 1 or 2 */
-    kVecSt,  /* q-register store */
+    kStzero,  /* legacy zero-store alias; no longer produced for vector stores */
+    kVecLd,   /* q-register load; access_width 16, access_count 1 or 2 */
+    kVecSt,   /* q-register store */
+    kDup,     /* dup vector, GPR; access_width = elem bytes, access_count = lanes */
+    kVecMov,  /* mov GPR, vector lane 0 */
+    kVecMovi, /* movi vD.8b/16b, #imm */
     kLdpsw,
     kLdur,
     kStur,

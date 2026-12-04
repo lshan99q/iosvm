@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 /*
- * libxlt.cpp — host-neutral engine core, host callback trampolines and dispatcher.
+ * libxlt.cpp — host-neutral engine core, host callback trampolines and
+ * dispatcher.
  *
- * The generated code calls the fixed C symbols below. Each one forwards to the HostOps table
- * installed by the embedding host. This keeps the engine free of stdio, QEMU and loader
- * dependencies while preserving the M1 fast path through a host RAM pointer.
+ * The generated code calls the fixed C symbols below. Each one forwards to the
+ * HostOps table installed by the embedding host. This keeps the engine free of
+ * stdio, QEMU and loader dependencies while preserving the M1 fast path through
+ * a host RAM pointer.
  */
 #include "libxlt.h"
 
