@@ -76,7 +76,7 @@ int main()
     check(engine.sysreg_write(0xc681, 0xabc), "CONTEXTIDR_EL1 write");
     check(read_reg(engine, 0xc681) == 0xabc, "CONTEXTIDR_EL1 round-trip");
     check(read_reg(engine, 0xde83) == 0, "TPIDRRO_EL0");
-    check(read_reg(engine, 0xc663) == 3, "ICC_BPR1 reset");
+    check(read_reg(engine, 0xc663) == 7, "ICC_BPR1 reset");
 
     if (failures != 0) {
         std::fprintf(stderr, "p2_idregs_test: %d failure(s)\n", failures);

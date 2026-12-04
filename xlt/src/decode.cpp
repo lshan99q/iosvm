@@ -859,6 +859,14 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
+    /* ARMv8.7 WFET/WFIT are timeout hint variants of WFE/WFI.  Capstone
+     * 4.0.2 predates them; treat both as the ordinary bounded WFE yield. */
+    if (word == 0xd50320ffu || word == 0xd50320dfu) {
+        out.opcode = Opcode::kWfe;
+        out.mnemonic = (word == 0xd50320ffu) ? "wfet" : "wfit";
+        out.operand_count = 0;
+        return out;
+    }
     /* Capstone 4.0.2 fails to decode SVC/HVC/SMC immediate forms.  Decode
      * them from the encoding to keep EL0 SVC and PSCI usable. */
     if ((word & 0xffe0001fu) == 0xd4000001u || (word & 0xffe0001fu) == 0xd4000002u ||
@@ -867,9 +875,9 @@ Insn decode(uint64_t pc, uint32_t word)
          * zero); QEMU treats it as SVC, so accept the exception-generation
          * class here too. */
         (word & 0xffe00000u) == 0xd4000000u) {
-        out.opcode = ((word & 0xffe0001fu) == 0xd4000002u) ? Opcode::kHvc
-                   : ((word & 0xffe0001fu) == 0xd4000003u) ? Opcode::kSmc
-                                                           : Opcode::kSvc;
+        out.opcode = ((word & 0xffe0001fu) == 0xd4000002u)   ? Opcode::kHvc
+                     : ((word & 0xffe0001fu) == 0xd4000003u) ? Opcode::kSmc
+                                                             : Opcode::kSvc;
         out.mnemonic = opcode_name(out.opcode);
         out.operands[0].kind = OperandKind::kImm;
         out.operands[0].imm = (word >> 5) & 0xffffu;

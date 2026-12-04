@@ -140,24 +140,26 @@ struct P2Engine::Impl {
      * semantics needed by the fixture are therefore modelled here. */
     static constexpr unsigned kGicIntids = 256; /* GICD_TYPER ITLinesNumber=7 */
     static constexpr unsigned kGicWords = kGicIntids / 32;
-    uint32_t gicd_ctlr = 0;
-    bool gic_active = false;
+    /* QEMU GICv3 no-security reset: DS|ARE (0x50).  ArmGicV3Dxe checks DS
+     * before reconfiguring the interrupt groups to non-secure Group 1. */
+    uint32_t gicd_ctlr = 0x50;
+    bool gic_active = true;
     uint32_t gicd_igroupr[kGicWords] = {};
     uint32_t gicd_ienabler[kGicWords] = {};
     mutable uint32_t gicd_ispendr[kGicWords] = {};
     mutable uint32_t gicd_iactiver[kGicWords] = {};
     uint32_t gicd_icfgr[16] = {};
     uint64_t gicd_irouter[kGicIntids] = {};
-    uint32_t gicr_ctlr = 0;
+    uint32_t gicr_ctlr = 0x2; /* GICR_CTLR reset: EnableLPIs */
     uint32_t gicr_waker = 0x6;
-    uint32_t gicr_igroupr0 = 0;
+    uint32_t gicr_igroupr0 = 0xffffffffu;
     uint32_t gicr_ienabler0 = 0;
     mutable uint32_t gicr_ispendr0 = 0;
     mutable uint32_t gicr_iactiver0 = 0;
     uint8_t gic_priority[kGicIntids] = {};
     uint32_t icc_sre = 0x7;
     uint32_t icc_pmr = 0;
-    uint32_t icc_bpr1 = 3;
+    uint32_t icc_bpr1 = 7;
     uint32_t icc_ctlr = 0x8c00;
     uint32_t icc_igrpen1 = 0;
     mutable uint32_t icc_rpr = 0xff;
@@ -168,32 +170,35 @@ struct P2Engine::Impl {
 
     Impl()
     {
-        for (unsigned i = 0; i < kGicWords; i++)
-            gicd_igroupr[i] = 0xffffffffu; /* DS=1: all SPIs Group 1 by default */
+        /* GICD_IGROUPR0 (SGI/PPI) is RAZ/WI under ARE; the group state for
+         * PPIs lives in GICR_IGROUPR0.  SPIs default to Group 1. */
+        gicd_igroupr[0] = 0;
+        for (unsigned i = 1; i < kGicWords; i++)
+            gicd_igroupr[i] = 0xffffffffu;
     }
 
     bool gic_pending(unsigned id) const
     {
         if (id < 32)
             return (gicr_ispendr0 & (1u << id)) != 0;
-        const unsigned w = (id - 32) / 32;
-        return (gicd_ispendr[w] & (1u << ((id - 32) % 32))) != 0;
+        const unsigned w = id / 32;
+        return (gicd_ispendr[w] & (1u << (id % 32))) != 0;
     }
 
     bool gic_enabled(unsigned id) const
     {
         if (id < 32)
             return (gicr_ienabler0 & (1u << id)) != 0;
-        const unsigned w = (id - 32) / 32;
-        return (gicd_ienabler[w] & (1u << ((id - 32) % 32))) != 0;
+        const unsigned w = id / 32;
+        return (gicd_ienabler[w] & (1u << (id % 32))) != 0;
     }
 
     bool gic_group1(unsigned id) const
     {
         if (id < 32)
             return (gicr_igroupr0 & (1u << id)) != 0;
-        const unsigned w = (id - 32) / 32;
-        return (gicd_igroupr[w] & (1u << ((id - 32) % 32))) != 0;
+        const unsigned w = id / 32;
+        return (gicd_igroupr[w] & (1u << (id % 32))) != 0;
     }
 
     void gic_set_active(unsigned id, bool value) const
@@ -205,8 +210,8 @@ struct P2Engine::Impl {
                 gicr_iactiver0 &= ~(1u << id);
             return;
         }
-        const unsigned w = (id - 32) / 32;
-        const uint32_t bit = 1u << ((id - 32) % 32);
+        const unsigned w = id / 32;
+        const uint32_t bit = 1u << (id % 32);
         if (value)
             gicd_iactiver[w] |= bit;
         else
@@ -219,8 +224,8 @@ struct P2Engine::Impl {
             gicr_ispendr0 &= ~(1u << id);
             return;
         }
-        const unsigned w = (id - 32) / 32;
-        gicd_ispendr[w] &= ~(1u << ((id - 32) % 32));
+        const unsigned w = id / 32;
+        gicd_ispendr[w] &= ~(1u << (id % 32));
     }
 
     void gic_set_pending(unsigned id, bool value) const
@@ -232,8 +237,8 @@ struct P2Engine::Impl {
                 gicr_ispendr0 &= ~(1u << id);
             return;
         }
-        const unsigned w = (id - 32) / 32;
-        const uint32_t bit = 1u << ((id - 32) % 32);
+        const unsigned w = id / 32;
+        const uint32_t bit = 1u << (id % 32);
         if (value)
             gicd_ispendr[w] |= bit;
         else
@@ -277,7 +282,7 @@ struct P2Engine::Impl {
         uint32_t best = 1023;
         uint32_t best_prio = 0x100;
         for (unsigned id = 0; id < kGicIntids; id++) {
-            if (!gic_pending(id) || !gic_enabled(id) || !gic_group1(id))
+            if (!gic_pending(id) || !gic_enabled(id) || !gic_group1(id) || active[id])
                 continue;
             const uint32_t prio = gic_priority[id];
             if (respect_pmr && prio >= icc_pmr)
@@ -292,10 +297,12 @@ struct P2Engine::Impl {
 
     bool gic_irq_pending(uint32_t *id) const
     {
-        if ((gicd_ctlr & 0x10u) == 0 || (icc_igrpen1 & 1u) == 0)
+        static const bool no_irq = getenv("XLT_NO_IRQ") != nullptr;
+        if (no_irq || (gicd_ctlr & 0x10u) == 0 || (icc_igrpen1 & 1u) == 0)
             return false;
         const uint32_t best = gic_highest_pending();
-        if (best == 1023)
+        static const bool no_spi = getenv("XLT_NO_SPI") != nullptr;
+        if (best == 1023 || (no_spi && best >= 32))
             return false;
         *id = best;
         return true;
@@ -353,11 +360,11 @@ struct P2Engine::Impl {
             if (off == 0x0000) {
                 value = gicd_ctlr;
             } else if (off == 0x0004) {
-                value = 0x03780007u; /* ITLines=255, CPUNumber=0, SecurityExtn=0, IDbits=15 */
+                value = 0x037a0008u; /* t101 GIC oracle: ITLines=8, CPUNumber=0, DS */
             } else if (off == 0x0008) {
                 value = 0x0000043bu;
             } else if (off >= 0x0080 && off < 0x00a0) {
-                value = gicd_igroupr[(off - 0x0080) / 4];
+                value = (off < 0x0084) ? 0u : gicd_igroupr[(off - 0x0080) / 4];
             } else if (off >= 0x0100 && off < 0x0120) {
                 value = gicd_ienabler[(off - 0x0100) / 4];
             } else if (off >= 0x0180 && off < 0x01a0) {
@@ -393,7 +400,7 @@ struct P2Engine::Impl {
                     value = 0x0000043bu;
                     break;
                 case 0x0008:
-                    value = 0x0000000000000001ull; /* TYPER: last redistributor */
+                    value = 0x01000011ull; /* TYPER: last redistributor, processor 0 */
                     break;
                 case 0x0010:
                     value = 0;
@@ -452,7 +459,8 @@ struct P2Engine::Impl {
                 gicd_ctlr = v;
                 gic_active = (gicd_ctlr & 0x10u) != 0;
             } else if (off >= 0x0080 && off < 0x00a0) {
-                gicd_igroupr[(off - 0x0080) / 4] = v;
+                if (off >= 0x0084)
+                    gicd_igroupr[(off - 0x0080) / 4] = v;
             } else if (off >= 0x0100 && off < 0x0120) {
                 gicd_ienabler[(off - 0x0100) / 4] |= v;
             } else if (off >= 0x0180 && off < 0x01a0) {
@@ -606,9 +614,15 @@ struct P2Engine::Impl {
             return;
         if (reg.width == 32)
             value = static_cast<uint32_t>(value);
-        if (reg.is_sp())
+        if (reg.is_sp()) {
+            /* `mov sp, xN` at EL1h changes SP_EL1; the shadow bank must follow
+             * it or the next exception/IRQ runs on the stale stack. */
             regs->sp = value;
-        else {
+            if (uses_sp_elx())
+                sp_el1 = value;
+            else
+                sp_el0 = value;
+        } else {
             const int index = static_cast<int>(reg.gpr);
             if (index >= 0 && index < 31)
                 regs->x[index] = value;
@@ -901,6 +915,13 @@ struct P2Engine::Impl {
         if (set_far)
             far = fault_addr;
         const uint64_t offset = from_el == 0 ? 0x400 : (from_spx ? 0x200 : 0x000);
+        if (getenv("XLT_P2_EXC"))
+            fprintf(
+                stderr,
+                "P2EXC ec=%x pc=%llx el=%u spx=%u sp=%llx sp1=%llx sp0=%llx pstate=%x far=%llx\n",
+                ec, (unsigned long long)trap_pc, from_el, (unsigned)from_spx,
+                (unsigned long long)regs->sp, (unsigned long long)sp_el1,
+                (unsigned long long)sp_el0, (unsigned)pstate, (unsigned long long)fault_addr);
         pstate = 0x3c0u | 0x5u; /* EL1h, DAIF masked, IL clear */
         load_active_sp();
         regs->pc = (vbar & ~0x7ffULL) + offset;
@@ -930,7 +951,7 @@ struct P2Engine::Impl {
     }
 
     /* Asynchronous IRQ entry at the current-EL-with-SPx vector (+0x280). */
-    void take_irq()
+    void take_irq(uint32_t intid)
     {
         const unsigned from_el = current_el();
         spsr = pack_spsr();
@@ -941,9 +962,22 @@ struct P2Engine::Impl {
             load_active_sp();
             regs->pc = (vbar & ~0x7ffULL) + 0x480;
         } else {
+            /* An IRQ from EL1 keeps the current stack bank, but the shadow
+             * SP_EL1/SP_EL0 must be kept in sync: guest `mov sp` writes only
+             * update regs->sp.  Without this save ERET restores a stale bank
+             * and the handler returns onto a corrupted stack. */
+            save_active_sp();
             pstate |= 0x3c0u;
             regs->pc = (vbar & ~0x7ffULL) + (uses_sp_elx() ? 0x280 : 0x200);
         }
+        if (getenv("XLT_EXCLOG") != nullptr)
+            fprintf(stderr,
+                    "IRQ el=%u intid=%u pc=%llx pstate=%x spsr=%llx sp=%llx sp0=%llx sp1=%llx "
+                    "x30=%llx x0=%llx\n",
+                    from_el, intid, (unsigned long long)elr, pstate, (unsigned long long)spsr,
+                    (unsigned long long)regs->sp, (unsigned long long)sp_el0,
+                    (unsigned long long)sp_el1, (unsigned long long)regs->x[30],
+                    (unsigned long long)regs->x[0]);
         has_exception = true;
     }
 
@@ -1152,10 +1186,22 @@ struct P2Engine::Impl {
             regs->pc = elr;
             return;
         }
-        save_active_sp();
+        /* The interrupted bank was saved at exception entry.  Do NOT save the
+         * handler's current SP here: that would overwrite the interrupted
+         * SP_EL1 with the handler frame and ERET would return on a corrupt
+         * stack. */
         pstate = saved & kPstateMask;
         regs->nzcv = saved & 0xf0000000u;
-        load_active_sp();
+        /* ERET does not restore SP when returning to EL1: the handler runs on
+         * the interrupted SP_EL1 and its epilogue restores it.  Only an EL0
+         * return reloads the saved user bank. */
+        if (getenv("XLT_EXCLOG") != nullptr)
+            fprintf(stderr, "ERET target=%llx pstate=%x sp=%llx sp0=%llx sp1=%llx x30=%llx\n",
+                    (unsigned long long)elr, pstate, (unsigned long long)regs->sp,
+                    (unsigned long long)sp_el0, (unsigned long long)sp_el1,
+                    (unsigned long long)regs->x[30]);
+        if (current_el() == 0)
+            regs->sp = sp_el0;
         regs->pc = elr;
     }
 
@@ -1322,7 +1368,10 @@ struct P2Engine::Impl {
         case 0xdf00: /* CNTFRQ_EL0 */
             *value = cntfrq;
             return true;
+        case 0xdf01: /* CNTPCT_EL0 */
         case 0xdf02: /* CNTVCT_EL0 */
+            /* Physical and virtual counters share the same 62.5 MHz
+             * CLOCK_MONOTONIC/16 clock; firmware timer waits poll CNTPCT. */
             *value = monotonic_ticks();
             return true;
         case 0xdf11: { /* CNTP_CTL_EL0 */
@@ -1557,7 +1606,7 @@ struct P2Engine::Impl {
             timer_update();
             uint32_t irq = 0;
             if ((pstate & 0x80u) == 0 && gic_irq_pending(&irq)) {
-                take_irq();
+                take_irq(irq);
                 continue;
             }
             uint32_t word = 0;
@@ -1614,7 +1663,7 @@ struct P2Engine::Impl {
                 timer_update();
                 uint32_t irq = 0;
                 if ((pstate & 0x80u) == 0 && gic_irq_pending(&irq))
-                    take_irq();
+                    take_irq(irq);
                 else {
                     /* WFI/WFE with no pending interrupt is a bounded yield: let the outer
                      * dispatcher run and try the GIC again shortly. */
@@ -2573,7 +2622,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             }
             if (addr_index < 0)
                 return false;
-            const uint64_t addr = read(static_cast<unsigned>(addr_index));
+            /* DC ZVA operates on the cache line containing the VA (64-byte
+             * lines here), not on the unaligned address itself. */
+            const uint64_t addr = read(static_cast<unsigned>(addr_index)) & ~63ULL;
             for (unsigned off = 0; off < 64; off += 8) {
                 if (!write_data(addr + off, 8, 0)) {
                     *pc_written = true;

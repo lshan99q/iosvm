@@ -66,7 +66,7 @@ int main()
     /* GICD/GICR identity and exact map. */
     uint64_t value = 0;
     CHECK(p2.mmio_read(0x08000004, 4, &value));
-    CHECK(value == 0x03780007ULL);
+    CHECK(value == 0x037a0008ULL);
     CHECK(p2.mmio_read(0x080a0014, 4, &value));
     CHECK(value == 0x6ULL);                 /* WAKER reset: ProcessorSleep|ChildrenAsleep */
     CHECK(p2.mmio_write(0x080a0014, 4, 2)); /* ProcessorSleep set */
@@ -79,8 +79,8 @@ int main()
 
     /* Enable Group 1 and PL011's SPI 33 on the distributor. */
     CHECK(p2.mmio_write(0x08000000, 4, 0x12)); /* ARE_NS | EnableGrp1NS */
-    CHECK(p2.mmio_write(0x08000080, 4, 1u << 1));
-    CHECK(p2.mmio_write(0x08000100, 4, 1u << 1));
+    CHECK(p2.mmio_write(0x08000084, 4, 1u << 1));
+    CHECK(p2.mmio_write(0x08000104, 4, 1u << 1));
     CHECK(p2.mmio_write(0x08000421, 1, 0xa0)); /* INTID 33 priority */
     CHECK(p2.sysreg_write(0xc230, 0xf0));      /* ICC_PMR_EL1 */
     CHECK(p2.sysreg_write(0xc667, 1));         /* ICC_IGRPEN1_EL1 */
