@@ -133,6 +133,7 @@ enum class OperandKind : uint8_t {
     kReg,
     kImm,
     kMem,
+    kVec, /* one 128-bit SIMD/FP register; `vec` is the index 0..31 */
     kSysReg,
     kCond,
     kPstate,
@@ -151,6 +152,7 @@ struct Operand {
     RegRef reg;
     RegRef base;
     RegRef index;
+    uint8_t vec = 0; /* kVec index 0..31 */
     uint64_t imm = 0;
     int64_t disp = 0;
     ShiftType shift = ShiftType::kNone;
@@ -256,7 +258,9 @@ enum class Opcode : uint16_t {
     kLdrsw,
     kLdp,
     kStp,
-    kStzero,
+    kStzero, /* legacy zero-store alias; no longer produced for vector stores */
+    kVecLd,  /* q-register load; access_width 16, access_count 1 or 2 */
+    kVecSt,  /* q-register store */
     kLdpsw,
     kLdur,
     kStur,

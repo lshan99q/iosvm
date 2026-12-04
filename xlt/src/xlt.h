@@ -28,6 +28,13 @@ namespace xlt
  * offsetof on this struct, and a test can inspect the result without knowing the engine. `pc` is
  * not part of the architectural register file but is carried here so a block can hand its
  * successor back to the dispatcher without a second argument. */
+/* One 128-bit SIMD/FP register, stored as two 64-bit halves so the field layout is
+ * architecture-independent and the JIT can load/store it like two GPRs. */
+struct VecReg {
+    uint64_t lo;
+    uint64_t hi;
+};
+
 struct CpuRegs {
     uint64_t x[31];  /* x0..x30; x30 is the link register */
     uint64_t sp;     /* stack pointer, SP_EL0 */
@@ -35,6 +42,7 @@ struct CpuRegs {
     uint32_t nzcv;   /* condition flags: N in bit 31, Z in 30, C in 29, V in 28 */
     uint32_t halted; /* non-zero once the guest has asked to stop */
     uint64_t exit_code;
+    VecReg v[32]; /* q0..q31; the low 64 bits also hold d0..d31 */
 };
 
 static_assert(std::is_standard_layout<CpuRegs>::value, "the JIT takes offsetof(CpuRegs, ...)");

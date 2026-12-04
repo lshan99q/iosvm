@@ -67,6 +67,8 @@ struct Region {
     Value *ram_base = nullptr;
 
     AllocaInst *a_x[31] = {};
+    AllocaInst *a_vlo[32] = {};
+    AllocaInst *a_vhi[32] = {};
     AllocaInst *a_sp = nullptr;
     AllocaInst *a_nz = nullptr;
     BasicBlock *exit_bb = nullptr;
@@ -78,6 +80,10 @@ struct Region {
 
     Value *rv[31] = {};
     bool rvalid[31] = {};
+    Value *vlo[32] = {};
+    Value *vhi[32] = {};
+    bool vvalid[32] = {};
+    bool v_written[32] = {};
     Value *spv = nullptr;
     bool spvalid = false;
     Flags fl;
@@ -148,6 +154,30 @@ Value *loadNZ(Region &r)
 void storeNZ(Region &r, Value *v)
 {
     r.B.CreateAlignedStore(v, r.a_nz, Align(4));
+}
+
+Value *getVlo(Region &r, int i)
+{
+    if (!r.vvalid[i]) {
+        r.vlo[i] = r.B.CreateAlignedLoad(i64T(r), r.a_vlo[i], Align(8));
+        r.vhi[i] = r.B.CreateAlignedLoad(i64T(r), r.a_vhi[i], Align(8));
+        r.vvalid[i] = true;
+    }
+    return r.vlo[i];
+}
+Value *getVhi(Region &r, int i)
+{
+    (void)getVlo(r, i);
+    return r.vhi[i];
+}
+void setVec(Region &r, int i, Value *lo, Value *hi)
+{
+    r.vlo[i] = lo;
+    r.vhi[i] = hi;
+    r.vvalid[i] = true;
+    r.v_written[i] = true;
+    r.B.CreateAlignedStore(lo, r.a_vlo[i], Align(8));
+    r.B.CreateAlignedStore(hi, r.a_vhi[i], Align(8));
 }
 
 Value *getReg(Region &r, int i)
@@ -595,6 +625,36 @@ Value *exclusiveAddress(Region &r, const Insn &insn)
                 addr = r.B.CreateAdd(addr, c64(r, (uint64_t)insn.operands[i].disp));
             return addr;
         }
+    }
+    return nullptr;
+}
+
+Value *vectorAddress(Region &r, const Insn &insn, RegRef *wb, Value **base_out)
+{
+    for (unsigned i = 0; i < insn.operand_count; ++i) {
+        const Operand &o = insn.operands[i];
+        if (o.kind != OperandKind::kMem)
+            continue;
+        Value *base = readRegRef(r, o.base);
+        if (base_out != nullptr)
+            *base_out = base;
+        Value *addr = base;
+        if (o.index.valid()) {
+            Value *idx = readRegRef(r, o.index);
+            if (o.extend != ExtendType::kNone) {
+                idx = applyExt(r, idx, o.extend);
+                if (o.extend_amount)
+                    idx = shiftValue(r, idx, ShiftType::kLsl, o.extend_amount, false);
+            } else if (o.shift != ShiftType::kNone) {
+                idx = shiftValue(r, idx, o.shift, o.shift_amount, false);
+            }
+            addr = r.B.CreateAdd(addr, idx);
+        }
+        if (o.disp)
+            addr = r.B.CreateAdd(addr, c64(r, (uint64_t)(int64_t)o.disp));
+        if (insn.writeback && o.base.valid() && wb != nullptr)
+            *wb = o.base;
+        return addr;
     }
     return nullptr;
 }
@@ -1398,6 +1458,60 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         emitExit(r, c64(r, pc + 4));
         return true;
     }
+    case Opcode::kVecLd: {
+        const bool pair = insn.access_count == 2;
+        if (n < 2 || op(0).kind != OperandKind::kVec ||
+            !(op(1).kind == OperandKind::kMem ||
+              (pair && n >= 3 && op(2).kind == OperandKind::kMem)))
+            return false;
+        RegRef wb{};
+        Value *base = nullptr;
+        Value *addr = vectorAddress(r, insn, &wb, &base);
+        if (addr == nullptr)
+            return false;
+        const int v0 = op(0).vec;
+        Value *lo0 = emitLoad(r, addr, 8);
+        Value *hi0 = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8);
+        setVec(r, v0, lo0, hi0);
+        if (pair) {
+            const int v1 = op(1).vec;
+            Value *addr2 = b.CreateAdd(addr, c64(r, 16));
+            Value *lo1 = emitLoad(r, addr2, 8);
+            Value *hi1 = emitLoad(r, b.CreateAdd(addr2, c64(r, 8)), 8);
+            setVec(r, v1, lo1, hi1);
+        }
+        if (wb.valid() && insn.writeback) {
+            Value *nv = b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
+            writeRegRef(r, wb, nv);
+        }
+        return false;
+    }
+    case Opcode::kVecSt: {
+        const bool pair = insn.access_count == 2;
+        if (n < 2 || op(0).kind != OperandKind::kVec ||
+            !(op(1).kind == OperandKind::kMem ||
+              (pair && n >= 3 && op(2).kind == OperandKind::kMem)))
+            return false;
+        RegRef wb{};
+        Value *base = nullptr;
+        Value *addr = vectorAddress(r, insn, &wb, &base);
+        if (addr == nullptr)
+            return false;
+        const int v0 = op(0).vec;
+        emitStore(r, addr, getVlo(r, v0), 8);
+        emitStore(r, b.CreateAdd(addr, c64(r, 8)), getVhi(r, v0), 8);
+        if (pair) {
+            const int v1 = op(1).vec;
+            Value *addr2 = b.CreateAdd(addr, c64(r, 16));
+            emitStore(r, addr2, getVlo(r, v1), 8);
+            emitStore(r, b.CreateAdd(addr2, c64(r, 8)), getVhi(r, v1), 8);
+        }
+        if (wb.valid() && insn.writeback) {
+            Value *nv = b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
+            writeRegRef(r, wb, nv);
+        }
+        return false;
+    }
     case Opcode::kLdr:
     case Opcode::kStr:
     case Opcode::kLdrb:
@@ -1559,6 +1673,15 @@ void finalizeRegion(Region &r)
         Value *v = r.B.CreateAlignedLoad(i64T(r), r.a_x[i], Align(8));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, x) + i * 8), Align(8));
     }
+    for (int i = 0; i < 32; i++) {
+        if (!r.v_written[i])
+            continue;
+        const unsigned off = (unsigned)offsetof(CpuRegs, v) + (unsigned)i * sizeof(VecReg);
+        r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), r.a_vlo[i], Align(8)),
+                               cpuField(r, off), Align(8));
+        r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), r.a_vhi[i], Align(8)),
+                               cpuField(r, off + 8), Align(8));
+    }
     if (r.sp_written) {
         Value *v = r.B.CreateAlignedLoad(i64T(r), r.a_sp, Align(8));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
@@ -1581,6 +1704,15 @@ void buildEntry(Region &r, uint64_t entry_pc)
         Value *v = r.B.CreateAlignedLoad(
             i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, x) + i * 8), Align(8));
         r.B.CreateAlignedStore(v, r.a_x[i], Align(8));
+    }
+    for (int i = 0; i < 32; i++) {
+        r.a_vlo[i] = r.B.CreateAlloca(i64T(r), nullptr, "avlo" + std::to_string(i));
+        r.a_vhi[i] = r.B.CreateAlloca(i64T(r), nullptr, "avhi" + std::to_string(i));
+        const unsigned off = (unsigned)offsetof(CpuRegs, v) + (unsigned)i * sizeof(VecReg);
+        r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), cpuField(r, off), Align(8)),
+                               r.a_vlo[i], Align(8));
+        r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), cpuField(r, off + 8), Align(8)),
+                               r.a_vhi[i], Align(8));
     }
     r.a_sp = r.B.CreateAlloca(i64T(r), nullptr, "asp");
     r.a_nz = r.B.CreateAlloca(i32T(r), nullptr, "anz");

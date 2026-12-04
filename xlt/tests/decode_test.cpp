@@ -571,13 +571,67 @@ void test_bitfield_aliases()
     CHECK(!i.bitfield_insert);
 }
 
-void test_vector_zero_store()
+void test_vector_memory()
 {
     const Insn st = decode(0x1000, 0x3d800000u); // str q0, [x0]
-    CHECK(st.opcode == Opcode::kStzero);
-    CHECK(st.operand_count == 1);
-    CHECK(st.operands[0].kind == OperandKind::kMem);
+    CHECK(st.opcode == Opcode::kVecSt);
+    CHECK(!st.unsupported);
+    CHECK(st.operand_count == 2);
+    CHECK(st.operands[0].kind == OperandKind::kVec);
+    CHECK(st.operands[0].vec == 0);
+    CHECK(st.operands[1].kind == OperandKind::kMem);
     CHECK(st.access_width == 16);
+    CHECK(st.access_count == 1);
+
+    const Insn ld = decode(0x1000, 0x3dc00000u); // ldr q0, [x0]
+    CHECK(ld.opcode == Opcode::kVecLd);
+    CHECK(ld.operand_count == 2);
+    CHECK(ld.operands[0].kind == OperandKind::kVec);
+    CHECK(ld.operands[1].kind == OperandKind::kMem);
+    CHECK(ld.access_width == 16);
+
+    const Insn stp = decode(0x1000, 0xadbf07e0u); // stp q0, q1, [sp, #-32]!
+    CHECK(stp.opcode == Opcode::kVecSt);
+    CHECK(stp.operand_count == 3);
+    CHECK(stp.operands[0].kind == OperandKind::kVec && stp.operands[0].vec == 0);
+    CHECK(stp.operands[1].kind == OperandKind::kVec && stp.operands[1].vec == 1);
+    CHECK(stp.operands[2].kind == OperandKind::kMem);
+    CHECK(stp.operands[2].disp == -32);
+    CHECK(stp.writeback);
+    CHECK(stp.access_width == 16 && stp.access_count == 2);
+
+    const Insn ldp = decode(0x1000, 0xacc10fe2u); // ldp q2, q3, [sp], #32
+    CHECK(ldp.opcode == Opcode::kVecLd);
+    CHECK(ldp.operand_count == 4);
+    CHECK(ldp.operands[0].kind == OperandKind::kVec && ldp.operands[0].vec == 2);
+    CHECK(ldp.operands[1].kind == OperandKind::kVec && ldp.operands[1].vec == 3);
+    CHECK(ldp.writeback && ldp.post_index);
+    CHECK(ldp.writeback_disp == 32);
+    CHECK(ldp.access_width == 16 && ldp.access_count == 2);
+
+    const Insn str16 = decode(0x1000, 0x3d8007e2u); // str q2, [sp, #16]
+    CHECK(str16.opcode == Opcode::kVecSt);
+    CHECK(str16.operands[0].vec == 2);
+    CHECK(str16.operands[1].kind == OperandKind::kMem);
+    CHECK(str16.operands[1].disp == 16);
+
+    const Insn ldr16 = decode(0x1000, 0x3dc007e4u); // ldr q4, [sp, #16]
+    CHECK(ldr16.opcode == Opcode::kVecLd);
+    CHECK(ldr16.operands[0].vec == 4);
+
+    const Insn stur = decode(0x1000, 0x3c800025u); // stur q5, [x1]
+    CHECK(stur.opcode == Opcode::kVecSt);
+    CHECK(stur.operands[0].vec == 5);
+    CHECK(stur.access_width == 16);
+
+    const Insn ldur = decode(0x1000, 0x3cc00026u); // ldur q6, [x1]
+    CHECK(ldur.opcode == Opcode::kVecLd);
+    CHECK(ldur.operands[0].vec == 6);
+
+    const Insn movi = decode(0x1000, 0x4f00e400u); // movi v0.16b, #0
+    CHECK(movi.unsupported);
+    CHECK(movi.opcode == Opcode::kUnsupported || movi.opcode == Opcode::kNop);
+
     const Insn prfm = decode(0x1000, 0xf9800020u); // prfm pldl1keep, [x1]
     CHECK(prfm.opcode == Opcode::kNop);
     CHECK(!prfm.unsupported);
@@ -600,7 +654,7 @@ int main()
     test_bitfield_aliases();
     test_exclusive_and_barriers();
     test_unsupported();
-    test_vector_zero_store();
+    test_vector_memory();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

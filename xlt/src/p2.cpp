@@ -61,6 +61,11 @@ bool is_reg(const Insn &insn, unsigned index)
            insn.operands[index].reg.valid();
 }
 
+bool is_vec(const Insn &insn, unsigned index)
+{
+    return index < insn.operand_count && insn.operands[index].kind == OperandKind::kVec;
+}
+
 bool is_mem(const Insn &insn, unsigned index)
 {
     return index < insn.operand_count && insn.operands[index].kind == OperandKind::kMem;
@@ -2276,6 +2281,58 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kLse:
         xlt_lse_unsupported(regs->pc, insn.raw);
         return true;
+
+    case Opcode::kVecLd:
+    case Opcode::kVecSt: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0 || !is_vec(insn, 0) || op(insn, 0).vec >= 32)
+            return false;
+        const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+        uint64_t addr = mem_addr(mem);
+        const bool pair = insn.access_count == 2;
+        if (insn.opcode == Opcode::kVecLd) {
+            uint64_t lo = 0, hi = 0;
+            if (!read_data(addr, 8, &lo) || !read_data(addr + 8, 8, &hi)) {
+                *pc_written = true;
+                return true;
+            }
+            const unsigned v0 = op(insn, 0).vec;
+            regs->v[v0].lo = lo;
+            regs->v[v0].hi = hi;
+            if (pair && is_vec(insn, 1)) {
+                if (!read_data(addr + 16, 8, &lo) || !read_data(addr + 24, 8, &hi)) {
+                    *pc_written = true;
+                    return true;
+                }
+                const unsigned v1 = op(insn, 1).vec;
+                regs->v[v1].lo = lo;
+                regs->v[v1].hi = hi;
+            }
+        } else {
+            const unsigned v0 = op(insn, 0).vec;
+            xlt_excl_invalidate(addr, 16);
+            write_data(addr, 8, regs->v[v0].lo);
+            write_data(addr + 8, 8, regs->v[v0].hi);
+            if (pair && is_vec(insn, 1)) {
+                const unsigned v1 = op(insn, 1).vec;
+                xlt_excl_invalidate(addr + 16, 16);
+                write_data(addr + 16, 8, regs->v[v1].lo);
+                write_data(addr + 24, 8, regs->v[v1].hi);
+            }
+        }
+        if (mem.base.valid() && insn.writeback) {
+            const uint64_t next = addr + (insn.post_index ? insn.writeback_disp : 0);
+            write_reg(mem.base, next);
+            (void)next;
+        }
+        return true;
+    }
 
     case Opcode::kStzero: {
         int mem_index = -1;

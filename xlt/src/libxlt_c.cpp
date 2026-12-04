@@ -18,6 +18,8 @@ static_assert(offsetof(xlt_cpu_regs, sp) == offsetof(xlt::CpuRegs, sp), "xlt_cpu
 static_assert(offsetof(xlt_cpu_regs, pc) == offsetof(xlt::CpuRegs, pc), "xlt_cpu_regs.pc offset");
 static_assert(offsetof(xlt_cpu_regs, nzcv) == offsetof(xlt::CpuRegs, nzcv),
               "xlt_cpu_regs.nzcv offset");
+static_assert(offsetof(xlt_cpu_regs, v) == offsetof(xlt::CpuRegs, v), "xlt_cpu_regs.v offset");
+static_assert(sizeof(((xlt_cpu_regs *)0)->v) == sizeof(xlt::CpuRegs::v), "xlt_cpu_regs.v size");
 
 struct xlt_engine {
     xlt_host_ops cops{};

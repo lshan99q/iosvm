@@ -24,6 +24,10 @@ typedef struct xlt_cpu_regs {
     uint32_t nzcv;
     uint32_t halted;
     uint64_t exit_code;
+    struct {
+        uint64_t lo;
+        uint64_t hi;
+    } v[32];
 } xlt_cpu_regs;
 
 typedef struct xlt_host_ops {

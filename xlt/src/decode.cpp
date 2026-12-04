@@ -61,6 +61,19 @@ DecoderState &decoder_state()
     return state;
 }
 
+/* Map a Q/V register to its 0..31 index. Other FP/SIMD widths (B/H/S/D) and predicate registers
+ * are outside the q-register subset and stay unsupported. */
+int map_vec_reg(arm64_reg reg)
+{
+    if (reg >= ARM64_REG_Q0 && reg <= ARM64_REG_Q31) {
+        return static_cast<int>(reg - ARM64_REG_Q0);
+    }
+    if (reg >= ARM64_REG_V0 && reg <= ARM64_REG_V31) {
+        return static_cast<int>(reg - ARM64_REG_V0);
+    }
+    return -1;
+}
+
 /* Map capstone's arm64_reg enum onto the neutral register model. Vector and predicate registers
  * are not part of M1, so they become an invalid RegRef and the instruction is unsupported. */
 RegRef map_reg(arm64_reg reg)
@@ -257,7 +270,6 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kNop;
     case ARM64_INS_PRFM:
     case ARM64_INS_PRFUM:
-    case ARM64_INS_MOVI:
         return Opcode::kNop;
 
     case ARM64_INS_MOV:
@@ -863,76 +875,6 @@ Insn decode(uint64_t pc, uint32_t word)
     out.opcode = opcode;
     out.mnemonic = opcode_name(opcode);
     out.cond = map_cond(detail.cc);
-    if (opcode == Opcode::kStur && detail.op_count >= 2 &&
-        detail.operands[0].type == ARM64_OP_REG &&
-        ((detail.operands[0].reg >= ARM64_REG_Q0 && detail.operands[0].reg <= ARM64_REG_Q31) ||
-         (detail.operands[0].reg >= ARM64_REG_V0 && detail.operands[0].reg <= ARM64_REG_V31)) &&
-        detail.operands[1].type == ARM64_OP_MEM) {
-        out.opcode = Opcode::kStzero;
-        out.mnemonic = "stzero";
-        out.access_width = 16;
-        out.operand_count = 1;
-        Operand &dst = out.operands[0];
-        dst.kind = OperandKind::kMem;
-        dst.base = map_reg(detail.operands[1].mem.base);
-        if (!dst.base.valid()) {
-            out.unsupported = true;
-            return out;
-        }
-        dst.disp = detail.operands[1].mem.disp;
-        return out;
-    }
-    if (opcode == Opcode::kStp && detail.op_count >= 3 && detail.operands[0].type == ARM64_OP_REG &&
-        ((detail.operands[0].reg >= ARM64_REG_Q0 && detail.operands[0].reg <= ARM64_REG_Q31) ||
-         (detail.operands[0].reg >= ARM64_REG_V0 && detail.operands[0].reg <= ARM64_REG_V31)) &&
-        detail.operands[2].type == ARM64_OP_MEM) {
-        out.opcode = Opcode::kStzero;
-        out.mnemonic = "stzero";
-        out.access_width = 32;
-        out.operand_count = 1;
-        Operand &dst = out.operands[0];
-        dst.kind = OperandKind::kMem;
-        dst.base = map_reg(detail.operands[2].mem.base);
-        if (!dst.base.valid()) {
-            out.unsupported = true;
-            return out;
-        }
-        dst.disp = detail.operands[2].mem.disp;
-        return out;
-    }
-    if (opcode == Opcode::kStr && detail.op_count >= 2 && detail.operands[0].type == ARM64_OP_REG &&
-        ((detail.operands[0].reg >= ARM64_REG_Q0 && detail.operands[0].reg <= ARM64_REG_Q31) ||
-         (detail.operands[0].reg >= ARM64_REG_V0 && detail.operands[0].reg <= ARM64_REG_V31)) &&
-        detail.operands[1].type == ARM64_OP_MEM) {
-        out.opcode = Opcode::kStzero;
-        out.mnemonic = "stzero";
-        out.access_width = 16;
-        out.operand_count = 1;
-        Operand &dst = out.operands[0];
-        dst.kind = OperandKind::kMem;
-        dst.base = map_reg(detail.operands[1].mem.base);
-        if (!dst.base.valid()) {
-            out.unsupported = true;
-            return out;
-        }
-        if (detail.operands[1].mem.index != ARM64_REG_INVALID) {
-            dst.index = map_reg(detail.operands[1].mem.index);
-            if (!dst.index.valid()) {
-                out.unsupported = true;
-                return out;
-            }
-        }
-        dst.disp = detail.operands[1].mem.disp;
-        return out;
-    }
-    if (opcode == Opcode::kMov) {
-        bool vector = false;
-        for (uint8_t i = 0; i < detail.op_count; i++)
-            if (detail.operands[i].type == ARM64_OP_REG && detail.operands[i].reg >= ARM64_REG_V0)
-                vector = true;
-        if (vector)
-            out.opcode = opcode = Opcode::kNop;
-    }
     if (opcode == Opcode::kNop) {
         out.operand_count = 0;
         return out;
@@ -952,7 +894,14 @@ Insn decode(uint64_t pc, uint32_t word)
         const cs_arm64_op &src = detail.operands[i];
         Operand &dst = out.operands[out.operand_count];
         switch (src.type) {
-        case ARM64_OP_REG:
+        case ARM64_OP_REG: {
+            const int vec = map_vec_reg(src.reg);
+            if (vec >= 0) {
+                dst.kind = OperandKind::kVec;
+                dst.vec = static_cast<uint8_t>(vec);
+                copy_shift_extend(&dst, src);
+                break;
+            }
             dst.kind = OperandKind::kReg;
             dst.reg = map_reg(src.reg);
             if (!dst.reg.valid()) {
@@ -961,6 +910,7 @@ Insn decode(uint64_t pc, uint32_t word)
             }
             copy_shift_extend(&dst, src);
             break;
+        }
         case ARM64_OP_IMM:
             dst.kind = OperandKind::kImm;
             dst.imm = static_cast<uint64_t>(src.imm);
@@ -1023,6 +973,34 @@ Insn decode(uint64_t pc, uint32_t word)
     }
 
     set_access_width(&out);
+    bool vec_mem = out.operand_count >= 2 && out.operands[0].kind == OperandKind::kVec;
+    if (vec_mem) {
+        const bool pair = out.opcode == Opcode::kLdp || out.opcode == Opcode::kStp;
+        vec_mem = out.operands[1].kind == OperandKind::kMem ||
+                  (pair && out.operand_count >= 3 && out.operands[2].kind == OperandKind::kMem);
+    }
+    if (vec_mem) {
+        const bool pair = out.opcode == Opcode::kLdp || out.opcode == Opcode::kStp;
+        const bool load =
+            out.opcode == Opcode::kLdr || out.opcode == Opcode::kLdur || out.opcode == Opcode::kLdp;
+        const bool store =
+            out.opcode == Opcode::kStr || out.opcode == Opcode::kStur || out.opcode == Opcode::kStp;
+        if (!load && !store) {
+            out.unsupported = true;
+            return out;
+        }
+        out.opcode = load ? Opcode::kVecLd : Opcode::kVecSt;
+        out.mnemonic = opcode_name(out.opcode);
+        out.access_width = 16;
+        out.access_count = pair ? 2 : 1;
+    } else {
+        for (uint8_t i = 0; i < out.operand_count; ++i) {
+            if (out.operands[i].kind == OperandKind::kVec) {
+                out.unsupported = true;
+                return out;
+            }
+        }
+    }
     switch (ci->id) {
     case ARM64_INS_LDXRB:
     case ARM64_INS_LDAXRB:
@@ -1242,6 +1220,10 @@ const char *opcode_name(Opcode opcode)
         return "ldp";
     case Opcode::kStp:
         return "stp";
+    case Opcode::kVecLd:
+        return "vecld";
+    case Opcode::kVecSt:
+        return "vecst";
     case Opcode::kLdpsw:
         return "ldpsw";
     case Opcode::kLdur:
