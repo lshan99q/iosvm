@@ -2540,7 +2540,19 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
          * it to clear page tables and pool memory. Other cache maintenance
          * operations are no-ops for the single-vCPU interpreter. */
         if (insn.opcode == Opcode::kDc && (insn.raw & 0xffffffe0u) == 0xd50b7420u) {
-            const uint64_t addr = read(0);
+            /* Capstone exposes the operation (zva) as operand 0 and the address
+             * register as operand 1. Read the register operand, not the SYS
+             * immediate, or we zero address zero. */
+            int addr_index = -1;
+            for (unsigned i = 0; i < n; i++) {
+                if (op(insn, i).kind == OperandKind::kReg) {
+                    addr_index = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (addr_index < 0)
+                return false;
+            const uint64_t addr = read(static_cast<unsigned>(addr_index));
             for (unsigned off = 0; off < 64; off += 8) {
                 if (!write_data(addr + off, 8, 0)) {
                     *pc_written = true;
