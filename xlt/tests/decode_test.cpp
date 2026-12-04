@@ -571,6 +571,21 @@ void test_bitfield_aliases()
     CHECK(!i.bitfield_insert);
 }
 
+void test_vector_zero_store()
+{
+    const Insn st = decode(0x1000, 0x3d800000u); // str q0, [x0]
+    CHECK(st.opcode == Opcode::kStzero);
+    CHECK(st.operand_count == 1);
+    CHECK(st.operands[0].kind == OperandKind::kMem);
+    CHECK(st.access_width == 16);
+    const Insn prfm = decode(0x1000, 0xf9800020u); // prfm pldl1keep, [x1]
+    CHECK(prfm.opcode == Opcode::kNop);
+    CHECK(!prfm.unsupported);
+    const Insn literal = decode(0x1000, 0x58000220u); // ldr x0, literal
+    CHECK(literal.opcode == Opcode::kLdr);
+    CHECK(!literal.unsupported);
+}
+
 } // namespace
 
 int main()
@@ -585,6 +600,7 @@ int main()
     test_bitfield_aliases();
     test_exclusive_and_barriers();
     test_unsupported();
+    test_vector_zero_store();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);
@@ -596,5 +612,4 @@ int main()
         Insn ldapr = decode(0x1000, 0xb8bfc020u);
         CHECK(ldapr.opcode != Opcode::kLse);
     }
-
 }

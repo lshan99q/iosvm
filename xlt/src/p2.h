@@ -28,6 +28,13 @@ class P2Engine
     P2Engine &operator=(const P2Engine &) = delete;
 
     bool enabled() const;
+    bool mmu_on() const;
+
+    /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
+    bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
+    bool mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
+    bool mmu_fetch(uint64_t pc, uint32_t *word);
+    uint64_t epoch() const;
 
     /* Execute until halted or until SCTLR_EL1.M is cleared. Returns 0, or -1 with error set. */
     int run(uint64_t max_instructions, uint64_t *executed, std::string *error);

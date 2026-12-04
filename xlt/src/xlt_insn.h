@@ -256,6 +256,7 @@ enum class Opcode : uint16_t {
     kLdrsw,
     kLdp,
     kStp,
+    kStzero,
     kLdpsw,
     kLdur,
     kStur,

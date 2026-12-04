@@ -290,7 +290,7 @@ Value *evalCond(Region &r, Cond cond)
     case Cond::kLt:
         return r.B.CreateXor(n, v);
     case Cond::kGt:
-        return r.B.CreateAnd(r.B.CreateXor(z, one), r.B.CreateXor(n, v));
+        return r.B.CreateAnd(r.B.CreateXor(z, one), r.B.CreateXor(r.B.CreateXor(n, v), one));
     case Cond::kLe:
         return r.B.CreateOr(z, r.B.CreateXor(n, v));
     default:
@@ -1389,6 +1389,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
 
     // --- loads/stores -------------------------------------------------------
+    case Opcode::kStzero: {
+        Value *addr = exclusiveAddress(r, insn);
+        if (addr == nullptr)
+            return false;
+        for (unsigned off = 0; off < insn.access_width; off += 8)
+            emitStore(r, b.CreateAdd(addr, c64(r, off)), c64(r, 0), 8, false);
+        emitExit(r, c64(r, pc + 4));
+        return true;
+    }
     case Opcode::kLdr:
     case Opcode::kStr:
     case Opcode::kLdrb:

@@ -245,6 +245,7 @@ struct P2Engine::Impl {
 
     bool has_exception = false;
     uint64_t cur_pc = 0;
+    uint64_t epoch = 0;
 
     static uint64_t monotonic_ticks()
     {
@@ -748,6 +749,7 @@ struct P2Engine::Impl {
     void invalidate_tlb()
     {
         generation++;
+        epoch++;
         for (auto &entry : tlb)
             entry.valid = false;
     }
@@ -1591,8 +1593,12 @@ struct P2Engine::Impl {
             }
             bool pc_written = false;
             if (!execute(insn, &pc_written)) {
-                if (error != nullptr)
-                    *error = "P2 execution error";
+                if (error != nullptr) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "P2 execution error at %llx insn %08x",
+                                  static_cast<unsigned long long>(cur_pc), word);
+                    *error = buf;
+                }
                 return -1;
             }
             if (!pc_written && regs->halted == 0)
@@ -1623,9 +1629,13 @@ struct P2Engine::Impl {
 
     bool enabled() const
     {
-        /* The JIT fast path stays in use until the guest configures the GIC; from that point
-         * the interpreter handles the flat (M=0) image too so IRQs can be delivered. */
+        /* Firmware uses the low EL1 vector at 0x4800. Fixtures use high RAM vectors and need
+         * the full interpreter (EL0, exceptions and ERET); EDK2 after MMU is identity mapped
+         * and uses the JIT Stage-A helpers. */
         static const bool force_flat = getenv("XLT_P2_FORCE") != nullptr;
+        static const bool mmu_jit = getenv("XLT_MMU_JIT") != nullptr;
+        if (mmu_jit && (sctlr & 1) != 0)
+            return false;
         return (sctlr & 1) != 0 || gic_active || (force_flat && vbar != 0);
     }
 };
@@ -1689,6 +1699,43 @@ bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool P2Engine::set_irq(unsigned intid, bool level)
 {
     return impl_->set_irq(intid, level);
+}
+
+bool P2Engine::mmu_on() const
+{
+    return (impl_->sctlr & 1) != 0;
+}
+
+bool P2Engine::mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
+{
+    impl_->cur_pc = pc;
+    return impl_->read_data(address, size, value);
+}
+
+bool P2Engine::mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
+{
+    impl_->cur_pc = pc;
+    return impl_->write_data(address, size, value);
+}
+
+bool P2Engine::mmu_fetch(uint64_t pc, uint32_t *word)
+{
+    impl_->cur_pc = pc;
+    uint64_t pa = 0;
+    uint32_t fsc = 0;
+    if (!impl_->translate(pc, false, true, &pa, &fsc))
+        return false;
+    uint8_t bytes[4] = {};
+    if (impl_->read_phys(pa, 4, bytes) != 4)
+        return false;
+    *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+            (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+    return true;
+}
+
+uint64_t P2Engine::epoch() const
+{
+    return impl_->epoch;
 }
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value)
@@ -2230,6 +2277,23 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         xlt_lse_unsupported(regs->pc, insn.raw);
         return true;
 
+    case Opcode::kStzero: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0)
+            return false;
+        const uint64_t addr = mem_addr(insn.operands[mem_index]);
+        for (unsigned off = 0; off < insn.access_width; off += 8) {
+            if (!write_data(addr + off, 8, 0))
+                return true;
+        }
+        return true;
+    }
     case Opcode::kLdr:
     case Opcode::kStr:
     case Opcode::kLdrb:
@@ -2274,7 +2338,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             base_reg = mem.base;
             addr = mem_addr(mem);
         } else {
-            addr = op(insn, 1).imm;
+            addr = op(insn, n - 1).imm;
         }
         unsigned size = insn.access_width;
         if (size == 0)

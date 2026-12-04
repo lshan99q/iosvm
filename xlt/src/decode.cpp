@@ -257,6 +257,7 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kNop;
     case ARM64_INS_PRFM:
     case ARM64_INS_PRFUM:
+    case ARM64_INS_MOVI:
         return Opcode::kNop;
 
     case ARM64_INS_MOV:
@@ -286,6 +287,12 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_MUL:
     case ARM64_INS_UMULL:
         return Opcode::kMul;
+    case ARM64_INS_UMADDL:
+    case ARM64_INS_SMADDL:
+        return Opcode::kMadd;
+    case ARM64_INS_UMSUBL:
+    case ARM64_INS_SMSUBL:
+        return Opcode::kMsub;
     case ARM64_INS_MADD:
         return Opcode::kMadd;
     case ARM64_INS_MSUB:
@@ -856,6 +863,80 @@ Insn decode(uint64_t pc, uint32_t word)
     out.opcode = opcode;
     out.mnemonic = opcode_name(opcode);
     out.cond = map_cond(detail.cc);
+    if (opcode == Opcode::kStur && detail.op_count >= 2 &&
+        detail.operands[0].type == ARM64_OP_REG &&
+        ((detail.operands[0].reg >= ARM64_REG_Q0 && detail.operands[0].reg <= ARM64_REG_Q31) ||
+         (detail.operands[0].reg >= ARM64_REG_V0 && detail.operands[0].reg <= ARM64_REG_V31)) &&
+        detail.operands[1].type == ARM64_OP_MEM) {
+        out.opcode = Opcode::kStzero;
+        out.mnemonic = "stzero";
+        out.access_width = 16;
+        out.operand_count = 1;
+        Operand &dst = out.operands[0];
+        dst.kind = OperandKind::kMem;
+        dst.base = map_reg(detail.operands[1].mem.base);
+        if (!dst.base.valid()) {
+            out.unsupported = true;
+            return out;
+        }
+        dst.disp = detail.operands[1].mem.disp;
+        return out;
+    }
+    if (opcode == Opcode::kStp && detail.op_count >= 3 && detail.operands[0].type == ARM64_OP_REG &&
+        ((detail.operands[0].reg >= ARM64_REG_Q0 && detail.operands[0].reg <= ARM64_REG_Q31) ||
+         (detail.operands[0].reg >= ARM64_REG_V0 && detail.operands[0].reg <= ARM64_REG_V31)) &&
+        detail.operands[2].type == ARM64_OP_MEM) {
+        out.opcode = Opcode::kStzero;
+        out.mnemonic = "stzero";
+        out.access_width = 32;
+        out.operand_count = 1;
+        Operand &dst = out.operands[0];
+        dst.kind = OperandKind::kMem;
+        dst.base = map_reg(detail.operands[2].mem.base);
+        if (!dst.base.valid()) {
+            out.unsupported = true;
+            return out;
+        }
+        dst.disp = detail.operands[2].mem.disp;
+        return out;
+    }
+    if (opcode == Opcode::kStr && detail.op_count >= 2 && detail.operands[0].type == ARM64_OP_REG &&
+        ((detail.operands[0].reg >= ARM64_REG_Q0 && detail.operands[0].reg <= ARM64_REG_Q31) ||
+         (detail.operands[0].reg >= ARM64_REG_V0 && detail.operands[0].reg <= ARM64_REG_V31)) &&
+        detail.operands[1].type == ARM64_OP_MEM) {
+        out.opcode = Opcode::kStzero;
+        out.mnemonic = "stzero";
+        out.access_width = 16;
+        out.operand_count = 1;
+        Operand &dst = out.operands[0];
+        dst.kind = OperandKind::kMem;
+        dst.base = map_reg(detail.operands[1].mem.base);
+        if (!dst.base.valid()) {
+            out.unsupported = true;
+            return out;
+        }
+        if (detail.operands[1].mem.index != ARM64_REG_INVALID) {
+            dst.index = map_reg(detail.operands[1].mem.index);
+            if (!dst.index.valid()) {
+                out.unsupported = true;
+                return out;
+            }
+        }
+        dst.disp = detail.operands[1].mem.disp;
+        return out;
+    }
+    if (opcode == Opcode::kMov) {
+        bool vector = false;
+        for (uint8_t i = 0; i < detail.op_count; i++)
+            if (detail.operands[i].type == ARM64_OP_REG && detail.operands[i].reg >= ARM64_REG_V0)
+                vector = true;
+        if (vector)
+            out.opcode = opcode = Opcode::kNop;
+    }
+    if (opcode == Opcode::kNop) {
+        out.operand_count = 0;
+        return out;
+    }
     if (ci->id == ARM64_INS_UBFIZ || ci->id == ARM64_INS_SBFIZ || ci->id == ARM64_INS_UXTB ||
         ci->id == ARM64_INS_UXTH || ci->id == ARM64_INS_UXTW || ci->id == ARM64_INS_SXTB ||
         ci->id == ARM64_INS_SXTH || ci->id == ARM64_INS_SXTW) {
@@ -919,6 +1000,10 @@ Insn decode(uint64_t pc, uint32_t word)
             }
             dst.kind = OperandKind::kImm;
             dst.imm = src.sys;
+            break;
+        case ARM64_OP_PREFETCH:
+            dst.kind = OperandKind::kImm;
+            dst.imm = static_cast<uint64_t>(src.prefetch);
             break;
         case ARM64_OP_BARRIER:
             if (out.opcode != Opcode::kIsb && out.opcode != Opcode::kDsb &&
