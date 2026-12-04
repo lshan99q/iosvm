@@ -2335,34 +2335,55 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
         uint64_t addr = mem_addr(mem);
         const bool pair = insn.access_count == 2;
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
         if (insn.opcode == Opcode::kVecLd) {
-            uint64_t lo = 0, hi = 0;
-            if (!read_data(addr, 8, &lo) || !read_data(addr + 8, 8, &hi)) {
+            uint64_t value = 0, hi = 0;
+            if (width == 16) {
+                if (!read_data(addr, 8, &value) || !read_data(addr + 8, 8, &hi)) {
+                    *pc_written = true;
+                    return true;
+                }
+            } else if (!read_data(addr, width, &value)) {
                 *pc_written = true;
                 return true;
             }
             const unsigned v0 = op(insn, 0).vec;
-            regs->v[v0].lo = lo;
+            regs->v[v0].lo = value;
             regs->v[v0].hi = hi;
             if (pair && is_vec(insn, 1)) {
-                if (!read_data(addr + 16, 8, &lo) || !read_data(addr + 24, 8, &hi)) {
+                uint64_t value1 = 0, hi1 = 0;
+                const uint64_t addr2 = addr + width;
+                if (width == 16) {
+                    if (!read_data(addr2, 8, &value1) || !read_data(addr2 + 8, 8, &hi1)) {
+                        *pc_written = true;
+                        return true;
+                    }
+                } else if (!read_data(addr2, width, &value1)) {
                     *pc_written = true;
                     return true;
                 }
                 const unsigned v1 = op(insn, 1).vec;
-                regs->v[v1].lo = lo;
-                regs->v[v1].hi = hi;
+                regs->v[v1].lo = value1;
+                regs->v[v1].hi = hi1;
             }
         } else {
             const unsigned v0 = op(insn, 0).vec;
-            xlt_excl_invalidate(addr, 16);
-            write_data(addr, 8, regs->v[v0].lo);
-            write_data(addr + 8, 8, regs->v[v0].hi);
+            xlt_excl_invalidate(addr, pair ? width * 2 : width);
+            if (width == 16) {
+                write_data(addr, 8, regs->v[v0].lo);
+                write_data(addr + 8, 8, regs->v[v0].hi);
+            } else {
+                write_data(addr, width, regs->v[v0].lo);
+            }
             if (pair && is_vec(insn, 1)) {
                 const unsigned v1 = op(insn, 1).vec;
-                xlt_excl_invalidate(addr + 16, 16);
-                write_data(addr + 16, 8, regs->v[v1].lo);
-                write_data(addr + 24, 8, regs->v[v1].hi);
+                const uint64_t addr2 = addr + width;
+                if (width == 16) {
+                    write_data(addr2, 8, regs->v[v1].lo);
+                    write_data(addr2 + 8, 8, regs->v[v1].hi);
+                } else {
+                    write_data(addr2, width, regs->v[v1].lo);
+                }
             }
         }
         if (mem.base.valid() && insn.writeback) {

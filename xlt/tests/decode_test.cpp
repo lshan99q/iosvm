@@ -628,6 +628,42 @@ void test_vector_memory()
     CHECK(ldur.opcode == Opcode::kVecLd);
     CHECK(ldur.operands[0].vec == 6);
 
+    const Insn stpd = decode(0x1000, 0x6d06a408u); // stp d8, d9, [x0, #0x68]
+    CHECK(stpd.opcode == Opcode::kVecSt);
+    CHECK(!stpd.unsupported);
+    CHECK(stpd.operand_count == 3);
+    CHECK(stpd.operands[0].kind == OperandKind::kVec && stpd.operands[0].vec == 8);
+    CHECK(stpd.operands[1].kind == OperandKind::kVec && stpd.operands[1].vec == 9);
+    CHECK(stpd.operands[2].kind == OperandKind::kMem && stpd.operands[2].disp == 0x68);
+    CHECK(stpd.access_width == 8 && stpd.access_count == 2);
+
+    const Insn lpdd = decode(0x1000, 0x6d46ac0au); // ldp d10, d11, [x0, #0x68]
+    CHECK(lpdd.opcode == Opcode::kVecLd);
+    CHECK(lpdd.operands[0].kind == OperandKind::kVec && lpdd.operands[0].vec == 10);
+    CHECK(lpdd.operands[1].kind == OperandKind::kVec && lpdd.operands[1].vec == 11);
+    CHECK(lpdd.access_width == 8 && lpdd.access_count == 2);
+
+    const Insn strd = decode(0x1000, 0xfd000000u); // str d0, [x0]
+    CHECK(strd.opcode == Opcode::kVecSt && strd.access_width == 8 && strd.access_count == 1);
+    const Insn ldrd = decode(0x1000, 0xfd400001u); // ldr d1, [x0]
+    CHECK(ldrd.opcode == Opcode::kVecLd && ldrd.operands[0].vec == 1 && ldrd.access_width == 8);
+    const Insn strs = decode(0x1000, 0xbd000004u); // str s4, [x0]
+    CHECK(strs.opcode == Opcode::kVecSt && strs.operands[0].vec == 4 && strs.access_width == 4);
+    const Insn ldrs = decode(0x1000, 0xbd400005u); // ldr s5, [x0]
+    CHECK(ldrs.opcode == Opcode::kVecLd && ldrs.operands[0].vec == 5 && ldrs.access_width == 4);
+    const Insn strh = decode(0x1000, 0x7d000006u); // str h6, [x0]
+    CHECK(strh.opcode == Opcode::kVecSt && strh.operands[0].vec == 6 && strh.access_width == 2);
+    const Insn ldrh = decode(0x1000, 0x7d400007u); // ldr h7, [x0]
+    CHECK(ldrh.opcode == Opcode::kVecLd && ldrh.operands[0].vec == 7 && ldrh.access_width == 2);
+    const Insn strb = decode(0x1000, 0x3d000008u); // str b8, [x0]
+    CHECK(strb.opcode == Opcode::kVecSt && strb.operands[0].vec == 8 && strb.access_width == 1);
+    const Insn ldrb = decode(0x1000, 0x3d400009u); // ldr b9, [x0]
+    CHECK(ldrb.opcode == Opcode::kVecLd && ldrb.operands[0].vec == 9 && ldrb.access_width == 1);
+    const Insn ldurd = decode(0x1000, 0xfc400002u); // ldur d2, [x0]
+    CHECK(ldurd.opcode == Opcode::kVecLd && ldurd.access_width == 8);
+    const Insn sturdd = decode(0x1000, 0xfc000003u); // stur d3, [x0]
+    CHECK(sturdd.opcode == Opcode::kVecSt && sturdd.access_width == 8);
+
     const Insn movi = decode(0x1000, 0x4f00e400u); // movi v0.16b, #0
     CHECK(!movi.unsupported);
     CHECK(movi.opcode == Opcode::kVecMovi);

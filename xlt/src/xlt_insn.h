@@ -152,9 +152,10 @@ struct Operand {
     RegRef reg;
     RegRef base;
     RegRef index;
-    uint8_t vec = 0;       /* kVec index 0..31 */
-    uint8_t vas = 0;       /* capstone vector arrangement (kDup) */
-    int8_t vec_index = -1; /* capstone vector lane index, -1 if none */
+    uint8_t vec = 0;        /* kVec index 0..31 */
+    uint8_t vec_width = 16; /* scalar/vector access width in bytes */
+    uint8_t vas = 0;        /* capstone vector arrangement (kDup) */
+    int8_t vec_index = -1;  /* capstone vector lane index, -1 if none */
     uint64_t imm = 0;
     int64_t disp = 0;
     ShiftType shift = ShiftType::kNone;

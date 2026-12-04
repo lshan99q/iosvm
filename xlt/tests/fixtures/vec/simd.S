@@ -7,6 +7,7 @@ _start:
     movz x0, #0xf000
     movk x0, #0x4007, lsl #16
     mov sp, x0
+    mov x9, sp
 
     movz x5, #0x1122
     movk x5, #0x3344, lsl #16
@@ -94,9 +95,57 @@ _start:
     b.ne 7f
     add sp, sp, #16
 
-    mov x0, #0x18
-    mov x1, #0
-    hlt #0xf000
+    // Scalar d/s/h/b load/store forms (same memory as the q tests).
+    mov sp, x9
+    sub sp, sp, #128
+    str x5, [sp]
+    str x6, [sp, #8]
+    ldr d8, [sp]
+    str d8, [sp, #16]
+    ldr x7, [sp, #16]
+    cmp x7, x5
+    b.ne 18f
+    ldp d10, d11, [sp]
+    stp d10, d11, [sp, #24]
+    ldr x7, [sp, #24]
+    ldr x8, [sp, #32]
+    cmp x7, x5
+    b.ne 19f
+    cmp x8, x6
+    b.ne 20f
+    stur d10, [sp, #40]
+    ldur d12, [sp, #40]
+    str d12, [sp, #48]
+    ldr x7, [sp, #48]
+    cmp x7, x5
+    b.ne 21f
+    str w5, [sp, #56]
+    ldr s13, [sp, #56]
+    str s13, [sp, #60]
+    ldr w7, [sp, #60]
+    cmp w7, w5
+    b.ne 22f
+    strh w5, [sp, #64]
+    ldrh w7, [sp, #64]
+    and w8, w5, #0xffff
+    cmp w7, w8
+    b.ne 23f
+    ldr h14, [sp, #64]
+    str h14, [sp, #66]
+    ldrh w7, [sp, #66]
+    cmp w7, w8
+    b.ne 23f
+    strb w5, [sp, #68]
+    ldr b15, [sp, #68]
+    str b15, [sp, #69]
+    ldrb w7, [sp, #69]
+    cmp w7, #0x22
+    b.ne 24f
+    add sp, sp, #128
+
+    movz x0, #0x0008
+    movk x0, #0x8400, lsl #16
+    hvc #0
 2:
     mov x1, #2
     b 9f
@@ -143,4 +192,32 @@ _start:
     b 9f
 9:
     mov x0, #0x18
+    hlt #0xf000
+18:
+    mov x0, #0x18
+    mov x1, #18
+    hlt #0xf000
+19:
+    mov x0, #0x18
+    mov x1, #19
+    hlt #0xf000
+20:
+    mov x0, #0x18
+    mov x1, #20
+    hlt #0xf000
+21:
+    mov x0, #0x18
+    mov x1, #21
+    hlt #0xf000
+22:
+    mov x0, #0x18
+    mov x1, #22
+    hlt #0xf000
+23:
+    mov x0, #0x18
+    mov x1, #23
+    hlt #0xf000
+24:
+    mov x0, #0x18
+    mov x1, #24
     hlt #0xf000

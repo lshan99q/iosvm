@@ -71,7 +71,36 @@ int map_vec_reg(arm64_reg reg)
     if (reg >= ARM64_REG_V0 && reg <= ARM64_REG_V31) {
         return static_cast<int>(reg - ARM64_REG_V0);
     }
+    if (reg >= ARM64_REG_D0 && reg <= ARM64_REG_D31) {
+        return static_cast<int>(reg - ARM64_REG_D0);
+    }
+    if (reg >= ARM64_REG_S0 && reg <= ARM64_REG_S31) {
+        return static_cast<int>(reg - ARM64_REG_S0);
+    }
+    if (reg >= ARM64_REG_H0 && reg <= ARM64_REG_H31) {
+        return static_cast<int>(reg - ARM64_REG_H0);
+    }
+    if (reg >= ARM64_REG_B0 && reg <= ARM64_REG_B31) {
+        return static_cast<int>(reg - ARM64_REG_B0);
+    }
     return -1;
+}
+
+unsigned map_vec_width(arm64_reg reg)
+{
+    if (reg >= ARM64_REG_Q0 && reg <= ARM64_REG_Q31)
+        return 16;
+    if (reg >= ARM64_REG_V0 && reg <= ARM64_REG_V31)
+        return 16;
+    if (reg >= ARM64_REG_D0 && reg <= ARM64_REG_D31)
+        return 8;
+    if (reg >= ARM64_REG_S0 && reg <= ARM64_REG_S31)
+        return 4;
+    if (reg >= ARM64_REG_H0 && reg <= ARM64_REG_H31)
+        return 2;
+    if (reg >= ARM64_REG_B0 && reg <= ARM64_REG_B31)
+        return 1;
+    return 0;
 }
 
 /* Map capstone's arm64_reg enum onto the neutral register model. Vector and predicate registers
@@ -903,6 +932,7 @@ Insn decode(uint64_t pc, uint32_t word)
             if (vec >= 0) {
                 dst.kind = OperandKind::kVec;
                 dst.vec = static_cast<uint8_t>(vec);
+                dst.vec_width = static_cast<uint8_t>(map_vec_width(src.reg));
                 dst.vas = static_cast<uint8_t>(src.vas);
                 dst.vec_index = static_cast<int8_t>(src.vector_index);
                 copy_shift_extend(&dst, src);
@@ -1066,7 +1096,7 @@ Insn decode(uint64_t pc, uint32_t word)
         }
         out.opcode = load ? Opcode::kVecLd : Opcode::kVecSt;
         out.mnemonic = opcode_name(out.opcode);
-        out.access_width = 16;
+        out.access_width = out.operands[0].vec_width;
         out.access_count = pair ? 2 : 1;
     } else {
         for (uint8_t i = 0; i < out.operand_count; ++i) {

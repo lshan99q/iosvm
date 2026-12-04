@@ -1506,15 +1506,32 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *addr = vectorAddress(r, insn, &wb, &base);
         if (addr == nullptr)
             return false;
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
         const int v0 = op(0).vec;
-        Value *lo0 = emitLoad(r, addr, 8);
-        Value *hi0 = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8);
+        Value *lo0 = nullptr;
+        Value *hi0 = c64(r, 0);
+        if (width == 16) {
+            lo0 = emitLoad(r, addr, 8);
+            hi0 = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8);
+        } else {
+            lo0 = emitLoad(r, addr, width);
+            if (width < 8)
+                lo0 = b.CreateZExt(lo0, i64T(r));
+        }
         setVec(r, v0, lo0, hi0);
         if (pair) {
             const int v1 = op(1).vec;
-            Value *addr2 = b.CreateAdd(addr, c64(r, 16));
-            Value *lo1 = emitLoad(r, addr2, 8);
-            Value *hi1 = emitLoad(r, b.CreateAdd(addr2, c64(r, 8)), 8);
+            Value *addr2 = b.CreateAdd(addr, c64(r, width));
+            Value *lo1 = nullptr;
+            Value *hi1 = c64(r, 0);
+            if (width == 16) {
+                lo1 = emitLoad(r, addr2, 8);
+                hi1 = emitLoad(r, b.CreateAdd(addr2, c64(r, 8)), 8);
+            } else {
+                lo1 = emitLoad(r, addr2, width);
+                if (width < 8)
+                    lo1 = b.CreateZExt(lo1, i64T(r));
+            }
             setVec(r, v1, lo1, hi1);
         }
         if (wb.valid() && insn.writeback) {
@@ -1534,14 +1551,23 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *addr = vectorAddress(r, insn, &wb, &base);
         if (addr == nullptr)
             return false;
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
         const int v0 = op(0).vec;
-        emitStore(r, addr, getVlo(r, v0), 8);
-        emitStore(r, b.CreateAdd(addr, c64(r, 8)), getVhi(r, v0), 8);
+        if (width == 16) {
+            emitStore(r, addr, getVlo(r, v0), 8);
+            emitStore(r, b.CreateAdd(addr, c64(r, 8)), getVhi(r, v0), 8);
+        } else {
+            emitStore(r, addr, getVlo(r, v0), width);
+        }
         if (pair) {
             const int v1 = op(1).vec;
-            Value *addr2 = b.CreateAdd(addr, c64(r, 16));
-            emitStore(r, addr2, getVlo(r, v1), 8);
-            emitStore(r, b.CreateAdd(addr2, c64(r, 8)), getVhi(r, v1), 8);
+            Value *addr2 = b.CreateAdd(addr, c64(r, width));
+            if (width == 16) {
+                emitStore(r, addr2, getVlo(r, v1), 8);
+                emitStore(r, b.CreateAdd(addr2, c64(r, 8)), getVhi(r, v1), 8);
+            } else {
+                emitStore(r, addr2, getVlo(r, v1), width);
+            }
         }
         if (wb.valid() && insn.writeback) {
             Value *nv = b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
