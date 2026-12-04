@@ -13,7 +13,9 @@
 > [M2/P2.6: SIMD registers and q accesses](#m2p26-simd-registers-and-q-accesses); P2.4's machine
 > devices (`714adcd`) carry the DEBUG firmware through DXE core to a BdsDxe console stall — 24,866 B
 > of serial, independently verified, with the boot gate still not passed — see
-> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The rest of M2 is staged in
+> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1 interrupt path
+> and `CNTPCT_EL0` are now independently verified at `274136f`, but the 12G+ESP payload recipe stops
+> earlier at a DxeCore `prte` assert; both are recorded in the same section. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
@@ -410,6 +412,14 @@ lists all four timer interrupts (PPI 13/14/11/10 → INTIDs 29/30/27/26) because
 `ArmVirtTimerFdtClientLib` reads four triples, but the secure (29) and EL2 (26) timers stay
 unreachable.
 
+**Counter registers.** `CNTFRQ_EL0` is `0x3b9aca0` (62.5 MHz, 16 ns ticks), and both `CNTVCT_EL0`
+and `CNTPCT_EL0` advance at that rate, staying within one tick of each other; `CNTP_CTL/TVAL/CVAL`
+and the `CNTV` counterparts match the TCG oracle (`reports/xlt-t102-irq-verify.md`). The EL2
+counter/timer registers (`CNTHCTL_EL2`, `CNTHP_*`, `CNTHV_*`) are **not** modelled, and unknown
+system registers currently read as zero instead of trapping — a guest probing `CNTHCTL_EL2` sees
+`0` where TCG delivers an undefined-instruction exception (`ESR=0x02000000`). Both gaps are queued
+as t109; neither is claimed as fixed here.
+
 **Wiring device lines.** The machine's `xltm_irq_handler()` calls
 `xlt_engine_set_irq(engine, 33, level)` for PL011 (SPI 1, TX and RX share the level line) — the
 architectural INTID is passed directly, so there is no QEMU line-number translation (`virt`'s
@@ -479,10 +489,53 @@ loads 80 drivers including BdsDxe.efi before clearing the console (`ESC[2J`, `ES
 silent. That is the BdsDxe console handoff / mode-set path, not FP/SIMD and not the page-table
 walker.
 
-**P2.4 gate: not passed.** The fixed regressions pass and the boot is far past the old blockers, but
-EDK2 does not reach XNULOADER: the serial ends after the console clears, before the `BdsDxe:` text
-banner and `UEFI Interactive Shell`, with no synchronous exception and no engine abort, static for
-about twelve minutes. Distro AAVMF still stops at its banner (78 B), so no distro boot is claimed.
+**After `274136f`: interrupts and counters verified, a new stop in the payload recipe.** The
+EL0/EL1 interrupt path and the counter registers are independently verified on clean `274136f`
+snapshots (`reports/xlt-t102-irq-verify.md`, PASS with two findings). The t103 fixtures are
+byte-identical to TCG — `irqel0.elf` stdout sha256
+`87f0569bf3edfa70d409f1396e0d8718ea1f93c783f862e64a2eabbf10dc5b22` and `irqel1.elf`
+`b15834aed9956911b550e8eaec2d7ac7265e1db7f0522958aa1ea6aaf4e0efe1`, both rc 0 — the PPI 27 gating
+probe matches TCG exactly (`masked_count=0`, `remask_count=3`, `final_count=4`, `daif=0x340`, entry
+`spsr=0x80000345`, `canary_ok=1`), and `CNTPCT_EL0` tracks `CNTVCT_EL0` within a tick at 62.5 MHz.
+The two commits behind this are decode/ABI fixes, not firmware problems: `0568af9` recognises the
+exception-generation instruction class (`(word & 0xffe00000) == 0xd4000000`) before Capstone, because
+Capstone 4.0.2 cannot decode the t103 fixture's `svc #0x11` word `0xd4000220`; `274136f` fixes IRQ
+entry/ERET bank semantics — EL1→EL1 IRQs keep SP_EL1, EL0→EL1 IRQs switch to SP_EL1 and preserve
+SP_EL0, `eret` restores PSTATE and PC without touching the handler SP, `mov sp, xN` keeps the SP
+shadows in sync, and `ICC_HPPIR1` skips active INTIDs. The engine tests cover these
+(`decode_test` 654 checks, `p2_irq_test` 35).
+Two non-equivalences remain, both queued as t109 and **not** fixed: `GICR_IGROUPR0` resets to
+`0xffffffff` on xlt versus `0` on TCG (QEMU's `virt` disables security extensions, so its reset
+leaves the group bitmap zero, while the engine implements the no-security all-ones reset), and
+unknown system registers return `0` instead of trapping.
+
+The gate did not advance with `274136f`; it moved to a different, earlier stop. The payload recipe
+(DEBUG pflash pair + vvfat ESP, `-m 12G`, payload at `0xF0000000`) reaches **10,550 B** of serial
+and stops at byte 10,512 with `ASSERT [DxeCore] /home/lshan/xlt/qemu-` (truncated) — `Hand/Handle.c(112)`
+reports `CR has Bad Signature` for a `PROTOCOL_ENTRY` whose expected signature is `'prte'`
+(`0x65747270`). No `[Bds]Booting`, no `BdsDxe:` banner, no `== XNULOADER v3 ==`, no kernel, and no
+synchronous exception or engine abort. The first semantic divergence from the 57,321-byte TCG
+reference (`reports/xlt-p24-console-reference.md`) is at xlt offset 9,448: xlt prints
+`remove-symbol-file /home/lshan/xlt/qemu-` followed by a long run of `0xAF` bytes where TCG prints the
+full `remove-symbol-file …QemuRamfbDxe.dll` path and then `add-symbol-file …ArmTimerDxe.dll`, i.e.
+the debug loader's symbol-file string is corrupted in guest memory immediately before the assert.
+The 2G+ESP variant is unusable (the payload address lies outside a 2G RAM window), so this is a
+configuration change as well as a number: the 24,866 B BdsDxe stall above is the *2G pflash-only*
+configuration.
+
+`reports/xlt-p24-armtimer-oracle.md` characterises the same window on TCG: at the Bds phase the
+`mProtocolDatabase` list walks clean with every node starting `'prte'`, the `CR` check is
+`Hand/Handle.c:112`, and the assert is therefore protocol-list node corruption rather than a bad
+`IHANDLE`; no IRQ precedes it (`XLT_TIMER=1` and `XLT_EXCLOG=1` print nothing), so the corruption
+comes from image load/relocate/start writes. Its loader-chain fixture
+(`image-load-chain.elf`, sha256 `3e6079a3665b36346679e392a4b7ca7a9530a0e489d46c40be447ea431035b11`)
+reproduces the loader's memcpy/relocation/list operations byte-identically on both engines.
+
+**P2.4 gate: not passed.** Both configurations fall short in different places: the 2G pflash-only
+run reaches the BdsDxe console clears and goes silent — no `BdsDxe:` text banner, no
+`UEFI Interactive Shell`, no synchronous exception, no engine abort, static for about twelve
+minutes — while the 12G+ESP payload recipe stops earlier at the DxeCore `prte` assert described
+above. Distro AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed.
 
 Verification status: two independent clean-snapshot runs back the ladder, and each number above
 carries the configuration it came from.
@@ -597,12 +650,13 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **Firmware bring-up is unfinished.** P2.4's devices exist, and the DEBUG ArmVirtQemu build now
-  reaches 24,866 B of serial — 80 driver loads including BdsDxe.efi — before stalling on the BdsDxe
-  console handoff (no `Shell>`, no XNULOADER, no exception); the distro build still stops at its
-  banner after 60 s (78 B; the old ~5.5-minute `0x479219D4` crash was not observed there, which
-  remains inconclusive, not a fix claim). This document records capability, not a boot claim; see
-  [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
+- **Firmware bring-up is unfinished.** P2.4's devices exist, and the DEBUG ArmVirtQemu build reaches
+  24,866 B of serial in the 2G pflash-only configuration — 80 driver loads including BdsDxe.efi —
+  before stalling on the BdsDxe console handoff (no `Shell>`, no XNULOADER, no exception); the
+  12G+ESP payload recipe stops earlier at 10,550 B on a DxeCore `prte` assert. The distro build
+  still stops at its banner after 60 s (78 B; the old ~5.5-minute `0x479219D4` crash was not
+  observed there, which remains inconclusive, not a fix claim). This document records capability,
+  not a boot claim; see [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
 
 ## Roadmap: from M1 to the accelerator
 
