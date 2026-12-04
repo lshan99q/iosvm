@@ -11,8 +11,10 @@
 > registers and real q-access loads/stores in `d242ccf`, independently verified as PASS in
 > [`reports/xlt-t72-simd-verify.md`](../reports/xlt-t72-simd-verify.md) — see
 > [M2/P2.6: SIMD registers and q accesses](#m2p26-simd-registers-and-q-accesses); P2.4's machine
-> devices (`714adcd`) now carry the DEBUG firmware to DXE core loading, still short of a boot. The
-> rest of M2 is staged in [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
+> devices (`714adcd`) now carry the DEBUG firmware past DXE core loading to a DevicePathDxe load —
+> 3,548 B of serial, as reported by code pending independent verification — see
+> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The rest of M2 is staged in
+> [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
 AArch64 guest code on an x86-64 host by translating it a region at a time, then caching the host
@@ -429,11 +431,54 @@ side is covered by `make -C xlt test` (`p2_irq_test`, 35 checks).
 **Not yet.** EL2/EL3, FP/SIMD beyond the q-register loads and stores documented below (most FP/SIMD
 encodings trap explicitly), LSE atomics, true SMP, and the first real payload boot. P2.4's machine
 scaffolding — the pflash pair, DTB, fw_cfg, 32 virtio-mmio transports and the PSCI answers — landed
-in `714adcd`; what is still missing is the firmware path through it (see M2/P2.6), tracked as t74.
+in `714adcd`; what is still missing is the firmware path through it — see
+[M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
 Boot parity to SpringBoard is P2.5, checklist in
 [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md).
 The machine target is specified in [`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md),
 and the firmware/FDT contract in [`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT-NOTES.md).
+
+### M2/P2.4: firmware bring-up (in progress)
+
+The P2.4 machine scaffolding — pflash pair, DTB at RAM base, fw_cfg, 32 virtio-mmio transports,
+PSCI `hvc` answers — landed in `714adcd` and is specified in
+[`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md). What remains is the firmware path
+through it: the DEBUG ArmVirtQemu build runs until an instruction or operand the engine does not
+model yet stops it. The ladder as of `06d75a1` (2026-12-05):
+
+| Commit | Serial | Last serial line / stop |
+|---|---|---|
+| before the vector work | 1,860 B | `Loading DXE CORE at 0x0004792E000`, then unsupported `dup v0.16b, w2` |
+| `3dc9442` dup/extract/movi | — | passes the dup; the next stop is a `dc zva, x3` write fault at `0x4794CE08` (`ESR=0x96000047`, `FAR=0`) |
+| `c7483ab` dc zva operand | 2,209 B | no fault; DxeCore asserts `Out of Resources` at `DebugImageInfo.c(83)` |
+| `06d75a1` neg shift | 3,548 B | `Loading driver at 0x000BFE11000 EntryPoint=0x000BFE1A6E0 DevicePathDxe.efi`, then unsupported `stp d8, d9, [x0, #0x68]` at `0x4794cc88` |
+
+Both fixes were operand-selection bugs in the engine, not firmware problems:
+
+* **`dc zva` read the wrong operand** (`c7483ab`). Capstone exposes `zva` as a `SYS` operand and the
+  address in operand 1; the old `kDc` path read operand 0, so a SYS immediate produced zero and the
+  engine zeroed 64 bytes at guest address 0 instead of at `x3`. The fix selects the first register
+  operand and keeps the software-TLB invalidation (`DCZID_EL0 = 4`, 64 B). The hand-written
+  `dczva.elf` prints the same `dczva-start` / `target-zeroed=0000000000000001` / `dczva-ok` on TCG
+  and xlt.
+* **`neg` ignored a shifted source** (`06d75a1`). `neg x22, x20, lsr #12` in
+  `CoreInternalAllocatePages` was evaluated as `-(x20)` instead of `-(x20 >> 12)`, turning
+  `NumberOfPages = 0x401` into `-0x1000`; the following `and` produced 0, `FindFreePages` was
+  called with `pages = 0`, and DxeCore returned `EFI_OUT_OF_RESOURCES`. Both the P2 interpreter
+  and the lifter now evaluate the source operand with its shift.
+
+After `06d75a1` the firmware completes its allocator hand-off (the HOBLIST is printed and the
+allocation succeeds) and loads DevicePathDxe. The next stop is an engine gap rather than a bug: the
+double-precision pair store `stp d8, d9, [x0, #0x68]` at `0x4794cc88` is an FP store class the
+engine does not lift yet (exit 71). Distro AAVMF is still banner-only, so no distro boot is
+claimed.
+
+Verification status: the 3,548-byte serial and the DevicePathDxe line are **as reported by code,
+pending independent verification** (commit `06d75a1`, 2026-12-05; evidence in
+`reports/xlt-p24-dxecore-assert.md`). What this document re-checked first-hand on a clean
+`git archive 06d75a1` snapshot: build and `make -C xlt test` pass (633/36/66/35 checks plus the
+vector smoke), and the P1/P2 runners still reproduce the 259/19/419/316/26-byte oracles. The
+machine's memory map and device set are unchanged by both fixes, so MACHINE-SPEC needs no edit.
 
 ## M2/P2.5 (SMP-0): exclusive accesses
 
@@ -523,13 +568,13 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **Firmware bring-up is unfinished.** P2.4's devices exist, but the DEBUG ArmVirtQemu build stops
-  on `dup v0.16b, w2` (0x4e010c40, PC 0x4794cd0c) after 1,860 bytes of serial ending
-  `Loading DXE CORE at 0x0004792E000` (~252 s), and the distro build still stops at its banner after
-  60 s (a 330 s run was also banner-only: the old ~5.5-minute `0x479219D4` crash was not observed,
-  which is inconclusive, not a fix claim). This document records capability, not a boot claim; the
-  residual items are tracked in
-  [`reports/xlt-t72-simd-verify.md`](../reports/xlt-t72-simd-verify.md).
+- **Firmware bring-up is unfinished.** P2.4's devices exist, and the DEBUG ArmVirtQemu build now
+  reaches `Loading driver at 0x000BFE11000 EntryPoint=0x000BFE1A6E0 DevicePathDxe.efi` (3,548 B
+  serial, as reported by code pending independent verification) before stopping on an unlifted FP
+  pair store (`stp d8, d9, [x0, #0x68]`); the distro build still stops at its banner after 60 s
+  (78 B; the old ~5.5-minute `0x479219D4` crash was not observed there, which remains
+  inconclusive, not a fix claim). This document records capability, not a boot claim; see
+  [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
 
 ## Roadmap: from M1 to the accelerator
 
