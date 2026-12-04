@@ -47,7 +47,7 @@ Why not four real engine threads in P2.5:
 | ICC state | `icc_sre/pmr/bpr1/ctlr/igrpen1/rpr` (`xlt/src/p2.cpp:140-147`) | one CPU interface |
 | Timers | `cntp_ctl/cval`, `cntv_ctl/cval`, `cntkctl` (`xlt/src/p2.cpp:230-241`) | one pair of timers |
 | IRQ entry/poll | `take_irq()` (`xlt/src/p2.cpp:902-917`), per-instruction poll (`:1401-1405`) | one PSTATE.I, one vector target |
-| Exclusives | — | **absent**: decoder has no LDXR/STXR/LSE (`xlt/src/xlt_insn.h:276-289`), WFE/WFI are NOPs (`xlt/src/p2.cpp:1567-1574`) |
+| Exclusives | `ExclusiveMonitor` (`xlt/src/exclusive.{h,cpp}`), decoder cases (`xlt/src/xlt_insn.h:270-282`), JIT and interpreter paths (`xlt/src/lift.cpp:1268-1389`, `xlt/src/p2.cpp:2147-2250`) | one thread-local monitor and one global `xlt_excl_active`; per-vCPU split is SMP-1 (§4). WFE/WFI/SEV are still NOPs (`xlt/src/p2.cpp:1567-1574`) |
 | Barriers/TLBI/DC/IC | `kDmb/kDsb/kIsb` NOPs (`xlt/src/p2.cpp:1571-1573`); TLBI/DC/IC only flush the local TLB (`:2095-2098`) | no cross-vCPU effect |
 | Machine IRQs | PL011 → `xlt_engine_set_irq(engine, 33, level)` (`hw/arm/xltm.c:294-302`), virtio → `48+n` (`:304-312`) | INTID only, no target vCPU |
 | PSCI | `xltm_hvc` answers VERSION/FEATURES/CPU_ON/CPU_OFF/AFFINITY_INFO/SYSTEM_* (`hw/arm/xltm.c:223-271`) | CPU_ON always fails, AFFINITY only MPIDR 0 |
@@ -120,38 +120,71 @@ The smallest change that keeps generated code and the C ABI intact:
 
 ## 4. Exclusive monitor and atomics
 
-The decoder has **no** exclusive, LSE or `CAS/CASP` (`xlt/src/xlt_insn.h:276-289`). The payload
-audit ([`../../../reports/xlt-payload-isa-audit.md`](../../../reports/xlt-payload-isa-audit.md))
-settles what to add: over 2,575,131 instructions there are **0 LSE/CASP/PAC/SVE, 2 BTI hints,
-2,232 exclusives and 438 `LDAR/STLR`** — so SMP-0 needs the exclusives and acquire/release
-families only. The model still advertises LSE (`ID_AA64ISAR0.ATOMIC = 0b0010`,
-`target/arm/tcg/cpu64.c:245-246`, `isar_feature_aa64_atomics()`), so an unexpected image could
-reach it; trap it (below) rather than skip it silently.
+**Delivered (SMP-0, in the working tree on top of `152149c`).** The decoder now covers
+`LDXR`/`LDAXR`/`STXR`/`STLXR` (32- and 64-bit register forms plus the B/H suffixed byte and half
+forms), `LDXP`/`LDAXP`/`STXP`/`STLXP`, `LDAR`/`STLR` (B/H/W/X) and `CLREX`
+(`xlt/src/xlt_insn.h:270-282`; capstone mapping in `xlt/src/decode.cpp:448-495`; access-width
+fixups `xlt/src/decode.cpp:604-640` and `:936-955`).
 
-**Monitor model**: one per vCPU, `{valid, granule, size, value}` with `granule = PA >> 6` (64 B — the
-model's cache line, `CTR_EL0.DminLine = 4`, `target/arm/tcg/cpu64.c:365`; the architectural block
-size is implementation-defined).
+**Monitor model** (`xlt/src/exclusive.{h,cpp}`): one `thread_local ExclusiveMonitor` per host
+thread (`exclusive.cpp:11`), a single reservation `{valid, addr, size}` (`exclusive.h:37-41`) and
+granule `kGranule = 64` bytes (`exclusive.h:15`), the model's cache line
+(`CTR_EL0.DminLine = 4`, `target/arm/tcg/cpu64.c:365`). The class is deliberately independent of
+the CPU and scheduler so SMP-1 can attach one monitor per vCPU (`exclusive.h:2-3`).
 
-* `LDXR`/`LDAXR`: translate, read, record `(granule, size, value)`, set `valid`.
-* `STXR`/`STLXR`: fail (`Rt = 1`) and clear if `!valid` or granule/size mismatch; otherwise write,
-  clear and return `Rt = 0`.
-* Any guest store from any vCPU clears the monitors whose granule it touches (including the local
-  one; the architecture allows that). `CLREX` clears explicitly.
-* PA granules make aliasing safe; TCG records the clean VA (`target/arm/tcg/translate-a64.c:2484-2490`)
-  and admits its model is not architecturally precise (`:2408-2421`). Ours may be stricter: a
-  spurious `STXR` failure is always legal and guest lock loops retry.
+* `LDXR`/`LDAXR` load, then `reserve(addr, size)`; `LDXP`/`LDAXP` load both words and
+  `reserve(addr, 2*size)` (`lift.cpp:1268-1302`, `p2.cpp:2147-2206`).
+* `STXR`/`STLXR`/`STXP`/`STLXP` call `claim`/`claim_pair`; the reservation is consumed on success
+  **and** on failure (`exclusive.cpp:49-64`, asserted by the tests), and `Rt` receives 0 on success
+  or 1 on failure (`lift.cpp:1305-1356`). A claim needs the same 64 B granule and the claimed range
+  inside the reserved one, so mismatched or partial accesses fail (a spurious failure is
+  architecturally legal).
+* A normal guest store invalidates the reservation only when it touches the reserved granule and a
+  reservation exists: the JIT first loads the global `xlt_excl_active` and calls
+  `xlt_excl_invalidate` only when armed (`lift.cpp:534-556`), while the interpreter calls it
+  unconditionally and the monitor early-returns when unarmed (`p2.cpp:2335`, `:2343`). Exclusive
+  stores themselves do not invalidate their own reservation (`emitStore(..., false)`).
+* `CLREX` clears (`lift.cpp:1381-1383`, `p2.cpp:2241-2243`).
 
-**LSE atomics — deferred (audit).** None in the payload, so SMP-0 decodes an LSE encoding to an
-illegal-instruction trap that names it (the P2.2 EC 0x00 path, [`ARM-DETAILS.md`](ARM-DETAILS.md)
-§2), so an unexpected image fails loudly instead of corrupting a lock. If P3 needs them: one
-instruction is one execution step, so an RMW is guest-atomic — add B/H/W/X `LDADD/LDCLR/LDSET/
-LDEOR/LDSMAX/LDSMIN/LDUMAX/LDUMIN/STADD/SWP/CAS/CASP` with `a`/`l` forms, `t=[addr]; [addr]=f(t,Rs)`,
-`Rt` = old value (`STADD` discards; `CAS`/`CASP` write the pair only on equality); reference
-`translate-a64.c:3286-3294`, `:2778-2830`, `:3261-3264`. PAC/BTI arrive only with an arm64e image
-(the cache is `arm64`) → decode as NOPs; SVE is out of scope (0 occurrences, no SVE in the model).
+**Address keying — deviation from the earlier draft.** This section originally proposed PA
+granules. The implementation keys the monitor on the guest address as presented to the access — a VA
+in both the identity flat window (`lift.cpp:589-600`) and the MMU path (`p2.cpp:2159-2162`). That is
+equivalent for P2.5 (one address space, kernel VAs identical across vCPUs, RAM identity-mapped);
+aliasing (two VAs to one PA) is not covered, and P3 should translate before reserving if it ever
+runs multiple address spaces.
 
-Atomic and exclusive instructions are then sequentially consistent with every other vCPU
-instruction without host fences.
+**Single-vCPU caveat.** There is exactly one monitor and one plain (non-atomic) `xlt_excl_active`
+word per process. The cooperative model in §3 runs every vCPU on one host thread, so SMP-1 must
+switch a monitor in on every vCPU change (or clear it), otherwise one vCPU's `STXR` can consume
+another's reservation.
+
+**LSE today: loud, not silent.** System capstone 4.0.2 has no LSE decoder, so an undecodable word
+in the load/store classes `0x38000000` or `0x08000000` is classified `Opcode::kLse`
+(`xlt/src/decode.cpp:786-793`, `:826-834`); both engines then call `xlt_lse_unsupported`
+(`lift.cpp:1384-1389`, `p2.cpp:2245-2249`), which prints `xlt: unsupported LSE atomic at 0x…` and
+exits **72** (`xlt/src/libxlt.cpp:161-166`). That is a host diagnostic, not a guest-visible
+exception and not a silent wrong result. The class mask is broad: it also catches ARMv8.3 RCpc loads
+(`LDAPR`/`LDAPUR`), which are not atomics — a hand-built `ldapr` ELF exits 72 with the same message.
+The payload audit found 0 RCpc in the audited images, but the dyld cache is unaudited, so narrow the
+mask (or decode RCpc loads) before trusting it on a new image.
+
+**Ordering.** With one host thread `LDAR`/`STLR` can stay plain loads/stores: stores complete
+synchronously, so guest-visible order equals program order. `DMB`/`DSB`/`ISB` are still NOPs
+(`p2.cpp:1571-1573`); P3 must turn both families into real fences when vCPUs run concurrently.
+
+**What remains.** SMP-1: per-vCPU monitor (above), per-vCPU `P2Engine::Impl`, scheduler, WFE/WFI/SEV
+blocking (still NOPs, `p2.cpp:1567-1574`), CPU_ON, per-CPU GICR/ICC/timer. P3: real LSE atomics —
+B/H/W/X `LDADD`/`LDCLR`/`LDSET`/`LDEOR`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/`STADD`/`SWP`/`CAS`/`CASP`
+with `a`/`l` forms; one instruction is one execution step, so an RMW is guest-atomic, `Rt` gets the
+old value, `STADD` discards it and `CAS`/`CASP` write only on equality (reference
+`translate-a64.c:3286-3294`, `:2778-2830`, `:3261-3264`). PAC/BTI stay on the generic unsupported
+path (exit 71): the audit found none and the cache is `arm64`, so no NOP decoding is needed yet; SVE
+stays out of scope.
+
+**Tests.** `xlt/tests/exclusive_test.cpp` covers the monitor (claim consumes on success and failure,
+granule conflicts, pair claim, `CLREX`, the C ABI) and a JIT block running
+LDXR/STXR/LDXP/STXP/LDAR/STLR; `decode_test` grew by 61 lines. `make -C xlt test`: `decode_test`
+568 checks, `exclusive_test` 33, `p2_idregs_test` 66, `p2_irq_test` 35.
 
 ## 5. Memory ordering, TLBI and code invalidation
 
@@ -301,9 +334,12 @@ wall time `≤ 486.96 s` median of three at comparable load — the gate in
 
 ## 12. Landing plan
 
-1. **SMP-0 — decode + monitor**: LDXR/STXR/CLREX/LDAXR/STLXR and LDAR/STLR (all B/H/W/X forms),
-   `SEV`/`WFE` blocking and an LSE/PAC/BTI trap; monitor fixtures under one vCPU, `decode_test`
-   coverage. The audit resolved size: decoder + semantics work, no multi-week LSE lifter.
+1. **SMP-0 — decode + monitor (delivered)**: LDXR/STXR/CLREX/LDAXR/STLXR, LDXP/STXP pairs,
+   LDAR/STLR (all B/H/W/X forms) and a 64 B-granule `ExclusiveMonitor` with JIT and interpreter
+   helpers are implemented in the working tree (`xlt/src/exclusive.{h,cpp}`, `lift.cpp:1268-1389`,
+   `p2.cpp:2147-2250`); LSE aborts loudly with exit 72. Leftovers: `SEV`/`WFE` blocking moved to
+   SMP-2, and PAC/BTI only hit the generic unsupported path (exit 71), which is acceptable because
+   the audit found none in the payload.
 2. **SMP-1 — per-vCPU state**: split `P2Engine::Impl` per vCPU, GICR frames, ICC and timer
    per-vCPU, ABI additions, block cache moved into `Impl`; all P2.1-P2.3 oracles must still pass
    with one vCPU.

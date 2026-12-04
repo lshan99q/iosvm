@@ -7,8 +7,12 @@
 > verified in [`reports/xlt-m2-p1-report.md`](../reports/xlt-m2-p1-report.md). **M2/P2.1 (stage-1
 > MMU), P2.2 (exceptions) and P2.3 (GICv3, timer and interrupts)** are also in the branch
 > (`601930d`, `01523b6`, `23ab73e`), with their own oracle parity; see
-> [M2/P2: stage-1 MMU and exceptions](#m2p2-stage-1-mmu-and-exceptions). The rest of M2
-> is staged in [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
+> [M2/P2: stage-1 MMU and exceptions](#m2p2-stage-1-mmu-and-exceptions). **M2/P2.6** added SIMD
+> registers and real q-access loads/stores in `d242ccf`, independently verified as PASS in
+> [`reports/xlt-t72-simd-verify.md`](../reports/xlt-t72-simd-verify.md) — see
+> [M2/P2.6: SIMD registers and q accesses](#m2p26-simd-registers-and-q-accesses); P2.4's machine
+> devices (`714adcd`) now carry the DEBUG firmware to DXE core loading, still short of a boot. The
+> rest of M2 is staged in [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
 AArch64 guest code on an x86-64 host by translating it a region at a time, then caching the host
@@ -171,9 +175,11 @@ Exit status: the guest's semihosting exit code on success; 1 when the engine fai
 unsupported instruction); 2 on a command-line mistake. `make -C xlt clean` removes `xlt/build/`,
 including a built benchmark image.
 
-`make -C xlt test` runs `xlt/tests/decode_test` (481 checks over the instruction forms the lifter
-supports) and `xlt/tests/p2_irq_test` (26 checks for the engine GIC/device-IRQ ABI), then
-`xlt/tests/run_tests.sh`, which executes every `*_test` binary in `tests/` and `build/tests/`.
+`make -C xlt test` runs five test programs: `decode_test` (613 checks over the instruction forms
+the lifter supports), `exclusive_test` (36 checks for the exclusive monitor), `p2_idregs_test` (66
+checks for the ID-register/sysreg model), `p2_irq_test` (35 checks for the engine GIC/device-IRQ
+ABI) and the `vec_engine_test` shell smoke, which builds the SIMD fixture and runs its q-access
+image. `xlt/tests/run_tests.sh` executes every `*_test` binary in `tests/` and `build/tests/`.
 
 The benchmark is a separate, self-checking harness:
 
@@ -281,11 +287,11 @@ the P1 limits (one vCPU, no MMU/interrupts/GIC/flash, four host-emulated system 
 **Measured.** On the 32-thread build host: patched QEMU build 92 s (1,971/1,971 targets, 0
 warnings), parity suite ≈1 s, accelerator fixture run 0.05–0.09 s against TCG's 0.05 s — the
 micro-fixtures pay JIT startup, so throughput only shows on the benchmark. M1 is unaffected:
-`make -C xlt` 25 s, 481 decode checks + 26 GIC checks, 5/5 benchmark checksums, overall 9.68–10.02× in the two P1
+`make -C xlt` 25 s, the full test set green (613 decode, 36 exclusive, 66 idregs, 35 IRQ, vector smoke), 5/5 benchmark checksums, overall 9.68–10.02× in the two P1
 verification runs (load 5.9–8.5), consistent with the 10.08× table above (load 3.63–5.93).
 
 **What P1 is missing.** No MMU/page tables or exceptions, no interrupts/GIC/timers, no pflash or
-virtio-blk, no FDT, no FP/SIMD/atomics/LSE, no DMA or self-modifying-code invalidation, one guest
+virtio-blk, no FDT, no FP/SIMD beyond the q-register accesses added later (P2.6), no atomics/LSE, no DMA or self-modifying-code invalidation, one guest
 vCPU, and only four host-emulated system registers. The plan that closes these gaps is
 [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md): it grows the custom machine (path A) rather than
 trying to make `-M virt -accel xlt` execute — the t15 spike showed that bounded patches can make
@@ -406,8 +412,8 @@ unreachable.
 `xlt_engine_set_irq(engine, 33, level)` for PL011 (SPI 1, TX and RX share the level line) — the
 architectural INTID is passed directly, so there is no QEMU line-number translation (`virt`'s
 `gicv3_set_irq()` convention does not apply because no GIC device exists). Timer PPIs are asserted
-from inside the timer model. P2.4 must route virtio-mmio slot *i* to INTID 48+i through the same
-callback. The full coverage table and the `TYPE_ARM_GICV3` justification are in
+from inside the timer model; P2.4 routes virtio-mmio slot *i* to INTID 48+i through
+`xltm_virtio_irq_handler()`. The full coverage table and the `TYPE_ARM_GICV3` justification are in
 [`xlt/qemu/p2/NOTES.md`](../xlt/qemu/p2/NOTES.md).
 
 The P2.3 oracle (`xlt/tests/fixtures/p2/irq/`, ELF sha256
@@ -418,13 +424,90 @@ ending in `xlt-p2.3-ok`; its sha256 is
 0x080A0000 (128 KiB); accesses outside the two windows go to the host MMIO path and fail cleanly.
 `xlt/qemu/p2/run.sh` diffs TCG against xlt byte-for-byte and hard-codes the 316-byte length and the
 hash, so behaviour drift fails the regression rather than silently redefining the oracle. The engine
-side is covered by `make -C xlt test` (`p2_irq_test`, 26 checks).
+side is covered by `make -C xlt test` (`p2_irq_test`, 35 checks).
 
-**Not yet.** Device IRQ wiring beyond PL011 SPI 33 (virtio-mmio SPI 48+i is P2.4),
-EL2/EL3, FP/SIMD, atomics, SMP, pflash/virtio/FDT and the first real payload boot (P2.4); boot parity
-to SpringBoard (P2.5, checklist in [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md)).
+**Not yet.** EL2/EL3, FP/SIMD beyond the q-register loads and stores documented below (most FP/SIMD
+encodings trap explicitly), LSE atomics, true SMP, and the first real payload boot. P2.4's machine
+scaffolding — the pflash pair, DTB, fw_cfg, 32 virtio-mmio transports and the PSCI answers — landed
+in `714adcd`; what is still missing is the firmware path through it (see M2/P2.6), tracked as t74.
+Boot parity to SpringBoard is P2.5, checklist in
+[`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md).
 The machine target is specified in [`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md),
 and the firmware/FDT contract in [`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT-NOTES.md).
+
+## M2/P2.5 (SMP-0): exclusive accesses
+
+The engine now decodes and executes the payload's exclusive and acquire/release instructions, which
+is the prerequisite for the four-vCPU kernel: `LDXR`/`LDAXR`/`STXR`/`STLXR` (32- and 64-bit register
+forms plus the B/H suffixed byte and half forms), `LDXP`/`LDAXP`/`STXP`/`STLXP`, `LDAR`/`STLR` and
+`CLREX` (`xlt/src/xlt_insn.h:270-282`, capstone mapping in `xlt/src/decode.cpp:448-495`). Both
+backends implement them: the region lifter calls the same C helpers as the P2 interpreter, so the
+JIT and the interpreter cannot drift.
+
+The monitor is a single 64-byte-granule reservation (`xlt/src/exclusive.h:15`) keyed on the guest
+address, one per host thread (`thread_local` in `xlt/src/exclusive.cpp:11` — all vCPUs share it
+today). Load-exclusive arms it, store-exclusive consumes it whether it succeeds or fails
+(`exclusive.cpp:49-64`), a normal store to the same granule disarms it (the JIT first tests the
+exported `xlt_excl_active` word so the call disappears when nothing is armed), and `CLREX` clears
+it. That is the whole memory model the payload needs today because nothing runs concurrently:
+`LDAR`/`STLR` can stay plain loads/stores and `DMB`/`DSB`/`ISB` remain no-ops while every vCPU runs
+on one host thread. P3 changes that (see [`xlt/qemu/p2/SMP-PLAN.md`](../xlt/qemu/p2/SMP-PLAN.md) §4-§5).
+
+What a guest sees when it executes LSE today: system capstone 4.0.2 cannot decode
+`LDADD`/`LDCLR`/`CAS` and friends, so words in those encoding classes become `kLse` and the engine
+aborts with `xlt: unsupported LSE atomic at 0x…` and exit **72** (`xlt/src/libxlt.cpp:161-166`). It
+is a loud host diagnostic — not a silent wrong result, and not a guest-visible exception. The class
+mask is broad enough to also catch ARMv8.3 RCpc loads (`LDAPR`/`LDAPUR`), which are not atomics;
+that is harmless for this payload (the ISA audit found 0 RCpc) but a sharp edge to narrow before
+booting a new image. PAC/BTI fall to the generic unsupported path (exit 71); the payload has none.
+
+One monitor is deliberate for SMP-0: the cooperative model keeps every vCPU on the same host thread,
+so SMP-1 can swap a monitor in on each vCPU switch (or clear it) before four vCPUs become real. SMP-1
+also owns the scheduler, CPU_ON and per-CPU GIC/timer state; the VA-vs-PA caveat and the P3 list live
+in `xlt/qemu/p2/SMP-PLAN.md` §4.
+
+Tests: `exclusive_test` 36 checks (monitor semantics plus a JIT block of LDXR/STXR/LDXP/STXP/LDAR/STLR),
+`decode_test` 613, `p2_idregs_test` 66, `p2_irq_test` 35 — `make -C xlt test` passes.
+
+## M2/P2.6: SIMD registers and q accesses
+
+`CpuRegs` now carries the 32 AArch64 SIMD/FP registers as `VecReg v[32]` — each 128-bit register is
+stored as two 64-bit halves so the layout is architecture-independent and the JIT can move it like
+two GPRs (`xlt/src/xlt.h:33-46`). The q forms of the memory instructions now operate on those
+registers for real: `ldr`/`str`, `ldur`/`stur` and `ldp`/`stp` with a q register become
+`Opcode::kVecLd`/`kVecSt` with a 16-byte element (`xlt/src/decode.cpp:976-1003`,
+`xlt/src/xlt_insn.h:261-263`). One register is 16 bytes and a pair is 32 bytes; both the JIT
+(`xlt/src/lift.cpp:1461-1514`) and the P2 interpreter (`xlt/src/p2.cpp:2475-2525`) move the two
+8-byte halves through the normal guest-memory path, including pre/post-index writeback and the
+exclusive-monitor invalidation a normal store owes.
+
+Why it mattered: AAPCS64 saves the SIMD argument registers with `stp q0,q1,[sp]` around a variadic
+call, and ArmVirtQemu DEBUG firmware does exactly that at block `0x4a5c`. The engine's earlier
+zero-store rewrite wrote zeros there, so the formatter restored a va_list of zapped pointers and the
+guest died a few instructions later — far from the store that caused it. That rewrite (the `kStzero`
+opcode) is no longer produced by the decoder; the opcode and its handlers survive only as dead code
+(`xlt/src/xlt_insn.h:261`, `xlt/src/lift.cpp:1452`, `xlt/src/p2.cpp:2527`). A q access now behaves
+like any other load/store: bounds-checked against the flat window, MMIO through the host callback
+when it leaves RAM, and a real 16/32-byte write.
+
+Everything else in the FP/SIMD encoding space still traps. Non-memory instructions that use vector
+registers are marked unsupported by the decoder (`xlt/src/decode.cpp:997-1003`), and
+`movi v0.16b, #0` is explicitly tested to be unsupported rather than a silent no-op
+(`xlt/tests/decode_test.cpp:631-633`); the engine stops with the author-facing `unsupported
+instruction` diagnostic (exit 71) instead of pretending. That is deliberate: a silent NOP in a vector
+path is exactly the bug class the zero-store rewrite created.
+
+Verification status: commit `d242ccf932beaddb54ca9539780fe42c9de034b6` ("fix(xlt): add SIMD registers
+and real q accesses") adds the registers, the q accesses and a vector smoke fixture
+(`xlt/tests/fixtures/vec/`, run by `xlt/tests/vec_engine_test`). It was independently verified on a
+clean `git archive` snapshot of `d242ccf`: build 12.28 s with 159 warnings, all from LLVM headers
+and none from `xlt/`; five test binaries green (613/36/66/35 checks plus the vector smoke); P1 and P2
+oracle parity byte-identical (259/19/419/316/26 B); q semantics byte-identical through the P2 CLI
+fixture `vecp2`; and FP still trapping loudly instead of becoming a NOP. Verdict **PASS**, with the
+residual firmware item recorded in [Limitations](#limitations) — the report is
+[`reports/xlt-t72-simd-verify.md`](../reports/xlt-t72-simd-verify.md). Verification also found that
+`xlt/qemu/build-xlt.sh` lists the C++ sources explicitly and has not picked up the new
+`exclusive.cpp`; the check was done by adding it by hand (the script itself is a separate fix).
 
 ## Limitations
 
@@ -440,6 +523,13 @@ and the firmware/FDT contract in [`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
+- **Firmware bring-up is unfinished.** P2.4's devices exist, but the DEBUG ArmVirtQemu build stops
+  on `dup v0.16b, w2` (0x4e010c40, PC 0x4794cd0c) after 1,860 bytes of serial ending
+  `Loading DXE CORE at 0x0004792E000` (~252 s), and the distro build still stops at its banner after
+  60 s (a 330 s run was also banner-only: the old ~5.5-minute `0x479219D4` crash was not observed,
+  which is inconclusive, not a fix claim). This document records capability, not a boot claim; the
+  residual items are tracked in
+  [`reports/xlt-t72-simd-verify.md`](../reports/xlt-t72-simd-verify.md).
 
 ## Roadmap: from M1 to the accelerator
 
