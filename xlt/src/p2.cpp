@@ -1891,7 +1891,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
     case Opcode::kNeg: {
-        const uint64_t a = read(1);
+        const uint64_t a = eval(op(insn, 1), w);
         uint64_t result = 0;
         if (insn.sets_flags)
             add_flags(0, a, true, false, false, w, &result);

@@ -903,7 +903,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
     case Opcode::kNeg: {
         bool w = op(0).reg.width == 32;
-        Value *a = read(1);
+        Value *a = opValue(r, op(1), w);
         if (w)
             a = trunc32(r, a);
         if (insn.sets_flags) {
