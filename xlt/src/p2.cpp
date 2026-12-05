@@ -7,6 +7,7 @@
  * the exception model in the engine makes the first milestone testable without changing the
  * committed QEMU patch series.
  */
+#include "sampling.h"
 #include "p2.h"
 
 #include "fp.h"
@@ -1736,6 +1737,8 @@ struct P2Engine::Impl {
                 continue;
             }
             fault_streak = 0;
+            if (sampling_enabled)
+                sampling_p2(cur_pc, current_el(), uses_sp_elx());
             if ((pstate & (1u << 20)) != 0) {
                 deliver_illegal_state(cur_pc);
                 continue;

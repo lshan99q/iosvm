@@ -9,6 +9,7 @@
  * a host RAM pointer.
  */
 #include "libxlt.h"
+#include "sampling.h"
 
 #include "jit.h"
 #include "p2.h"
@@ -235,6 +236,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
     if (!impl_->jit->init(error)) {
         return -1;
     }
+    sampling_init();
     impl_->stats = Stats{};
     impl_->translate_ns_value = 0;
     impl_->opt_jit_ns_value = 0;
@@ -312,6 +314,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 }
                 return -1;
             }
+            if (sampling_enabled)
+                sampling_jit(pc, insns);
             slot.pc = pc;
             slot.fn = fn;
             slot.mmu = mmu_now;
