@@ -452,7 +452,7 @@ while kill -0 "$qemu_pid" 2>/dev/null; do
         last_size="$size"
         stall_since="$now"
     fi
-    if [ "$frames_at" -eq 0 ] && [ "$elapsed" -ge 240 ] && [ $((now - stall_since)) -ge 180 ]; then
+    if [ "$machine" = virt ] && [ "$frames_at" -eq 0 ] && [ "$elapsed" -ge 240 ] && [ $((now - stall_since)) -ge 180 ]; then
         stalled=1
         log "stall detected (serial unchanged for $((now - stall_since))s, no frames marker)"
         break

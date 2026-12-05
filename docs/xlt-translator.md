@@ -18,8 +18,9 @@
 > 77 driver loads and zero `ASSERT`/`STACK FAULT`/`Synchronous Exception`
 > ([`reports/xlt-p24-el1t-verify2.md`](../reports/xlt-p24-el1t-verify2.md), t129). The earlier
 > corruption stops (10,263/9,941 B pool/handle asserts, 10,406/10,550 B protocol-node stop,
-> 14,291 B/`0xBFD2CEF4`) are superseded. What remains for the P2.4 gate is the real payload boot on
-> `-M xlt` (12G+ESP with XNULOADER and `payload.bin`; t132/t133 in flight) — see
+> 14,291 B/`0xBFD2CEF4`) are superseded. The real payload chain now boots on `-M xlt`: EDK2 → ESP → XNULOADER, whose banner arrives at
+> 25,318 B of a 26,628 B serial at 7G, and the run then goes silent after `jumping to f745d4a8` —
+> the P2.4 gate is now "kernel entry + first Darwin output on `-M xlt`" (t135/t136) — see
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1
 > interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
@@ -659,19 +660,36 @@ and the `5d1ef19` canary — are historical and superseded by `3298307`. Honest 
 scratch work), so "no corruption" rests on EDK2's own pool/handle asserts being absent, not on an
 engine-side check.
 
-**P2.4 gate: not passed — the firmware path reaches the UEFI shell, the payload does not yet
-boot.** The EDK2→`Shell> ` milestone is deterministic (24,974 B, no asserts, no synchronous
-exception), but the real P2.4 gate is the payload boot on `-M xlt`: the 12G+ESP recipe with
-XNULOADER and `payload.bin` still stops before `== XNULOADER v3 ==` (t132/t133 in flight). The
-pre-lifecycle 2G pflash-only run reached the BdsDxe console clears and went silent (no `BdsDxe:`
-banner, no `UEFI Interactive Shell`, no synchronous exception); that stall is now past. Distro
+**P2.4 gate: not passed — the payload chain reaches XNULOADER, the kernel entry produces no
+output.** On `-M xlt` with the DEBUG firmware, fresh VARS, a vvfat ESP on virtio-mmio and the
+payload at `0xF0000000` (7G, one vCPU, 900 s), the serial is **26,628 B** (sha256
+`cf8a777bb8cf7f5d3f46152a6fb932f8be5734f0b2689684aaed1084de5383b8`;
+[`reports/xlt-p24-payload-boot.md`](../reports/xlt-p24-payload-boot.md)): 82 `Loading driver` lines,
+`[Bds]Booting` at 24,947 B, `== XNULOADER v3 ==` at 25,318 B, then the loader prints its kernel
+placement, DT/boot-args addresses and cmdline and ends with `jumping to f745d4a8` — no Darwin, no
+panic, no host exception. A 2G run stops earlier (`Synchronous Exception at 0xA10021A8`), so 7G is
+the working floor for this recipe. This proves the P2.4 device set — pflash pair, ESP over
+virtio-mmio, DTB, loader device — and moves the blocker to **guest kernel entry** (t135/t136).
+
+The TCG reference (`t133`,
+[`reports/xlt-p24-payload-reference.md`](../reports/xlt-p24-payload-reference.md)) boots the same
+inputs through Darwin: 57,193 B in ~8.9 s, 84
+`Loading driver` lines, `== XNULOADER v3 ==` at 25,206 B (5.95 s), `Darwin Kernel Version` at
+26,516 B (7.06 s), then a launchd `ENOEXEC` panic at 8.3 s caused by the old
+`loader_return_after=40` cmdline, not by the engine. Its deterministic prefix through Darwin is
+26,656 B sha256 `6723e21d…` (3/3 runs); `-smp 4` gives 26,662 B `f4f17227…` (2/2), so one vCPU is
+the minimum topology for this gate. Parity is **marker-ladder + address normalization, not
+whole-serial comparison**: the xlt serial differs in guest addresses and stops before Darwin, and
+Darwin onward is nondeterministic (KASLR, timers). `-icount shift=0,sleep=off` is not usable — it
+stalls TCG in Bds at 24,835 B. The pre-lifecycle 2G pflash-only stub stall (console clears, no
+`BdsDxe:` banner) is now past. Distro
 AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed. The investigations opened at `274136f` are closed: **t109** corrected the
 GIC reset model and the EL2 counter/timer traps (uncommitted engine change; its fixture is
 byte-identical to TCG), **t110**'s pool watch found no deterministic overwrite of pool, protocol or
 handle signatures — the freed-path line is consistent with unload/use-after-free ordering — and
 **t112**'s minimal serial-only firmware reproduces the failure without the graphics stack and shows
-that timer/IRQ injection is needed for it. The open question is the writer behind the pool/handle
-metadata corruption at `a27d394` (t126), not a missing device or a repeatable pool store.
+that timer/IRQ injection is needed for it. The a27d394 pool/handle corruption writer (t126) is historical: `3298307` removed the path, and
+the payload-chain stop is now a kernel-entry problem, not a device or repeatable pool store.
 
 Verification status: two independent clean-snapshot runs back the ladder, and each number above
 carries the configuration it came from.
