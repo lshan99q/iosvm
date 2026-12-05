@@ -10,12 +10,18 @@
 > [M2/P2: stage-1 MMU and exceptions](#m2p2-stage-1-mmu-and-exceptions). **M2/P2.6** added SIMD
 > registers and real q-access loads/stores in `d242ccf`, independently verified as PASS in
 > [`reports/xlt-t72-simd-verify.md`](../reports/xlt-t72-simd-verify.md) — see
-> [M2/P2.6: SIMD registers and q accesses](#m2p26-simd-registers-and-q-accesses); P2.4's machine
-> devices (`714adcd`) carry the DEBUG firmware through DXE core to a BdsDxe console stall — 24,866 B
-> of serial, independently verified, with the boot gate still not passed — see
-> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1 interrupt path
-> and `CNTPCT_EL0` are now independently verified at `274136f`, but the 12G+ESP payload recipe stops
-> earlier at a DxeCore `prte` assert; both are recorded in the same section. The rest of M2 is staged in
+> [M2/P2.6: SIMD registers and q accesses](#m2p26-simd-registers-and-q-accesses). **M2/P2.3** gained
+> the GICv3 level-triggered interrupt lifecycle in `5d1ef19`, verified against the t117 TCG oracle.
+> P2.4's machine devices (`714adcd`) carry the DEBUG firmware through DXE core and the driver load
+> phase, and after `3298307` (EL1t SP bank preserved across JIT regions) the M0 2G DEBUG boot
+> reaches the UEFI shell — `Shell> ` at **24,974 B**, byte-identical in two independent runs, with
+> 77 driver loads and zero `ASSERT`/`STACK FAULT`/`Synchronous Exception`
+> ([`reports/xlt-p24-el1t-verify2.md`](../reports/xlt-p24-el1t-verify2.md), t129). The earlier
+> corruption stops (10,263/9,941 B pool/handle asserts, 10,406/10,550 B protocol-node stop,
+> 14,291 B/`0xBFD2CEF4`) are superseded. What remains for the P2.4 gate is the real payload boot on
+> `-M xlt` (12G+ESP with XNULOADER and `payload.bin`; t132/t133 in flight) — see
+> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1
+> interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
@@ -181,7 +187,7 @@ including a built benchmark image.
 
 `make -C xlt test` runs five test programs: `decode_test` (613 checks over the instruction forms
 the lifter supports), `exclusive_test` (36 checks for the exclusive monitor), `p2_idregs_test` (66
-checks for the ID-register/sysreg model), `p2_irq_test` (35 checks for the engine GIC/device-IRQ
+checks for the ID-register/sysreg model), `p2_irq_test` (79 checks for the engine GIC/device-IRQ
 ABI) and the `vec_engine_test` shell smoke, which builds the SIMD fixture and runs its q-access
 image. `xlt/tests/run_tests.sh` executes every `*_test` binary in `tests/` and `build/tests/`.
 
@@ -306,8 +312,9 @@ QEMU accept that combination but nothing runs, because the accelerator's only ex
 
 P2.1 and P2.2 keep the CPU-less `-M xlt` machine and grow the engine's architectural state:
 SCTLR/TTBR/TCR/MAIR/VBAR/ESR/FAR/ELR/SPSR/DAIF/SP_EL0/SP_EL1, 4 KiB-granule EL1 translation with
-2 MiB/1 GiB blocks, a 512-entry software TLB, EL0/EL1 PSTATE and SP banks, both synchronous vector
-classes (`VBAR+0x200`/`+0x400`), SVC, lower-EL data aborts, ERET validation and PSTATE.IL, and real
+2 MiB/1 GiB blocks, a 512-entry software TLB, EL0/EL1 PSTATE and SP banks, the synchronous vectors
+for EL1h (`VBAR+0x200`), EL1t (`VBAR+0x000`) and EL0 (`VBAR+0x400`), SVC, lower-EL data aborts, ERET
+validation and PSTATE.IL, and real
 HLT semihosting. The QEMU machine mirrors the sysreg block and takes the BQL only around MMIO; the
 guest thread runs without it.
 
@@ -334,7 +341,8 @@ SP bank from ELR_EL1/SPSR_EL1. EL0 entry is done by `eret` with a user SPSR — 
 `SPSR=0x3c0` (EL0t, DAIF masked).
 
 **Synchronous entry.** An exception from EL0 vectors through `VBAR_EL1 + 0x400` (lower AArch64,
-synchronous); an exception taken in EL1 with `SPSel=1` uses `VBAR_EL1 + 0x200` (current EL with SPx).
+synchronous); an exception taken in EL1 with `SPSel=1` uses `VBAR_EL1 + 0x200` (current EL with SPx); one taken
+in EL1 with `SPSel=0` (EL1t) uses the current-EL SP_EL0 slot at `VBAR_EL1 + 0x000`.
 Entry writes ELR_EL1 (the trapping instruction or the next one, per trap), SPSR_EL1 (the old PSTATE),
 ESR_EL1 (syndrome), FAR_EL1 (for aborts), selects EL1h, masks DAIF and makes SP_EL1 active; `eret`
 validates the target EL/`nRW`/M fields, and an invalid SPSR sets PSTATE.IL instead of branching.
@@ -387,10 +395,38 @@ implemented priority bits, `EOImode=0`) are the resets an EDK2-class guest expec
 
 Delivery is gated by PSTATE.I, the priority threshold (`priority < ICC_PMR`), `ICC_IGRPEN1.EnableGrp1`
 and `GICD_CTLR.ARE` — the engine only takes an interrupt once the guest has enabled the distributor
-(`GICD_CTLR.ARE`) and Group 1 (`ICC_IGRPEN1`). `ICC_IAR1` acknowledges and returns the INTID (1023 when
-idle), `ICC_HPPIR1` reports the highest pending INTID without acknowledging, and `ICC_EOIR1` clears
-the active state and recomputes `RPR` from the priorities still active. IRQ entry is
-`VBAR_EL1 + 0x280` (current EL, SPx), EL1h with DAIF masked.
+(`GICD_CTLR.ARE`) and Group 1 (`ICC_IGRPEN1`). The lifecycle model was rewritten in `5d1ef19`
+("model GICv3 level-triggered interrupt lifecycle") after the t117 oracle
+([`reports/xlt-p24-irq-lifecycle-oracle.md`](../reports/xlt-p24-irq-lifecycle-oracle.md)) showed a
+sticky-pending model can deliver one timer expiry twice:
+
+* **Line state is separate from the pending latch.** A device or timer line is a level
+  (`gic_line[]`); `ISPENDR` is the latch. An interrupt is pending while `latch || (line && armed)`,
+  where `armed` is set only on a 0→1 line transition and cleared by the acknowledge
+  (`xlt/src/p2.cpp:168-169`; `gic_pending()` `:180-189`). A level still high after `ICC_IAR1`
+  therefore does not re-pend until it deasserts and re-asserts — one delivery per assert window.
+* **Acknowledge moves pending to active; EOI clears active.** `ICC_IAR1` clears the latch bit and
+  the line's armed bit, marks the INTID active and recomputes `RPR`; `ICC_HPPIR1` reports the
+  highest pending ID without acknowledging and skips active IDs; `ICC_EOIR1` clears active and
+  recomputes `RPR` (`gic_ack()` `:362-379`, `gic_eoi()` `:381-397`).
+* **Timer levels are recomputed, never sticky.** Each dispatch iteration recomputes PPI 30/27 from
+  `CNTP/V_CTL` (`enable && !IMASK && now >= CVAL`), so a rearm or disable deasserts the line
+  instead of leaving a pending bit that fires again (`timer_update()` `:294-306`).
+* **No nested delivery inside a handler.** An IRQ is taken only when `in_exception` is false and
+  PSTATE.I is clear (`:1674`), matching the oracle: a second `ICC_IAR1` on a stale line reads
+  `0x3ff` and EDK2 returns without EOI.
+
+IRQ entry is `VBAR_EL1 + 0x280` (current EL, SPx) for an EL1h source and `VBAR_EL1 + 0x80` (the
+current-EL SP_EL0 slot) for an EL1t source; EL0 IRQs use `+0x480`. In every case the handler runs on
+SP_EL1 with DAIF masked. `a27d394` fixed the EL1t case — the handler previously ran on SP_EL0 and
+`eret` left the return bank on SP_EL1 — and added the regression that enters EL1t, takes SPI 33,
+checks the handler SP and the SP restored after `eret` (`p2_irq_test`, 79 checks).
+
+The oracle behind the model: M0 minimal firmware (2G) 1,152 IRQ windows → 1,152 `IAR1`/`EOIR1` of
+`0x1b` (PPI 27), zero spurious `0x3ff`, zero overlapping windows; full DEBUG ArmVirtQemu
+(12G+ESP, 10 s) 744 windows → 744 `IAR1`/`EOIR1` of `0x1b` plus **91 spurious `0x3ff`** reads from
+EDK2's second-ack path (valid QEMU behaviour — they must not run the handler) and four windows where
+the line set and cleared between samples.
 
 **The GICR_WAKER quirk.** The redistributor resets to `0x6`
 (`ProcessorSleep` bit 1 | `ChildrenAsleep` bit 2), matching QEMU 8.2.2; firmware writes `0` to clear
@@ -436,7 +472,7 @@ ending in `xlt-p2.3-ok`; its sha256 is
 0x080A0000 (128 KiB); accesses outside the two windows go to the host MMIO path and fail cleanly.
 `xlt/qemu/p2/run.sh` diffs TCG against xlt byte-for-byte and hard-codes the 316-byte length and the
 hash, so behaviour drift fails the regression rather than silently redefining the oracle. The engine
-side is covered by `make -C xlt test` (`p2_irq_test`, 35 checks).
+side is covered by `make -C xlt test` (`p2_irq_test`, 79 checks).
 
 **Not yet.** EL2/EL3, FP/SIMD beyond the q-register loads and stores documented below (most FP/SIMD
 encodings trap explicitly), LSE atomics, true SMP, and the first real payload boot. P2.4's machine
@@ -463,6 +499,10 @@ engine does not model yet stops it. The ladder, with where each number was verif
 | `c7483ab` dc zva operand | 2,209 B | no fault; DxeCore asserts `Out of Resources` at `DebugImageInfo.c(83)` |
 | `06d75a1` neg shift | 3,548 B at `-m 2G` (code); 3,550 B at 7G (verified) | `Loading driver` for DevicePathDxe.efi, then unsupported `stp d8, d9, [x0, #0x68]` at `0x4794cc88` |
 | `1b4d96a` scalar FP/SIMD accesses | 24,866 B at `-m 2G` (verified) | 80 driver loads including BdsDxe.efi, then repeated console clears — no `BdsDxe:` banner, no `Shell>`, no XNULOADER |
+| `274136f` IRQ/ERET + counters | 10,406 B at `-m 12G` + ESP (verified); full serial 10,550 B ending in the assert | ArmTimerDxe start, then a freed symbol path (`0xAF`) and `Hand/Handle.c(72)` `CR has Bad Signature`; the 2G pflash-only path is unchanged at 24,866 B and nondeterministic after ArmTimerDxe |
+| `5d1ef19` GICv3 IRQ lifecycle | 9,868 B (M0 minimal firmware, 2G); 9,823 B on the 12G+ESP recipe | `STACK FAULT: Buffer Overflow at 0x4796E08C` = `CoreFreePoolI+0xA8` (the `bl __stack_chk_fail` return site), after DxeCore and inside the ArmTimerDxe window, before BdsDxe; non-deterministic — a sibling run ends at `Hand/Handle.c(72)` instead; superseded by `a27d394` |
+| `a27d394` EL1t IRQ bank and vector | 10,263 B and 9,941 B on the M0 2G run (non-deterministic) | after the ArmTimerDxe load: `Pool.c(710): Head->Signature` at 10,263 B, or `Hand/Handle.c(946): CR has Bad Signature` at 9,941 B; no `STACK FAULT`, no synchronous exception (`P2EXC`/`P2FAULT` silent), no canary mismatch; superseded by `3298307` |
+| `3298307` EL1t SP bank across JIT regions + IRQ at block boundaries | **24,974 B ending `Shell> `** (M0 2G, two byte-identical runs, sha256 `bf13dfcf…`) | reaches `UEFI Interactive Shell` and the shell prompt; 77 `Loading driver` lines; zero `ASSERT`, `STACK FAULT`, `Synchronous Exception`; `0xBFD2CEF4` absent; `P2EXC`/`P2FAULT` = 0 |
 
 Byte counts are only comparable at the same `-m`: wider addresses add bytes (24,947 B at `-m 7G` is
 +81 B, one extra hex digit in 81 driver-address lines), and a 2G run can stop earlier than a 7G run
@@ -503,39 +543,135 @@ Capstone 4.0.2 cannot decode the t103 fixture's `svc #0x11` word `0xd4000220`; `
 entry/ERET bank semantics — EL1→EL1 IRQs keep SP_EL1, EL0→EL1 IRQs switch to SP_EL1 and preserve
 SP_EL0, `eret` restores PSTATE and PC without touching the handler SP, `mov sp, xN` keeps the SP
 shadows in sync, and `ICC_HPPIR1` skips active INTIDs. The engine tests cover these
-(`decode_test` 654 checks, `p2_irq_test` 35).
-Two non-equivalences remain, both queued as t109 and **not** fixed: `GICR_IGROUPR0` resets to
-`0xffffffff` on xlt versus `0` on TCG (QEMU's `virt` disables security extensions, so its reset
-leaves the group bitmap zero, while the engine implements the no-security all-ones reset), and
-unknown system registers return `0` instead of trapping.
+(`decode_test` 654 checks, `p2_irq_test` 79).
+Two non-equivalences were recorded at `274136f`. The GIC reset/group model is now aligned with
+QEMU's `security_extn=false` defaults in the committed engine (`GICD_CTLR=0x50`, `GICR_WAKER=0x6`,
+`ICC_BPR1=7`, SPI group banks keyed by absolute INTID). EL1/EL0 accesses to the EL2 counter/timer
+registers still return `0`: t109 drafted a trap to `VBAR_EL1+0x200` with the TCG
+`ESR=0x02000000`, but that engine change was never committed, so it stays an open gap (see
+[Counter registers](#m2p23-gicv3-generic-timer-and-interrupts) above).
 
-The gate did not advance with `274136f`; it moved to a different, earlier stop. The payload recipe
-(DEBUG pflash pair + vvfat ESP, `-m 12G`, payload at `0xF0000000`) reaches **10,550 B** of serial
-and stops at byte 10,512 with `ASSERT [DxeCore] /home/lshan/xlt/qemu-` (truncated) — `Hand/Handle.c(112)`
-reports `CR has Bad Signature` for a `PROTOCOL_ENTRY` whose expected signature is `'prte'`
-(`0x65747270`). No `[Bds]Booting`, no `BdsDxe:` banner, no `== XNULOADER v3 ==`, no kernel, and no
-synchronous exception or engine abort. The first semantic divergence from the 57,321-byte TCG
-reference (`reports/xlt-p24-console-reference.md`) is at xlt offset 9,448: xlt prints
-`remove-symbol-file /home/lshan/xlt/qemu-` followed by a long run of `0xAF` bytes where TCG prints the
-full `remove-symbol-file …QemuRamfbDxe.dll` path and then `add-symbol-file …ArmTimerDxe.dll`, i.e.
-the debug loader's symbol-file string is corrupted in guest memory immediately before the assert.
-The 2G+ESP variant is unusable (the payload address lies outside a 2G RAM window), so this is a
-configuration change as well as a number: the 24,866 B BdsDxe stall above is the *2G pflash-only*
-configuration.
+The gate still did not pass at `274136f`, but the payload recipe moved past DXE core into the
+ArmTimerDxe start window. With DEBUG pflash pair + vvfat ESP, `-m 12G`, payload at `0xF0000000`,
+xlt reaches **10,406 B** of serial (after DxeCore, before any BdsDxe/console output); the full
+serial is **10,550 B** and ends:
 
-`reports/xlt-p24-armtimer-oracle.md` characterises the same window on TCG: at the Bds phase the
-`mProtocolDatabase` list walks clean with every node starting `'prte'`, the `CR` check is
-`Hand/Handle.c:112`, and the assert is therefore protocol-list node corruption rather than a bad
-`IHANDLE`; no IRQ precedes it (`XLT_TIMER=1` and `XLT_EXCLOG=1` print nothing), so the corruption
-comes from image load/relocate/start writes. Its loader-chain fixture
-(`image-load-chain.elf`, sha256 `3e6079a3665b36346679e392a4b7ca7a9530a0e489d46c40be447ea431035b11`)
-reproduces the loader's memcpy/relocation/list operations byte-identically on both engines.
+```
+add-symbol-file .../ArmTimerDxe.dll 0x33FD2B000
+Loading driver at 0x0033FD2A000 EntryPoint=0x0033FD2C5B4 ArmTimerDxe.efi
+remove-symbol-file <0xAF fill>
+ASSERT [DxeCore] .../Hand/Handle.c(72): CR has Bad Signature
+```
 
-**P2.4 gate: not passed.** Both configurations fall short in different places: the 2G pflash-only
-run reaches the BdsDxe console clears and goes silent — no `BdsDxe:` text banner, no
-`UEFI Interactive Shell`, no synchronous exception, no engine abort, static for about twelve
-minutes — while the 12G+ESP payload recipe stops earlier at the DxeCore `prte` assert described
-above. Distro AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed.
+No `DisplayEngine` load, no `[Bds]Booting`, no `BdsDxe:` banner, no `== XNULOADER v3 ==`, no
+kernel, and no synchronous exception or engine abort. The `0xAF` bytes are EDK2's freed-pool fill,
+so the debug loader prints a symbol path whose buffer is already freed. The protocol assert walks
+`mProtocolDatabase`: `PROTOCOL_ENTRY` has `Signature` at +0 and `AllEntries` at +8, so
+`CR (Link, PROTOCOL_ENTRY, AllEntries, …)` checks the node at `Link - 8`, and that node does not
+start with `'prte'` (`0x65747270`).
+
+An earlier version of this section placed the first divergence at serial offset 9,448 and reported
+`0xAF` there. That offset came from a masked-prefix comparison (169 literal address diffs from
+offset 1,500 shift the alignment): a direct 12G-to-12G check shows both engines print the same
+32-bit-truncated `QemuRamfbDxe.dll 0x3FD3F000` address at that point — a debug print-format
+artifact, not an engine difference. The first genuine serial difference is the freed-path line at
+the **ArmTimerDxe→DisplayEngine transition**, which is also where the xlt run stops. The 2G+ESP
+variant is unusable for xlt (the payload address lies outside a 2G RAM window), so the payload
+recipe is inherently a `>= 4G` run and the 24,866 B BdsDxe stall above is the separate *2G
+pflash-only* configuration; at 2G the post-ArmTimerDxe failure is nondeterministic (one run loads
+DisplayEngine and then takes `STACK FAULT: Buffer Overflow at 0xBFD1F60C`, another takes the
+`Hand/Handle.c(72)` assert path).
+
+TCG ground truth for the same window: [`reports/xlt-p24-armtimer-oracle.md`](../reports/xlt-p24-armtimer-oracle.md) (t105) shows that at
+the Bds phase the `mProtocolDatabase` list walks clean (`≥30` nodes, every node `'prte'`), the
+TimerArch entry and its `pifc`/`hndl` chain are intact, and no IRQ precedes the assert
+(`XLT_TIMER=1` and `XLT_EXCLOG=1` print nothing), so the corruption is write/lifetime, not interrupt
+delivery. Its loader-chain fixture (`image-load-chain.elf`, sha256
+`3e6079a3665b36346679e392a4b7ca7a9530a0e489d46c40be447ea431035b11`) reproduces the loader's
+memcpy/relocation/list operations byte-identically on both engines.
+[`reports/xlt-p24-tcg-writers.md`](../reports/xlt-p24-tcg-writers.md) (t111) adds the writer side, captured with a TCG plugin on the
+2G+ESP recipe (TCG 2G serial 24,866 B, sha256 `de8415a5…`; the earlier t105 2G oracle was
+29,697 B): at serial offset 9,424 `remove-symbol-file` prints the **full valid**
+`.../QemuRamfbDxe.dll 0xBFD3F000` path, the node at `0xbfa37018` is intact at print time
+(`'prte'`, `Flink = 0xbfa37ea0`, `Blink = 0x47913380`), and neighbouring freed pool objects already
+carry `0xAF`. The node area saw **697** stores, `pc/pa/size` sequence sha256 `c7c15d3e…`, dominated
+by `InsertTailList.isra.0` `0x47908d20`, `RemoveEntryList` `0x478f8504` and `InternalMemSetMem`
+`0x47909db4`/`0x47909db8` (the clear path). The order is **Print(valid path) → later Clear(0xAF)**
+on TCG; xlt prints the `0xAF` fill for the path, which points at a free/print ordering inversion or
+a pointer alias on the engine side rather than a different TCG behaviour.
+
+**After `5d1ef19`: the interrupt lifecycle is modelled, the stop moved to a stack-canary failure.**
+With the lifecycle change in place the payload recipe and the M0 minimal firmware (t112 build) stop
+at `STACK FAULT: Buffer Overflow at 0x4796E08C` — serial 9,868 B on the M0 2G run, 9,823 B on the
+12G+ESP recipe — after DxeCore and inside the ArmTimerDxe window, before BdsDxe. The stop is not
+deterministic: a sibling run ends at `Hand/Handle.c(72)` (`CR has Bad Signature`) instead, and
+earlier 2G diagnostics could reach DisplayEngine first.
+
+Symbolising against the booted DxeCore (loaded at `0x4795E000`):
+`0x4796E08C - 0x4795E000 = 0x1008C` = `CoreFreePoolI + 0xA8`, the return site of the compiler's
+`bl __stack_chk_fail` at VMA `0x10088`; the canary compare and branch are `subs`/`b.eq` at
+`0x1007C`/`0x10084`. Do not symbolise it with the older `edk2-debug/DxeCore.map`
+(`GetGuardedMemoryBits` at `0xEFA0`): that map is from a different DxeCore build and sits `+0x38`
+from this image. HeapGuard is off in this firmware (`PcdHeapGuardPropertyMask = 0`) and neither
+`GetGuardedMemoryBits` nor `IsGuardPage` appears on the free path
+([`reports/xlt-p24-stack-oracle.md`](../reports/xlt-p24-stack-oracle.md), t120). At `5d1ef19` two
+readings were open: a real overwrite of `CoreFreePoolI`'s canary slot, or a lifted condition-code bug
+that takes `bl __stack_chk_fail` with the canary intact; both printed the same address, so the
+discriminating datum was the guest `SP`, `[SP+0x18]` and `__stack_chk_guard` at the check. TCG
+passes the same canary checks 40/40 in this phase and never prints `STACK FAULT`. That question is
+moot after `a27d394`: the canary does not fail (next paragraph).
+
+**After `a27d394`: the canary failure is gone, pool/handle corruption remains.** `a27d394` fixes the
+last exception-entry bug: an IRQ taken with `SPSel=0` (EL1t) previously ran its handler on SP_EL0 and
+`eret` left the return bank on SP_EL1; the handler now runs on SP_EL1 and ERET reloads SP_EL0, at the
+architectural current-EL SP_EL0 vector `VBAR+0x80` (EL1h keeps `+0x280`). With that fix the canary
+failure stops reproducing — all 549 capture points at `CoreFreePoolI`'s canary branch show
+`[SP+0x18] == __stack_chk_guard == 0x0AFF` — and the M0 2G run's stop becomes nondeterministic
+pool/handle metadata corruption after the ArmTimerDxe load: 10,263 B ending in
+`Pool.c(710): Head->Signature`, or 9,941 B ending in `Hand/Handle.c(946): CR has Bad Signature`.
+`P2EXC`/`P2FAULT` stay silent (no synchronous exception in this window); the writer was never isolated (t126 failed to find a deterministic store), and the earlier
+14,291 B stop at `0xBFD2CEF4` with `ESR=0` is superseded; `3298307` then removed this corruption
+path, so the writer question is historical. The ArmTimerDxe window is not itself a fault: in the real M0 image RVA `0x2EF4` is the
+`ret` of `ArmWriteCntvCtl` (`msr cntv_ctl_el0,x0` at `0x2EF0`; image entry `0x25B4`, `.text` sha256
+`bb112ce4…`), reached by `bl 0x2ef0` at `0x2D3C`; TCG executes it once during driver init and returns
+to `0x2D40`, the LR xlt reported. TCG's first ten timer IRQs enter `VBAR+0x284` (EL1h IRQ), all with
+guest-code ELRs, `PSTATE 0x3c5`, `SPSR` M=5/`I=0`/`D=1`, SP_EL0 `0xBFD3B180`, SP_EL1 `0x4785E3xx`,
+and exact ERETs; `TimerInterruptHandler` never reads ESR_EL1 — only `DefaultExceptionHandlerLib`
+does — so an `ESR=0` dump means a synchronous-exception path, not timer state
+([`reports/xlt-p24-armtimer-window.md`](../reports/xlt-p24-armtimer-window.md), t123).
+
+**After `3298307`: the DEBUG firmware boots to the UEFI shell.** t128 fixed the last EL1t problem
+outside exception entry: the JIT caches `CpuRegs.sp` in an alloca, so an `SPSel`/`SP_ELx` write
+through a helper was overwritten by the region epilogue's stale cached value. `3298307` reloads
+`CpuRegs.sp` after those helpers, syncs the active shadow for every lifted SP write, and gates
+asynchronous P2 IRQ delivery to linear-block boundaries so a recorded ELR matches TCG's
+translation-block granularity (6 files, +55/−4). Independent re-verification (t129) is PASS: xlt
+build 10,691,664 B sha256 `aab65cc1…`, from-scratch QEMU 1971/1971 sha256 `472d0665…`, the EL1t
+fixture matches TCG in `xlt run` at `XLT_OPT` 0..3 and under `-M xlt` (stdout sha256 `233c4977…`,
+`sp_after=0x400ff000`, `sp_ok=1`), P1/P2 parity PASS, distro 78 B. The M0 2G DEBUG boot now reaches
+`Shell> ` at **24,974 B** (sha256 `bf13dfcf…`) in two byte-identical runs: 77 `Loading driver`
+lines, `BdsDxe:` boot messages, `UEFI Interactive Shell`, the startup.nsh countdown, and zero
+`ASSERT`/`STACK FAULT`/`Synchronous Exception`; `0xBFD2CEF4` is absent and `P2EXC`/`P2FAULT` stay at
+0. The earlier stops — `Pool.c(710)`/`Handle.c(946)`, t125's `LinkedList.c(594)` and
+`STACK FAULT 0x4796979C`, the 10,406/10,550 B protocol-node stop, the 14,291 B/`0xBFD2CEF4` line
+and the `5d1ef19` canary — are historical and superseded by `3298307`. Honest limitation: the
+`3298307` snapshot has no pool/handle signature checker (`XLT_IRQ_CHECK` exists only in later
+scratch work), so "no corruption" rests on EDK2's own pool/handle asserts being absent, not on an
+engine-side check.
+
+**P2.4 gate: not passed — the firmware path reaches the UEFI shell, the payload does not yet
+boot.** The EDK2→`Shell> ` milestone is deterministic (24,974 B, no asserts, no synchronous
+exception), but the real P2.4 gate is the payload boot on `-M xlt`: the 12G+ESP recipe with
+XNULOADER and `payload.bin` still stops before `== XNULOADER v3 ==` (t132/t133 in flight). The
+pre-lifecycle 2G pflash-only run reached the BdsDxe console clears and went silent (no `BdsDxe:`
+banner, no `UEFI Interactive Shell`, no synchronous exception); that stall is now past. Distro
+AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed. The investigations opened at `274136f` are closed: **t109** corrected the
+GIC reset model and the EL2 counter/timer traps (uncommitted engine change; its fixture is
+byte-identical to TCG), **t110**'s pool watch found no deterministic overwrite of pool, protocol or
+handle signatures — the freed-path line is consistent with unload/use-after-free ordering — and
+**t112**'s minimal serial-only firmware reproduces the failure without the graphics stack and shows
+that timer/IRQ injection is needed for it. The open question is the writer behind the pool/handle
+metadata corruption at `a27d394` (t126), not a missing device or a repeatable pool store.
 
 Verification status: two independent clean-snapshot runs back the ladder, and each number above
 carries the configuration it came from.
@@ -594,7 +730,7 @@ also owns the scheduler, CPU_ON and per-CPU GIC/timer state; the VA-vs-PA caveat
 in `xlt/qemu/p2/SMP-PLAN.md` §4.
 
 Tests: `exclusive_test` 36 checks (monitor semantics plus a JIT block of LDXR/STXR/LDXP/STXP/LDAR/STLR),
-`decode_test` 613, `p2_idregs_test` 66, `p2_irq_test` 35 — `make -C xlt test` passes.
+`decode_test` 654, `p2_idregs_test` 66, `p2_irq_test` 79 — `make -C xlt test` passes.
 
 ## M2/P2.6: SIMD registers and q accesses
 
@@ -650,13 +786,17 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **Firmware bring-up is unfinished.** P2.4's devices exist, and the DEBUG ArmVirtQemu build reaches
-  24,866 B of serial in the 2G pflash-only configuration — 80 driver loads including BdsDxe.efi —
-  before stalling on the BdsDxe console handoff (no `Shell>`, no XNULOADER, no exception); the
-  12G+ESP payload recipe stops earlier at 10,550 B on a DxeCore `prte` assert. The distro build
-  still stops at its banner after 60 s (78 B; the old ~5.5-minute `0x479219D4` crash was not
-  observed there, which remains inconclusive, not a fix claim). This document records capability,
-  not a boot claim; see [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
+- **Firmware bring-up is unfinished.** P2.4's devices exist and the engine models the GICv3
+  interrupt lifecycle and the EL1t SP bank across JIT regions; after `3298307` the DEBUG
+  ArmVirtQemu M0 2G boot reaches the UEFI shell — `Shell> ` at 24,974 B, byte-identical in two
+  runs, 77 driver loads, zero asserts or synchronous exceptions. The remaining P2.4 gate is the
+  real payload boot on `-M xlt` (12G+ESP with XNULOADER and `payload.bin`; t132/t133 in flight);
+  the earlier pool/handle and protocol-node stops are superseded. Caveat: the `3298307` snapshot
+  has no engine-side pool checker (`XLT_IRQ_CHECK` is later scratch work), so "no corruption" is
+  evidenced by EDK2's own asserts being absent. The distro build still stops at its banner after
+  60 s (78 B). This document records capability, not a boot claim; the pending evidence batch is
+  listed in [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md), and the section is
+  [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
 
 ## Roadmap: from M1 to the accelerator
 
