@@ -403,6 +403,40 @@ void test_memory()
     CHECK(i.access_width == 8);
     CHECK(i.access_count == 2);
 
+    i = at(0xa8002408u);
+    CHECK(i.opcode == Opcode::kStp);
+    CHECK(i.operand_count == 3);
+    reg(i.operands[0], Gpr::k8, 64);
+    reg(i.operands[1], Gpr::k9, 64);
+    mem(i.operands[2], Gpr::k0, 0);
+    CHECK(!i.writeback);
+    CHECK(i.access_width == 8);
+    CHECK(i.access_count == 2);
+
+    i = at(0xa8402c0au);
+    CHECK(i.opcode == Opcode::kLdp);
+    CHECK(i.operand_count == 3);
+    reg(i.operands[0], Gpr::k10, 64);
+    reg(i.operands[1], Gpr::k11, 64);
+    mem(i.operands[2], Gpr::k0, 0);
+    CHECK(!i.writeback);
+    CHECK(i.access_width == 8);
+    CHECK(i.access_count == 2);
+
+    i = at(0xac000440u);
+    CHECK(i.opcode == Opcode::kVecSt);
+    CHECK(i.operand_count == 3);
+    CHECK(i.access_width == 16);
+    CHECK(i.access_count == 2);
+    CHECK(!i.writeback);
+
+    i = at(0xac400c82u);
+    CHECK(i.opcode == Opcode::kVecLd);
+    CHECK(i.operand_count == 3);
+    CHECK(i.access_width == 16);
+    CHECK(i.access_count == 2);
+    CHECK(!i.writeback);
+
     i = at(0x39400420u);
     CHECK(i.opcode == Opcode::kLdrb);
     CHECK(i.operand_count == 2);
@@ -536,6 +570,9 @@ void test_unsupported()
     CHECK(i.operand_count == 0);
     CHECK(i.pc == 0x1000);
     CHECK(i.raw == 0);
+
+    i = at(0x69000440u); /* stgp x0,x1,[x2]: MTE, Capstone 4.0.2 cannot decode */
+    CHECK(i.unsupported);
 }
 
 void test_bitfield_aliases()
@@ -712,6 +749,74 @@ void test_vector_memory()
 
 } // namespace
 
+void test_fp_scalar()
+{
+    Insn i = at(0x9e670020u); // fmov d0, x1
+    CHECK(!i.unsupported && i.opcode == Opcode::kFmov);
+    CHECK(i.operand_count == 2 && i.operands[0].vec_width == 8);
+    i = at(0x9e660062u); // fmov x2, d3
+    CHECK(i.opcode == Opcode::kFmov && i.operand_count == 2);
+    i = at(0x1e2700a4u); // fmov s4, w5
+    CHECK(i.opcode == Opcode::kFmov && i.operands[0].vec_width == 4);
+    i = at(0x1e2600e6u); // fmov w6, s7
+    CHECK(i.opcode == Opcode::kFmov && i.operand_count == 2);
+    i = at(0x1e6e1008u); // fmov d8, #1.0
+    CHECK(i.opcode == Opcode::kFmov && i.operand_count == 2);
+    i = at(0x9e620149u); // scvtf d9, x10
+    CHECK(i.opcode == Opcode::kScvtf && i.operands[0].vec_width == 8);
+    i = at(0x1e23018bu); // ucvtf s11, w12
+    CHECK(i.opcode == Opcode::kUcvtf && i.operands[0].vec_width == 4);
+    i = at(0x9e7801cdu); // fcvtzs x13, d14
+    CHECK(i.opcode == Opcode::kFcvtzs && i.operands[0].kind == OperandKind::kReg);
+    i = at(0x1e39020fu); // fcvtzu w15, s16
+    CHECK(i.opcode == Opcode::kFcvtzu && i.operands[0].kind == OperandKind::kReg);
+    i = at(0x1e624251u); // fcvt s17, d18
+    CHECK(i.opcode == Opcode::kFcvt && i.operands[0].vec_width == 4 &&
+          i.operands[1].vec_width == 8);
+    i = at(0x1e22c293u); // fcvt d19, s20
+    CHECK(i.opcode == Opcode::kFcvt && i.operands[0].vec_width == 8 &&
+          i.operands[1].vec_width == 4);
+    i = at(0x1e772ad5u); // fadd d21, d22, d23
+    CHECK(i.opcode == Opcode::kFadd && i.operand_count == 3);
+    i = at(0x1e3a3b38u); // fsub s24, s25, s26
+    CHECK(i.opcode == Opcode::kFsub && i.operand_count == 3);
+    i = at(0x1e7d0b9bu); // fmul d27, d28, d29
+    CHECK(i.opcode == Opcode::kFmul);
+    i = at(0x1e201bfeu); // fdiv s30, s31, s0
+    CHECK(i.opcode == Opcode::kFdiv);
+    i = at(0x1e60c041u); // fabs d1, d2
+    CHECK(i.opcode == Opcode::kFabs && i.operand_count == 2);
+    i = at(0x1e214083u); // fneg s3, s4
+    CHECK(i.opcode == Opcode::kFneg);
+    i = at(0x1e61c0c5u); // fsqrt d5, d6
+    CHECK(i.opcode == Opcode::kFsqrt);
+    i = at(0x1e6820e0u); // fcmp d7, d8
+    CHECK(i.opcode == Opcode::kFcmp && i.sets_flags);
+    i = at(0x1e2a2130u); // fcmpe s9, s10
+    CHECK(i.opcode == Opcode::kFcmpe && i.sets_flags);
+    i = at(0x6e180440u); // ins v0.d[1], v2.d[0]
+    CHECK(i.opcode == Opcode::kIns && i.operand_count == 2);
+    CHECK(i.operands[0].vec_width == 8 && i.operands[0].vec_index == 1);
+    i = at(0x4e0f1cc5u); // ins v5.b[7], w6
+    CHECK(i.opcode == Opcode::kIns && i.operands[1].kind == OperandKind::kReg);
+    i = at(0x0e143d07u); // umov w7, v8.s[2]
+    CHECK(i.opcode == Opcode::kUmov && i.operands[1].vec_index == 2);
+    i = at(0x4e072d49u); // smov x9, v10.b[3]
+    CHECK(i.opcode == Opcode::kSmov && i.operands[1].vec_width == 1);
+    i = at(0x1e664020u); // frinta d0, d1
+    CHECK(i.opcode == Opcode::kFrinta);
+    i = at(0x1e644020u); // frintn d0, d1
+    CHECK(i.opcode == Opcode::kFrintn);
+    i = at(0x1e64c020u); // frintp d0, d1
+    CHECK(i.opcode == Opcode::kFrintp);
+    i = at(0x1e654020u); // frintm d0, d1
+    CHECK(i.opcode == Opcode::kFrintm);
+    i = at(0x1e65c020u); // frintz d0, d1
+    CHECK(i.opcode == Opcode::kFrintz);
+    i = at(0x1e674020u); // frintx d0, d1
+    CHECK(i.opcode == Opcode::kFrintx);
+}
+
 int main()
 {
     test_arithmetic();
@@ -725,6 +830,7 @@ int main()
     test_exclusive_and_barriers();
     test_unsupported();
     test_vector_memory();
+    test_fp_scalar();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

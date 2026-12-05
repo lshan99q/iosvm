@@ -9,6 +9,8 @@
  */
 #include "p2.h"
 
+#include "fp.h"
+
 #include "decode.h"
 #include "exclusive.h"
 #include "libxlt.h"
@@ -278,6 +280,7 @@ struct P2Engine::Impl {
 
     bool has_exception = false;
     bool in_exception = false;
+    bool force_active = false;
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
@@ -684,6 +687,22 @@ struct P2Engine::Impl {
             if (index >= 0 && index < 31)
                 regs->x[index] = value;
         }
+    }
+
+    uint64_t read_fp(const Operand &operand) const
+    {
+        if (operand.kind != OperandKind::kVec || operand.vec >= 32)
+            return 0;
+        const uint64_t lo = regs->v[operand.vec].lo;
+        return operand.vec_width == 4 ? static_cast<uint32_t>(lo) : lo;
+    }
+
+    void write_fp(const Operand &operand, uint64_t value)
+    {
+        if (operand.kind != OperandKind::kVec || operand.vec >= 32)
+            return;
+        regs->v[operand.vec].lo = operand.vec_width == 4 ? static_cast<uint32_t>(value) : value;
+        regs->v[operand.vec].hi = 0;
     }
 
     uint64_t apply_extend(uint64_t value, ExtendType ext) const
@@ -1323,6 +1342,9 @@ struct P2Engine::Impl {
         case 0xda11:
             *value = daif_bits();
             return true;
+        case 0xda10:
+            *value = regs->nzcv;
+            return true;
         case 0x8012:
             *value = mdscr;
             return true;
@@ -1544,6 +1566,9 @@ struct P2Engine::Impl {
         case 0xda11:
             pstate = (pstate & ~0x3c0u) | (static_cast<uint32_t>(value) & 0x3c0u);
             return true;
+        case 0xda10:
+            regs->nzcv = static_cast<uint32_t>(value) & 0xf0000000u;
+            return true;
         case 0x8012:
             mdscr = value;
             return true;
@@ -1733,6 +1758,9 @@ struct P2Engine::Impl {
                 return -1;
             }
             bool pc_written = false;
+            const uint32_t fp_flags = xlt_fp_take_flags();
+            if (fp_flags != 0)
+                fpsr |= fp_flags;
             if (!execute(insn, &pc_written)) {
                 if (error != nullptr) {
                     char buf[96];
@@ -1782,7 +1810,7 @@ struct P2Engine::Impl {
         static const bool mmu_jit = getenv("XLT_MMU_JIT") != nullptr;
         if (mmu_jit && (sctlr & 1) != 0)
             return false;
-        return (sctlr & 1) != 0 || gic_active || force_flat;
+        return (sctlr & 1) != 0 || gic_active || force_active || force_flat;
     }
 };
 
@@ -1807,6 +1835,11 @@ bool P2Engine::enabled() const
     return impl_->enabled();
 }
 
+void P2Engine::activate()
+{
+    impl_->force_active = true;
+}
+
 int P2Engine::run(uint64_t max_instructions, uint64_t *executed, std::string *error)
 {
     return impl_->run(max_instructions, executed, error);
@@ -1825,6 +1858,11 @@ bool P2Engine::sysreg_write(uint32_t reg, uint64_t value)
 bool P2Engine::pstate_write(uint32_t pstate, uint64_t immediate)
 {
     return impl_->pstate_write(pstate, immediate);
+}
+
+void P2Engine::fpsr_or(uint32_t value)
+{
+    impl_->fpsr |= value;
 }
 
 void P2Engine::sp_write(uint64_t value)
@@ -1902,6 +1940,12 @@ bool p2_sysreg_write(uint32_t reg, uint64_t value)
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate)
 {
     return g_engine != nullptr && g_engine->pstate_write(pstate, immediate);
+}
+
+void p2_fpsr_or(uint32_t value)
+{
+    if (g_engine != nullptr)
+        g_engine->fpsr_or(value);
 }
 
 void p2_sp_write(uint64_t value)
@@ -2434,6 +2478,167 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         xlt_lse_unsupported(regs->pc, insn.raw);
         return true;
 
+    case Opcode::kFmov: {
+        if (n != 2)
+            return false;
+        if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kReg) {
+            write_fp(op(insn, 0), read_reg(op(insn, 1).reg));
+            return true;
+        }
+        if (op(insn, 0).kind == OperandKind::kReg && op(insn, 1).kind == OperandKind::kVec) {
+            write_reg(op(insn, 0).reg, read_fp(op(insn, 1)));
+            return true;
+        }
+        if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kImm) {
+            write_fp(op(insn, 0), xlt_fp_fmov_imm(op(insn, 1).imm, op(insn, 0).vec_width == 8));
+            return true;
+        }
+        return false;
+    }
+    case Opcode::kScvtf:
+    case Opcode::kUcvtf: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kReg)
+            return false;
+        write_fp(op(insn, 0),
+                 xlt_fp_from_int(read_reg(op(insn, 1).reg), insn.opcode == Opcode::kScvtf,
+                                 op(insn, 1).reg.width, op(insn, 0).vec_width == 8));
+        return true;
+    }
+    case Opcode::kFcvtzs:
+    case Opcode::kFcvtzu: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kReg ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        write_reg(op(insn, 0).reg,
+                  xlt_fp_to_int(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
+                                insn.opcode == Opcode::kFcvtzs, op(insn, 0).reg.width));
+        return true;
+    }
+    case Opcode::kFcvt: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        write_fp(op(insn, 0),
+                 xlt_fp_convert(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
+                                op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFadd:
+    case Opcode::kFsub:
+    case Opcode::kFmul:
+    case Opcode::kFdiv:
+    case Opcode::kFmin:
+    case Opcode::kFmax: {
+        if (n != 3 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec)
+            return false;
+        if (insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax) {
+            write_fp(op(insn, 0),
+                     xlt_fp_minmax(insn.opcode == Opcode::kFmin ? 0 : 1, read_fp(op(insn, 1)),
+                                   read_fp(op(insn, 2)), op(insn, 0).vec_width == 8,
+                                   static_cast<uint32_t>(fpcr)));
+            return true;
+        }
+        uint32_t fop = insn.opcode == Opcode::kFadd   ? 0
+                       : insn.opcode == Opcode::kFsub ? 1
+                       : insn.opcode == Opcode::kFmul ? 2
+                                                      : 3;
+        write_fp(op(insn, 0),
+                 xlt_fp_binary(fop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
+                               op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFabs:
+    case Opcode::kFneg:
+    case Opcode::kFsqrt:
+    case Opcode::kFrinta:
+    case Opcode::kFrintn:
+    case Opcode::kFrintp:
+    case Opcode::kFrintm:
+    case Opcode::kFrintz:
+    case Opcode::kFrintx: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        if (insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrintx) {
+            const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
+                                 : insn.opcode == Opcode::kFrintn ? 1
+                                 : insn.opcode == Opcode::kFrintp ? 2
+                                 : insn.opcode == Opcode::kFrintm ? 3
+                                 : insn.opcode == Opcode::kFrintz ? 4
+                                                                  : 5;
+            write_fp(op(insn, 0),
+                     xlt_fp_round(rop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
+                                  static_cast<uint32_t>(fpcr)));
+            return true;
+        }
+        uint32_t fop = insn.opcode == Opcode::kFabs ? 4 : insn.opcode == Opcode::kFneg ? 5 : 6;
+        write_fp(op(insn, 0), xlt_fp_unary(fop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
+                                           static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFcmp:
+    case Opcode::kFcmpe: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        const uint64_t flags =
+            xlt_fp_compare(read_fp(op(insn, 0)), read_fp(op(insn, 1)), op(insn, 0).vec_width == 8);
+        set_flags((flags & 8u) != 0, (flags & 4u) != 0, (flags & 2u) != 0, (flags & 1u) != 0);
+        return true;
+    }
+    case Opcode::kIns: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec || op(insn, 0).vec_index < 0)
+            return false;
+        const unsigned width = op(insn, 0).vec_width;
+        if (width == 0 || width > 8)
+            return false;
+        const unsigned lanes = 8 / width;
+        uint64_t src = 0;
+        if (op(insn, 1).kind == OperandKind::kVec) {
+            if (op(insn, 1).vec_index < 0 || op(insn, 1).vec_width != width)
+                return false;
+            src = op(insn, 1).vec_index < lanes ? regs->v[op(insn, 1).vec].lo
+                                                : regs->v[op(insn, 1).vec].hi;
+            src >>= (op(insn, 1).vec_index % lanes) * width * 8;
+        } else if (op(insn, 1).kind == OperandKind::kReg) {
+            src = read(1);
+        } else {
+            return false;
+        }
+        const uint64_t mask = width == 8 ? ~0ull : ((1ull << (width * 8)) - 1ull);
+        uint64_t &dst = op(insn, 0).vec_index < lanes ? regs->v[op(insn, 0).vec].lo
+                                                      : regs->v[op(insn, 0).vec].hi;
+        const unsigned shift = (op(insn, 0).vec_index % lanes) * width * 8;
+        dst = (dst & ~(mask << shift)) | ((src & mask) << shift);
+        return true;
+    }
+    case Opcode::kUmov:
+    case Opcode::kSmov: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kReg ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 1).vec_index < 0)
+            return false;
+        const unsigned width = op(insn, 1).vec_width;
+        if (width == 0 || width > 8)
+            return false;
+        const unsigned lanes = 8 / width;
+        uint64_t v = op(insn, 1).vec_index < lanes ? regs->v[op(insn, 1).vec].lo
+                                                   : regs->v[op(insn, 1).vec].hi;
+        v >>= (op(insn, 1).vec_index % lanes) * width * 8;
+        const unsigned bits = width * 8;
+        if (insn.opcode == Opcode::kSmov) {
+            if (bits < 64) {
+                const int64_t mask = 1ll << (bits - 1);
+                v &= (1ull << bits) - 1;
+                v = (v ^ static_cast<uint64_t>(mask)) - static_cast<uint64_t>(mask);
+            }
+        } else {
+            v &= bits == 64 ? ~0ull : ((1ull << bits) - 1);
+        }
+        write_reg(op(insn, 0).reg, v);
+        return true;
+    }
     case Opcode::kDup: {
         if (n < 2 || op(insn, 0).kind != OperandKind::kVec || op(insn, 1).kind != OperandKind::kReg)
             return false;

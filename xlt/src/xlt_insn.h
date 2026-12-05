@@ -264,9 +264,38 @@ enum class Opcode : uint16_t {
     kStzero,  /* legacy zero-store alias; no longer produced for vector stores */
     kVecLd,   /* q-register load; access_width 16, access_count 1 or 2 */
     kVecSt,   /* q-register store */
+    kIns,     /* vector element insert */
+    kUmov,    /* vector lane to GPR, zero extend */
+    kSmov,    /* vector lane to GPR, sign extend */
     kDup,     /* dup vector, GPR; access_width = elem bytes, access_count = lanes */
     kVecMov,  /* mov GPR, vector lane 0 */
     kVecMovi, /* movi vD.8b/16b, #imm */
+
+    /* Scalar floating point (raw low bits of v[32]). */
+    kFmov,
+    kScvtf,
+    kUcvtf,
+    kFcvtzs,
+    kFcvtzu,
+    kFcvt,
+    kFadd,
+    kFsub,
+    kFmin,
+    kFmax,
+    kFmul,
+    kFdiv,
+    kFabs,
+    kFneg,
+    kFsqrt,
+    kFrinta,
+    kFrintn,
+    kFrintp,
+    kFrintm,
+    kFrintz,
+    kFrintx,
+    kFcmp,
+    kFcmpe,
+
     kLdpsw,
     kLdur,
     kStur,

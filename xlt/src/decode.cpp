@@ -11,6 +11,8 @@
 
 #include <capstone/capstone.h>
 
+#include <cstring>
+
 namespace xlt
 {
 namespace
@@ -447,6 +449,59 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kCbnz;
     case ARM64_INS_TBZ:
         return Opcode::kTbz;
+    case ARM64_INS_FMOV:
+        return Opcode::kFmov;
+    case ARM64_INS_SCVTF:
+        return Opcode::kScvtf;
+    case ARM64_INS_UCVTF:
+        return Opcode::kUcvtf;
+    case ARM64_INS_FCVTZS:
+        return Opcode::kFcvtzs;
+    case ARM64_INS_FCVTZU:
+        return Opcode::kFcvtzu;
+    case ARM64_INS_FCVT:
+        return Opcode::kFcvt;
+    case ARM64_INS_FADD:
+        return Opcode::kFadd;
+    case ARM64_INS_FSUB:
+        return Opcode::kFsub;
+    case ARM64_INS_FMIN:
+        return Opcode::kFmin;
+    case ARM64_INS_FMAX:
+        return Opcode::kFmax;
+    case ARM64_INS_FMUL:
+        return Opcode::kFmul;
+    case ARM64_INS_FDIV:
+        return Opcode::kFdiv;
+    case ARM64_INS_FABS:
+        return Opcode::kFabs;
+    case ARM64_INS_FNEG:
+        return Opcode::kFneg;
+    case ARM64_INS_FSQRT:
+        return Opcode::kFsqrt;
+    case ARM64_INS_FRINTA:
+        return Opcode::kFrinta;
+    case ARM64_INS_FRINTN:
+        return Opcode::kFrintn;
+    case ARM64_INS_FRINTP:
+        return Opcode::kFrintp;
+    case ARM64_INS_FRINTM:
+        return Opcode::kFrintm;
+    case ARM64_INS_FRINTZ:
+        return Opcode::kFrintz;
+    case ARM64_INS_FRINTX:
+        return Opcode::kFrintx;
+    case ARM64_INS_INS:
+        return Opcode::kIns;
+    case ARM64_INS_UMOV:
+        return Opcode::kUmov;
+    case ARM64_INS_SMOV:
+        return Opcode::kSmov;
+
+    case ARM64_INS_FCMP:
+        return Opcode::kFcmp;
+    case ARM64_INS_FCMPE:
+        return Opcode::kFcmpe;
     case ARM64_INS_TBNZ:
         return Opcode::kTbnz;
     case ARM64_INS_ADR:
@@ -473,8 +528,10 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_LDRSW:
         return Opcode::kLdrsw;
     case ARM64_INS_LDP:
+    case ARM64_INS_LDNP:
         return Opcode::kLdp;
     case ARM64_INS_STP:
+    case ARM64_INS_STNP:
         return Opcode::kStp;
     case ARM64_INS_LDPSW:
         return Opcode::kLdpsw;
@@ -924,6 +981,8 @@ Insn decode(uint64_t pc, uint32_t word)
     const cs_arm64 &detail = ci->detail->arm64;
 
     Opcode opcode = map_opcode(ci->id);
+    if (std::strstr(ci->mnemonic, "umov") != nullptr)
+        opcode = Opcode::kUmov;
     if (opcode == Opcode::kB && detail.cc != ARM64_CC_INVALID) {
         opcode = Opcode::kBCond;
     }
@@ -978,6 +1037,11 @@ Insn decode(uint64_t pc, uint32_t word)
             dst.imm = static_cast<uint64_t>(src.imm);
             copy_shift_extend(&dst, src);
             break;
+        case ARM64_OP_FP: {
+            dst.kind = OperandKind::kImm;
+            std::memcpy(&dst.imm, &src.fp, sizeof(dst.imm));
+            break;
+        }
         case ARM64_OP_MEM:
             dst.kind = OperandKind::kMem;
             dst.base = map_reg(src.mem.base);
@@ -1034,10 +1098,115 @@ Insn decode(uint64_t pc, uint32_t word)
         ++out.operand_count;
     }
 
+    if (out.opcode == Opcode::kFmov) {
+        if (out.operand_count != 2) {
+            out.unsupported = true;
+            return out;
+        }
+        const Operand &a = out.operands[0];
+        const Operand &c = out.operands[1];
+        const bool a_vec = a.kind == OperandKind::kVec;
+        const bool c_vec = c.kind == OperandKind::kVec;
+        if (a_vec && (a.vec_width != 4 && a.vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        if (a_vec && c.kind == OperandKind::kImm) {
+            out.access_width = a.vec_width;
+            return out;
+        }
+        if ((a_vec && c.kind == OperandKind::kReg && (c.reg.width == 32 || c.reg.width == 64)) ||
+            (a.kind == OperandKind::kReg && (a.reg.width == 32 || a.reg.width == 64) && c_vec)) {
+            out.access_width = a_vec ? a.vec_width : c.vec_width;
+            return out;
+        }
+        out.unsupported = true;
+        return out;
+    }
+    if (out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf ||
+        out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
+        if (out.operand_count != 2 || !((out.operands[0].kind == OperandKind::kVec &&
+                                         out.operands[1].kind == OperandKind::kReg) ||
+                                        (out.operands[0].kind == OperandKind::kReg &&
+                                         out.operands[1].kind == OperandKind::kVec))) {
+            out.unsupported = true;
+            return out;
+        }
+        const Operand &vec =
+            out.operands[0].kind == OperandKind::kVec ? out.operands[0] : out.operands[1];
+        const Operand &reg =
+            out.operands[0].kind == OperandKind::kReg ? out.operands[0] : out.operands[1];
+        if ((vec.vec_width != 4 && vec.vec_width != 8) ||
+            (reg.reg.width != 32 && reg.reg.width != 64)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = vec.vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFcvt) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
+            (out.operands[1].vec_width != 4 && out.operands[1].vec_width != 8) ||
+            out.operands[0].vec_width == out.operands[1].vec_width) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFadd || out.opcode == Opcode::kFsub || out.opcode == Opcode::kFmul ||
+        out.opcode == Opcode::kFdiv || out.opcode == Opcode::kFmin || out.opcode == Opcode::kFmax) {
+        if (out.operand_count != 3 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec ||
+            out.operands[2].kind != OperandKind::kVec ||
+            out.operands[0].vec_width != out.operands[1].vec_width ||
+            out.operands[0].vec_width != out.operands[2].vec_width ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFabs || out.opcode == Opcode::kFneg ||
+        out.opcode == Opcode::kFsqrt || out.opcode == Opcode::kFrinta ||
+        out.opcode == Opcode::kFrintn || out.opcode == Opcode::kFrintp ||
+        out.opcode == Opcode::kFrintm || out.opcode == Opcode::kFrintz ||
+        out.opcode == Opcode::kFrintx) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec ||
+            out.operands[0].vec_width != out.operands[1].vec_width ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFcmp || out.opcode == Opcode::kFcmpe) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec ||
+            out.operands[0].vec_width != out.operands[1].vec_width ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.sets_flags = true;
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
     if (out.opcode == Opcode::kMov && out.operand_count == 2 &&
         out.operands[0].kind == OperandKind::kReg && out.operands[1].kind == OperandKind::kVec) {
         if (out.operands[1].vec_index != 0) {
-            out.unsupported = true;
+            const unsigned imm5 = (word >> 16) & 0x1fu;
+            unsigned size = 0;
+            while (size < 4 && ((imm5 >> size) & 1u) == 0)
+                size++;
+            out.opcode = Opcode::kUmov;
+            out.mnemonic = opcode_name(out.opcode);
+            out.operands[1].vec_width = static_cast<uint8_t>(1u << size);
             return out;
         }
         out.opcode = Opcode::kVecMov;
@@ -1101,6 +1270,37 @@ Insn decode(uint64_t pc, uint32_t word)
             out.unsupported = true;
             break;
         }
+        return out;
+    }
+    if (out.opcode == Opcode::kIns || out.opcode == Opcode::kUmov || out.opcode == Opcode::kSmov) {
+        const unsigned imm5 = (word >> 16) & 0x1fu;
+        unsigned size = 0;
+        while (size < 4 && ((imm5 >> size) & 1u) == 0)
+            size++;
+        const unsigned width = 1u << size;
+        const int index = static_cast<int>(imm5 >> (size + 1));
+        if (out.opcode == Opcode::kIns) {
+            if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+                (out.operands[1].kind != OperandKind::kVec &&
+                 out.operands[1].kind != OperandKind::kReg)) {
+                out.unsupported = true;
+                return out;
+            }
+            out.operands[0].vec_width = static_cast<uint8_t>(width);
+            out.operands[0].vec_index = static_cast<int8_t>(index);
+            if (out.operands[1].kind == OperandKind::kVec)
+                out.operands[1].vec_width = static_cast<uint8_t>(width);
+        } else {
+            if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kReg ||
+                out.operands[1].kind != OperandKind::kVec) {
+                out.unsupported = true;
+                return out;
+            }
+            out.operands[1].vec_width = static_cast<uint8_t>(width);
+            out.operands[1].vec_index = static_cast<int8_t>(index);
+        }
+        out.unsupported = false;
+        out.trap = false;
         return out;
     }
     set_access_width(&out);
@@ -1347,6 +1547,59 @@ const char *opcode_name(Opcode opcode)
         return "ldrsh";
     case Opcode::kLdrsw:
         return "ldrsw";
+    case Opcode::kFmov:
+        return "fmov";
+    case Opcode::kScvtf:
+        return "scvtf";
+    case Opcode::kUcvtf:
+        return "ucvtf";
+    case Opcode::kFcvtzs:
+        return "fcvtzs";
+    case Opcode::kFcvtzu:
+        return "fcvtzu";
+    case Opcode::kFcvt:
+        return "fcvt";
+    case Opcode::kFadd:
+        return "fadd";
+    case Opcode::kFsub:
+        return "fsub";
+    case Opcode::kFmin:
+        return "fmin";
+    case Opcode::kFmax:
+        return "fmax";
+    case Opcode::kFmul:
+        return "fmul";
+    case Opcode::kFdiv:
+        return "fdiv";
+    case Opcode::kFabs:
+        return "fabs";
+    case Opcode::kFneg:
+        return "fneg";
+    case Opcode::kFsqrt:
+        return "fsqrt";
+    case Opcode::kFrinta:
+        return "frinta";
+    case Opcode::kFrintn:
+        return "frintn";
+    case Opcode::kFrintp:
+        return "frintp";
+    case Opcode::kFrintm:
+        return "frintm";
+    case Opcode::kFrintz:
+        return "frintz";
+    case Opcode::kFrintx:
+        return "frintx";
+    case Opcode::kIns:
+        return "ins";
+    case Opcode::kUmov:
+        return "umov";
+    case Opcode::kSmov:
+        return "smov";
+
+    case Opcode::kFcmp:
+        return "fcmp";
+    case Opcode::kFcmpe:
+        return "fcmpe";
     case Opcode::kLdp:
         return "ldp";
     case Opcode::kStp:

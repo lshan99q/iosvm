@@ -9,6 +9,8 @@
  */
 #include "lift.h"
 
+#include "fp.h"
+
 #include "decode.h"
 #include "exclusive.h"
 #include "xlt_insn.h"
@@ -262,6 +264,28 @@ void writeRegRef(Region &r, RegRef reg, Value *v)
     int i = gpr_index(reg.gpr);
     if (i >= 0)
         setReg(r, i, v);
+}
+
+Value *readFp(Region &r, const Operand &operand)
+{
+    Value *v = getVlo(r, operand.vec);
+    if (operand.vec_width == 4)
+        v = r.B.CreateAnd(v, c64(r, 0xffffffffu));
+    return v;
+}
+
+void flushFpFlags(Region &r)
+{
+    Function *take = declFn(r, "xlt_fp_take_flags", i32T(r), {});
+    Function *emit = declFn(r, "xlt_fpsr_or", Type::getVoidTy(r.C), {i32T(r)});
+    r.B.CreateCall(emit, {r.B.CreateCall(take, {})});
+}
+
+void writeFp(Region &r, const Operand &operand, Value *value)
+{
+    if (operand.vec_width == 4)
+        value = r.B.CreateAnd(value, c64(r, 0xffffffffu));
+    setVec(r, operand.vec, value, c64(r, 0));
 }
 
 // flags ---------------------------------------------------------------------
@@ -1473,6 +1497,189 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             emitStore(r, b.CreateAdd(addr, c64(r, off)), c64(r, 0), 8, false);
         emitExit(r, c64(r, pc + 4));
         return true;
+    }
+    case Opcode::kFmov: {
+        if (n != 2)
+            return false;
+        if (op(0).kind == OperandKind::kVec && op(1).kind == OperandKind::kReg) {
+            writeFp(r, op(0), read(1));
+            return false;
+        }
+        if (op(0).kind == OperandKind::kReg && op(1).kind == OperandKind::kVec) {
+            writeRegRef(r, op(0).reg, readFp(r, op(1)));
+            return false;
+        }
+        if (op(0).kind == OperandKind::kVec && op(1).kind == OperandKind::kImm) {
+            Function *f = declFn(r, "xlt_fp_fmov_imm", i64T(r), {i64T(r), i32T(r)});
+            writeFp(r, op(0), b.CreateCall(f, {c64(r, op(1).imm), c32(r, op(0).vec_width == 8)}));
+            return false;
+        }
+        return false;
+    }
+    case Opcode::kScvtf:
+    case Opcode::kUcvtf: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kReg)
+            return false;
+        Function *f = declFn(r, "xlt_fp_from_int", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
+        Value *v = b.CreateCall(f, {read(1), c32(r, insn.opcode == Opcode::kScvtf),
+                                    c32(r, op(1).reg.width), c32(r, op(0).vec_width == 8)});
+        writeFp(r, op(0), v);
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kFcvtzs:
+    case Opcode::kFcvtzu: {
+        if (n != 2 || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_fp_to_int", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
+        Value *v =
+            b.CreateCall(f, {readFp(r, op(1)), c32(r, op(1).vec_width == 8),
+                             c32(r, insn.opcode == Opcode::kFcvtzs), c32(r, op(0).reg.width)});
+        writeRegRef(r, op(0).reg, v);
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kFcvt: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_fp_convert", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+        Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20)});
+        writeFp(r, op(0),
+                b.CreateCall(f, {readFp(r, op(1)), c32(r, op(1).vec_width == 8),
+                                 c32(r, op(0).vec_width == 8), b.CreateTrunc(fpcr, i32T(r))}));
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kFadd:
+    case Opcode::kFsub:
+    case Opcode::kFmul:
+    case Opcode::kFdiv:
+    case Opcode::kFmin:
+    case Opcode::kFmax:
+    case Opcode::kFabs:
+    case Opcode::kFneg:
+    case Opcode::kFsqrt:
+    case Opcode::kFrinta:
+    case Opcode::kFrintn:
+    case Opcode::kFrintp:
+    case Opcode::kFrintm:
+    case Opcode::kFrintz:
+    case Opcode::kFrintx: {
+        const bool binary = insn.opcode == Opcode::kFadd || insn.opcode == Opcode::kFsub ||
+                            insn.opcode == Opcode::kFmul || insn.opcode == Opcode::kFdiv ||
+                            insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax;
+        if ((binary && n != 3) || (!binary && n != 2) || op(0).kind != OperandKind::kVec)
+            return false;
+        const uint32_t fop = insn.opcode == Opcode::kFadd    ? 0
+                             : insn.opcode == Opcode::kFsub  ? 1
+                             : insn.opcode == Opcode::kFmul  ? 2
+                             : insn.opcode == Opcode::kFdiv  ? 3
+                             : insn.opcode == Opcode::kFabs  ? 4
+                             : insn.opcode == Opcode::kFneg  ? 5
+                             : insn.opcode == Opcode::kFsqrt ? 6
+                             : insn.opcode == Opcode::kFmin  ? 7
+                                                             : 8;
+        Value *v;
+        if (insn.opcode == Opcode::kFrinta || insn.opcode == Opcode::kFrintn ||
+            insn.opcode == Opcode::kFrintp || insn.opcode == Opcode::kFrintm ||
+            insn.opcode == Opcode::kFrintz || insn.opcode == Opcode::kFrintx) {
+            const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
+                                 : insn.opcode == Opcode::kFrintn ? 1
+                                 : insn.opcode == Opcode::kFrintp ? 2
+                                 : insn.opcode == Opcode::kFrintm ? 3
+                                 : insn.opcode == Opcode::kFrintz ? 4
+                                                                  : 5;
+            Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+            Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20)});
+            Function *f = declFn(r, "xlt_fp_round", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
+            v = b.CreateCall(f, {c32(r, rop), readFp(r, op(1)), c32(r, op(0).vec_width == 8),
+                                 b.CreateTrunc(fpcr, i32T(r))});
+        } else if (fop >= 7) {
+            Function *f =
+                declFn(r, "xlt_fp_minmax", i64T(r), {i32T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
+            Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+            Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20)});
+            v = b.CreateCall(f, {c32(r, fop - 7), readFp(r, op(1)), readFp(r, op(2)),
+                                 c32(r, op(0).vec_width == 8), b.CreateTrunc(fpcr, i32T(r))});
+        } else if (binary) {
+            Function *f =
+                declFn(r, "xlt_fp_binary", i64T(r), {i32T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
+            Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+            Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20)});
+            v = b.CreateCall(f, {c32(r, fop), readFp(r, op(1)), readFp(r, op(2)),
+                                 c32(r, op(0).vec_width == 8), b.CreateTrunc(fpcr, i32T(r))});
+        } else {
+            Function *f = declFn(r, "xlt_fp_unary", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
+            Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+            Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20)});
+            v = b.CreateCall(f, {c32(r, fop), readFp(r, op(1)), c32(r, op(0).vec_width == 8),
+                                 b.CreateTrunc(fpcr, i32T(r))});
+        }
+        writeFp(r, op(0), v);
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kFcmp:
+    case Opcode::kFcmpe: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_fp_compare", i64T(r), {i64T(r), i64T(r), i32T(r)});
+        Value *flags =
+            b.CreateCall(f, {readFp(r, op(0)), readFp(r, op(1)), c32(r, op(0).vec_width == 8)});
+        auto bit = [&](unsigned shift) {
+            return b.CreateTrunc(b.CreateLShr(flags, c64(r, shift)), b.getInt1Ty());
+        };
+        setFlags(r, bit(3), bit(2), bit(1), bit(0));
+        return false;
+    }
+    case Opcode::kIns: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(0).vec_index < 0)
+            return false;
+        const unsigned width = op(0).vec_width;
+        if (width == 0 || width > 8)
+            return false;
+        Value *lo = getVlo(r, op(0).vec);
+        Value *hi = getVhi(r, op(0).vec);
+        Value *src;
+        if (op(1).kind == OperandKind::kVec) {
+            if (op(1).vec_index < 0 || op(1).vec_width != width)
+                return false;
+            src = op(1).vec_index < (8 / width) ? getVlo(r, op(1).vec) : getVhi(r, op(1).vec);
+            src = b.CreateLShr(src, c64(r, (op(1).vec_index % (8 / width)) * width * 8));
+        } else {
+            src = readRegRef(r, op(1).reg);
+        }
+        const unsigned lane_bits = width * 8;
+        const uint64_t mask = width == 8 ? ~0ull : ((1ull << lane_bits) - 1ull);
+        const unsigned shift = op(0).vec_index * lane_bits;
+        src = b.CreateAnd(src, c64(r, mask));
+        src = b.CreateShl(src, c64(r, shift % 64));
+        Value *&dst = shift < 64 ? lo : hi;
+        Value *clear = b.CreateAnd(dst, c64(r, ~(mask << (shift % 64))));
+        dst = b.CreateOr(clear, src);
+        setVec(r, op(0).vec, lo, hi);
+        return false;
+    }
+    case Opcode::kUmov:
+    case Opcode::kSmov: {
+        if (n != 2 || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kVec ||
+            op(1).vec_index < 0)
+            return false;
+        const unsigned width = op(1).vec_width;
+        if (width == 0 || width > 8)
+            return false;
+        const unsigned lanes = 8 / width;
+        Value *v = op(1).vec_index < lanes ? getVlo(r, op(1).vec) : getVhi(r, op(1).vec);
+        v = b.CreateLShr(v, c64(r, (op(1).vec_index % lanes) * width * 8));
+        v = b.CreateAnd(v, c64(r, width == 8 ? ~0ull : ((1ull << (width * 8)) - 1ull)));
+        if (insn.opcode == Opcode::kSmov) {
+            const unsigned bits = width * 8;
+            if (bits < 64)
+                v = b.CreateSExt(b.CreateTrunc(v, b.getIntNTy(bits)), i64T(r));
+        }
+        writeRegRef(r, op(0).reg, v);
+        return false;
     }
     case Opcode::kDup: {
         if (n < 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kReg)

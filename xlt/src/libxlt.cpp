@@ -35,6 +35,15 @@ uint64_t now_ns()
                                      .count());
 }
 
+bool executable_pc(uint64_t pc, uint64_t ram_base, uint64_t ram_size)
+{
+    /* Pflash window used by the QEMU pflash pair. */
+    if (pc < 64ULL * 1024 * 1024) {
+        return true;
+    }
+    return pc >= ram_base && pc - ram_base < ram_size;
+}
+
 std::string hex_value(uint64_t value)
 {
     static const char digits[] = "0123456789abcdef";
@@ -115,6 +124,11 @@ extern "C" void xlt_sysreg_write(uint32_t reg, uint64_t value)
     if (ops != nullptr && ops->write_sysreg != nullptr) {
         ops->write_sysreg(ops->opaque, reg, value);
     }
+}
+
+extern "C" void xlt_fpsr_or(uint32_t value)
+{
+    xlt::p2_fpsr_or(value);
 }
 
 extern "C" void xlt_pstate_write(uint32_t pstate, uint64_t immediate)
@@ -230,19 +244,30 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         uint64_t pc;
         BlockFn fn;
         uint64_t insns;
+        bool mmu;
     };
     static DCacheEntry dc[1u << 13];
     for (auto &entry : dc) {
         entry.pc = std::numeric_limits<uint64_t>::max();
         entry.fn = nullptr;
         entry.insns = 0;
+        entry.mmu = false;
     }
 
     impl_->p2 = std::make_unique<P2Engine>(&impl_->host, regs);
 
     uint64_t pc = regs->pc;
     const uint64_t begin = now_ns();
+    const char *after_env = std::getenv("XLT_P2_AFTER_PC");
+    const uint64_t after_pc = after_env != nullptr ? std::strtoull(after_env, nullptr, 0)
+                                                   : std::numeric_limits<uint64_t>::max();
+    bool after_hit = false;
+    bool prev_mmu = impl_->p2->mmu_on();
     while (regs->halted == 0) {
+        if (!after_hit && after_pc != std::numeric_limits<uint64_t>::max() && pc == after_pc) {
+            impl_->p2->activate();
+            after_hit = true;
+        }
         if (impl_->p2->enabled()) {
             uint64_t executed = 0;
             if (impl_->p2->run(max_instructions, &executed, error) != 0) {
@@ -255,8 +280,20 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             pc = regs->pc;
             continue;
         }
+        if (!executable_pc(pc, impl_->host.ram_base, impl_->host.ram_size)) {
+            if (error != nullptr) {
+                *error = "bad PC " + hex_value(pc);
+            }
+            return -1;
+        }
+        const bool mmu_now = impl_->p2->mmu_on();
+        if (mmu_now != prev_mmu) {
+            for (auto &entry : dc)
+                entry.fn = nullptr;
+            prev_mmu = mmu_now;
+        }
         DCacheEntry &slot = dc[(pc ^ (pc >> 12)) & 0x1fffu];
-        if (slot.pc != pc || slot.fn == nullptr) {
+        if (slot.pc != pc || slot.fn == nullptr || slot.mmu != mmu_now) {
             uint64_t insns = 0;
             const uint64_t t0 = now_ns();
             const BlockFn fn = get(pc, &insns, error);
@@ -277,6 +314,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             }
             slot.pc = pc;
             slot.fn = fn;
+            slot.mmu = mmu_now;
             slot.insns = insns;
             impl_->stats.blocks_translated++;
             impl_->stats.instructions_translated += insns;

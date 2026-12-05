@@ -9,6 +9,8 @@
  */
 #include "jit.h"
 
+#include "fp.h"
+
 #include "exclusive.h"
 #include "libxlt.h"
 #include "lift.h"
@@ -27,6 +29,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <atomic>
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -112,6 +115,17 @@ bool Jit::init(std::string *error)
     add_symbol("xlt_sysreg_write", &xlt_sysreg_write);
     add_symbol("xlt_pstate_write", &xlt_pstate_write);
     add_symbol("xlt_sp_write", &xlt_sp_write);
+    add_symbol("xlt_fp_binary", &xlt_fp_binary);
+    add_symbol("xlt_fp_unary", &xlt_fp_unary);
+    add_symbol("xlt_fp_minmax", &xlt_fp_minmax);
+    add_symbol("xlt_fp_round", &xlt_fp_round);
+    add_symbol("xlt_fp_take_flags", &xlt_fp_take_flags);
+    add_symbol("xlt_fpsr_or", &xlt::xlt_fpsr_or);
+    add_symbol("xlt_fp_compare", &xlt_fp_compare);
+    add_symbol("xlt_fp_from_int", &xlt_fp_from_int);
+    add_symbol("xlt_fp_to_int", &xlt_fp_to_int);
+    add_symbol("xlt_fp_convert", &xlt_fp_convert);
+    add_symbol("xlt_fp_fmov_imm", &xlt_fp_fmov_imm);
     add_symbol("xlt_hvc", &xlt_hvc);
     add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
     add_symbol("xlt_excl_reserve", &xlt_excl_reserve);
