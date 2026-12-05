@@ -65,6 +65,12 @@ int main()
 
     /* GICD/GICR identity and exact map. */
     uint64_t value = 0;
+    CHECK(p2.mmio_read(0x08000000, 4, &value));
+    CHECK(value == 0x50ULL); /* DS|ARE, QEMU no-security reset */
+    CHECK(p2.mmio_read(0x08000080, 4, &value));
+    CHECK(value == 0); /* GICD_IGROUPR0 is RAZ/WI for SGIs/PPIs */
+    CHECK(p2.mmio_read(0x080b0080, 4, &value));
+    CHECK(value == 0); /* GICR_IGROUPR0 reset is 0, not 0xffffffff */
     CHECK(p2.mmio_read(0x08000004, 4, &value));
     CHECK(value == 0x037a0008ULL);
     CHECK(p2.mmio_read(0x080a0014, 4, &value));
@@ -100,9 +106,38 @@ int main()
     CHECK(value == 33);
     CHECK(p2.sysreg_write(0xc661, 33)); /* ICC_EOIR1_EL1 */
     CHECK(p2.sysreg_read(0xc662, &value));
-    CHECK(value == 1023);
+    CHECK(value == 1023); /* no second delivery in the same asserted window */
+    CHECK(p2.set_irq(33, false));
+    CHECK(p2.set_irq(33, true)); /* fresh level assert window */
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 33);
+
+    /* Timer PPI 27 is a level source: IAR hides it while active, EOI re-asserts
+     * it while the line is expired, and a future rearm deasserts it. */
+    CHECK(p2.set_irq(33, false));                   /* isolate the PPI27 check */
+    CHECK(p2.mmio_write(0x080b0080, 4, 1u << 27));  /* GICR_IGROUPR0 PPI27 group1 */
+    CHECK(p2.mmio_write(0x080b0100, 4, 1u << 27));  /* GICR_ISENABLER0 PPI27 */
+    CHECK(p2.mmio_write(0x080b0400 + 27, 1, 0xa0)); /* priority PPI27 */
+    CHECK(p2.sysreg_write(0xdf19, 1));              /* CNTV_CTL=ENABLE */
+    CHECK(p2.sysreg_write(0xdf18, 0));              /* CNTV_TVAL=0: line asserted */
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 27);
+    CHECK(p2.sysreg_read(0xc660, &value));
+    CHECK(value == 27);
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 1023);               /* active source is not pending, despite asserted line */
+    CHECK(p2.sysreg_write(0xc661, 27)); /* EOI */
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 1023);                    /* no second delivery in the same asserted window */
+    CHECK(p2.sysreg_write(0xdf18, 1000000)); /* deadline moved into future */
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 1023);              /* rearm deasserts the line */
+    CHECK(p2.sysreg_write(0xdf18, 0)); /* fresh assert window */
+    CHECK(p2.sysreg_read(0xc662, &value));
+    CHECK(value == 27);
 
     /* Lowering the line clears the pending bit. */
+    CHECK(p2.sysreg_write(0xdf18, 1000000)); /* deassert timer line */
     CHECK(p2.set_irq(33, false));
     CHECK(p2.sysreg_read(0xc662, &value));
     CHECK(value == 1023);
