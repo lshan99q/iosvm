@@ -144,6 +144,57 @@ int main()
 
     CHECK(p2.set_irq(300, true) == false);
 
+    /* EL1t IRQ entry: the handler must run on SP_EL1 even though the interrupted
+     * frame uses SP_EL0, and ERET must restore the EL1t bank afterwards. */
+    {
+        constexpr uint64_t kCode = 0x40080000ULL;
+        constexpr uint64_t kVector = 0x40080000ULL;
+        constexpr uint64_t kScratch = 0x40080100ULL;
+        constexpr uint64_t kSpEl0 = 0x40081000ULL;
+        constexpr uint64_t kSpEl1 = 0x40082000ULL;
+        const uint32_t code[] = {
+            0xd50040bfu, 0xd50342ffu, 0xd503207fu, 0x910003e2u,
+            0xf9000402u, 0x14000000u}; /* spsel, daifclr, wfi, mov x2,sp, str x2,[x0,#8], b . */
+        const uint32_t handler[] = {
+            0xd2a10002u, 0xf2803082u, 0x52800043u, 0xb9000043u,
+            0x910003e1u, 0xf9000001u, 0xd69f03e0u}; /* disable SPI33, save SP, eret */
+        for (size_t i = 0; i < 6; i++) {
+            uint64_t w = code[i];
+            std::memcpy(ram + (kCode - kRamBase) + i * 4, &w, 4);
+        }
+        for (size_t i = 0; i < 7; i++) {
+            uint64_t w = handler[i];
+            std::memcpy(ram + (kVector - kRamBase) + 0x80 + i * 4, &w, 4);
+        }
+        uint64_t zero = 0;
+        std::memcpy(ram + (kScratch - kRamBase), &zero, 8);
+
+        CpuRegs el1t{};
+        el1t.sp = kSpEl1;
+        el1t.pc = kCode;
+        el1t.x[0] = kScratch;
+        P2Engine engine(&ops, &el1t);
+        CHECK(engine.sysreg_write(0xc600, kVector));
+        CHECK(engine.sysreg_write(0xc208, kSpEl0));
+        CHECK(engine.mmio_write(0x08000084, 4, 1u << 1));
+        CHECK(engine.mmio_write(0x08000104, 4, 1u << 1));
+        CHECK(engine.mmio_write(0x08000421, 1, 0xa0));
+        CHECK(engine.sysreg_write(0xc230, 0xf0));
+        CHECK(engine.sysreg_write(0xc667, 1));
+        CHECK(engine.mmio_write(0x08000000, 4, 0x12));
+        CHECK(engine.set_irq(33, false));
+        CHECK(engine.set_irq(33, true));
+        uint64_t executed = 0;
+        std::string error;
+        (void)engine.run(32, &executed, &error); /* stops at the instruction limit */
+        uint64_t observed = 0;
+        std::memcpy(&observed, ram + (kScratch - kRamBase), 8);
+        uint64_t after_eret = 0;
+        std::memcpy(&after_eret, ram + (kScratch - kRamBase) + 8, 8);
+        CHECK(observed == kSpEl1);   /* handler ran on SP_EL1, not SP_EL0 */
+        CHECK(after_eret == kSpEl0); /* ERET restored the EL1t bank */
+    }
+
     std::free(ram);
     if (failures != 0) {
         std::fprintf(stderr, "p2_irq_test: %d/%d checks failed\n", failures, checks);

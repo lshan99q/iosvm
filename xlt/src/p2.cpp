@@ -1032,13 +1032,16 @@ struct P2Engine::Impl {
             load_active_sp();
             regs->pc = (vbar & ~0x7ffULL) + 0x480;
         } else {
-            /* An IRQ from EL1 keeps the current stack bank, but the shadow
-             * SP_EL1/SP_EL0 must be kept in sync: guest `mov sp` writes only
-             * update regs->sp.  Without this save ERET restores a stale bank
-             * and the handler returns onto a corrupted stack. */
+            /* Exception entry from EL1 selects the current-EL stack bank: an
+             * EL1t source must run the handler on SP_EL1, and ERET must restore
+             * SP_EL0 for the interrupted EL1t frame.  For EL1h the same bank is
+             * reused and the handler epilogue restores it. */
+            const bool from_spx = uses_sp_elx();
             save_active_sp();
-            pstate |= 0x3c0u;
-            regs->pc = (vbar & ~0x7ffULL) + (uses_sp_elx() ? 0x280 : 0x200);
+            pstate = 0x3c5u;
+            if (!from_spx)
+                load_active_sp();
+            regs->pc = (vbar & ~0x7ffULL) + (from_spx ? 0x280 : 0x80);
         }
         has_exception = true;
     }
@@ -1255,10 +1258,9 @@ struct P2Engine::Impl {
          * stack. */
         pstate = saved & kPstateMask;
         regs->nzcv = saved & 0xf0000000u;
-        /* ERET does not restore SP when returning to EL1: the handler runs on
-         * the interrupted SP_EL1 and its epilogue restores it.  Only an EL0
-         * return reloads the saved user bank. */
-        if (current_el() == 0)
+        /* EL1t resumes on SP_EL0, so its saved user bank must be reloaded.
+         * EL1h resumes on the same SP_EL1 that the handler epilogue restored. */
+        if (target_el == 0 || (target_el == 1 && (saved & 1u) == 0))
             regs->sp = sp_el0;
         regs->pc = elr;
         in_exception = false;
