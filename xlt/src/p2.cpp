@@ -93,7 +93,7 @@ struct P2Engine::Impl {
     CpuRegs *regs = nullptr;
 
     /* System registers. */
-    uint64_t sctlr = 0;
+    uint64_t sctlr = 0x30c50838ULL;
     uint64_t ttbr0 = 0;
     uint64_t ttbr1 = 0;
     uint64_t tcr = 0;
@@ -830,9 +830,14 @@ struct P2Engine::Impl {
             entry.valid = false;
     }
 
-    int start_level() const
+    unsigned va_bits_for(bool use_ttbr1) const
     {
-        const unsigned va_bits = 64 - static_cast<unsigned>(tcr & 0x3f);
+        const unsigned tsz = static_cast<unsigned>((tcr >> (use_ttbr1 ? 16 : 0)) & 0x3f);
+        return 64 - tsz;
+    }
+
+    static int start_level(unsigned va_bits)
+    {
         if (va_bits >= 40)
             return 0;
         if (va_bits >= 31)
@@ -852,8 +857,9 @@ struct P2Engine::Impl {
         if (tlb_lookup(va, write, execute, pa))
             return true;
 
-        const int first = start_level();
         const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits);
         uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
         table &= 0x0000fffffffff000ULL;
         uint32_t fault = 0;
@@ -865,7 +871,10 @@ struct P2Engine::Impl {
 
         for (int level = first; level <= 3; level++) {
             const unsigned shift = 12 + 9 * (3 - level);
-            const uint64_t index = (va >> shift) & 0x1ff;
+            unsigned index_bits = 9;
+            if (level == first && va_bits < shift + 9)
+                index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(index_bits);
             uint8_t raw[8];
             if (read_phys(table + index * 8, 8, raw) != 8) {
                 fault = 0x04 + static_cast<uint32_t>(level);
