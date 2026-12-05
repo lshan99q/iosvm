@@ -33,6 +33,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+
 #include <set>
 #include <string>
 #include <tuple>
@@ -243,6 +244,9 @@ Value *readRegRef(Region &r, RegRef reg)
     return reg.width == 32 ? zext32(r, trunc32(r, v)) : v;
 }
 
+Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> params,
+                 bool noreturn_fn = false);
+
 void writeRegRef(Region &r, RegRef reg, Value *v)
 {
     if (!reg.valid() || reg.is_zero())
@@ -250,6 +254,8 @@ void writeRegRef(Region &r, RegRef reg, Value *v)
     if (reg.width == 32)
         v = zext32(r, trunc32(r, v));
     if (reg.is_sp()) {
+        Function *sf = declFn(r, "xlt_sp_write", r.B.getVoidTy(), {i64T(r)});
+        r.B.CreateCall(sf, {v});
         setSPV(r, v);
         return;
     }
@@ -526,7 +532,7 @@ Value *opValue(Region &r, const Operand &o, bool w)
 
 // memory ---------------------------------------------------------------------
 Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> params,
-                 bool noreturn_fn = false)
+                 bool noreturn_fn)
 {
     if (Function *f = r.M->getFunction(name))
         return f;
@@ -807,6 +813,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (op(0).kind == OperandKind::kPstate) {
             Function *pf = declFn(r, "xlt_pstate_write", b.getVoidTy(), {i32T(r), i64T(r)});
             b.CreateCall(pf, {c32(r, op(0).pstate), is_imm(1) ? c64(r, op(1).imm) : c64(r, 0)});
+            /* SPSel changes the active bank and therefore CpuRegs.sp. Reload it so the
+             * region epilogue cannot write the stale cached SP back over the switch. */
+            setSPV(r, b.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
+                                          Align(8)));
             emitExit(r, c64(r, pc + 4));
             return true;
         }
@@ -817,6 +827,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *v = is_reg(1) ? read(1) : c64(r, 0);
         Function *f = declFn(r, "xlt_sysreg_write", b.getVoidTy(), {i32T(r), i64T(r)});
         b.CreateCall(f, {c32(r, (uint32_t)sr), v});
+        /* SP_EL0/SP_EL1 writes may change the active bank; reload CpuRegs.sp before the
+         * region epilogue can store a stale cached value. */
+        if (sr == 0xc208 || sr == 0xe208) {
+            setSPV(r, b.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
+                                          Align(8)));
+        }
         /* A translation-control write changes how the next fetch is interpreted. End the flat
          * block so the dispatcher can re-enter the MMU-aware interpreter at the next instruction.
          */

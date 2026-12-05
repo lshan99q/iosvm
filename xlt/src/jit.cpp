@@ -111,6 +111,7 @@ bool Jit::init(std::string *error)
     add_symbol("xlt_sysreg_read", &xlt_sysreg_read);
     add_symbol("xlt_sysreg_write", &xlt_sysreg_write);
     add_symbol("xlt_pstate_write", &xlt_pstate_write);
+    add_symbol("xlt_sp_write", &xlt_sp_write);
     add_symbol("xlt_hvc", &xlt_hvc);
     add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
     add_symbol("xlt_excl_reserve", &xlt_excl_reserve);

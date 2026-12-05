@@ -1635,6 +1635,15 @@ struct P2Engine::Impl {
         }
     }
 
+    void sp_write(uint64_t value)
+    {
+        regs->sp = value;
+        if (uses_sp_elx())
+            sp_el1 = value;
+        else
+            sp_el0 = value;
+    }
+
     bool pstate_write(uint32_t code, uint64_t immediate)
     {
         switch (code) {
@@ -1669,11 +1678,12 @@ struct P2Engine::Impl {
         const uint64_t trace_end = getenv("XLT_TRACE_END") != nullptr
                                        ? strtoull(getenv("XLT_TRACE_END"), nullptr, 0)
                                        : (~static_cast<uint64_t>(0));
+        bool at_block_start = true;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             timer_update();
             uint32_t irq = 0;
-            if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
+            if (at_block_start && (pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
                 take_irq(irq);
                 continue;
             }
@@ -1726,13 +1736,18 @@ struct P2Engine::Impl {
             if (!pc_written && regs->halted == 0)
                 regs->pc = cur_pc + 4;
             count++;
+            at_block_start = insn.is_branch || insn.is_call || insn.is_return ||
+                             insn.opcode == Opcode::kEret || insn.opcode == Opcode::kSvc ||
+                             insn.opcode == Opcode::kHvc || insn.opcode == Opcode::kSmc ||
+                             insn.opcode == Opcode::kHlt || insn.opcode == Opcode::kBrk;
             if (wait_yield) {
                 wait_yield = false;
                 timer_update();
                 uint32_t irq = 0;
-                if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq))
+                if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
                     take_irq(irq);
-                else {
+                    at_block_start = true;
+                } else {
                     /* WFI/WFE with no pending interrupt is a bounded yield: let the outer
                      * dispatcher run and try the GIC again shortly. */
                     struct timespec delay = {0, 1000000};
@@ -1801,6 +1816,11 @@ bool P2Engine::sysreg_write(uint32_t reg, uint64_t value)
 bool P2Engine::pstate_write(uint32_t pstate, uint64_t immediate)
 {
     return impl_->pstate_write(pstate, immediate);
+}
+
+void P2Engine::sp_write(uint64_t value)
+{
+    impl_->sp_write(value);
 }
 
 void P2Engine::eret()
@@ -1873,6 +1893,12 @@ bool p2_sysreg_write(uint32_t reg, uint64_t value)
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate)
 {
     return g_engine != nullptr && g_engine->pstate_write(pstate, immediate);
+}
+
+void p2_sp_write(uint64_t value)
+{
+    if (g_engine != nullptr)
+        g_engine->sp_write(value);
 }
 
 bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value)

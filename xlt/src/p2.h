@@ -43,6 +43,7 @@ class P2Engine
     bool sysreg_read(uint32_t reg, uint64_t *value) const;
     bool sysreg_write(uint32_t reg, uint64_t value);
     bool pstate_write(uint32_t pstate, uint64_t immediate);
+    void sp_write(uint64_t value);
 
     /* Used by the ERET trap helper from generated code. */
     void eret();
@@ -63,6 +64,7 @@ class P2Engine
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate);
+void p2_sp_write(uint64_t value);
 bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value);
 bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value);
 bool p2_set_irq(unsigned intid, bool level);

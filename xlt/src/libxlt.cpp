@@ -122,6 +122,11 @@ extern "C" void xlt_pstate_write(uint32_t pstate, uint64_t immediate)
     (void)xlt::p2_pstate_write(pstate, immediate);
 }
 
+extern "C" void xlt_sp_write(uint64_t value)
+{
+    xlt::p2_sp_write(value);
+}
+
 extern "C" void xlt_hvc(xlt::CpuRegs *regs, uint64_t imm)
 {
     const xlt::HostOps *ops = xlt::host_ops();

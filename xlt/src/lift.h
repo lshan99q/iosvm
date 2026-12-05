@@ -44,6 +44,7 @@ void xlt_unsupported(uint64_t pc, uint64_t insn);
 void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_semihost(CpuRegs *regs);
 uint64_t xlt_cntvct();
+void xlt_sp_write(uint64_t value);
 uint64_t xlt_host_read(uint64_t addr, uint64_t size);
 void xlt_host_write(uint64_t addr, uint64_t value, uint64_t size);
 uint64_t xlt_sysreg_read(uint32_t reg);
