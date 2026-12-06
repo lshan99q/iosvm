@@ -1302,13 +1302,17 @@ struct P2Engine::Impl {
             *result = static_cast<uint64_t>(full) & mask;
         }
         const bool c = sub ? (ua >= (static_cast<uint128_t>(b) + carry)) : ((full >> bits) != 0);
-        int128_t sa = static_cast<int128_t>(sext(a, bits));
-        int128_t sb = static_cast<int128_t>(sext(b, bits)) +
-                      (sub ? static_cast<int128_t>(carry) : -static_cast<int128_t>(carry));
-        if (!sub)
-            sb = static_cast<int128_t>(sext(b, bits)) + static_cast<int128_t>(carry);
-        const int128_t sres = static_cast<int128_t>(sext(*result, bits));
-        const bool v = (sa >= 0) != (sb >= 0) && (sres >= 0) != (sa >= 0);
+        /* sext() returns the sign-extended value as uint64_t; convert through int64_t
+         * before widening to int128_t, otherwise the value is interpreted as a large
+         * positive number and V is never set. */
+        const int128_t sa = static_cast<int64_t>(sext(a, bits));
+        const int128_t sb = static_cast<int64_t>(sext(b, bits)) + static_cast<int128_t>(carry);
+        const int128_t sres = static_cast<int64_t>(sext(*result, bits));
+        /* ADD overflows when the operands have the same sign and the result
+         * differs; SUB overflows when they differ and the result differs from
+         * the first operand. */
+        const bool v = sub ? ((sa >= 0) != (sb >= 0) && (sres >= 0) != (sa >= 0))
+                           : ((sa >= 0) == (sb >= 0) && (sres >= 0) != (sa >= 0));
         set_flags((*result >> (bits - 1)) & 1, *result == 0, c, v);
         (void)b2;
     }
