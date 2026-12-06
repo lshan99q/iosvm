@@ -450,6 +450,12 @@ struct Insn {
     /* HLT/BRK/SVC raise a guest trap; the lifter decides whether it can resume. */
     bool trap = false;
 
+    /* The word is not an encoding the engine (or capstone) can identify and is not a
+     * valid-but-unimplemented instruction (LSE CASP/LDAPR stay `unsupported`).  P2
+     * delivers the architectural Undefined Instruction exception (EC 0x00) for
+     * these instead of exiting the engine. */
+    bool undefined_encoding = false;
+
     /* SBFM/UBFM insertion forms (SBFIZ/UBFIZ/SXT*) insert a field in zeros;
      * extract forms (SBFX/UBFX) shift the field down. */
     bool bitfield_insert = false;

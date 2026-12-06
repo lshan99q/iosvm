@@ -68,8 +68,10 @@ int main()
     check(engine.sysreg_write(0xda21, 0x10), "FPSR write");
     check(read_reg(engine, 0xda21) == 0x10, "FPSR round-trip");
     check(read_reg(engine, 0xc608) == 0, "ISR_EL1");
-    check(engine.sysreg_write(0xc213, 1), "PAN write");
-    check(read_reg(engine, 0xc213) == 1, "PAN round-trip");
+    check(engine.sysreg_write(0xc213, 0x400000), "PAN write");
+    check(read_reg(engine, 0xc213) == 0x400000, "PAN round-trip");
+    check(engine.sysreg_write(0xda13, 0), "PAN write (MSR encoding)");
+    check(read_reg(engine, 0xc213) == 0, "PAN clear via MSR encoding");
     check(read_reg(engine, 0xc3a0) == 0, "PAR_EL1");
     check(read_reg(engine, 0xc081) == 0, "ACTLR_EL1");
     check(read_reg(engine, 0xc807) == 0, "AIDR_EL1");

@@ -115,12 +115,12 @@ struct P2Engine::Impl {
     uint64_t tpidr_el1 = 0;
     uint64_t fpcr = 0;
     uint64_t fpsr = 0;
-    uint64_t pan = 0;
     uint64_t contextidr_el1 = 0;
     uint64_t par_el1 = 0;
     /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
     uint32_t pstate = 0x3c5;
-    static constexpr uint32_t kPstateMask = 0x001003cf;
+    static constexpr uint32_t kPstateMask = 0x005003cf; /* PAN (22), IL, DAIF, NZCV */
+    static constexpr uint32_t kPstatePan = 1u << 22;
     bool last_fault_write = false;
     uint32_t last_fault_fsc = 0;
 
@@ -815,8 +815,11 @@ struct P2Engine::Impl {
         if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL))
             return false;
         const bool el0 = current_el() == 0;
-        const bool read_ok = entry.af && (!el0 || entry.ap_user);
-        const bool write_ok = entry.af && !entry.ap_readonly && (!el0 || entry.ap_user);
+        /* PSTATE.PAN blocks EL1 data accesses to mappings that are accessible at
+         * EL0 (AP[1] == 1), producing a permission fault. */
+        const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && entry.ap_user;
+        const bool read_ok = entry.af && (!el0 || entry.ap_user) && !pan_denied;
+        const bool write_ok = entry.af && !entry.ap_readonly && (!el0 || entry.ap_user) && !pan_denied;
         const bool xn = el0 ? entry.uxn : (entry.pxn || (entry.ap_user && !entry.ap_readonly));
         const bool exec_ok = entry.af && !xn;
         if (write && !write_ok)
@@ -950,8 +953,9 @@ struct P2Engine::Impl {
                 /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
                  * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
                  * EL1 execution also honours PXN and EL0 execution honours UXN. */
-                read_ok = af && (!el0 || ap_user);
-                write_ok = af && !ap_readonly && (!el0 || ap_user);
+                const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && ap_user;
+                read_ok = af && (!el0 || ap_user) && !pan_denied;
+                write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
                 const bool xn = el0 ? uxn : (pxn || user_rw);
                 exec_ok = af && !xn;
                 if (execute && !exec_ok) {
@@ -1026,7 +1030,14 @@ struct P2Engine::Impl {
                 ec, (unsigned long long)trap_pc, from_el, (unsigned)from_spx,
                 (unsigned long long)regs->sp, (unsigned long long)sp_el1,
                 (unsigned long long)sp_el0, (unsigned)pstate, (unsigned long long)fault_addr);
+        const uint32_t old_pstate = pstate;
         pstate = 0x3c0u | 0x5u; /* EL1h, DAIF masked, IL clear */
+        /* PAN is preserved across exception entry, but when the target is EL1
+         * and SCTLR_EL1.SPAN == 0 it is set to 1 (Arm ARM D1.7, QEMU
+         * take_aarch64_exception).  All exceptions in this model target EL1. */
+        pstate |= old_pstate & kPstatePan;
+        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+            pstate |= kPstatePan;
         load_active_sp();
         regs->pc = (vbar & ~0x7ffULL) + offset;
         has_exception = true;
@@ -1086,9 +1097,13 @@ struct P2Engine::Impl {
         }
         spsr = pack_spsr();
         elr = regs->pc;
+        const uint32_t old_pstate = pstate;
         if (from_el == 0) {
             save_active_sp();
             pstate = 0x3c0u | 0x5u;
+            pstate |= old_pstate & kPstatePan;
+            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+                pstate |= kPstatePan;
             load_active_sp();
             regs->pc = (vbar & ~0x7ffULL) + 0x480;
         } else {
@@ -1099,6 +1114,9 @@ struct P2Engine::Impl {
             const bool from_spx = uses_sp_elx();
             save_active_sp();
             pstate = 0x3c5u;
+            pstate |= old_pstate & kPstatePan;
+            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+                pstate |= kPstatePan;
             if (!from_spx)
                 load_active_sp();
             regs->pc = (vbar & ~0x7ffULL) + (from_spx ? 0x280 : 0x80);
@@ -1395,8 +1413,8 @@ struct P2Engine::Impl {
         case 0xc608: /* ISR_EL1 */
             *value = 0;
             return true;
-        case 0xc213: /* PAN */
-            *value = pan;
+        case 0xc213: /* PAN: PSTATE bit 22 encoded, like QEMU aa64_pan_read */
+            *value = pstate & kPstatePan;
             return true;
         case 0xc3a0: /* PAR_EL1: last AT result; MRS must return what AT wrote */
             *value = par_el1;
@@ -1619,8 +1637,9 @@ struct P2Engine::Impl {
         case 0xda21:
             fpsr = value;
             return true;
-        case 0xc213:
-            pan = value & 1u;
+        case 0xc213: /* PAN via MRS encoding */
+        case 0xda13: /* PAN via MSR encoding (capstone keeps op1=3 for writes) */
+            pstate = (pstate & ~kPstatePan) | (value & kPstatePan);
             return true;
         case 0xc681:
             contextidr_el1 = value;
@@ -1715,6 +1734,12 @@ struct P2Engine::Impl {
     bool pstate_write(uint32_t code, uint64_t immediate)
     {
         switch (code) {
+        case 0x04: /* PAN: MSR PAN, #imm sets/clears PSTATE.PAN */
+            if (immediate & 1u)
+                pstate |= kPstatePan;
+            else
+                pstate &= ~kPstatePan;
+            return true;
         case 0x05: /* SPSel */
             save_active_sp();
             pstate = (pstate & ~1u) | ((static_cast<uint32_t>(immediate) & 1u));
@@ -1785,6 +1810,15 @@ struct P2Engine::Impl {
                 fprintf(stderr, " sp=%016llx pstate=%08x\n", (unsigned long long)regs->sp, pstate);
             }
             if (insn.unsupported) {
+                if (insn.undefined_encoding) {
+                    /* Architectural Undefined Instruction exception: ESR EC 0x00, IL 1,
+                     * ELR = address of the undefined instruction, no FAR.  The guest
+                     * vector decides whether to recover or panic. */
+                    take_exception(0x00, 0, cur_pc, 0, false);
+                    count++;
+                    at_block_start = true;
+                    continue;
+                }
                 if (error != nullptr) {
                     char buf[64];
                     std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at %llx", word,

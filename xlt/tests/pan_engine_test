@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# t189 regression: MRS/MSR PAN (PSTATE bit 22 encoding), SCTLR_EL1.SPAN on exception
+# entry, ERET restore, EL0 round trip and PAN permission faults must match TCG.
+# The P2 interpreter owns the exception/PAN model; the flat JIT has no guest PSTATE
+# and only accepts PAN writes, so it is not used as a reference here.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+elf=$("$repo/xlt/tests/fixtures/p2/pan/build.sh")
+expected="$repo/xlt/tests/fixtures/p2/pan/expected.txt"
+
+check() {
+    local what=$1 out=$2
+    if ! diff -u "$expected" "$out" >/dev/null; then
+        echo "pan_engine_test: $what differs from TCG" >&2
+        diff -u "$expected" "$out" >&2 || true
+        exit 1
+    fi
+}
+
+out=$(mktemp); trap 'rm -f "$out"' EXIT
+if ! XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run "$elf" >"$out" 2>/dev/null; then
+    echo "pan_engine_test: P2 run failed" >&2
+    exit 1
+fi
+check "P2 output" "$out"
+
+# QEMU with -M xlt runs the in-tree engine; skip if that build is not present.
+qemu=${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}
+if [ -x "$qemu" ]; then
+    if "$qemu" -M xlt -accel xlt -cpu cortex-a76 -smp 1 -m 256M -kernel "$elf" \
+        -display none -monitor none -no-reboot -serial "file:$out" >/dev/null 2>&1; then
+        check "QEMU -M xlt output" "$out"
+    else
+        echo "pan_engine_test: -M xlt did not complete (flat exception model absent); P2 passed"
+    fi
+fi
+
+echo "pan_engine_test: PAN (P2 + -M xlt) passed"

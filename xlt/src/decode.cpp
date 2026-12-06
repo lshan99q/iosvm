@@ -1674,6 +1674,13 @@ Insn decode(uint64_t pc, uint32_t word)
             out.unsupported = false;
             return out;
         }
+        /* Nothing in the encoding space matches a known or hand-decoded class.
+         * LSE encodings that we deliberately reject (CASP/LDAPR) are valid
+         * instructions and must stay host traps; everything else is an
+         * architecturally undefined encoding (UDF, the Apple 0xe7ffdeff
+         * sentinel, unallocated space).  P2 turns that into EC 0x00. */
+        const unsigned lse_class = word & 0x3f000000u;
+        out.undefined_encoding = lse_class != 0x38000000u && lse_class != 0x08000000u;
         out.unsupported = true;
         return out;
     }

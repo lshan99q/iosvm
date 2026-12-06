@@ -1141,6 +1141,30 @@ static void test_at()
     CHECK(l.operands[0].sysreg == 0xc3a0);
 }
 
+static void test_pan()
+{
+    // MSR PAN, #imm uses the PSTATE encoding (capstone pstate code 4) and writes
+    // PSTATE.PAN; MRS/MSR PAN, Xt use the system-register encoding 3,0,4,2,0.
+    Insn a = decode(0x40080000, 0xd500419f); // msr pan, #1
+    CHECK(a.opcode == Opcode::kMsr && !a.unsupported && !a.trap);
+    CHECK(a.operand_count == 2);
+    CHECK(a.operands[0].kind == OperandKind::kPstate);
+    CHECK(a.operands[0].pstate == 4);
+    CHECK(a.operands[1].kind == OperandKind::kImm && a.operands[1].imm == 1);
+
+    Insn b = decode(0x40080000, 0xd5384268); // mrs x8, pan
+    CHECK(b.opcode == Opcode::kMrs && !b.unsupported);
+    CHECK(b.operand_count == 2);
+    CHECK(b.operands[0].kind == OperandKind::kReg && b.operands[0].reg.width == 64);
+    CHECK(b.operands[1].kind == OperandKind::kSysReg && b.operands[1].sysreg == 0xc213);
+
+    Insn c = decode(0x40080000, 0xd51b4268); // msr pan, x8
+    CHECK(c.opcode == Opcode::kMsr && !c.unsupported);
+    CHECK(c.operand_count == 2);
+    CHECK(c.operands[0].kind == OperandKind::kSysReg && c.operands[0].sysreg == 0xda13);
+    CHECK(c.operands[1].kind == OperandKind::kReg && c.operands[1].reg.width == 64);
+}
+
 static void test_twomisc()
 {
     // cnt v0.8b/v2.16b: access_width 1, access_count Q-driven (8/16).
@@ -1201,6 +1225,33 @@ static void test_twomisc()
     // rev kept working for the intra-8-byte form.
     Insn w = decode(0x40080000, 0x4e201820);
     CHECK(w.opcode == Opcode::kVecRev && w.vec_op == 0);
+}
+
+static void test_undefined_encoding()
+{
+    // Architecturally undefined encodings are flagged so P2 can deliver EC 0x00
+    // to the guest vector; valid-but-unimplemented instructions stay host traps.
+    Insn a = decode(0x40080000, 0xe7ffdeffu); // Apple invalid-instruction sentinel
+    CHECK(a.unsupported);
+    CHECK(a.undefined_encoding);
+    Insn b = decode(0x40080000, 0x00001234u); // UDF #0x1234
+    CHECK(b.unsupported);
+    CHECK(b.undefined_encoding);
+    Insn c = decode(0x40080000, 0xdeadbeefu); // unallocated
+    CHECK(c.unsupported);
+    CHECK(c.undefined_encoding);
+    // CASP is a valid instruction that the engine does not implement: host trap,
+    // not a guest undefined instruction.
+    Insn d = decode(0x40080000, 0x08227cc4u);
+    CHECK(d.unsupported);
+    CHECK(!d.undefined_encoding);
+    // PRFM (literal) is a prefetch hint: already a kNop, never "undefined".
+    Insn e = decode(0x40080000, 0xd8000040u);
+    CHECK(e.opcode == Opcode::kNop);
+    CHECK(!e.undefined_encoding);
+    // An ordinary implemented instruction must never carry the flag.
+    Insn f = decode(0x40080000, 0xd503201fu);
+    CHECK(!f.unsupported && !f.undefined_encoding);
 }
 
 static void test_hint()
@@ -1418,12 +1469,14 @@ int main()
     test_lse();
     test_twomisc();
     test_at();
+    test_pan();
     test_fp_minmax_nm();
     test_aliases();
     test_vecimm();
     test_vecmax();
     test_vecdup();
     test_hint();
+    test_undefined_encoding();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);
