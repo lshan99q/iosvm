@@ -2767,8 +2767,17 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
     case Opcode::kDup: {
-        if (n < 2 || op(insn, 0).kind != OperandKind::kVec || op(insn, 1).kind != OperandKind::kReg)
-            return false;
+        if (insn.vec_op == 1) {
+            if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+                op(insn, 1).kind != OperandKind::kVec || op(insn, 1).vec_index < 0)
+                return false;
+            VecReg a = regs->v[op(insn, 1).vec], d{};
+            xlt_vec_dup_elem(insn.access_width, insn.access_count,
+                             static_cast<unsigned>(op(insn, 1).vec_index), a.lo, a.hi,
+                             &d.lo, &d.hi);
+            regs->v[op(insn, 0).vec] = d;
+            return true;
+        }
         const unsigned eb = insn.access_width;
         const unsigned lanes = insn.access_count;
         if (eb == 0 || lanes == 0 || lanes * eb > 16)

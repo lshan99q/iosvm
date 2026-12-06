@@ -1775,8 +1775,24 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kDup: {
-        if (n < 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kReg)
+        if (insn.vec_op == 1) {
+            if (n != 2 || op(0).kind != OperandKind::kVec ||
+                op(1).kind != OperandKind::kVec || op(1).vec_index < 0)
+                return false;
+            Function *f = declFn(r, "xlt_vec_dup_elem", r.B.getVoidTy(),
+                                 {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r),
+                                  ptrT(r)});
+            Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+            r.B.CreateCall(f, {c32(r, insn.access_width), c32(r, insn.access_count),
+                               c32(r, static_cast<unsigned>(op(1).vec_index)),
+                               getVlo(r, op(1).vec), getVhi(r, op(1).vec), dlo, dhi},
+                           "");
+            setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+                   insn.access_count * insn.access_width <= 8
+                       ? c64(r, 0)
+                       : r.B.CreateLoad(i64T(r), dhi));
             return false;
+        }
         const unsigned eb = insn.access_width;
         const unsigned lanes = insn.access_count;
         if (eb == 0 || lanes == 0 || lanes * eb > 16)

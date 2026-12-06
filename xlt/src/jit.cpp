@@ -129,6 +129,7 @@ bool Jit::init(std::string *error)
     add_symbol("xlt_vec_addp_scalar", &xlt_vec_addp_scalar);
     add_symbol("xlt_vec_minmax", &xlt_vec_minmax);
     add_symbol("xlt_vec_minmaxp", &xlt_vec_minmaxp);
+    add_symbol("xlt_vec_dup_elem", &xlt_vec_dup_elem);
     add_symbol("xlt_fp_round", &xlt_fp_round);
     add_symbol("xlt_fp_take_flags", &xlt_fp_take_flags);
     add_symbol("xlt_fpsr_or", &xlt::xlt_fpsr_or);

@@ -140,6 +140,10 @@ void xlt_vec_minmax(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uint
 void xlt_vec_minmaxp(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
                      uint64_t blo, uint64_t bhi, uint64_t *dlo, uint64_t *dhi);
 
+/* AdvSIMD DUP (element): broadcast source lane `index` into all destination lanes. */
+void xlt_vec_dup_elem(unsigned eb, unsigned lanes, unsigned index, uint64_t alo,
+                      uint64_t ahi, uint64_t *dlo, uint64_t *dhi);
+
 /* ADDP scalar form: sum of the two source elements, placed in lane 0. */
 void xlt_vec_addp_scalar(unsigned eb, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi);
 

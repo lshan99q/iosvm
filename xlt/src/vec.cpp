@@ -732,6 +732,18 @@ void xlt_vec_minmaxp(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uin
     *dhi = d.hi;
 }
 
+/* dup Vd.T, Vn.Ts[index]: broadcast one source element into every destination lane. */
+void xlt_vec_dup_elem(unsigned eb, unsigned lanes, unsigned index, uint64_t alo,
+                      uint64_t ahi, uint64_t *dlo, uint64_t *dhi)
+{
+    V a = get(alo, ahi), d{};
+    const uint64_t v = lane(a, index, eb);
+    for (unsigned i = 0; i < lanes; ++i)
+        put_lane(d, i, eb, v);
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
 void xlt_vec_addp_scalar(unsigned eb, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi)
 {
     V a = get(alo, ahi), d{};

@@ -1203,6 +1203,57 @@ static void test_twomisc()
     CHECK(w.opcode == Opcode::kVecRev && w.vec_op == 0);
 }
 
+static void test_vecdup()
+{
+    // DUP (element): 4S/2S/16B/8B/2D/4H with source lane index from imm5.
+    Insn a = decode(0x40080000, 0x4e0c0401u); // dup v1.4s, v0.s[1]
+    CHECK(a.opcode == Opcode::kDup && !a.unsupported && a.vec_op == 1);
+    CHECK(a.access_width == 4 && a.access_count == 4);
+    CHECK(a.operands[1].vec_index == 1);
+    Insn b = decode(0x40080000, 0x0e0c0401u); // dup v1.2s, v0.s[1]
+    CHECK(b.opcode == Opcode::kDup && b.vec_op == 1);
+    CHECK(b.access_width == 4 && b.access_count == 2);
+    Insn c = decode(0x40080000, 0x4e1f0401u); // dup v1.16b, v0.b[15]
+    CHECK(c.opcode == Opcode::kDup && c.vec_op == 1);
+    CHECK(c.access_width == 1 && c.access_count == 16);
+    CHECK(c.operands[1].vec_index == 15);
+    Insn d = decode(0x40080000, 0x0e070401u); // dup v1.8b, v0.b[3]
+    CHECK(d.access_width == 1 && d.access_count == 8);
+    CHECK(d.operands[1].vec_index == 3);
+    Insn e = decode(0x40080000, 0x4e180401u); // dup v1.2d, v0.d[1]
+    CHECK(e.opcode == Opcode::kDup && e.vec_op == 1);
+    CHECK(e.access_width == 8 && e.access_count == 2);
+    CHECK(e.operands[1].vec_index == 1);
+    Insn f = decode(0x40080000, 0x0e0a0401u); // dup v1.4h, v0.h[2]
+    CHECK(f.access_width == 2 && f.access_count == 4);
+    CHECK(f.operands[1].vec_index == 2);
+
+    // DUP (general) must keep vec_op 0.
+    Insn g = decode(0x40080000, 0x4e040c20u); // dup v0.4s, w1
+    CHECK(g.opcode == Opcode::kDup && g.vec_op == 0);
+    CHECK(g.access_width == 4 && g.access_count == 4);
+    Insn h = decode(0x40080000, 0x4e080c00u); // dup v0.2d, x0
+    CHECK(h.vec_op == 0 && h.access_width == 8 && h.access_count == 2);
+    Insn i = decode(0x40080000, 0x4e010c40u); // dup v0.16b, w2
+    CHECK(i.vec_op == 0 && i.access_width == 1 && i.access_count == 16);
+
+    // INS (element) and INS (general), byte element mov aliases.
+    Insn j = decode(0x40080000, 0x6e0c4420u); // ins v0.s[1], v1.s[2]
+    CHECK(j.opcode == Opcode::kIns && !j.unsupported);
+    CHECK(j.operands[0].vec_width == 4 && j.operands[0].vec_index == 1);
+    CHECK(j.operands[1].kind == OperandKind::kVec);
+    CHECK(j.operands[1].vec_index == 2);
+    Insn k = decode(0x40080000, 0x4e061c40u); // ins v0.h[1], w2
+    CHECK(k.opcode == Opcode::kIns && k.operands[0].vec_index == 1);
+    CHECK(k.operands[0].vec_width == 2 && k.operands[1].kind == OperandKind::kReg);
+    Insn l = decode(0x40080000, 0x4e071c20u); // mov v0.b[3], w1
+    CHECK(l.opcode == Opcode::kIns && l.operands[0].vec_width == 1);
+    CHECK(l.operands[0].vec_index == 3);
+    Insn m = decode(0x40080000, 0x0e073c01u); // umov w1, v0.b[3]
+    CHECK(m.opcode == Opcode::kUmov && m.operands[0].kind == OperandKind::kReg);
+    CHECK(m.operands[1].vec_width == 1 && m.operands[1].vec_index == 3);
+}
+
 static void test_vecmax()
 {
     // smax/umax/smin/umin: 16B, 8B, 8H, 4H, 4S, 2S.
@@ -1336,6 +1387,7 @@ int main()
     test_aliases();
     test_vecimm();
     test_vecmax();
+    test_vecdup();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

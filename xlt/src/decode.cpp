@@ -2459,8 +2459,34 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     if (out.opcode == Opcode::kDup) {
-        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
-            out.operands[1].kind != OperandKind::kReg ||
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec) {
+            out.unsupported = true;
+            return out;
+        }
+        if (out.operands[1].kind == OperandKind::kVec) {
+            /* dup Vd.T, Vn.Ts[index]: AdvSIMD copy, element form.  imm5 gives
+               the element size (lowest set bit) and the source lane index. */
+            const unsigned imm5 = (word >> 16) & 0x1fu;
+            unsigned size = 0;
+            while (size < 4 && ((imm5 >> size) & 1u) == 0)
+                size++;
+            if (size == 4) {
+                out.unsupported = true;
+                return out;
+            }
+            const unsigned eb = 1u << size;
+            const int index = static_cast<int>(imm5 >> (size + 1));
+            if (out.operands[1].vec_index != index ||
+                vec_elem_bytes(out.operands[0].vas) != eb) {
+                out.unsupported = true;
+                return out;
+            }
+            out.vec_op = 1;
+            out.access_width = static_cast<uint8_t>(eb);
+            out.access_count = vec_lanes(out.operands[0].vas);
+            return out;
+        }
+        if (out.operands[1].kind != OperandKind::kReg ||
             (out.operands[1].reg.width != 32 && out.operands[1].reg.width != 64)) {
             out.unsupported = true;
             return out;
