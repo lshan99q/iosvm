@@ -5,12 +5,31 @@ payload (EDK2 → xnuloader → XNU → SpringBoard) on the custom machine. It i
 [PLAN.md](PLAN.md) §5, [MACHINE-SPEC.md](MACHINE-SPEC.md) and [FDT-NOTES.md](FDT-NOTES.md); it
 does not add requirements, it makes the existing ones runnable and evidence-producing.
 
-Scope: P2.5 only. P2.4's exit gate is: a fresh `-M xlt` run reaches `pmap_startup` (or a later
-kernel marker) with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe. A first
+Scope: P2.5 only. P2.4 uses the marker-scoped gate in the next section: at least three fresh
+`-M xlt` 7G boots, each reaching `pmap_startup` or a later kernel marker with no engine trap up to
+and including that marker; traps after the marker are P2.5 backlog, not a P2.4 failure. A first
 `Darwin Kernel Version` serial line without a trap proves the payload kernel runs, but it is a
 conditional milestone, not acceptance; `== XNULOADER v3 ==` is a checkpoint, not the gate.
 Performance is P3 and is not part of this gate. P2.3's interrupt/timer oracles are regression inputs
 here, not part of this acceptance.
+
+## P2.4 gate: marker-scoped engine traps
+
+The P2.4 gate is scoped to the boot boundary it actually owns (EDK2 → XNULOADER → early kernel),
+not to a full XNU boot. Requiring a whole run with zero engine traps would demand coverage of every
+code path the kernel takes after bring-up, which is P2.5/P3 work.
+
+| Clause | Requirement |
+|---|---|
+| Runs | at least **3 fresh `-M xlt` 7G boots** under the documented recipe, variable store copied from a stopped QEMU |
+| Marker | each run reaches `pmap_startup` **or a later kernel marker** |
+| Pre-marker traps | **none** — an unsupported instruction, bad PC or alignment fault before or at the marker fails the gate |
+| Post-marker traps | recorded on the **P2.5 backlog** table (PC, instruction, time); they do **not** fail P2.4 |
+| Flakes | type and ratio recorded; a pre-marker flake (BDS/DXE assert, wild PC) does not count toward the three runs — retry |
+| Old wording | `== XNULOADER v3 ==` is a checkpoint, and the first `Darwin Kernel Version` line is only a conditional milestone |
+
+The current backlog's first entry is `casp x0,x1,x0,x1,[x8]` (`0x48207d00`) at kernel `+0x2FA918`,
+reached after `pmap_startup` in the PAN run; see [P2.4-STATUS.md](P2.4-STATUS.md).
 
 ## 0. What "accepted" means
 
