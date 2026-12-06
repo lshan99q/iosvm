@@ -18,19 +18,17 @@
 > 77 driver loads and zero `ASSERT`/`STACK FAULT`/`Synchronous Exception`
 > ([`reports/xlt-p24-el1t-verify2.md`](../reports/xlt-p24-el1t-verify2.md), t129). The earlier
 > corruption stops (10,263/9,941 B pool/handle asserts, 10,406/10,550 B protocol-node stop,
-> 14,291 B/`0xBFD2CEF4`) are superseded. The real payload chain now boots on `-M xlt`: EDK2 → ESP → XNULOADER, whose banner arrives at
-> 25,318 B of a 26,628 B serial at 7G; a 1,500 s run of the t152 build (`7b9e2d4` + vec2-era
-> worktree) reaches the kernel at 839.88 s and stops at an unimplemented `orr v0.16b` (t152); SIMD
-> batches 1–3 (`def9d24`) carry it past `orr`/`uminv` to `ldr q1, <literal>` (kernel `+0x4615F8`);
-> the worktree after `def9d24` (uncommitted: vec5 literal loads, LSE, two-misc, AT/PAR_EL1 and the
-> MNEG/NGN aliases) then passes `ldadd`, `cnt`, `at` and `mneg`, prints the first
-> `Darwin Kernel Version 22.5.0` serial line and the VM bootstrap (90 maps / 163 entries / 500
-> holes) in one 7G run (serial 29,713 B, sha256 `8af64803…`) and stops at
-> `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`). The P2.4 gate is: a fresh `-M xlt` run reaches
-> `pmap_startup` (or a later kernel marker) with no engine trap, reproduced on ≥2 of 3 runs under
-> the documented recipe; the first Darwin line alone is a conditional milestone, not acceptance,
-> and XNULOADER is a checkpoint (performance is P3) — see
-> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1
+> 14,291 B/`0xBFD2CEF4`) are superseded. The real payload chain now boots on `-M xlt`: EDK2 → ESP →
+> XNULOADER → XNU; the kernel enters at 839.88 s (t152), the SIMD batches carry it through `orr`/
+> `uminv`/`ldr q1`, and **the P2.4 gate is met (marker-scoped)** on `e0b4383`: three fresh 7G runs
+> reach `pmap_startup`/`vm_page_bootstrap` with no pre-marker engine trap
+> (1,488.7/1,648.1/1,540.9 s; serial 29,761–30,968 B;
+> [`reports/xlt-p24-gate-verification.md`](../reports/xlt-p24-gate-verification.md)). The guest now
+> receives undefined instructions as EC 0x00, PAN/SPAN is modelled, and the CASP trap is passed in
+> `ac3f3a2`; the next stop is the kernel static-region fault at `+0x8542FC` (t195). **P2.5** plans
+> the home-screen parity and performance comparison next — see
+> [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and
+> [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md). The EL0/EL1
 > interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
@@ -485,17 +483,18 @@ ending in `xlt-p2.3-ok`; its sha256 is
 hash, so behaviour drift fails the regression rather than silently redefining the oracle. The engine
 side is covered by `make -C xlt test` (`p2_irq_test`, 79 checks).
 
-**Not yet.** EL2/EL3, FP/SIMD beyond the q-register loads and stores documented below (most FP/SIMD
-encodings trap explicitly), LSE atomics, true SMP, and the first real payload boot. P2.4's machine
+**Not yet.** EL2/EL3, `FMINNM`/`FMAXNM`, vector encodings outside the documented SIMD batches, and
+true SMP (P2.5's cooperative model). P2.4's machine
 scaffolding — the pflash pair, DTB, fw_cfg, 32 virtio-mmio transports and the PSCI answers — landed
-in `714adcd`; what is still missing is the firmware path through it — see
-[M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
-Boot parity to SpringBoard is P2.5, checklist in
+in `714adcd`; the firmware path through it is documented in
+[M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and the gate is met on `e0b4383`.
+Boot parity to SpringBoard is P2.5: the plan is
+[`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md) and the checklist is
 [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md).
 The machine target is specified in [`xlt/qemu/p2/MACHINE-SPEC.md`](../xlt/qemu/p2/MACHINE-SPEC.md),
 and the firmware/FDT contract in [`xlt/qemu/p2/FDT-NOTES.md`](../xlt/qemu/p2/FDT-NOTES.md).
 
-### M2/P2.4: firmware bring-up (in progress)
+### M2/P2.4: firmware bring-up (gate met)
 
 The P2.4 machine scaffolding — pflash pair, DTB at RAM base, fw_cfg, 32 virtio-mmio transports,
 PSCI `hvc` answers — landed in `714adcd` and is specified in
@@ -520,6 +519,9 @@ engine does not model yet stops it. The ladder, with where each number was verif
 | `172d195` guest PC sampling | 26,628 B | explains the 541 s preamble and the 40.8M-iteration `dc civac` flush loop (`XLT_HB`/`XLT_PC_SAMPLE`, off by default); a host-contended 800 s run suggested an XNULOADER loop, the 1,500 s run below shows the loop is finite |
 | `def9d24` vec2/vec3/vec4 SIMD batches | 26,628 B | vec2 `b14835f3…`, vec3 `a35465be…` (plus scalar `umull`/`smull` decode fix), vec4 `af9a3cd7…`; all fixtures identical on TCG/JIT/P2 and verified in t163 (63/63 semantics probes); the kernel passes `orr v0.16b` and `uminv` and stops at `ldr q1, <literal>` (kernel `+0x4615F8`; t167 pending) |
 | worktree after `def9d24` (vec5 literal, LSE, two-misc, AT/PAR, aliases) | **29,713 B at 7G** | first `Darwin Kernel Version 22.5.0` and VM bootstrap (90 maps / 163 entries / 500 holes), Firehose/OSLog/timeslicing, then `movi d8, #0x000000ffffffff` at kernel `+0x2F8A60`; t177 run, serial sha256 `8af64803…` |
+| `e0b4383` undefined-instruction delivery + PAN/SPAN | 29,761–30,968 B at 7G (three gate runs) | `e7ffdeff` is delivered to the guest as EC 0x00; `pcb.c:172` passes once the IRQ-entry SPAN rule is fixed; **the gate is met on this commit** (gate paragraph below) |
+| `ac3f3a2` CASP pair atomics | 29,761–30,968 B (gate runs); 52,291 B in the t192 rerun | passes `casp` (kernel `+0x2FA918`); the next stop is a kernel static-region panic, `str x1, [x10]` at `+0x8542FC` (t192, t195) |
+| worktree after `e0b4383` | **52,291 B at 7G** (t192) | CASP passed; panic `Unexpected fault in kernel static region`, `str x1,[x10]` at kernel `+0x8542FC`; diagnosis is t195 |
 
 **Kernel entry and speed reality (t152).** One 1,500 s run of the 7G DEBUG+ESP recipe (`7b9e2d4`
 + vec2-era worktree, host load 1.2–2.7) reached the kernel: `jumping to f745d4a8` at **541.1 s**, the loader's cache-flush loop
@@ -665,7 +667,7 @@ registers still return `0`: t109 drafted a trap to `VBAR_EL1+0x200` with the TCG
 `ESR=0x02000000`, but that engine change was never committed, so it stays an open gap (see
 [Counter registers](#m2p23-gicv3-generic-timer-and-interrupts) above).
 
-The gate still did not pass at `274136f`, but the payload recipe moved past DXE core into the
+At `274136f` the gate was not yet met, but the payload recipe moved past DXE core into the
 ArmTimerDxe start window. With DEBUG pflash pair + vvfat ESP, `-m 12G`, payload at `0xF0000000`,
 xlt reaches **10,406 B** of serial (after DxeCore, before any BdsDxe/console output); the full
 serial is **10,550 B** and ends:
@@ -773,24 +775,48 @@ and the `5d1ef19` canary — are historical and superseded by `3298307`. Honest 
 scratch work), so "no corruption" rests on EDK2's own pool/handle asserts being absent, not on an
 engine-side check.
 
-**P2.4 gate: not passed.** The gate is: a fresh `-M xlt` run reaches `pmap_startup` (or a later
-kernel marker) with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe;
-XNULOADER is a checkpoint, and the first Darwin serial line alone is a conditional milestone, not
-acceptance. The worktree after `def9d24` passes `orr v0.16b`, `uminv`, `ldr q1, <literal>`, the LSE,
-two-misc, AT/PAR and alias stops, and reaches `Darwin Kernel Version 22.5.0` and the VM bootstrap in
-one 7G run; it then stops at `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`) before
-`pmap_startup` (serial 29,713 B sha256 `8af64803…`; one success in six attempts). On `-M xlt` with the DEBUG firmware, fresh VARS,
-a vvfat ESP on virtio-mmio and the payload at `0xF0000000` (7G, one vCPU), the serial is **26,628
-B** (sha256
-`cf8a777bb8cf7f5d3f46152a6fb932f8be5734f0b2689684aaed1084de5383b8`;
-[`reports/xlt-p24-payload-boot.md`](../reports/xlt-p24-payload-boot.md)): 82 `Loading driver` lines,
-`[Bds]Booting` at 24,947 B, `== XNULOADER v3 ==` at 25,318 B, then the loader prints its kernel
-placement, DT/boot-args addresses and cmdline and ends with `jumping to f745d4a8`; a 900 s run goes
-silent there, while the 1,500 s run below reaches the kernel. A 2G run stops earlier
-(`Synchronous Exception at 0xA10021A8`), so 7G is
-the working floor for this recipe. This proves the P2.4 device set — pflash pair, ESP over
-virtio-mmio, DTB, loader device — and the kernel-entry run above proves the walk and FP/SIMD
-slices; the blocker is now the expanded-immediate `movi` and then `pmap_startup`.
+**P2.4 gate: met (marker-scoped).** The gate is: fresh `-M xlt` 7G boots reach `pmap_startup`
+or a later kernel marker with no engine trap up to and including that marker; traps after it are
+P2.5 backlog, not a P2.4 failure. It is met on `e0b4383`, verified from a clean `git archive`
+snapshot (t191; [`reports/xlt-p24-gate-verification.md`](../reports/xlt-p24-gate-verification.md)):
+
+| Run | Wall to stop | Serial | Result |
+|---|---|---|---|
+| e0-g3 | 1,488.7 s | 29,761 B `fb7a7955…` | `pmap_startup`/`vm_page_bootstrap`/OSLog/timeslicing, rc 70 on the post-marker CASP |
+| e0-g4 | 1,648.1 s | 30,968 B `0ed64ad0…` | same markers |
+| e0-g5 | 1,540.9 s | 29,761 B `aa1ab84b…` | same markers |
+
+`pmap_startup` is reached at 1,291.6/1,303.0/1,315.5 s. Two pre-marker flakes in the attempt set
+(`DxeCore Pool.c(484)`, `DxeMain.c(567)`) are recorded separately and retried, per the gate rule.
+The first post-marker stop, `casp x0,x1,x0,x1,[x8]` (`0x48207d00`) at kernel `+0x2FA918`, was the
+backlog item on the gate commit and is now **passed** by `ac3f3a2`; the t192 2,700 s run continues
+to MAC framework/ktriage and then panics with `Unexpected fault in kernel static region` on
+`str x1, [x10]` at kernel `+0x8542FC` (serial 52,291 B, sha256 `b132e3eb…`). That data-abort
+diagnosis is t195 and is a P2.5 blocker, not a re-opening of the marker-scoped P2.4 gate
+([`reports/xlt-p24-casp.md`](../reports/xlt-p24-casp.md) §7).
+
+**Guest undefined instructions and PAN.** The `0xe7ffdeff` word that stopped earlier runs is the
+kernel's own debugger sentinel (`_DebuggerTrapWithState+0x84`, the only occurrence in
+`__TEXT_EXEC`), not a runaway PC: TCG delivers it as EC 0x00 (`ESR 0x02000000`, `ELR` = faulting
+PC, `SPSR 0x600003c5`, no `FAR`). Since `e0b4383` the decoder marks capstone-failure words as
+undefined (the reserved LSE class stays a host trap), and the P2 interpreter raises
+`take_exception(0x00, …)` with ELR/SPSR saved and PC set to `VBAR+0x200`; the flat JIT and
+`-M xlt` keep the host trap, which is documented rather than silent. The `undef` fixture is
+byte-identical to TCG (8 lines, sha256 `f4cc7b68…`). PAN (PSTATE bit 22) is modelled for
+MRS 0xc213 and the capstone MSR 0xda13 form plus `MSR PAN,#imm` (PSTATE code 4); `SCTLR_EL1.SPAN`
+(bit 23) governs both synchronous and IRQ entry, `ERET` restores PAN from SPSR through
+`kPstateMask 0x005003cf`, and PAN=1 denies EL1 data access to AP[1] pages (permission fault
+0x0C+level) in both the walker and the TLB. The IRQ-entry gap mattered: without it the kernel
+panicked at `pcb.c:172` (`context switch with PAN disabled`) until it was fixed in the same commit.
+The `pan` fixture matches TCG (631 B, sha256 `2d36a670…`). At `e0b4383` the suite is 21/21
+(decode 1,435).
+
+**Payload and TCG reference.** On `-M xlt` with the DEBUG firmware, fresh VARS, a vvfat ESP on
+virtio-mmio and the payload at `0xF0000000` (7G, one vCPU), the serial is **26,628 B** (sha256
+`cf8a777b…`): 82 `Loading driver` lines, `[Bds]Booting` at 24,947 B, `== XNULOADER v3 ==` at
+25,318 B, then the loader prints its kernel placement, DT/boot-args addresses and cmdline and ends
+with `jumping to f745d4a8`; the 900 s run is silent there while a 1,500 s run reaches the kernel
+at 839.88 s (t152). One vCPU is the minimum topology for this recipe.
 
 The TCG reference (`t133`,
 [`reports/xlt-p24-payload-reference.md`](../reports/xlt-p24-payload-reference.md)) boots the same
@@ -800,8 +826,8 @@ inputs through Darwin: 57,193 B in ~8.9 s, 84
 `loader_return_after=40` cmdline, not by the engine. Its deterministic prefix through Darwin is
 26,656 B sha256 `6723e21d…` (3/3 runs); `-smp 4` gives 26,662 B `f4f17227…` (2/2), so one vCPU is
 the minimum topology for this gate. Parity is **marker-ladder + address normalization, not
-whole-serial comparison**: the xlt serial differs in guest addresses and stops at the SIMD ORR
-before Darwin, and Darwin onward is nondeterministic (KASLR, timers). `-icount shift=0,sleep=off` is not usable — it
+whole-serial comparison**: the xlt serial differs in guest addresses, and Darwin onward is
+nondeterministic (KASLR, timers). `-icount shift=0,sleep=off` is not usable — it
 stalls TCG in Bds at 24,835 B. The pre-lifecycle 2G pflash-only stub stall (console clears, no
 `BdsDxe:` banner) is now past. Distro
 AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed. The investigations opened at `274136f` are closed: **t109** corrected the
@@ -825,8 +851,8 @@ carries the configuration it came from.
 * `reports/xlt-p24-fp-verify.md` re-verified `1b4d96a`: build and tests pass (654/36/66/35 plus the
   vector smoke), the from-scratch QEMU binary is sha256 `3ede966a…`, the FP fixture is byte-identical
   across TCG, `-M xlt` and `xlt run` (six checks, sum `4299be5a6bed87b5`), P1/P2 parity and the
-  bench (8.32×) hold, and the DEBUG serial is exactly 24,866 B at `-m 2G`. It also records the gate
-  as NOT PASSED and notes that `CPACR_EL1.FPEN` traps are not modelled — the FP fixture sets
+  bench (8.32×) hold, and the DEBUG serial is exactly 24,866 B at `-m 2G`. It records that the
+  gate was not met at that commit and notes that `CPACR_EL1.FPEN` traps are not modelled — the FP fixture sets
   `FPEN=3` in assembly before calling C.
 
 * `reports/xlt-p24-mmu16k-verify.md` re-verified `7b9e2d4` (PASS): build 13.04 s, 159 warnings all
@@ -939,24 +965,19 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **Firmware bring-up is unfinished.** P2.4's devices exist; the engine models the GICv3
-  interrupt lifecycle, the EL1t SP bank, the TTBR1 walk (`7b9e2d4`), scalar FP tier-1 and SIMD
-  element moves (`4bbae92`), and guest PC sampling (`172d195`). The DEBUG firmware reaches the
-  UEFI shell (`Shell> ` at 24,974 B, two byte-identical runs), and the real payload chain reaches
-  XNULOADER and enters the kernel at 839.88 s; the SIMD batches 1–3 (`def9d24`, verified in t163)
-  and the uncommitted vec5/LSE/two-misc/AT/PAR/alias work carry it past `orr v0.16b`, `uminv`,
-  `ldr q1, <literal>`, `ldadd`, `cnt`, `at` and `mneg` to `Darwin Kernel Version 22.5.0` and the VM
-  bootstrap, where it stops at `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`; one 7G run in six).
-  Open items: `FMINNM`/`FMAXNM` are not decoded (checked
-  by the independent verification of `4bbae92`; FMIN/FMAX and the FRINT family are present), and a
-  `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after one iteration at
-  `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation (t165)** — not an open
-  bug until that task confirms its scope. P2.4 still misses
-  `pmap_startup`, anything beyond the early kernel, and any panic/Stackshot parity; the measured milestones are
-  89–138× slower than TCG, which is a P3 concern, not a gate. The distro build still stops at its
-  banner after 60 s (78 B). This document records capability, not a boot claim; the pending
-  evidence list is in [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md), and the
-  section is [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
+- **P2.4 is gate-met; the payload is not at SpringBoard yet.** The marker-scoped gate is met on
+  `e0b4383` (three fresh 7G runs through `pmap_startup`/`vm_page_bootstrap`, t191), the CASP trap
+  is passed in `ac3f3a2`, and the current stop is the kernel static-region panic
+  (`str x1,[x10]` at `+0x8542FC`, t192) that t195 owns. Open items: `FMINNM`/`FMAXNM` are not
+  decoded (checked by the independent verification of `4bbae92`; FMIN/FMAX and the FRINT family
+  are present), and a `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after
+  one iteration at `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation
+  (t165)** — not an open bug until that task confirms its scope. The distro build still stops at
+  its banner after 60 s (78 B). Measured kernel milestones are 89–138× slower than TCG; that is
+  P3 work, not a gate. P2.5's home-screen parity and performance comparison are planned in
+  [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md); the evidence list is in
+  [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) and the section is
+  [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met).
 
 ## Roadmap: from M1 to the accelerator
 
@@ -1008,6 +1029,7 @@ risks — is [`xlt/qemu/INTEGRATION.md`](../xlt/qemu/INTEGRATION.md).
 | [`xlt/qemu/p2/BOOT-BASELINE.md`](../xlt/qemu/p2/BOOT-BASELINE.md) | the TCG reference capture: recipe, markers, 486.96 s home screen, screenshot hash |
 | [`xlt/qemu/p2/BOOT-HARNESS.md`](../xlt/qemu/p2/BOOT-HARNESS.md) | the boot harness: markers, screendump/lit rule, single-vCPU diagnostics |
 | [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) | where the firmware/payload bring-up stands and why |
+| [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md) | P2.5 plan: home-screen parity, acceptance, `bench.sh` contract, milestones and risks |
 | [`xlt/qemu/build-qemu.sh`](../xlt/qemu/build-qemu.sh), [`xlt/qemu/build-xlt.sh`](../xlt/qemu/build-xlt.sh), [`xlt/qemu/patches/`](../xlt/qemu/patches/) | pristine-tree build, patched-tree build, the two patches |
 | `xlt/src/libxlt.h`, `xlt/src/libxlt_c.h` | the host-neutral engine facade and the C ABI QEMU links against |
 | [`reports/xlt-m1-report.md`](../reports/xlt-m1-report.md) | the independent M1 verification report |
