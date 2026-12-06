@@ -335,6 +335,11 @@ Opcode map_opcode(unsigned int id)
     switch (id) {
     case ARM64_INS_NOP:
         return Opcode::kNop;
+    case ARM64_INS_HINT:
+        /* Unallocated HINT encodings (imm7 >= 7, e.g. the Darwin kernel's
+         * `hint #0x45`) are architectural no-ops.  Allocated hints keep
+         * their own capstone ids (nop/yield/wfe/wfi/sev/sevl). */
+        return Opcode::kNop;
     case ARM64_INS_PRFM:
     case ARM64_INS_PRFUM:
         return Opcode::kNop;
@@ -1647,6 +1652,17 @@ Insn decode(uint64_t pc, uint32_t word)
     }
     if (cs_disasm_iter(state.handle, &code, &size, &address, state.insn) == 0 ||
         state.insn->size != 4) {
+        /* Unallocated HINT encodings (0xd503201f | imm7 << 5) are
+         * architecturally no-ops; capstone 4.0.2 fails on imm7 >= 7 (the
+         * Darwin kernel uses `hint #0x45`) and the OS-visible semantics are
+         * "no operation", matching QEMU.  The allocated low values
+         * (nop/yield/wfe/wfi/sev/sevl) still decode through capstone above. */
+        if ((word & 0xfffff01fu) == 0xd503201fu) {
+            out.opcode = Opcode::kNop;
+            out.mnemonic = "hint";
+            out.operand_count = 0;
+            return out;
+        }
         if (decode_bitfield_alias(word, &out)) {
             return out;
         }

@@ -1203,6 +1203,41 @@ static void test_twomisc()
     CHECK(w.opcode == Opcode::kVecRev && w.vec_op == 0);
 }
 
+static void test_hint()
+{
+    // The whole HINT space decodes as a no-op; allocated low values keep their
+    // dedicated opcodes (nop/yield/wfe/wfi/sev/sevl), everything from imm7 up is
+    // the unallocated HINT class the Darwin kernel executes (e.g. #0x45).
+    static const Opcode low[] = {Opcode::kNop,  Opcode::kYield, Opcode::kWfe,
+                                 Opcode::kWfi,  Opcode::kSev,   Opcode::kSevl};
+    for (unsigned imm = 0; imm < 128; ++imm) {
+        const uint32_t word = 0xd503201fu | (imm << 5);
+        Insn i = decode(0x40080000, word);
+        CHECK(!i.unsupported);
+        if (imm < 6)
+            CHECK(i.opcode == low[imm]);
+        else if (imm == 6 || imm == 7)
+            CHECK(i.opcode == Opcode::kWfe); // WFIT/WFET timeout variants
+        else {
+            CHECK(i.opcode == Opcode::kNop);
+            CHECK(i.operand_count == 0);
+        }
+    }
+    Insn k = decode(0x40080000, 0xd50328bfu); // hint #0x45 (kernel +0x2CC208)
+    CHECK(k.opcode == Opcode::kNop && !k.unsupported);
+    Insn b = decode(0x40080000, 0xd503245fu); // bti c
+    CHECK(b.opcode == Opcode::kNop && !b.unsupported);
+    Insn e = decode(0x40080000, 0xd503221fu); // esb
+    CHECK(e.opcode == Opcode::kNop && !e.unsupported);
+    Insn c = decode(0x40080000, 0xd503229fu); // csdb
+    CHECK(c.opcode == Opcode::kNop && !c.unsupported);
+    // WFET/WFIT keep WFE semantics (imm 6 and 7).
+    Insn w6 = decode(0x40080000, 0xd50320dfu);
+    CHECK(w6.opcode == Opcode::kWfe);
+    Insn w7 = decode(0x40080000, 0xd50320ffu);
+    CHECK(w7.opcode == Opcode::kWfe);
+}
+
 static void test_vecdup()
 {
     // DUP (element): 4S/2S/16B/8B/2D/4H with source lane index from imm5.
@@ -1388,6 +1423,7 @@ int main()
     test_vecimm();
     test_vecmax();
     test_vecdup();
+    test_hint();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);
