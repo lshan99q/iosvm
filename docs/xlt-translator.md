@@ -19,8 +19,9 @@
 > ([`reports/xlt-p24-el1t-verify2.md`](../reports/xlt-p24-el1t-verify2.md), t129). The earlier
 > corruption stops (10,263/9,941 B pool/handle asserts, 10,406/10,550 B protocol-node stop,
 > 14,291 B/`0xBFD2CEF4`) are superseded. The real payload chain now boots on `-M xlt`: EDK2 → ESP → XNULOADER, whose banner arrives at
-> 25,318 B of a 26,628 B serial at 7G, and the run then goes silent after `jumping to f745d4a8` —
-> the P2.4 gate is now "kernel entry + first Darwin output on `-M xlt`" (t135/t136) — see
+> 25,318 B of a 26,628 B serial at 7G; a 1,500 s run reaches the kernel at 839.88 s and stops at an
+> unimplemented `orr v0.16b` — the P2.4 gate is now "kernel progress past the SIMD batch to
+> `pmap_startup` and the first Darwin output on `-M xlt`" (t152) — see
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1
 > interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
@@ -504,6 +505,34 @@ engine does not model yet stops it. The ladder, with where each number was verif
 | `5d1ef19` GICv3 IRQ lifecycle | 9,868 B (M0 minimal firmware, 2G); 9,823 B on the 12G+ESP recipe | `STACK FAULT: Buffer Overflow at 0x4796E08C` = `CoreFreePoolI+0xA8` (the `bl __stack_chk_fail` return site), after DxeCore and inside the ArmTimerDxe window, before BdsDxe; non-deterministic — a sibling run ends at `Hand/Handle.c(72)` instead; superseded by `a27d394` |
 | `a27d394` EL1t IRQ bank and vector | 10,263 B and 9,941 B on the M0 2G run (non-deterministic) | after the ArmTimerDxe load: `Pool.c(710): Head->Signature` at 10,263 B, or `Hand/Handle.c(946): CR has Bad Signature` at 9,941 B; no `STACK FAULT`, no synchronous exception (`P2EXC`/`P2FAULT` silent), no canary mismatch; superseded by `3298307` |
 | `3298307` EL1t SP bank across JIT regions + IRQ at block boundaries | **24,974 B ending `Shell> `** (M0 2G, two byte-identical runs, sha256 `bf13dfcf…`) | reaches `UEFI Interactive Shell` and the shell prompt; 77 `Loading driver` lines; zero `ASSERT`, `STACK FAULT`, `Synchronous Exception`; `0xBFD2CEF4` absent; `P2EXC`/`P2FAULT` = 0 |
+| `7b9e2d4` TTBR1 walk: per-TTBR `T1SZ`, start level, index width | 26,628 B at 7G (unchanged) | kernel-entry "no trace" report was a 4 KiB TTBR1 walk bug, not a 16 KiB page size: `T1SZ=26` starts at L1 with 8 valid index bits, and the old code masked to 9 and read entry `0x1c0` instead of `0xc0`; the `mmu16k` fixture is byte-identical to TCG (`3e5b9b54…`), and the stop after the jump moves to `stnp x8,x9,[x3]` at kernel `+0x6a0ce0` |
+| `4bbae92` scalar FP tier-1, SIMD element moves, LDNP/STNP, bad-PC | 26,628 B at 7G; no new stop within 800 s | FP oracle 176 lines / 5,387 B sha256 `3cac1e86…` identical to TCG (FMIN/FMAX, FCVT, FPSR sticky flags, FPCR.FZ/DN/RMode verified); the old `stnp`/`fmov`/`ins` stops are passed; a branch to an unmapped PC reports `xlt: bad PC` instead of a guest crash |
+| `172d195` guest PC sampling | 26,628 B | explains the 541 s preamble and the 40.8M-iteration `dc civac` flush loop (`XLT_HB`/`XLT_PC_SAMPLE`, off by default); a host-contended 800 s run suggested an XNULOADER loop, the 1,500 s run below shows the loop is finite |
+| worktree (uncommitted `vec2` batch) | 26,628 B | SIMD integer/logic batch (`AND/ORR/EOR/MOVI/ADD/SUB/CMEQ/BSL/EXT`); the fixture is identical on TCG, JIT and P2 (sha256 `b14835f3…`); the kernel then stops at its first `orr v0.16b` (`0x4ea11c00`, kernel `+0x4615E4`, `ingcache_zone+0x24`) |
+
+**Kernel entry and speed reality (t152).** One 1,500 s run of the 7G DEBUG+ESP recipe (host load
+1.2–2.7) reached the kernel: `jumping to f745d4a8` at **541.1 s**, the loader's cache-flush loop
+(40,797,695 `dc civac` iterations) from ~565 s to ~835 s (≈265–275 s), and the first kernel
+instruction at **839.88 s**. The run ends with `xlt: unsupported P2 instruction 4ea11c00 at
+fffffff0074655e4` — `orr v0.16b, v0.16b, v1.16b`, kernel `__TEXT` offset `0x4615E4`, nearest
+symbol `ingcache_zone+0x24` — rc 70, serial still 26,628 B and no Darwin banner. Throughput is
+≈0.76 M retired instructions/s; against TCG (kernel entry 6.07 s, `pmap_startup` 7.04 s, panic
+8.23 s) the measured milestones are **89–138× slower**. This is a functional milestone — the
+engine executes the loader and early kernel initialization; speed is P3 work, not a P2.4
+acceptance criterion. The long run is a single measurement at the stated host load; 7G runs are
+contention-sensitive. Evidence:
+[`reports/xlt-p24-long-kernel-entry.md`](../reports/xlt-p24-long-kernel-entry.md) and
+[`reports/xlt-p24-kernel-sampling.md`](../reports/xlt-p24-kernel-sampling.md).
+
+**Kernel ISA coverage (t146).** A static audit of the payload's `__TEXT_EXEC,__text` (2,212,228
+instructions; 453,988 unique encodings; 25,601,640 B XNUP payload) puts decoder support at
+**2,207,886 instructions / 99.804%** (4,342 trap, 0.196%). The largest gaps are `smull` (580),
+`ld1.b` (215), `tbl.16b` (178) and the `ushll`/`uaddw`/`uzp1`/`cnt` families; `udf`/`.long`
+(915/176) are data-in-text false positives. There is no PMULL, SHA, AES or LSE in the audited
+text, consistent with the arm64/ARMv8.0 payload audit. The scan cannot source-verify the live
+`orr v0.16b` word at the stop because the loader patches/transforms the image; it is
+representative of the instruction mix, not of that one word
+([`reports/xlt-p24-kernel-isa-coverage.md`](../reports/xlt-p24-kernel-isa-coverage.md)).
 
 Byte counts are only comparable at the same `-m`: wider addresses add bytes (24,947 B at `-m 7G` is
 +81 B, one extra hex digit in 81 driver-address lines), and a 2G run can stop earlier than a 7G run
@@ -660,16 +689,19 @@ and the `5d1ef19` canary — are historical and superseded by `3298307`. Honest 
 scratch work), so "no corruption" rests on EDK2's own pool/handle asserts being absent, not on an
 engine-side check.
 
-**P2.4 gate: not passed — the payload chain reaches XNULOADER, the kernel entry produces no
-output.** On `-M xlt` with the DEBUG firmware, fresh VARS, a vvfat ESP on virtio-mmio and the
-payload at `0xF0000000` (7G, one vCPU, 900 s), the serial is **26,628 B** (sha256
+**P2.4 gate: not passed — the payload chain enters the kernel but stops at the first unmodelled
+SIMD instruction before `pmap_startup`/Darwin.** On `-M xlt` with the DEBUG firmware, fresh VARS,
+a vvfat ESP on virtio-mmio and the payload at `0xF0000000` (7G, one vCPU), the serial is **26,628
+B** (sha256
 `cf8a777bb8cf7f5d3f46152a6fb932f8be5734f0b2689684aaed1084de5383b8`;
 [`reports/xlt-p24-payload-boot.md`](../reports/xlt-p24-payload-boot.md)): 82 `Loading driver` lines,
 `[Bds]Booting` at 24,947 B, `== XNULOADER v3 ==` at 25,318 B, then the loader prints its kernel
-placement, DT/boot-args addresses and cmdline and ends with `jumping to f745d4a8` — no Darwin, no
-panic, no host exception. A 2G run stops earlier (`Synchronous Exception at 0xA10021A8`), so 7G is
+placement, DT/boot-args addresses and cmdline and ends with `jumping to f745d4a8`; a 900 s run goes
+silent there, while the 1,500 s run below reaches the kernel. A 2G run stops earlier
+(`Synchronous Exception at 0xA10021A8`), so 7G is
 the working floor for this recipe. This proves the P2.4 device set — pflash pair, ESP over
-virtio-mmio, DTB, loader device — and moves the blocker to **guest kernel entry** (t135/t136).
+virtio-mmio, DTB, loader device — and the kernel-entry run above proves the walk and FP/SIMD
+slices; the blocker is now the next SIMD batch and then `pmap_startup`/Darwin.
 
 The TCG reference (`t133`,
 [`reports/xlt-p24-payload-reference.md`](../reports/xlt-p24-payload-reference.md)) boots the same
@@ -679,8 +711,8 @@ inputs through Darwin: 57,193 B in ~8.9 s, 84
 `loader_return_after=40` cmdline, not by the engine. Its deterministic prefix through Darwin is
 26,656 B sha256 `6723e21d…` (3/3 runs); `-smp 4` gives 26,662 B `f4f17227…` (2/2), so one vCPU is
 the minimum topology for this gate. Parity is **marker-ladder + address normalization, not
-whole-serial comparison**: the xlt serial differs in guest addresses and stops before Darwin, and
-Darwin onward is nondeterministic (KASLR, timers). `-icount shift=0,sleep=off` is not usable — it
+whole-serial comparison**: the xlt serial differs in guest addresses and stops at the SIMD ORR
+before Darwin, and Darwin onward is nondeterministic (KASLR, timers). `-icount shift=0,sleep=off` is not usable — it
 stalls TCG in Bds at 24,835 B. The pre-lifecycle 2G pflash-only stub stall (console clears, no
 `BdsDxe:` banner) is now past. Distro
 AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed. The investigations opened at `274136f` are closed: **t109** corrected the
@@ -689,7 +721,8 @@ byte-identical to TCG), **t110**'s pool watch found no deterministic overwrite o
 handle signatures — the freed-path line is consistent with unload/use-after-free ordering — and
 **t112**'s minimal serial-only firmware reproduces the failure without the graphics stack and shows
 that timer/IRQ injection is needed for it. The a27d394 pool/handle corruption writer (t126) is historical: `3298307` removed the path, and
-the payload-chain stop is now a kernel-entry problem, not a device or repeatable pool store.
+the payload-chain stop is now an unimplemented SIMD instruction inside the kernel, not a device or
+repeatable pool store.
 
 Verification status: two independent clean-snapshot runs back the ladder, and each number above
 carries the configuration it came from.
@@ -706,6 +739,18 @@ carries the configuration it came from.
   bench (8.32×) hold, and the DEBUG serial is exactly 24,866 B at `-m 2G`. It also records the gate
   as NOT PASSED and notes that `CPACR_EL1.FPEN` traps are not modelled — the FP fixture sets
   `FPEN=3` in assembly before calling C.
+
+* `reports/xlt-p24-mmu16k-verify.md` re-verified `7b9e2d4` (PASS): build 13.04 s, 159 warnings all
+  from LLVM headers, 5/5 tests (decode 654, exclusive 36, p2_idregs 66, p2_irq 79, vector smoke),
+  from-scratch QEMU 1971/1971 sha256 `d079cc6a…`, mmu16k identical to TCG, P1/P2 parity and the
+  78 B distro baseline hold.
+* `reports/xlt-p24-commit-verify.md` independently verified `4bbae92` and `172d195` (PASS): FP
+  oracle 176 lines / 5,387 B sha256 `3cac1e86…` byte-identical to TCG; the STNP/bad-PC fixture
+  prints `stnp-ldnp-pair-ok` then `xlt: bad PC`; both commits build clean with 5/5 tests
+  (decode 727) and no binaries or secrets. Two non-blocking notes: `FMINNM`/`FMAXNM` are still not
+  decoded, and sampling records JIT blocks at translation time (so JIT samples are approximate);
+  the B-snapshot accelerator build needed an environmental dtc-subproject workaround because the
+  network was blocked, not a code change.
 
 Tooling note: since `a67dc8d` the boot harness (`xlt/qemu/p2/boot.sh`) defaults `--machine xlt` to
 `--smp 1`, prints that such runs are P2.4 diagnostics rather than P2.5 parity evidence, and takes
@@ -804,17 +849,21 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **Firmware bring-up is unfinished.** P2.4's devices exist and the engine models the GICv3
-  interrupt lifecycle and the EL1t SP bank across JIT regions; after `3298307` the DEBUG
-  ArmVirtQemu M0 2G boot reaches the UEFI shell — `Shell> ` at 24,974 B, byte-identical in two
-  runs, 77 driver loads, zero asserts or synchronous exceptions. The remaining P2.4 gate is the
-  real payload boot on `-M xlt` (12G+ESP with XNULOADER and `payload.bin`; t132/t133 in flight);
-  the earlier pool/handle and protocol-node stops are superseded. Caveat: the `3298307` snapshot
-  has no engine-side pool checker (`XLT_IRQ_CHECK` is later scratch work), so "no corruption" is
-  evidenced by EDK2's own asserts being absent. The distro build still stops at its banner after
-  60 s (78 B). This document records capability, not a boot claim; the pending evidence batch is
-  listed in [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md), and the section is
-  [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
+- **Firmware bring-up is unfinished.** P2.4's devices exist; the engine models the GICv3
+  interrupt lifecycle, the EL1t SP bank, the TTBR1 walk (`7b9e2d4`), scalar FP tier-1 and SIMD
+  element moves (`4bbae92`), and guest PC sampling (`172d195`). The DEBUG firmware reaches the
+  UEFI shell (`Shell> ` at 24,974 B, two byte-identical runs), and the real payload chain reaches
+  XNULOADER and enters the kernel at 839.88 s, where it stops at an unimplemented `orr v0.16b`
+  (kernel `+0x4615E4`). The SIMD integer/logic batch that covers it is implemented in the
+  worktree but **uncommitted** (vec2 fixture sha256 `b14835f3…`). Open items: `FMINNM`/`FMAXNM`
+  are not decoded (checked by the independent verification of `4bbae92`; FMIN/FMAX and the
+  FRINT family are present), and a `movz`/`movk` + `subs` deviation in the JIT is under
+  investigation — it does not reproduce in the committed FP/sampling slices. P2.4 still misses
+  `pmap_startup`, the Darwin banner, and any panic/Stackshot parity; the measured milestones are
+  89–138× slower than TCG, which is a P3 concern, not a gate. The distro build still stops at its
+  banner after 60 s (78 B). This document records capability, not a boot claim; the pending
+  evidence list is in [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md), and the
+  section is [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress).
 
 ## Roadmap: from M1 to the accelerator
 
