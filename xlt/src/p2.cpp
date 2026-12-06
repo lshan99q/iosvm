@@ -11,6 +11,7 @@
 #include "p2.h"
 
 #include "fp.h"
+#include "vec.h"
 
 #include "decode.h"
 #include "exclusive.h"
@@ -2245,13 +2246,24 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
 
     case Opcode::kMul: {
-        const uint64_t result = read(1) * read(2);
-        write(0, result);
+        uint64_t a = read(1), b = read(2);
+        if (op(insn, 0).reg.width == 64 && op(insn, 1).reg.width == 32 && op(insn, 2).reg.width == 32 &&
+            insn.mul_signed) {
+            a = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)));
+            b = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(b)));
+        }
+        write(0, a * b);
         return true;
     }
     case Opcode::kMadd:
     case Opcode::kMsub: {
-        const uint64_t product = read(1) * read(2);
+        uint64_t a = read(1), b = read(2);
+        if (op(insn, 0).reg.width == 64 && op(insn, 1).reg.width == 32 && op(insn, 2).reg.width == 32 &&
+            insn.mul_signed) {
+            a = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)));
+            b = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(b)));
+        }
+        const uint64_t product = a * b;
         const uint64_t add = read(3);
         write(0, insn.opcode == Opcode::kMadd ? product + add : add - product);
         return true;
@@ -2602,7 +2614,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         if (op(insn, 1).kind == OperandKind::kVec) {
             if (op(insn, 1).vec_index < 0 || op(insn, 1).vec_width != width)
                 return false;
-            src = op(insn, 1).vec_index < lanes ? regs->v[op(insn, 1).vec].lo
+            src = static_cast<unsigned>(op(insn, 1).vec_index) < lanes ? regs->v[op(insn, 1).vec].lo
                                                 : regs->v[op(insn, 1).vec].hi;
             src >>= (op(insn, 1).vec_index % lanes) * width * 8;
         } else if (op(insn, 1).kind == OperandKind::kReg) {
@@ -2611,7 +2623,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         }
         const uint64_t mask = width == 8 ? ~0ull : ((1ull << (width * 8)) - 1ull);
-        uint64_t &dst = op(insn, 0).vec_index < lanes ? regs->v[op(insn, 0).vec].lo
+        uint64_t &dst = static_cast<unsigned>(op(insn, 0).vec_index) < lanes ? regs->v[op(insn, 0).vec].lo
                                                       : regs->v[op(insn, 0).vec].hi;
         const unsigned shift = (op(insn, 0).vec_index % lanes) * width * 8;
         dst = (dst & ~(mask << shift)) | ((src & mask) << shift);
@@ -2626,7 +2638,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         if (width == 0 || width > 8)
             return false;
         const unsigned lanes = 8 / width;
-        uint64_t v = op(insn, 1).vec_index < lanes ? regs->v[op(insn, 1).vec].lo
+        uint64_t v = static_cast<unsigned>(op(insn, 1).vec_index) < lanes ? regs->v[op(insn, 1).vec].lo
                                                    : regs->v[op(insn, 1).vec].hi;
         v >>= (op(insn, 1).vec_index % lanes) * width * 8;
         const unsigned bits = width * 8;
@@ -2671,15 +2683,351 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
 
     case Opcode::kVecMovi:
+    case Opcode::kVecMvni:
         if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
             return false;
         {
-            const uint64_t v = (op(insn, 1).imm & 0xffull) * 0x0101010101010101ull;
             VecReg &dst = regs->v[op(insn, 0).vec];
-            dst.lo = v;
-            dst.hi = insn.access_count > 8 ? v : 0;
+            xlt_vec_movi(&dst.lo, &dst.hi, op(insn, 1).imm, insn.access_width,
+                         insn.access_count, op(insn, 1).shift_amount,
+                         insn.opcode == Opcode::kVecMvni ? 1 : 0);
         }
         return true;
+    case Opcode::kVecCopy:
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        regs->v[op(insn, 0).vec] = regs->v[op(insn, 1).vec];
+        return true;
+    case Opcode::kVecAnd:
+    case Opcode::kVecOrr:
+    case Opcode::kVecEor:
+    case Opcode::kVecBic:
+    case Opcode::kVecOrn: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        unsigned opv = 0;
+        if (insn.opcode == Opcode::kVecOrr) opv = 1;
+        else if (insn.opcode == Opcode::kVecEor) opv = 2;
+        else if (insn.opcode == Opcode::kVecBic) opv = 3;
+        else if (insn.opcode == Opcode::kVecOrn) opv = 4;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec];
+        VecReg d{};
+        xlt_vec_logic(opv, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi);
+        if (insn.access_width == 8)
+            d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecOrrImm: {
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        VecReg a = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_orr_imm(&d.lo, &d.hi, a.lo, a.hi, op(insn, 1).imm, insn.access_width,
+                        insn.access_count, op(insn, 1).shift_amount);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecMul: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_mul(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, eb, lanes);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecMulWide: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_mul_wide(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi,
+                         deb, seb, lanes, 0, so);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecWideAddSub: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 2).vas);
+        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_wide_addsub(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, deb, seb, lanes, 0, so);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecWidenShift: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || op(insn, 2).kind != OperandKind::kImm)
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_widen_shift(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, deb, seb, lanes, 0, so,
+                            static_cast<unsigned>(op(insn, 2).imm));
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecNarrow: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / seb, doff = insn.vec_upper ? (16 / deb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], d = regs->v[op(insn, 0).vec];
+        xlt_vec_narrow(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, d.lo, d.hi, deb, seb, lanes, doff);
+        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAddhn: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / seb, doff = insn.vec_upper ? (16 / deb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d = regs->v[op(insn, 0).vec];
+        xlt_vec_addhn(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, d.lo, d.hi, deb, seb, lanes, doff);
+        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecShiftImm: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || op(insn, 2).kind != OperandKind::kImm)
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const bool narrow = seb > deb;
+        const unsigned lanes = narrow ? 16 / seb : 16 / deb;
+        const unsigned doff = (narrow && insn.vec_upper) ? (16 / deb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], old = regs->v[op(insn, 0).vec], d = old;
+        xlt_vec_shift_imm(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, old.lo, old.hi, deb, seb, lanes,
+                          doff, static_cast<unsigned>(op(insn, 2).imm));
+        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecShiftReg: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_shift_reg(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecSat: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_sat(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecTbl: {
+        if (n < 3 || n > 6 || !is_vec(insn, 0))
+            return false;
+        for (unsigned i = 1; i < n; ++i) {
+            if (!is_vec(insn, i))
+                return false;
+        }
+        uint64_t tlo[4] = {0, 0, 0, 0}, thi[4] = {0, 0, 0, 0};
+        const unsigned count = n - 2;
+        for (unsigned k = 0; k < count && k < 4; ++k) {
+            tlo[k] = regs->v[op(insn, 1 + k).vec].lo;
+            thi[k] = regs->v[op(insn, 1 + k).vec].hi;
+        }
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
+        VecReg idx = regs->v[op(insn, n - 1).vec], old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_tbl(insn.vec_op, width, count, idx.lo, idx.hi, old.lo, old.hi, tlo[0], thi[0],
+                    tlo[1], thi[1], tlo[2], thi[2], tlo[3], thi[3], &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecZip: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_zip(insn.vec_op, insn.access_width, insn.access_count, a.lo, a.hi, b.lo, b.hi,
+                    &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecRev: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_rev(insn.vec_op, insn.access_width, insn.access_count * insn.access_width,
+                    a.lo, a.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecReduce: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_reduce(insn.vec_op, insn.access_width, insn.access_count, a.lo, a.hi, &d.lo,
+                       &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecLdStruct:
+    case Opcode::kVecStStruct: {
+        const bool load = insn.opcode == Opcode::kVecLdStruct;
+        int mem_index = -1;
+        unsigned nvec = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            if (is_vec(insn, i))
+                ++nvec;
+            else if (is_mem(insn, i))
+                mem_index = static_cast<int>(i);
+        }
+        if (mem_index < 0 || nvec == 0 || nvec > 4)
+            return false;
+        const uint64_t addr = mem_addr(insn.operands[mem_index]);
+        const unsigned eb = insn.access_width, lanes = insn.access_count, s = insn.vec_op;
+        const bool replicate = insn.vec_replicate;
+        int lane = -1;
+        unsigned regidx[4] = {0, 0, 0, 0};
+        unsigned nr = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            if (is_vec(insn, i)) {
+                if (nr < 4)
+                    regidx[nr++] = op(insn, i).vec;
+                if (op(insn, i).vec_index >= 0)
+                    lane = op(insn, i).vec_index;
+            }
+        }
+        if (eb == 0 || lanes == 0 || nvec * 16 > 64)
+            return false;
+        const unsigned bytes = (replicate || lane >= 0) ? nvec * eb : nvec * lanes * eb;
+        if (bytes == 0 || bytes > 64)
+            return false;
+        auto read_bytes = [&](uint64_t a, uint8_t *dst, unsigned nbytes) {
+            unsigned off = 0;
+            while (off < nbytes) {
+                unsigned chunk = 8;
+                while (chunk > nbytes - off)
+                    chunk >>= 1;
+                uint64_t v = 0;
+                if (!read_data(a + off, chunk, &v))
+                    return false;
+                for (unsigned k = 0; k < chunk; ++k)
+                    dst[off + k] = static_cast<uint8_t>(v >> (8 * k));
+                off += chunk;
+            }
+            return true;
+        };
+        auto write_bytes = [&](uint64_t a, const uint8_t *src, unsigned nbytes) {
+            unsigned off = 0;
+            while (off < nbytes) {
+                unsigned chunk = 8;
+                while (chunk > nbytes - off)
+                    chunk >>= 1;
+                uint64_t v = 0;
+                for (unsigned k = 0; k < chunk; ++k)
+                    v |= static_cast<uint64_t>(src[off + k]) << (8 * k);
+                if (!write_data(a + off, chunk, v))
+                    return false;
+                off += chunk;
+            }
+            return true;
+        };
+        uint8_t mbuf[64] = {0}, rbuf[64] = {0};
+        if (load) {
+            if (lane >= 0) {
+                for (unsigned k = 0; k < nvec; ++k) {
+                    std::memcpy(rbuf + k * 16, &regs->v[regidx[k]].lo, 8);
+                    std::memcpy(rbuf + k * 16 + 8, &regs->v[regidx[k]].hi, 8);
+                }
+            }
+            if (!read_bytes(addr, mbuf, bytes)) {
+                *pc_written = true;
+                return true;
+            }
+            xlt_vec_ld_struct(mbuf, rbuf, nvec, s, eb, lanes, replicate ? 1u : 0u, lane);
+            for (unsigned k = 0; k < nvec; ++k) {
+                std::memcpy(&regs->v[regidx[k]].lo, rbuf + k * 16, 8);
+                std::memcpy(&regs->v[regidx[k]].hi, rbuf + k * 16 + 8, 8);
+            }
+        } else {
+            for (unsigned k = 0; k < nvec; ++k) {
+                std::memcpy(rbuf + k * 16, &regs->v[regidx[k]].lo, 8);
+                std::memcpy(rbuf + k * 16 + 8, &regs->v[regidx[k]].hi, 8);
+            }
+            xlt_vec_st_struct(mbuf, rbuf, nvec, s, eb, lanes, lane);
+            xlt_excl_invalidate(addr, bytes);
+            if (!write_bytes(addr, mbuf, bytes)) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        if (insn.operands[mem_index].base.valid() && insn.writeback) {
+            const uint64_t next = addr + (insn.post_index ? insn.writeback_disp : 0);
+            write_reg(insn.operands[mem_index].base, next);
+        }
+        return true;
+    }
+    case Opcode::kVecAdd:
+    case Opcode::kVecSub: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_arith(insn.opcode == Opcode::kVecAdd ? 0 : 1, &d.lo, &d.hi, a.lo, a.hi,
+                      b.lo, b.hi, insn.access_width);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecNeg:
+    case Opcode::kVecAbs: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_unary(insn.opcode == Opcode::kVecNeg ? 0 : 1, &d.lo, &d.hi, a.lo, a.hi,
+                      insn.access_width);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecCmp: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        const bool zero = op(insn, 2).kind == OperandKind::kImm;
+        if (!zero && op(insn, 2).kind != OperandKind::kVec)
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b{}, d{};
+        if (!zero)
+            b = regs->v[op(insn, 2).vec];
+        xlt_vec_cmp(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, insn.access_width,
+                    zero ? 1 : 0);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecBsl:
+    case Opcode::kVecBit:
+    case Opcode::kVecBif: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg old = regs->v[op(insn, 0).vec], vn = regs->v[op(insn, 1).vec];
+        VecReg vm = regs->v[op(insn, 2).vec], d{};
+        if (insn.opcode == Opcode::kVecBsl)
+            xlt_vec_bsl(0, &d.lo, &d.hi, vn.lo, vn.hi, vm.lo, vm.hi, old.lo, old.hi);
+        else if (insn.opcode == Opcode::kVecBit)
+            xlt_vec_bsl(1, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
+        else
+            xlt_vec_bsl(2, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecExt: {
+        if (n != 4 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2) ||
+            op(insn, 3).kind != OperandKind::kImm)
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        const unsigned width = insn.access_width == 8 ? 8 : 16;
+        xlt_vec_ext(&d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, op(insn, 3).imm, width);
+        if (width == 8)
+            d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
 
     case Opcode::kVecLd:
     case Opcode::kVecSt: {

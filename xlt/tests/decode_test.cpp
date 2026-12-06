@@ -749,6 +749,36 @@ void test_vector_memory()
 
 } // namespace
 
+void test_vector_batch()
+{
+    struct Case { uint32_t word; Opcode op; };
+    const Case cases[] = {
+        {0x4e221c20u, Opcode::kVecAnd}, {0x4ea51c83u, Opcode::kVecOrr},
+        {0x6e281ce6u, Opcode::kVecEor}, {0x4e6b1d49u, Opcode::kVecBic},
+        {0x4eee1dacu, Opcode::kVecOrn}, {0x4f041414u, Opcode::kVecOrrImm},
+        {0x4f00e658u, Opcode::kVecMovi}, {0x6f0005fbu, Opcode::kVecMvni},
+        {0x4e228420u, Opcode::kVecAdd}, {0x6e6b8549u, Opcode::kVecSub},
+        {0x6e20b9acu, Opcode::kVecNeg}, {0x4ea0b9eeu, Opcode::kVecAbs},
+        {0x4e209a30u, Opcode::kVecCmp}, {0x6e608ad5u, Opcode::kVecCmp},
+        {0x6e651c83u, Opcode::kVecBsl}, {0x6ea81ce6u, Opcode::kVecBit},
+        {0x6eeb1d49u, Opcode::kVecBif}, {0x6e0e41acu, Opcode::kVecExt},
+        {0x4ea71ce0u, Opcode::kVecCopy},
+    };
+    for (const auto &c : cases) {
+        Insn i = at(c.word);
+        CHECK(i.opcode == c.op);
+        CHECK(i.unsupported == false);
+    }
+    Insn add = at(0x4e228420u);
+    CHECK(add.access_width == 1 && add.access_count == 16);
+    Insn orri = at(0x4f041414u);
+    CHECK(orri.access_width == 4 && orri.access_count == 4);
+    Insn cmeq = at(0x4e209a30u);
+    CHECK(cmeq.operands[2].kind == OperandKind::kImm);
+    Insn ext = at(0x6e0e41acu);
+    CHECK(ext.access_width == 16);
+}
+
 void test_fp_scalar()
 {
     Insn i = at(0x9e670020u); // fmov d0, x1
@@ -817,6 +847,98 @@ void test_fp_scalar()
     CHECK(i.opcode == Opcode::kFrintx);
 }
 
+
+void test_vector_batch3()
+{
+    /* tbl/tbx: Vd, 1-4 table registers, Vm index. */
+    Insn tbl = at(0x4e020020u); // tbl v0.16b, {v1.16b}, v2.16b
+    CHECK(tbl.opcode == Opcode::kVecTbl);
+    CHECK(tbl.vec_op == 0);
+    CHECK(tbl.access_width == 16);
+    CHECK(tbl.operand_count == 3);
+    CHECK(tbl.operands[0].kind == OperandKind::kVec && tbl.operands[0].vec == 0);
+    CHECK(tbl.operands[1].kind == OperandKind::kVec && tbl.operands[1].vec == 1);
+    CHECK(tbl.operands[2].kind == OperandKind::kVec && tbl.operands[2].vec == 2);
+    Insn tbx = at(0x4e035020u); // tbx v0.16b, {v1.16b, v2.16b, v3.16b}, v3.16b
+    CHECK(tbx.opcode == Opcode::kVecTbl && tbx.vec_op == 1 && tbx.operand_count == 5);
+    Insn tbl8 = at(0x0e032020u); // tbl v0.8b, {v1.16b, v2.16b}, v2.8b
+    CHECK(tbl8.opcode == Opcode::kVecTbl && tbl8.access_width == 8);
+
+    /* zip/uzp/trn keep the element size in access_width and the lane count in
+     * access_count. */
+    Insn zip = at(0x4e023820u); // zip1 v0.16b, v1.16b, v2.16b
+    CHECK(zip.opcode == Opcode::kVecZip && zip.vec_op == 0);
+    CHECK(zip.access_width == 1 && zip.access_count == 16);
+    Insn zip4s = at(0x4e823820u); // zip1 v0.4s, v1.4s, v2.4s
+    CHECK(zip4s.opcode == Opcode::kVecZip && zip4s.access_width == 4 && zip4s.access_count == 4);
+    Insn uzp2 = at(0x4e825820u); // uzp2 v0.4s, v1.4s, v2.4s
+    CHECK(uzp2.opcode == Opcode::kVecZip && uzp2.vec_op == 3);
+    Insn trn2 = at(0x0e826820u); // trn2 v0.2s, v1.2s, v2.2s
+    CHECK(trn2.opcode == Opcode::kVecZip && trn2.vec_op == 5 && trn2.access_width == 4);
+
+    /* rev16/32/64 carry the source element size. */
+    Insn rev16 = at(0x4e201820u); // rev16 v0.16b, v1.16b
+    CHECK(rev16.opcode == Opcode::kVecRev && rev16.vec_op == 0);
+    CHECK(rev16.access_width == 1 && rev16.access_count == 16);
+    Insn rev32 = at(0x6e600820u); // rev32 v0.8h, v1.8h
+    CHECK(rev32.opcode == Opcode::kVecRev && rev32.vec_op == 1 && rev32.access_width == 2);
+    Insn rev64 = at(0x4ea00820u); // rev64 v0.4s, v1.4s
+    CHECK(rev64.opcode == Opcode::kVecRev && rev64.vec_op == 2);
+    CHECK(rev64.access_width == 4 && rev64.access_count == 4);
+
+    /* Structured SIMD loads/stores: register count from the ld/st form, lane
+     * forms carry the lane index in the final vector operand. */
+    Insn ld1 = at(0x4c407020u); // ld1 {v0.16b}, [x1]
+    CHECK(ld1.opcode == Opcode::kVecLdStruct && ld1.vec_op == 1);
+    CHECK(ld1.access_width == 1 && ld1.access_count == 16);
+    CHECK(ld1.operand_count == 2 && !ld1.vec_replicate && ld1.operands[0].vec_index == -1);
+    Insn ld1x2 = at(0x4c40a020u); // ld1 {v0.16b, v1.16b}, [x1]
+    CHECK(ld1x2.opcode == Opcode::kVecLdStruct && ld1x2.vec_op == 1 && ld1x2.operand_count == 3);
+    Insn ld2 = at(0x4c408020u); // ld2 {v0.16b, v1.16b}, [x1]
+    CHECK(ld2.opcode == Opcode::kVecLdStruct && ld2.vec_op == 2);
+    Insn ld3 = at(0x4c404420u); // ld3 {v0.8h, v1.8h, v2.8h}, [x1]
+    CHECK(ld3.opcode == Opcode::kVecLdStruct && ld3.vec_op == 3);
+    CHECK(ld3.access_width == 2 && ld3.access_count == 8);
+    Insn ld4 = at(0x4c400020u); // ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x1]
+    CHECK(ld4.opcode == Opcode::kVecLdStruct && ld4.vec_op == 4 && ld4.operand_count == 5);
+    Insn ld2post = at(0x4cdf8020u); // ld2 {v0.16b, v1.16b}, [x1], #32
+    CHECK(ld2post.opcode == Opcode::kVecLdStruct && ld2post.writeback && ld2post.post_index);
+    CHECK(ld2post.writeback_disp == 32);
+    Insn ld1lane = at(0x0d400c20u); // ld1 {v0.b}[3], [x1]
+    CHECK(ld1lane.opcode == Opcode::kVecLdStruct && ld1lane.operand_count == 2);
+    CHECK(ld1lane.access_width == 1 && ld1lane.operands[0].vec_index == 3);
+    Insn ld2lane = at(0x0d605820u); // ld2 {v0.h, v1.h}[3], [x1]
+    CHECK(ld2lane.opcode == Opcode::kVecLdStruct && ld2lane.vec_op == 2);
+    CHECK(ld2lane.access_width == 2 && ld2lane.operands[1].vec_index == 3);
+    Insn ld3lane = at(0x0d40b020u); // ld3 {v0.s, v1.s, v2.s}[1], [x1]
+    CHECK(ld3lane.opcode == Opcode::kVecLdStruct && ld3lane.vec_op == 3);
+    CHECK(ld3lane.access_width == 4 && ld3lane.operands[2].vec_index == 1);
+    Insn ld4lane = at(0x4d603c20u); // ld4 {v0.b, v1.b, v2.b, v3.b}[15], [x1]
+    CHECK(ld4lane.opcode == Opcode::kVecLdStruct && ld4lane.vec_op == 4);
+    CHECK(ld4lane.operands[3].vec_index == 15);
+    Insn ld1r = at(0x4d40c020u); // ld1r {v0.16b}, [x1]
+    CHECK(ld1r.opcode == Opcode::kVecLdStruct && ld1r.vec_replicate);
+    CHECK(ld1r.access_count == 16);
+
+    /* Reductions write a scalar vector element. */
+    Insn addv = at(0x4e31b820u); // addv b0, v1.16b
+    CHECK(addv.opcode == Opcode::kVecReduce && addv.vec_op == 0);
+    CHECK(addv.access_width == 1 && addv.access_count == 16);
+    Insn uminv = at(0x6e31a820u); // uminv b0, v1.16b
+    CHECK(uminv.opcode == Opcode::kVecReduce && uminv.vec_op == 4);
+    Insn saddlv = at(0x0e303820u); // saddlv h0, v1.8b
+    CHECK(saddlv.opcode == Opcode::kVecReduce && saddlv.vec_op == 5);
+    CHECK(saddlv.operands[0].vec_width == 2);
+    Insn uaddlv = at(0x2e703820u); // uaddlv s0, v1.4h
+    CHECK(uaddlv.opcode == Opcode::kVecReduce && uaddlv.vec_op == 6 && uaddlv.access_width == 2);
+
+    /* sli/sri immediate shifts. */
+    Insn sli = at(0x2f0a5420u); // sli v0.8b, v1.8b, #2
+    CHECK(sli.opcode == Opcode::kVecShiftImm && sli.vec_op == 10 && sli.operands[2].imm == 2);
+    Insn sri = at(0x6f1d4420u); // sri v0.8h, v1.8h, #3
+    CHECK(sri.opcode == Opcode::kVecShiftImm && sri.vec_op == 11 && sri.operands[2].imm == 3);
+}
+
 int main()
 {
     test_arithmetic();
@@ -830,7 +952,9 @@ int main()
     test_exclusive_and_barriers();
     test_unsupported();
     test_vector_memory();
+    test_vector_batch();
     test_fp_scalar();
+    test_vector_batch3();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

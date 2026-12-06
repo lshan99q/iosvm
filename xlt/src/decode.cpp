@@ -105,6 +105,42 @@ unsigned map_vec_width(arm64_reg reg)
     return 0;
 }
 
+unsigned vec_elem_bytes(uint8_t vas)
+{
+    switch (vas) {
+    case ARM64_VAS_8B:
+    case ARM64_VAS_16B:
+        return 1;
+    case ARM64_VAS_4H:
+    case ARM64_VAS_8H:
+        return 2;
+    case ARM64_VAS_2S:
+    case ARM64_VAS_4S:
+        return 4;
+    case ARM64_VAS_1D:
+    case ARM64_VAS_2D:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+unsigned vec_lanes(uint8_t vas)
+{
+    switch (vas) {
+    case ARM64_VAS_8B: return 8;
+    case ARM64_VAS_16B: return 16;
+    case ARM64_VAS_4H: return 4;
+    case ARM64_VAS_8H: return 8;
+    case ARM64_VAS_2S: return 2;
+    case ARM64_VAS_4S: return 4;
+    case ARM64_VAS_1D: return 1;
+    case ARM64_VAS_2D: return 2;
+    case ARM64_VAS_1Q: return 1;
+    default: return 0;
+    }
+}
+
 /* Map capstone's arm64_reg enum onto the neutral register model. Vector and predicate registers
  * are not part of M1, so they become an invalid RegRef and the instruction is unsupported. */
 RegRef map_reg(arm64_reg reg)
@@ -306,7 +342,128 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kDup;
     case ARM64_INS_MOVI:
         return Opcode::kVecMovi;
+    case ARM64_INS_MVNI:
+        return Opcode::kVecMvni;
+    case ARM64_INS_CMEQ:
+    case ARM64_INS_CMGE:
+    case ARM64_INS_CMGT:
+    case ARM64_INS_CMHI:
+    case ARM64_INS_CMHS:
+    case ARM64_INS_CMTST:
+        return Opcode::kVecCmp;
+    case ARM64_INS_BSL:
+        return Opcode::kVecBsl;
+    case ARM64_INS_BIT:
+        return Opcode::kVecBit;
+    case ARM64_INS_BIF:
+        return Opcode::kVecBif;
+    case ARM64_INS_EXT:
+        return Opcode::kVecExt;
 
+    case ARM64_INS_SMULL:
+    case ARM64_INS_UMULL:
+    case ARM64_INS_SMLAL:
+    case ARM64_INS_UMLAL:
+    case ARM64_INS_SMLSL:
+    case ARM64_INS_UMLSL:
+    case ARM64_INS_SMULL2:
+    case ARM64_INS_UMULL2:
+    case ARM64_INS_SMLAL2:
+    case ARM64_INS_UMLAL2:
+    case ARM64_INS_SMLSL2:
+    case ARM64_INS_UMLSL2:
+        return Opcode::kVecMulWide;
+    case ARM64_INS_SADDL:
+    case ARM64_INS_UADDL:
+    case ARM64_INS_SSUBL:
+    case ARM64_INS_USUBL:
+    case ARM64_INS_SADDW:
+    case ARM64_INS_UADDW:
+    case ARM64_INS_SSUBW:
+    case ARM64_INS_USUBW:
+    case ARM64_INS_SADDL2:
+    case ARM64_INS_UADDL2:
+    case ARM64_INS_SSUBL2:
+    case ARM64_INS_USUBL2:
+    case ARM64_INS_SADDW2:
+    case ARM64_INS_UADDW2:
+    case ARM64_INS_SSUBW2:
+    case ARM64_INS_USUBW2:
+        return Opcode::kVecWideAddSub;
+    case ARM64_INS_SSHLL:
+    case ARM64_INS_USHLL:
+    case ARM64_INS_SSHLL2:
+    case ARM64_INS_USHLL2:
+        return Opcode::kVecWidenShift;
+    case ARM64_INS_XTN:
+    case ARM64_INS_XTN2:
+    case ARM64_INS_SQXTN:
+    case ARM64_INS_SQXTN2:
+    case ARM64_INS_SQXTUN:
+    case ARM64_INS_SQXTUN2:
+        return Opcode::kVecNarrow;
+    case ARM64_INS_ADDHN:
+    case ARM64_INS_ADDHN2:
+    case ARM64_INS_RADDHN:
+    case ARM64_INS_RADDHN2:
+        return Opcode::kVecAddhn;
+    case ARM64_INS_SHL:
+    case ARM64_INS_USHR:
+    case ARM64_INS_SSHR:
+    case ARM64_INS_SHRN:
+    case ARM64_INS_SHRN2:
+    case ARM64_INS_RSHRN:
+    case ARM64_INS_RSHRN2:
+    case ARM64_INS_SRSHR:
+    case ARM64_INS_URSHR:
+    case ARM64_INS_SRSRA:
+    case ARM64_INS_SSRA:
+    case ARM64_INS_USRA:
+    case ARM64_INS_SLI:
+    case ARM64_INS_SRI:
+        return Opcode::kVecShiftImm;
+    case ARM64_INS_USHL:
+    case ARM64_INS_SSHL:
+        return Opcode::kVecShiftReg;
+    case ARM64_INS_SQADD:
+    case ARM64_INS_UQADD:
+    case ARM64_INS_SQSUB:
+    case ARM64_INS_UQSUB:
+        return Opcode::kVecSat;
+    case ARM64_INS_TBL:
+    case ARM64_INS_TBX:
+        return Opcode::kVecTbl;
+    case ARM64_INS_ZIP1:
+    case ARM64_INS_ZIP2:
+    case ARM64_INS_UZP1:
+    case ARM64_INS_UZP2:
+    case ARM64_INS_TRN1:
+    case ARM64_INS_TRN2:
+        return Opcode::kVecZip;
+    case ARM64_INS_REV64:
+        return Opcode::kRev; /* vector form is converted in the SIMD block below */
+    case ARM64_INS_ADDV:
+    case ARM64_INS_SMAXV:
+    case ARM64_INS_UMAXV:
+    case ARM64_INS_SMINV:
+    case ARM64_INS_UMINV:
+    case ARM64_INS_SADDLV:
+    case ARM64_INS_UADDLV:
+        return Opcode::kVecReduce;
+    case ARM64_INS_LD1:
+    case ARM64_INS_LD1R:
+    case ARM64_INS_LD2:
+    case ARM64_INS_LD2R:
+    case ARM64_INS_LD3:
+    case ARM64_INS_LD3R:
+    case ARM64_INS_LD4:
+    case ARM64_INS_LD4R:
+        return Opcode::kVecLdStruct;
+    case ARM64_INS_ST1:
+    case ARM64_INS_ST2:
+    case ARM64_INS_ST3:
+    case ARM64_INS_ST4:
+        return Opcode::kVecStStruct;
     case ARM64_INS_MOV:
         return Opcode::kMov;
     case ARM64_INS_MOVZ:
@@ -327,12 +484,13 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_NEG:
     case ARM64_INS_NEGS:
         return Opcode::kNeg;
+    case ARM64_INS_ABS:
+        return Opcode::kVecAbs;
     case ARM64_INS_ADC:
         return Opcode::kAdc;
     case ARM64_INS_SBC:
         return Opcode::kSbc;
     case ARM64_INS_MUL:
-    case ARM64_INS_UMULL:
         return Opcode::kMul;
     case ARM64_INS_UMADDL:
     case ARM64_INS_SMADDL:
@@ -905,6 +1063,135 @@ bool is_lse_encoding(uint32_t word)
     return cls == 0x38000000u || cls == 0x08000000u;
 }
 
+
+namespace {
+
+/* Byte layout of a SIMD multi-structure load/store, derived from the instruction word.
+ * Capstone does not expose the lane index or the replicate flag in 4.0.2, so the shape is
+ * decoded from the encoding directly (see ARM C4.3 "Advanced SIMD load/store multiple
+ * structures" and "single structure"). */
+struct StructShape {
+    unsigned structure = 0;
+    unsigned elem_bytes = 0;
+    unsigned lanes = 0;
+    int lane_index = -1;
+    bool replicate = false;
+    bool valid = false;
+};
+
+StructShape decode_struct_shape(uint32_t word, unsigned structure, bool lane_form,
+                                bool replicate)
+{
+    StructShape sh;
+    const unsigned q = (word >> 30) & 1u;
+    if (lane_form) {
+        /* Lane forms: bits 15-13 select the element-size class and the odd/even structure
+         * pair; bit 21 selects the even structure (ld2/ld4). The lane index lives in bits
+         * 12-10 (and Q carries the top lane bit). */
+        const unsigned opc = (word >> 13) & 0x7u;
+        const unsigned kind = opc >> 1;
+        sh.structure = 1u + 2u * (opc & 1u) + ((word >> 21) & 1u);
+        switch (kind) {
+        case 0: /* 8-bit lanes */
+            sh.elem_bytes = 1;
+            sh.lanes = q ? 16u : 8u;
+            sh.lane_index = static_cast<int>((q << 3) | ((word >> 10) & 7u));
+            break;
+        case 1: /* 16-bit lanes */
+            sh.elem_bytes = 2;
+            sh.lanes = q ? 8u : 4u;
+            sh.lane_index = static_cast<int>((q << 2) | ((word >> 11) & 3u));
+            break;
+        default: { /* 32-bit or 64-bit lanes */
+            const bool dbl = ((word >> 10) & 3u) == 1u;
+            sh.elem_bytes = dbl ? 8u : 4u;
+            sh.lanes = (q ? 16u : 8u) / sh.elem_bytes;
+            sh.lane_index = dbl ? static_cast<int>(q)
+                                : static_cast<int>((q << 1) | ((word >> 12) & 1u));
+            break;
+        }
+        }
+        sh.valid = sh.structure == structure && sh.lane_index >= 0 &&
+                   static_cast<unsigned>(sh.lane_index) < sh.lanes;
+        return sh;
+    }
+    /* Non-lane forms (multiple structures, replicates and the plain concatenated LD1/ST1
+     * forms) encode the element size in bits 11-10 and Q in bit 30. */
+    sh.structure = structure;
+    sh.elem_bytes = 1u << ((word >> 10) & 3u);
+    sh.lanes = (q ? 16u : 8u) / sh.elem_bytes;
+    sh.replicate = replicate;
+    sh.valid = sh.lanes != 0 && sh.lanes * sh.elem_bytes <= 16;
+    return sh;
+}
+
+const char *struct_mnemonic(unsigned id)
+{
+    switch (id) {
+    case ARM64_INS_LD1: return "ld1";
+    case ARM64_INS_LD1R: return "ld1r";
+    case ARM64_INS_LD2: return "ld2";
+    case ARM64_INS_LD2R: return "ld2r";
+    case ARM64_INS_LD3: return "ld3";
+    case ARM64_INS_LD3R: return "ld3r";
+    case ARM64_INS_LD4: return "ld4";
+    case ARM64_INS_LD4R: return "ld4r";
+    case ARM64_INS_ST1: return "st1";
+    case ARM64_INS_ST2: return "st2";
+    case ARM64_INS_ST3: return "st3";
+    case ARM64_INS_ST4: return "st4";
+    default: return "ldst";
+    }
+}
+
+unsigned struct_count(unsigned id)
+{
+    switch (id) {
+    case ARM64_INS_LD2:
+    case ARM64_INS_LD2R:
+    case ARM64_INS_ST2: return 2;
+    case ARM64_INS_LD3:
+    case ARM64_INS_LD3R:
+    case ARM64_INS_ST3: return 3;
+    case ARM64_INS_LD4:
+    case ARM64_INS_LD4R:
+    case ARM64_INS_ST4: return 4;
+    default: return 1;
+    }
+}
+
+const char *zip_mnemonic(unsigned id)
+{
+    switch (id) {
+    case ARM64_INS_ZIP1: return "zip1";
+    case ARM64_INS_ZIP2: return "zip2";
+    case ARM64_INS_UZP1: return "uzp1";
+    case ARM64_INS_UZP2: return "uzp2";
+    case ARM64_INS_TRN1: return "trn1";
+    case ARM64_INS_TRN2: return "trn2";
+    case ARM64_INS_REV16: return "rev16";
+    case ARM64_INS_REV32: return "rev32";
+    case ARM64_INS_REV64: return "rev64";
+    default: return "vperm";
+    }
+}
+
+const char *reduce_mnemonic(unsigned id)
+{
+    switch (id) {
+    case ARM64_INS_ADDV: return "addv";
+    case ARM64_INS_SMAXV: return "smaxv";
+    case ARM64_INS_UMAXV: return "umaxv";
+    case ARM64_INS_SMINV: return "sminv";
+    case ARM64_INS_UMINV: return "uminv";
+    case ARM64_INS_SADDLV: return "saddlv";
+    case ARM64_INS_UADDLV: return "uaddlv";
+    default: return "vreduce";
+    }
+}
+
+} // namespace
+
 Insn decode(uint64_t pc, uint32_t word)
 {
     Insn out;
@@ -992,7 +1279,17 @@ Insn decode(uint64_t pc, uint32_t word)
     }
     out.opcode = opcode;
     out.mnemonic = opcode_name(opcode);
+    out.mul_signed = ci->id == ARM64_INS_SMADDL || ci->id == ARM64_INS_SMSUBL;
     out.cond = map_cond(detail.cc);
+    switch (ci->id) {
+    case ARM64_INS_CMEQ: out.vec_op = 0; break;
+    case ARM64_INS_CMGE: out.vec_op = 1; break;
+    case ARM64_INS_CMGT: out.vec_op = 2; break;
+    case ARM64_INS_CMHI: out.vec_op = 3; break;
+    case ARM64_INS_CMHS: out.vec_op = 4; break;
+    case ARM64_INS_CMTST: out.vec_op = 5; break;
+    default: break;
+    }
     if (opcode == Opcode::kNop) {
         out.operand_count = 0;
         return out;
@@ -1098,6 +1395,366 @@ Insn decode(uint64_t pc, uint32_t word)
         ++out.operand_count;
     }
 
+    /* Convert scalar opcode forms to their vector semantics when the operands are SIMD. */
+    {
+        const bool v0 = out.operand_count > 0 && out.operands[0].kind == OperandKind::kVec;
+        const bool v1 = out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec;
+        const bool v2 = out.operand_count > 2 && out.operands[2].kind == OperandKind::kVec;
+        const unsigned eb = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
+        const unsigned lanes = v0 ? vec_lanes(out.operands[0].vas) : 0;
+        bool upper = false;
+        switch (ci->id) {
+        case ARM64_INS_SMULL2: case ARM64_INS_UMULL2: case ARM64_INS_SMLAL2:
+        case ARM64_INS_UMLAL2: case ARM64_INS_SMLSL2: case ARM64_INS_UMLSL2:
+        case ARM64_INS_SADDL2: case ARM64_INS_UADDL2: case ARM64_INS_SSUBL2:
+        case ARM64_INS_USUBL2: case ARM64_INS_SADDW2: case ARM64_INS_UADDW2:
+        case ARM64_INS_SSUBW2: case ARM64_INS_USUBW2: case ARM64_INS_SSHLL2:
+        case ARM64_INS_USHLL2: case ARM64_INS_XTN2: case ARM64_INS_SQXTN2:
+        case ARM64_INS_SQXTUN2: case ARM64_INS_ADDHN2: case ARM64_INS_RADDHN2:
+        case ARM64_INS_SHRN2: case ARM64_INS_RSHRN2:
+            upper = true;
+            break;
+        default:
+            break;
+        }
+        /* tbl/tbx: Vd, one to four 16-byte table registers, Vm index. */
+        if (out.opcode == Opcode::kVecTbl) {
+            bool ok = out.operand_count >= 3 && out.operand_count <= 6;
+            for (uint8_t i = 0; ok && i < out.operand_count; ++i)
+                ok = out.operands[i].kind == OperandKind::kVec;
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            const bool wide = !vec_is_64(out.operands[0].vas);
+            out.mnemonic = ci->id == ARM64_INS_TBX ? "tbx" : "tbl";
+            out.vec_op = ci->id == ARM64_INS_TBX ? 1 : 0;
+            out.access_width = static_cast<uint8_t>(wide ? 16 : 8);
+            return out;
+        }
+
+        /* zip/uzp/trn and vector rev share the plain three/two vector register shape. */
+        if (out.opcode == Opcode::kVecZip) {
+            const unsigned zeb = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
+            const unsigned zlanes = v0 ? vec_lanes(out.operands[0].vas) : 0;
+            const bool ok = out.operand_count == 3 && zeb != 0 && zlanes != 0 && v1 && v2 &&
+                            out.operands[1].vas == out.operands[0].vas &&
+                            out.operands[2].vas == out.operands[0].vas &&
+                            (zlanes * zeb == 8u || zlanes * zeb == 16u);
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.mnemonic = zip_mnemonic(ci->id);
+            switch (ci->id) {
+            case ARM64_INS_ZIP1: out.vec_op = 0; break;
+            case ARM64_INS_ZIP2: out.vec_op = 1; break;
+            case ARM64_INS_UZP1: out.vec_op = 2; break;
+            case ARM64_INS_UZP2: out.vec_op = 3; break;
+            case ARM64_INS_TRN1: out.vec_op = 4; break;
+            default: out.vec_op = 5; break;
+            }
+            out.access_width = static_cast<uint8_t>(zeb);
+            out.access_count = static_cast<uint8_t>(zlanes);
+            return out;
+        }
+
+        if ((out.opcode == Opcode::kRev16 || out.opcode == Opcode::kRev32 ||
+             out.opcode == Opcode::kRev) &&
+            out.operand_count == 2 && v0 && v1) {
+            const unsigned reb = vec_elem_bytes(out.operands[1].vas);
+            const unsigned rlanes = vec_lanes(out.operands[1].vas);
+            if (reb == 0 || rlanes == 0) {
+                out.unsupported = true;
+                return out;
+            }
+            out.opcode = Opcode::kVecRev;
+            out.mnemonic = zip_mnemonic(ci->id);
+            out.vec_op = ci->id == ARM64_INS_REV16 ? 0 : ci->id == ARM64_INS_REV32 ? 1 : 2;
+            out.access_width = static_cast<uint8_t>(reb);
+            out.access_count = static_cast<uint8_t>(rlanes);
+            return out;
+        }
+
+        /* SIMD reductions: scalar destination plus a vector source. */
+        if (out.opcode == Opcode::kVecReduce) {
+            const unsigned reb = out.operand_count == 2 ? vec_elem_bytes(out.operands[1].vas) : 0;
+            const unsigned rlanes = out.operand_count == 2 ? vec_lanes(out.operands[1].vas) : 0;
+            unsigned vop = 0;
+            switch (ci->id) {
+            case ARM64_INS_ADDV: vop = 0; break;
+            case ARM64_INS_SMAXV: vop = 1; break;
+            case ARM64_INS_UMAXV: vop = 2; break;
+            case ARM64_INS_SMINV: vop = 3; break;
+            case ARM64_INS_UMINV: vop = 4; break;
+            case ARM64_INS_SADDLV: vop = 5; break;
+            default: vop = 6; break;
+            }
+            const unsigned need = vop >= 5 ? reb * 2 : reb;
+            const bool ok = out.operand_count == 2 && v0 && v1 && reb != 0 && rlanes != 0 &&
+                            out.operands[0].vec_width == need;
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.mnemonic = reduce_mnemonic(ci->id);
+            out.vec_op = static_cast<uint8_t>(vop);
+            out.access_width = static_cast<uint8_t>(reb);
+            out.access_count = static_cast<uint8_t>(rlanes);
+            return out;
+        }
+
+        /* Structured SIMD loads/stores. The shape (lane kind, element size, lane count and
+         * register count) comes from the instruction word because capstone 4.0.2 reports the
+         * lane forms with vas 0 and only sets vector_index on the final register. */
+        if (out.opcode == Opcode::kVecLdStruct || out.opcode == Opcode::kVecStStruct) {
+            const bool load = out.opcode == Opcode::kVecLdStruct;
+            int mem_index = -1;
+            unsigned nvec = 0;
+            bool ok = true;
+            for (uint8_t i = 0; i < out.operand_count && ok; ++i) {
+                switch (out.operands[i].kind) {
+                case OperandKind::kVec:
+                    ++nvec;
+                    break;
+                case OperandKind::kMem:
+                    ok = mem_index < 0;
+                    mem_index = static_cast<int>(i);
+                    break;
+                case OperandKind::kImm:
+                    break;
+                default:
+                    ok = false;
+                    break;
+                }
+            }
+            const unsigned structure = struct_count(ci->id);
+            /* Capstone 4.0.2 reports lane forms with vas 0 on every register operand and
+             * lane/replicate forms only set vector_index on the last register. */
+            bool lane_form = true;
+            for (uint8_t i = 0; i < out.operand_count; ++i) {
+                if (out.operands[i].kind == OperandKind::kVec && out.operands[i].vas != 0)
+                    lane_form = false;
+            }
+            const bool replicate = ci->id == ARM64_INS_LD1R || ci->id == ARM64_INS_LD2R ||
+                                   ci->id == ARM64_INS_LD3R || ci->id == ARM64_INS_LD4R;
+            const StructShape sh = decode_struct_shape(word, structure, lane_form, replicate);
+            const bool count_ok =
+                lane_form || replicate ? nvec == structure
+                                       : structure == 1 ? nvec >= 1 && nvec <= 4
+                                                        : nvec == structure;
+            if (!ok || mem_index < 0 || !sh.valid || !count_ok || (!load && sh.replicate) ||
+                sh.lanes * sh.elem_bytes > 16) {
+                out.unsupported = true;
+                return out;
+            }
+            out.mnemonic = struct_mnemonic(ci->id);
+            out.access_width = static_cast<uint8_t>(sh.elem_bytes);
+            out.access_count = static_cast<uint8_t>(sh.lanes);
+            out.vec_op = static_cast<uint8_t>(structure);
+            out.vec_replicate = sh.replicate;
+            out.operands[nvec - 1].vec_index =
+                lane_form ? static_cast<int8_t>(sh.lane_index) : -1;
+            out.writeback = detail.writeback != 0;
+            if (out.writeback) {
+                out.post_index = static_cast<unsigned>(mem_index) + 1 < out.operand_count &&
+                                 out.operands[mem_index + 1].kind == OperandKind::kImm;
+                out.writeback_disp =
+                    out.post_index ? static_cast<int64_t>(out.operands[mem_index + 1].imm)
+                                   : out.operands[mem_index].disp;
+            }
+            return out;
+        }
+
+        if (out.opcode == Opcode::kVecMulWide || out.opcode == Opcode::kVecWideAddSub ||
+            out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
+            out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
+            out.opcode == Opcode::kVecShiftReg || out.opcode == Opcode::kVecSat) {
+            const unsigned debit = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
+            const unsigned src = (out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec)
+                                     ? vec_elem_bytes(out.operands[1].vas)
+                                     : 0;
+            const bool shape_ok =
+                debit != 0 && src != 0 && v0 && v1 &&
+                (out.opcode == Opcode::kVecNarrow || out.opcode == Opcode::kVecAddhn
+                     ? out.operand_count == 2 || out.operand_count == 3
+                     : out.operand_count == 3);
+            if (!shape_ok && out.opcode == Opcode::kVecMulWide && !v0) {
+                /* Scalar 32x32->64 long multiply shares the capstone id with the vector form. */
+                out.mul_signed = ci->id == ARM64_INS_SMULL || ci->id == ARM64_INS_SMLAL ||
+                                 ci->id == ARM64_INS_SMLSL;
+                switch (ci->id) {
+                case ARM64_INS_SMULL:
+                case ARM64_INS_UMULL:
+                    out.opcode = Opcode::kMul;
+                    break;
+                case ARM64_INS_SMLAL:
+                case ARM64_INS_UMLAL:
+                    out.opcode = Opcode::kMadd;
+                    break;
+                case ARM64_INS_SMLSL:
+                case ARM64_INS_UMLSL:
+                    out.opcode = Opcode::kMsub;
+                    break;
+                default:
+                    out.unsupported = true;
+                    return out;
+                }
+                if (out.operand_count != 3 && out.opcode == Opcode::kMul) {
+                    out.unsupported = true;
+                    return out;
+                }
+                return out;
+            }
+            if (!shape_ok) {
+                out.unsupported = true;
+                return out;
+            }
+            if (out.opcode == Opcode::kVecMulWide) {
+                switch (ci->id) {
+                case ARM64_INS_SMULL: case ARM64_INS_SMULL2: out.vec_op = 0; break;
+                case ARM64_INS_UMULL: case ARM64_INS_UMULL2: out.vec_op = 1; break;
+                case ARM64_INS_SMLAL: case ARM64_INS_SMLAL2: out.vec_op = 2; break;
+                case ARM64_INS_UMLAL: case ARM64_INS_UMLAL2: out.vec_op = 3; break;
+                case ARM64_INS_SMLSL: case ARM64_INS_SMLSL2: out.vec_op = 4; break;
+                case ARM64_INS_UMLSL: case ARM64_INS_UMLSL2: out.vec_op = 5; break;
+                }
+            } else if (out.opcode == Opcode::kVecWideAddSub) {
+                switch (ci->id) {
+                case ARM64_INS_SADDL: case ARM64_INS_SADDL2: out.vec_op = 0; break;
+                case ARM64_INS_UADDL: case ARM64_INS_UADDL2: out.vec_op = 1; break;
+                case ARM64_INS_SSUBL: case ARM64_INS_SSUBL2: out.vec_op = 2; break;
+                case ARM64_INS_USUBL: case ARM64_INS_USUBL2: out.vec_op = 3; break;
+                case ARM64_INS_SADDW: case ARM64_INS_SADDW2: out.vec_op = 4; break;
+                case ARM64_INS_UADDW: case ARM64_INS_UADDW2: out.vec_op = 5; break;
+                case ARM64_INS_SSUBW: case ARM64_INS_SSUBW2: out.vec_op = 6; break;
+                case ARM64_INS_USUBW: case ARM64_INS_USUBW2: out.vec_op = 7; break;
+                }
+            } else if (out.opcode == Opcode::kVecWidenShift) {
+                out.vec_op = (ci->id == ARM64_INS_SSHLL || ci->id == ARM64_INS_SSHLL2) ? 0 : 1;
+            } else if (out.opcode == Opcode::kVecNarrow) {
+                out.vec_op = (ci->id == ARM64_INS_XTN || ci->id == ARM64_INS_XTN2) ? 0
+                             : (ci->id == ARM64_INS_SQXTN || ci->id == ARM64_INS_SQXTN2) ? 1
+                                                                                         : 2;
+            } else if (out.opcode == Opcode::kVecAddhn) {
+                out.vec_op = (ci->id == ARM64_INS_ADDHN || ci->id == ARM64_INS_ADDHN2) ? 0 : 1;
+            } else if (out.opcode == Opcode::kVecShiftReg) {
+                out.vec_op = (ci->id == ARM64_INS_USHL) ? 0 : 1;
+            } else if (out.opcode == Opcode::kVecSat) {
+                switch (ci->id) {
+                case ARM64_INS_SQADD: out.vec_op = 0; break;
+                case ARM64_INS_UQADD: out.vec_op = 1; break;
+                case ARM64_INS_SQSUB: out.vec_op = 2; break;
+                default: out.vec_op = 3; break;
+                }
+            } else { /* kVecShiftImm */
+                switch (ci->id) {
+                case ARM64_INS_SHL: out.vec_op = 0; break;
+                case ARM64_INS_USHR: out.vec_op = 1; break;
+                case ARM64_INS_SSHR: out.vec_op = 2; break;
+                case ARM64_INS_SHRN: case ARM64_INS_SHRN2: out.vec_op = 3; break;
+                case ARM64_INS_RSHRN: case ARM64_INS_RSHRN2: out.vec_op = 4; break;
+                case ARM64_INS_SRSHR: out.vec_op = 5; break;
+                case ARM64_INS_URSHR: out.vec_op = 6; break;
+                case ARM64_INS_SRSRA: out.vec_op = 7; break;
+                case ARM64_INS_SSRA: out.vec_op = 8; break;
+                case ARM64_INS_USRA: out.vec_op = 9; break;
+                case ARM64_INS_SLI: out.vec_op = 10; break;
+                default: out.vec_op = 11; break;
+                }
+            }
+            out.vec_upper = upper;
+            out.access_width = static_cast<uint8_t>(debit);
+            out.access_count = static_cast<uint8_t>(16 / debit);
+            return out;
+        }
+        /* `mov vD,vN` is encoded as ORR but capstone reports it as MOV without a VAS. */
+        if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1) {
+            out.opcode = Opcode::kVecCopy;
+            out.access_width = 16;
+            return out;
+        }
+        if (v0 && eb != 0 && lanes != 0) {
+            if (out.opcode == Opcode::kMul && out.operand_count == 3 && v1 && v2) {
+                out.opcode = Opcode::kVecMul;
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = lanes;
+                return out;
+            } else if (out.opcode == Opcode::kAdd || out.opcode == Opcode::kSub) {
+                if (out.operand_count == 3 && v1 && v2) {
+                    out.opcode = out.opcode == Opcode::kAdd ? Opcode::kVecAdd : Opcode::kVecSub;
+                    out.access_width = static_cast<uint8_t>(eb);
+                    out.access_count = lanes;
+                    return out;
+                }
+            } else if (out.opcode == Opcode::kNeg) {
+                if (out.operand_count == 2 && v1) {
+                    out.opcode = Opcode::kVecNeg;
+                    out.access_width = static_cast<uint8_t>(eb);
+                    out.access_count = lanes;
+                    return out;
+                }
+            } else if (out.opcode == Opcode::kVecAbs) {
+                if (out.operand_count == 2 && v1) {
+                    out.access_width = static_cast<uint8_t>(eb);
+                    out.access_count = lanes;
+                    return out;
+                }
+            } else if (out.opcode == Opcode::kAnd || out.opcode == Opcode::kOrr ||
+                       out.opcode == Opcode::kEor || out.opcode == Opcode::kBic ||
+                       out.opcode == Opcode::kOrn) {
+                if (out.operand_count == 3 && v1 && v2) {
+                    static const Opcode map[] = {Opcode::kVecAnd, Opcode::kVecOrr, Opcode::kVecEor,
+                                                 Opcode::kVecBic, Opcode::kVecOrn};
+                    const Opcode base[] = {Opcode::kAnd, Opcode::kOrr, Opcode::kEor,
+                                           Opcode::kBic, Opcode::kOrn};
+                    for (unsigned i = 0; i < 5; ++i)
+                        if (out.opcode == base[i])
+                            out.opcode = map[i];
+                    out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                    return out;
+                }
+                if (out.opcode == Opcode::kOrr && out.operand_count == 2 && v1) {
+                    out.opcode = Opcode::kVecCopy;
+                    out.access_width = 16;
+                    return out;
+                }
+                if (out.opcode == Opcode::kOrr && out.operand_count == 2 && !v1 &&
+                    out.operands[1].kind == OperandKind::kImm) {
+                    out.opcode = Opcode::kVecOrrImm;
+                    out.access_width = static_cast<uint8_t>(eb);
+                    out.access_count = lanes;
+                    return out;
+                }
+            } else if (out.opcode == Opcode::kMov && out.operand_count == 2 && v1 &&
+                       out.operands[0].vec_width == 16) {
+                out.opcode = Opcode::kVecCopy;
+                out.access_width = 16;
+                return out;
+            } else if (out.opcode == Opcode::kVecCmp) {
+                if (out.operand_count == 3 && ((v1 && v2) ||
+                    (v1 && out.operands[2].kind == OperandKind::kImm &&
+                     out.operands[2].imm == 0))) {
+                    out.access_width = static_cast<uint8_t>(eb);
+                    out.access_count = lanes;
+                    return out;
+                }
+            } else if (out.opcode == Opcode::kVecExt) {
+                if (out.operand_count == 4 && v1 && v2 &&
+                    out.operands[3].kind == OperandKind::kImm) {
+                    out.access_width = out.operands[0].vas == ARM64_VAS_8B ? 8 : 16;
+                    return out;
+                }
+            }
+        }
+        if (out.opcode == Opcode::kVecBsl || out.opcode == Opcode::kVecBit ||
+            out.opcode == Opcode::kVecBif) {
+            if (out.operand_count == 3 && v0 && v1 && v2) {
+                out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                return out;
+            }
+        }
+    }
     if (out.opcode == Opcode::kFmov) {
         if (out.operand_count != 2) {
             out.unsupported = true;
@@ -1215,15 +1872,20 @@ Insn decode(uint64_t pc, uint32_t word)
         out.access_count = 1;
         return out;
     }
-    if (out.opcode == Opcode::kVecMovi) {
+    if (out.opcode == Opcode::kVecMovi || out.opcode == Opcode::kVecMvni) {
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
-            out.operands[1].kind != OperandKind::kImm ||
-            (out.operands[0].vas != ARM64_VAS_8B && out.operands[0].vas != ARM64_VAS_16B)) {
+            out.operands[1].kind != OperandKind::kImm) {
             out.unsupported = true;
             return out;
         }
-        out.access_width = 1;
-        out.access_count = out.operands[0].vas == ARM64_VAS_16B ? 16 : 8;
+        const unsigned eb = vec_elem_bytes(out.operands[0].vas);
+        const unsigned lanes = vec_lanes(out.operands[0].vas);
+        if (eb == 0 || lanes == 0 || eb == 16) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = static_cast<uint8_t>(eb);
+        out.access_count = lanes;
         return out;
     }
     if (out.opcode == Opcode::kDup) {
@@ -1614,6 +2276,58 @@ const char *opcode_name(Opcode opcode)
         return "vmov";
     case Opcode::kVecMovi:
         return "movi";
+    case Opcode::kVecMvni:
+        return "mvni";
+    case Opcode::kVecCopy:
+        return "mov";
+    case Opcode::kVecAnd:
+        return "and";
+    case Opcode::kVecOrr:
+        return "orr";
+    case Opcode::kVecEor:
+        return "eor";
+    case Opcode::kVecBic:
+        return "bic";
+    case Opcode::kVecOrn:
+        return "orn";
+    case Opcode::kVecOrrImm:
+        return "orr";
+    case Opcode::kVecAdd:
+        return "add";
+    case Opcode::kVecSub:
+        return "sub";
+    case Opcode::kVecNeg:
+        return "neg";
+    case Opcode::kVecAbs:
+        return "abs";
+    case Opcode::kVecCmp:
+        return "cm";
+    case Opcode::kVecBsl:
+        return "bsl";
+    case Opcode::kVecBit:
+        return "bit";
+    case Opcode::kVecBif:
+        return "bif";
+    case Opcode::kVecExt:
+        return "ext";
+    case Opcode::kVecMul:
+        return "vmul";
+    case Opcode::kVecMulWide:
+        return "vmull";
+    case Opcode::kVecWideAddSub:
+        return "vwideadd";
+    case Opcode::kVecWidenShift:
+        return "vshll";
+    case Opcode::kVecNarrow:
+        return "vxtn";
+    case Opcode::kVecAddhn:
+        return "vaddhn";
+    case Opcode::kVecShiftImm:
+        return "vshift";
+    case Opcode::kVecShiftReg:
+        return "vshiftreg";
+    case Opcode::kVecSat:
+        return "vsat";
     case Opcode::kLdpsw:
         return "ldpsw";
     case Opcode::kLdur:

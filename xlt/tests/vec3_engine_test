@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+"$repo/xlt/tests/fixtures/p2/vec3/build.sh" >/dev/null
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+if ! "$repo/xlt/build/xlt" run "$repo/xlt/build/fixtures/p2/vec3.elf" >"$out" 2>/dev/null; then
+    echo "vec3_engine_test: xlt run failed" >&2
+    exit 1
+fi
+sum=$(sha256sum "$out" | cut -d' ' -f1)
+want=a35465be11028e75bb37913cd3fe657007ffdaf328c8517799c63d7e0ef079cc
+if [ "$sum" != "$want" ]; then
+    echo "vec3_engine_test: output sha '$sum' != '$want'" >&2
+    exit 1
+fi
+echo "vec3_engine_test: integer vector batch 1 passed"

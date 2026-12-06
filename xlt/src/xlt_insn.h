@@ -269,7 +269,40 @@ enum class Opcode : uint16_t {
     kSmov,    /* vector lane to GPR, sign extend */
     kDup,     /* dup vector, GPR; access_width = elem bytes, access_count = lanes */
     kVecMov,  /* mov GPR, vector lane 0 */
-    kVecMovi, /* movi vD.8b/16b, #imm */
+    kVecMovi, /* movi/mvni vector immediate */
+    kVecCopy, /* mov vector, vector */
+    kVecAnd,  /* and vector, vector */
+    kVecOrr,
+    kVecEor,
+    kVecBic,
+    kVecOrn,
+    kVecOrrImm,
+    kVecMvni,
+    kVecAdd,
+    kVecSub,
+    kVecNeg,
+    kVecAbs,
+    kVecCmp,
+    kVecBsl,
+    kVecBit,
+    kVecBif,
+    kVecExt,
+    kVecMul,        /* vector multiply, vec_op 0=mul,1=mla,2=mls */
+    kVecMulWide,    /* widening multiply, vec_op 0..5; vec_upper for *2 */
+    kVecWideAddSub, /* widening add/sub, vec_op 0..7; vec_upper for *2 */
+    kVecWidenShift, /* sshll/ushll, vec_op 0=signed,1=unsigned; vec_upper */
+    kVecNarrow,     /* xtn/sqxtn/sqxtun, vec_op 0..2; vec_upper */
+    kVecAddhn,      /* addhn/raddhn, vec_op 0/1; vec_upper */
+    kVecShiftImm,   /* immediate shifts, vec_op 0..11 */
+    kVecShiftReg,   /* ushl/sshl, vec_op 0/1 */
+    kVecSat,        /* sqadd/uqadd/sqsub/uqsub, vec_op 0..3 */
+    kVecTbl,        /* tbl/tbx, vec_op 0=tbl,1=tbx; access_width = result bytes */
+    kVecZip,        /* zip1/zip2/uzp1/uzp2/trn1/trn2, vec_op 0..5 */
+    kVecRev,        /* rev16/rev32/rev64 vector, vec_op 0..2; access_width = bytes */
+    kVecReduce,     /* addv/smaxv/umaxv/sminv/uminv/saddlv/uaddlv, vec_op 0..6 */
+    kVecLdStruct,   /* ld1..ld4/ld1r..ld4r; access_width = elem bytes, access_count =
+                     * lanes, vec_op = structure count, lane index in the last vector operand */
+    kVecStStruct,   /* st1..st4, same encoding of access_width/access_count/vec_op */
 
     /* Scalar floating point (raw low bits of v[32]). */
     kFmov,
@@ -343,6 +376,22 @@ enum class Opcode : uint16_t {
     kDmb,
 };
 
+constexpr bool vec_is_64(uint8_t vas)
+{
+    return vas == 1 || vas == 3 || vas == 5 || vas == 7;
+}
+
+constexpr unsigned vec_elem_size(uint8_t vas)
+{
+    switch (vas) {
+    case 1: case 2: return 1;
+    case 3: case 4: return 2;
+    case 5: case 6: return 4;
+    case 7: case 8: return 8;
+    default: return 0;
+    }
+}
+
 constexpr uint8_t kMaxOperands = 8;
 
 /* One decoded instruction. */
@@ -357,6 +406,10 @@ struct Insn {
     /* Memory access size: bytes per element (1/2/4/8) and number of registers (1 or 2). */
     uint8_t access_width = 0;
     uint8_t access_count = 0;
+    uint8_t vec_op = 0; /* vector operation selector */
+    bool vec_upper = false; /* *2 half-register form */
+    bool vec_replicate = false; /* ld1r/ld2r/ld3r/ld4r replicate form */
+    bool mul_signed = false; /* scalar SMULL/SMLAL family sign-extends W sources */
 
     /* Condition of the instruction, kAl when none. It is also appended as a kCond operand for
      * instructions whose assembly syntax carries one. */

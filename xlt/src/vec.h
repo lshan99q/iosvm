@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+#ifndef XLT_VEC_H
+#define XLT_VEC_H
+
+#include <cstdint>
+
+extern "C" {
+
+/* Whole-register logical ops: 0=and,1=orr,2=eor,3=bic,4=orn. */
+void xlt_vec_logic(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                   uint64_t blo, uint64_t bhi);
+
+/* Lane arithmetic: 0=add,1=sub; eb is 1,2,4,8 bytes. */
+void xlt_vec_arith(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                   uint64_t blo, uint64_t bhi, unsigned eb);
+
+/* Lane unary: 0=neg,1=abs. */
+void xlt_vec_unary(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                   unsigned eb);
+
+/* Lane compare, all-ones/zero result: 0=eq,1=ge(signed),2=gt(signed),3=hi(unsigned),
+ * 4=hs(unsigned),5=tst. If zero!=0 compare A with zero. */
+void xlt_vec_cmp(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, unsigned eb, int zero);
+
+/* Bit-select: 0=bsl,1=bit,2=bif. a holds Vn (or old Vd for bit/bif), b holds Vm. */
+void xlt_vec_bsl(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, uint64_t clo, uint64_t chi);
+
+/* Byte extract: result = bytes [off, off+width) of A:B. */
+void xlt_vec_ext(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t blo,
+                 uint64_t bhi, unsigned off, unsigned width);
+
+void xlt_vec_movi(uint64_t *dlo, uint64_t *dhi, uint64_t imm, unsigned eb, unsigned lanes,
+                  unsigned shift, int not_imm);
+void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
+                     unsigned eb, unsigned lanes, unsigned shift);
+/* Integer multiply, same element width: 0=mul,1=mla,2=mls. */
+void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
+                 unsigned lanes);
+
+/* Widening multiply: op 0=smull,1=umull,2=smlal,3=umlal,4=smlsl,5=umlsl.
+ * dst_off/src_off select the half for *2 forms. */
+void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                      uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi,
+                      unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
+                      unsigned src_off);
+
+/* Widening add/sub: 0=saddl,1=uaddl,2=ssubl,3=usubl,4=saddw,5=uaddw,6=ssubw,7=usubw. */
+void xlt_vec_wide_addsub(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                         uint64_t blo, uint64_t bhi, unsigned dst_eb, unsigned src_eb,
+                         unsigned lanes, unsigned dst_off, unsigned src_off);
+
+/* SSHLL/USHLL/SXTL/UXTL: op 0=signed,1=unsigned; shift immediate. */
+void xlt_vec_widen_shift(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                         unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
+                         unsigned src_off, unsigned shift);
+
+/* XTN/SQXTN/SQXTUN: op 0=xtn,1=sqxtn,2=sqxtun. */
+void xlt_vec_narrow(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                    uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
+                    unsigned lanes, unsigned dst_off);
+
+/* ADDHN/RADDHN: op 0=addhn,1=raddhn. */
+void xlt_vec_addhn(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                   uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned dst_eb,
+                   unsigned src_eb, unsigned lanes, unsigned dst_off);
+
+/* Immediate shifts: 0=shl,1=ushr,2=sshr,3=shrn,4=rshrn,5=srshr,6=urshr,7=srsra,8=ssra,9=usra,10=sli,11=sri. */
+void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                       uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
+                       unsigned lanes, unsigned dst_off, unsigned shift);
+
+/* Register shifts: 0=ushl,1=sshl. */
+void xlt_vec_shift_reg(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                       uint64_t blo, uint64_t bhi, unsigned eb, unsigned lanes);
+
+/* Saturating add/sub: 0=sqadd,1=uqadd,2=sqsub,3=uqsub. */
+void xlt_vec_sat(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, unsigned eb, unsigned lanes);
+
+}
+
+#endif
+
+/* Batch 3 helpers. */
+
+/* TBL/TBX: width is 8 or 16 result bytes, count is 1..4 tables. tbx keeps the old
+ * destination byte for an out-of-range index, tbl returns zero. */
+void xlt_vec_tbl(int tbx, unsigned width, unsigned count, uint64_t idxlo, uint64_t idxhi,
+                 uint64_t dlo, uint64_t dhi, uint64_t t0lo, uint64_t t0hi, uint64_t t1lo,
+                 uint64_t t1hi, uint64_t t2lo, uint64_t t2hi, uint64_t t3lo, uint64_t t3hi,
+                 uint64_t *olo, uint64_t *ohi);
+
+/* ZIP1/ZIP2/UZP1/UZP2/TRN1/TRN2: 0..5 in that order. */
+void xlt_vec_zip(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, uint64_t *dlo, uint64_t *dhi);
+
+/* REV16/REV32/REV64: 0..2; eb is the element size in bytes, width is 8 or 16 result
+ * bytes. REV16 swaps byte pairs, REV32 reverses 4-byte groups of eb-sized elements and
+ * REV64 reverses 8-byte groups of eb-sized elements. */
+void xlt_vec_rev(int op, unsigned eb, unsigned width, uint64_t alo, uint64_t ahi,
+                 uint64_t *dlo, uint64_t *dhi);
+
+/* ADDV/SMAXV/UMAXV/SMINV/UMINV/SADDLV/UADDLV: 0..6. */
+void xlt_vec_reduce(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                    uint64_t *dlo, uint64_t *dhi);
+
+/* Structured loads/stores. mem is the little-endian byte image of guest memory,
+ * regs is a 64-byte buffer of 16-byte register images. s is the structure count
+ * (1 for LD1/ST1, n for LD2..LD4); laneidx is -1 for the non-lane forms. */
+void xlt_vec_ld_struct(const uint8_t *mem, uint8_t *regs, unsigned count, unsigned s,
+                       unsigned eb, unsigned lanes, unsigned replicate, int laneidx);
+void xlt_vec_st_struct(uint8_t *mem, const uint8_t *regs, unsigned count, unsigned s,
+                       unsigned eb, unsigned lanes, int laneidx);

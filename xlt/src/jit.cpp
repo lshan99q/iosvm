@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "vec.h"
 /*
  * jit.cpp — LLVM ORC LLJIT wrapper.
  *
@@ -125,6 +126,29 @@ bool Jit::init(std::string *error)
     add_symbol("xlt_fp_from_int", &xlt_fp_from_int);
     add_symbol("xlt_fp_to_int", &xlt_fp_to_int);
     add_symbol("xlt_fp_convert", &xlt_fp_convert);
+    add_symbol("xlt_vec_logic", &xlt_vec_logic);
+    add_symbol("xlt_vec_arith", &xlt_vec_arith);
+    add_symbol("xlt_vec_unary", &xlt_vec_unary);
+    add_symbol("xlt_vec_cmp", &xlt_vec_cmp);
+    add_symbol("xlt_vec_bsl", &xlt_vec_bsl);
+    add_symbol("xlt_vec_ext", &xlt_vec_ext);
+    add_symbol("xlt_vec_movi", &xlt_vec_movi);
+    add_symbol("xlt_vec_orr_imm", &xlt_vec_orr_imm);
+    add_symbol("xlt_vec_mul", &xlt_vec_mul);
+    add_symbol("xlt_vec_mul_wide", &xlt_vec_mul_wide);
+    add_symbol("xlt_vec_wide_addsub", &xlt_vec_wide_addsub);
+    add_symbol("xlt_vec_widen_shift", &xlt_vec_widen_shift);
+    add_symbol("xlt_vec_narrow", &xlt_vec_narrow);
+    add_symbol("xlt_vec_addhn", &xlt_vec_addhn);
+    add_symbol("xlt_vec_shift_imm", &xlt_vec_shift_imm);
+    add_symbol("xlt_vec_shift_reg", &xlt_vec_shift_reg);
+    add_symbol("xlt_vec_sat", &xlt_vec_sat);
+    add_symbol("xlt_vec_tbl", &xlt_vec_tbl);
+    add_symbol("xlt_vec_zip", &xlt_vec_zip);
+    add_symbol("xlt_vec_rev", &xlt_vec_rev);
+    add_symbol("xlt_vec_reduce", &xlt_vec_reduce);
+    add_symbol("xlt_vec_ld_struct", &xlt_vec_ld_struct);
+    add_symbol("xlt_vec_st_struct", &xlt_vec_st_struct);
     add_symbol("xlt_fp_fmov_imm", &xlt_fp_fmov_imm);
     add_symbol("xlt_hvc", &xlt_hvc);
     add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
