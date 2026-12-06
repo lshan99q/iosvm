@@ -1,6 +1,9 @@
 # SMP plan: four guest vCPUs on one host thread
 
-Status: P2.5 design contract. Analysis only — no engine or machine code is changed by this
+Status: P2.5 design contract. Prerequisite: P2.4 must first pass its gate — a fresh `-M xlt` run
+reaching `pmap_startup` or the first Darwin serial line with no engine trap, reproduced on ≥2 of 3
+runs under the documented recipe (see [`ACCEPTANCE.md`](ACCEPTANCE.md)); nothing here changes that
+gate. Analysis only — no engine or machine code is changed by this
 document. It defines what "HakiOS running with `cpus=4` under `-M xlt`" means, which pieces of the
 engine must become per-vCPU, and how the cooperative scheduler, exclusive monitor, GICv3 CPU
 interface, timers and PSCI fit together. It builds on

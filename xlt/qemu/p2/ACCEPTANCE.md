@@ -5,9 +5,10 @@ payload (EDK2 → xnuloader → XNU → SpringBoard) on the custom machine. It i
 [PLAN.md](PLAN.md) §5, [MACHINE-SPEC.md](MACHINE-SPEC.md) and [FDT-NOTES.md](FDT-NOTES.md); it
 does not add requirements, it makes the existing ones runnable and evidence-producing.
 
-Scope: P2.5 only. P2.4's exit gate is narrower (the boot reaches `== XNULOADER v3 ==` or stops
-with a precise documented blocker), and P2.3's interrupt/timer oracles are regression inputs here,
-not part of this acceptance.
+Scope: P2.5 only. P2.4's exit gate is: a fresh `-M xlt` run reaches `pmap_startup` (or the first
+Darwin serial line) with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe;
+reaching `== XNULOADER v3 ==` is a checkpoint, not the gate. Performance is P3 and is not part of
+this gate. P2.3's interrupt/timer oracles are regression inputs here, not part of this acceptance.
 
 ## 0. What "accepted" means
 
@@ -102,7 +103,7 @@ median of three; a single run is not a measurement on a shared host.
 | boot to the loader marker | 8 s (`== XNULOADER v3 ==`) | record paired; isolates firmware+loader cost |
 | kernel banner / VM up | 10 s / 10 s | record paired |
 | first `frames in` (display alive) | 346.15 s | record paired; the long pole after userspace starts |
-| steady-state fps (reported, not gated) | 13.9 fps / 75 ms at load 5.5–8; 11.7 fps / 87 ms at load 10–15.5 | ≥ 13.9 fps at comparable load, zero panics (frame pacing is P3) |
+| steady-state fps (reported, not gated) | 13.9 fps / 75 ms at load 5.5–8; 11.7 fps / 87 ms at load 10–15.5 | report fps; the gate is zero panics (fps targets and frame pacing are P3) |
 
 Because the race is timing-based, a failing run must be reported (with its screenshot and serial
 tail), not silently retried: "three attempts, one home screen" is a useful result, "one attempt,

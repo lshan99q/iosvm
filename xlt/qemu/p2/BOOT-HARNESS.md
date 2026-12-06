@@ -15,7 +15,7 @@ parity contract live in `BOOT-BASELINE.md`.
 ./xlt/qemu/p2/boot.sh --machine xlt --timeout 900 --out /tmp/p25-xlt
 # P2.4 single-vCPU diagnostic: serial only, NOT parity evidence
 ./xlt/qemu/p2/boot.sh --machine xlt --smp 1 --timeout 300 --out /tmp/p24-xlt
-# same, with 7G so the run reaches the FP stp d8,d9 diagnostics window
+# same, with 7G so the run reaches the real payload chain (26,628 B) and kernel entry (t152)
 ./xlt/qemu/p2/boot.sh --machine xlt --smp 1 --mem 7G --efi /home/lshan/xlt/edk2-debug/QEMU_EFI_64M.fd \
     --vars /home/lshan/xlt/edk2-debug/QEMU_VARS_64M.fd --timeout 240 --out /tmp/p24-fp
 ```
@@ -62,7 +62,9 @@ boot.sh: P2.4 diagnostic only: payload needs 4 guest CPUs for home-screen parity
 
 Such a run is valid only for "how far does the firmware get and which instruction blocks it"
 diagnostics. At the default 12G the single-vCPU firmware run stalls before the FP abort window;
-`--mem 7G` plus the DEBUG firmware assets reproduces the 3.5 KB serial / `stp d8,d9` stop. `-M xlt` has no ramfb, so the harness is serial-only for that machine (no
+`--mem 7G` plus the DEBUG firmware assets reaches the real payload chain (26,628 B,
+`== XNULOADER v3 ==`, kernel entry at 839.88 s in t152); the 3.5 KB serial / `stp d8,d9` stop is
+historical (fixed in `1b4d96a`). `-M xlt` has no ramfb, so the harness is serial-only for that machine (no
 screenshots) and a home-screen PASS is impossible. P2.5 parity evidence requires SMP-1
 (cooperative four-vCPU) to land and a `--smp 4` run with the same assets; until then, do not
 compare single-vCPU results against `BOOT-BASELINE.md`. `--machine virt` behaviour is unchanged.
