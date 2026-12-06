@@ -5,10 +5,12 @@ payload (EDK2 → xnuloader → XNU → SpringBoard) on the custom machine. It i
 [PLAN.md](PLAN.md) §5, [MACHINE-SPEC.md](MACHINE-SPEC.md) and [FDT-NOTES.md](FDT-NOTES.md); it
 does not add requirements, it makes the existing ones runnable and evidence-producing.
 
-Scope: P2.5 only. P2.4's exit gate is: a fresh `-M xlt` run reaches `pmap_startup` (or the first
-Darwin serial line) with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe;
-reaching `== XNULOADER v3 ==` is a checkpoint, not the gate. Performance is P3 and is not part of
-this gate. P2.3's interrupt/timer oracles are regression inputs here, not part of this acceptance.
+Scope: P2.5 only. P2.4's exit gate is: a fresh `-M xlt` run reaches `pmap_startup` (or a later
+kernel marker) with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe. A first
+`Darwin Kernel Version` serial line without a trap proves the payload kernel runs, but it is a
+conditional milestone, not acceptance; `== XNULOADER v3 ==` is a checkpoint, not the gate.
+Performance is P3 and is not part of this gate. P2.3's interrupt/timer oracles are regression inputs
+here, not part of this acceptance.
 
 ## 0. What "accepted" means
 

@@ -21,10 +21,15 @@
 > 14,291 B/`0xBFD2CEF4`) are superseded. The real payload chain now boots on `-M xlt`: EDK2 → ESP → XNULOADER, whose banner arrives at
 > 25,318 B of a 26,628 B serial at 7G; a 1,500 s run of the t152 build (`7b9e2d4` + vec2-era
 > worktree) reaches the kernel at 839.88 s and stops at an unimplemented `orr v0.16b` (t152); SIMD
-> batches 1–3 (`def9d24`) carry it past `orr`/`uminv` to `ldr q1, <literal>` (kernel `+0x4615F8`;
-> t167 pending). The P2.4 gate is: a fresh `-M xlt` run reaches `pmap_startup` or the first Darwin serial line with no
-> engine trap, reproduced on ≥2 of 3 runs under the documented recipe; XNULOADER is a checkpoint,
-> not the gate (performance is P3) — see
+> batches 1–3 (`def9d24`) carry it past `orr`/`uminv` to `ldr q1, <literal>` (kernel `+0x4615F8`);
+> the worktree after `def9d24` (uncommitted: vec5 literal loads, LSE, two-misc, AT/PAR_EL1 and the
+> MNEG/NGN aliases) then passes `ldadd`, `cnt`, `at` and `mneg`, prints the first
+> `Darwin Kernel Version 22.5.0` serial line and the VM bootstrap (90 maps / 163 entries / 500
+> holes) in one 7G run (serial 29,713 B, sha256 `8af64803…`) and stops at
+> `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`). The P2.4 gate is: a fresh `-M xlt` run reaches
+> `pmap_startup` (or a later kernel marker) with no engine trap, reproduced on ≥2 of 3 runs under
+> the documented recipe; the first Darwin line alone is a conditional milestone, not acceptance,
+> and XNULOADER is a checkpoint (performance is P3) — see
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-in-progress). The EL0/EL1
 > interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
@@ -514,6 +519,7 @@ engine does not model yet stops it. The ladder, with where each number was verif
 `FMINNM`/`FMAXNM` forms are not decoded); the old `stnp`/`fmov`/`ins` stops are passed; a branch to an unmapped PC reports `xlt: bad PC` instead of a guest crash |
 | `172d195` guest PC sampling | 26,628 B | explains the 541 s preamble and the 40.8M-iteration `dc civac` flush loop (`XLT_HB`/`XLT_PC_SAMPLE`, off by default); a host-contended 800 s run suggested an XNULOADER loop, the 1,500 s run below shows the loop is finite |
 | `def9d24` vec2/vec3/vec4 SIMD batches | 26,628 B | vec2 `b14835f3…`, vec3 `a35465be…` (plus scalar `umull`/`smull` decode fix), vec4 `af9a3cd7…`; all fixtures identical on TCG/JIT/P2 and verified in t163 (63/63 semantics probes); the kernel passes `orr v0.16b` and `uminv` and stops at `ldr q1, <literal>` (kernel `+0x4615F8`; t167 pending) |
+| worktree after `def9d24` (vec5 literal, LSE, two-misc, AT/PAR, aliases) | **29,713 B at 7G** | first `Darwin Kernel Version 22.5.0` and VM bootstrap (90 maps / 163 entries / 500 holes), Firehose/OSLog/timeslicing, then `movi d8, #0x000000ffffffff` at kernel `+0x2F8A60`; t177 run, serial sha256 `8af64803…` |
 
 **Kernel entry and speed reality (t152).** One 1,500 s run of the 7G DEBUG+ESP recipe (`7b9e2d4`
 + vec2-era worktree, host load 1.2–2.7) reached the kernel: `jumping to f745d4a8` at **541.1 s**, the loader's cache-flush loop
@@ -565,7 +571,50 @@ evidence, with the per-batch reports [`reports/xlt-p24-vec2.md`](../reports/xlt-
 The kernel now passes `orr v0.16b`; t156's 7G run stopped at `uminv` (`+0x4615F4`), and the
 post-SIMD 7G rerun advances to `ldr q1, <literal>` at kernel `+0x4615F8` (serial
 `/data3/xlt-logs/t159/serial-7g.log`; t167 owns the fix, report pending), so the gate is
-unchanged: `pmap_startup` or the first Darwin serial line.
+unchanged: `pmap_startup` (or a later kernel marker), with the first Darwin line as a conditional
+milestone only.
+
+**After the SIMD batches (worktree, uncommitted).** The batches are committed in `def9d24`; the
+vec5 literal-load, LSE, two-misc, AT/PAR and alias work sits on top of it and is not committed
+yet. With that worktree the 7G ladder passes `ldr q1, <literal>` (kernel `+0x4615F8`) and the next
+stops fall one class at a time: `ldadd w8, w8, [x1]` (LSE) at kernel `+0x2DFE34`, `cnt v0.8b`
+(two-register miscellaneous) at `+0x302384`, `at s1e1r, x0` (AT/PAR) at `+0x460CB8`, and
+`mneg x11, x1, x3` (alias) at `+0x39B328`. The 7G run then prints the first kernel serial line,
+`Darwin Kernel Version 22.5.0`, the VM bootstrap (90 maps / 163 entries / 500 holes), Firehose,
+OSLog and timeslicing, and stops at `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`; serial
+**29,713 B**, sha256 `8af6480351…`). Only one of six 7G attempts reached that point; the other five
+failed earlier in DXE/BDS with known boot flakiness (four `Pool.c(484)` asserts, one wild PC), and
+no attempt showed an engine trap before the current instruction. The worktree
+`make -C xlt test` is 14/14 with `decode_test` 948 checks. Evidence:
+[`reports/xlt-p24-vec5-literal.md`](../reports/xlt-p24-vec5-literal.md),
+[`reports/xlt-p24-lse-verify.md`](../reports/xlt-p24-lse-verify.md),
+[`reports/xlt-p24-twomisc-verify.md`](../reports/xlt-p24-twomisc-verify.md),
+[`reports/xlt-p24-atpar-verify.md`](../reports/xlt-p24-atpar-verify.md) and
+[`reports/xlt-p24-aliases.md`](../reports/xlt-p24-aliases.md).
+
+**AT/PAR_EL1 (worktree, uncommitted).** The engine implements the stage-1 address-translation
+instructions `AT S1E1R`/`S1E1W` and `AT S1E0R`/`S1E0W`; `S12E1*` is treated as its `S1E1*`
+equivalent, while `S1E2*`, `S12E0*` and the PAN variants trap explicitly. `PAR_EL1` is readable and
+writable; a successful translation returns `F=0` with the physical address, shareability and memory
+attributes, a failed one returns `F=1` and the fault status code (FST) and, as the architecture
+requires, raises **no** exception. The JIT has no exception model and cannot execute `AT` in place:
+it hands the instruction to the P2 guest walker (or, if forced with `XLT_MMU_JIT=1`, host-traps
+with a precise diagnostic and exit 70) instead of producing a silent wrong value. The `atpar`
+fixture covers mapped/unmapped/read-only/EL0/device pages, consecutive translations, PAR writeback
+and GPR preservation (15 lines, 832 B, sha256 `5fe2f402…`; ELF `fa3485f0…`) and is byte-identical
+on TCG, JIT, P2 and `-M xlt`
+([`reports/xlt-p24-atpar-verify.md`](../reports/xlt-p24-atpar-verify.md)).
+
+**Aliases and flag fixes (worktree, uncommitted).** `MNEG` decodes as `MSUB Rd, Rn, Rm, XZR` and
+`NGC`/`NGCS` as `SBC`/`SBCS` with `Rn = XZR`; capstone 4.0.2 omits the zero register from the
+operand list, so the decoder supplies it. Two semantic bugs were fixed with the aliases: the P2
+`SBC` passed the carry flag where the borrow is its inverse (off-by-one results and a wrong `Z`),
+and the decoder forced `sets_flags` on `kAdc`/`kSbc`, so plain `ADC`/`SBC`/`NGC` wrote NZCV; both
+now follow the instruction's actual flag-setting form. The 27-line `aliases` fixture (795 B,
+sha256 `f73a0823…`) covers 64/32-bit `MNEG`, destination/source overlaps, `XZR` operands, 32-bit
+wrap, `mul`/`madd`/`msub`, `NGC`/`NGCS` with both carry values and flag preservation, and matches
+TCG, JIT, P2 and `-M xlt`
+([`reports/xlt-p24-aliases.md`](../reports/xlt-p24-aliases.md)).
 
 Byte counts are only comparable at the same `-m`: wider addresses add bytes (24,947 B at `-m 7G` is
 +81 B, one extra hex digit in 81 driver-address lines), and a 2G run can stop earlier than a 7G run
@@ -724,11 +773,13 @@ and the `5d1ef19` canary — are historical and superseded by `3298307`. Honest 
 scratch work), so "no corruption" rests on EDK2's own pool/handle asserts being absent, not on an
 engine-side check.
 
-**P2.4 gate: not passed.** The gate is: a fresh `-M xlt` run reaches `pmap_startup` or the first
-Darwin serial line with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe;
-XNULOADER is a checkpoint, not the gate. The committed SIMD batches (`def9d24`) carry the kernel
-past `orr v0.16b` and `uminv`; the current stop is
-`ldr q1, <literal>` at kernel `+0x4615F8` (post-SIMD 7G rerun, serial `/data3/xlt-logs/t159/serial-7g.log`; t167 fix, report pending) before `pmap_startup`/Darwin. On `-M xlt` with the DEBUG firmware, fresh VARS,
+**P2.4 gate: not passed.** The gate is: a fresh `-M xlt` run reaches `pmap_startup` (or a later
+kernel marker) with no engine trap, reproduced on ≥2 of 3 runs under the documented recipe;
+XNULOADER is a checkpoint, and the first Darwin serial line alone is a conditional milestone, not
+acceptance. The worktree after `def9d24` passes `orr v0.16b`, `uminv`, `ldr q1, <literal>`, the LSE,
+two-misc, AT/PAR and alias stops, and reaches `Darwin Kernel Version 22.5.0` and the VM bootstrap in
+one 7G run; it then stops at `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`) before
+`pmap_startup` (serial 29,713 B sha256 `8af64803…`; one success in six attempts). On `-M xlt` with the DEBUG firmware, fresh VARS,
 a vvfat ESP on virtio-mmio and the payload at `0xF0000000` (7G, one vCPU), the serial is **26,628
 B** (sha256
 `cf8a777bb8cf7f5d3f46152a6fb932f8be5734f0b2689684aaed1084de5383b8`;
@@ -739,7 +790,7 @@ silent there, while the 1,500 s run below reaches the kernel. A 2G run stops ear
 (`Synchronous Exception at 0xA10021A8`), so 7G is
 the working floor for this recipe. This proves the P2.4 device set — pflash pair, ESP over
 virtio-mmio, DTB, loader device — and the kernel-entry run above proves the walk and FP/SIMD
-slices; the blocker is now the next SIMD batch and then `pmap_startup`/Darwin.
+slices; the blocker is now the expanded-immediate `movi` and then `pmap_startup`.
 
 The TCG reference (`t133`,
 [`reports/xlt-p24-payload-reference.md`](../reports/xlt-p24-payload-reference.md)) boots the same
@@ -893,13 +944,15 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
   element moves (`4bbae92`), and guest PC sampling (`172d195`). The DEBUG firmware reaches the
   UEFI shell (`Shell> ` at 24,974 B, two byte-identical runs), and the real payload chain reaches
   XNULOADER and enters the kernel at 839.88 s; the SIMD batches 1–3 (`def9d24`, verified in t163)
-  carry it past `orr v0.16b` and `uminv`, and it currently stops at `ldr q1, <literal>`
-  (kernel `+0x4615F8`; t159 rerun, t167 pending). Open items: `FMINNM`/`FMAXNM` are not decoded (checked
+  and the uncommitted vec5/LSE/two-misc/AT/PAR/alias work carry it past `orr v0.16b`, `uminv`,
+  `ldr q1, <literal>`, `ldadd`, `cnt`, `at` and `mneg` to `Darwin Kernel Version 22.5.0` and the VM
+  bootstrap, where it stops at `movi d8, #0x000000ffffffff` (kernel `+0x2F8A60`; one 7G run in six).
+  Open items: `FMINNM`/`FMAXNM` are not decoded (checked
   by the independent verification of `4bbae92`; FMIN/FMAX and the FRINT family are present), and a
   `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after one iteration at
   `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation (t165)** — not an open
   bug until that task confirms its scope. P2.4 still misses
-  `pmap_startup`, the Darwin banner, and any panic/Stackshot parity; the measured milestones are
+  `pmap_startup`, anything beyond the early kernel, and any panic/Stackshot parity; the measured milestones are
   89–138× slower than TCG, which is a P3 concern, not a gate. The distro build still stops at its
   banner after 60 s (78 B). This document records capability, not a boot claim; the pending
   evidence list is in [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md), and the
