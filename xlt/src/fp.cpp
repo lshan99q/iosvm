@@ -62,6 +62,12 @@ bool is_nan_bits(uint64_t bits, bool is_double)
                      : ((bits & 0x7fffffffu) > 0x7f800000u);
 }
 
+bool is_quiet_nan_bits(uint64_t bits, bool is_double)
+{
+    return is_nan_bits(bits, is_double) &&
+           (bits & (is_double ? (1ull << 51) : (1u << 22))) != 0;
+}
+
 bool is_subnormal_bits(uint64_t bits, bool is_double)
 {
     const uint64_t abs = bits & (is_double ? 0x7fffffffffffffffull : 0x7fffffffu);
@@ -136,28 +142,85 @@ extern "C" uint64_t xlt_fp_unary(uint32_t op, uint64_t a, uint32_t is_double, ui
     return generate(std::sqrt(load(a, dbl)), dbl, fpcr);
 }
 
-extern "C" uint64_t xlt_fp_minmax(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double,
-                                  uint32_t fpcr)
+namespace
 {
-    const bool dbl = is_double != 0;
-    a = flush_input(a, dbl, fpcr);
-    b = flush_input(b, dbl, fpcr);
-    if (is_nan_bits(a, dbl) || is_nan_bits(b, dbl)) {
+
+/* ARM NaN propagation (FPProcessNaNs): a sNaN wins, then b sNaN, then a qNaN,
+ * else b. A signalling NaN is quietened. */
+uint64_t pick_nan_bits(uint64_t a, uint64_t b, bool is_double)
+{
+    if (is_nan_bits(a, is_double) && !is_quiet_nan_bits(a, is_double))
+        return quiet_nan(a, is_double);
+    if (is_nan_bits(b, is_double) && !is_quiet_nan_bits(b, is_double))
+        return quiet_nan(b, is_double);
+    if (is_nan_bits(a, is_double))
+        return a;
+    return quiet_nan(b, is_double);
+}
+
+/* op: 0 fmin, 1 fmax, 2 fminnm, 3 fmaxnm.  Matches QEMU's partsN(minmax):
+ * FMIN/FMAX always propagate a NaN; FMINNM/FMAXNM return the numeric operand
+ * when the other side is a qNaN, but still propagate an sNaN.  Minus zero is
+ * less than plus zero for both forms. */
+uint64_t minmax_bits(uint32_t op, uint64_t a, uint64_t b, bool is_double, uint32_t fpcr)
+{
+    const bool want_max = (op & 1u) != 0;
+    const bool is_nm = (op & 2u) != 0;
+    a = flush_input(a, is_double, fpcr);
+    b = flush_input(b, is_double, fpcr);
+    const bool a_nan = is_nan_bits(a, is_double);
+    const bool b_nan = is_nan_bits(b, is_double);
+    if (a_nan || b_nan) {
+        const bool a_snan = a_nan && !is_quiet_nan_bits(a, is_double);
+        const bool b_snan = b_nan && !is_quiet_nan_bits(b, is_double);
+        if (a_snan || b_snan)
+            g_flags |= 1u; /* IOC */
         if ((fpcr & (1u << 25)) != 0)
-            return default_nan(dbl);
-        return quiet_nan(is_nan_bits(a, dbl) ? a : b, dbl);
+            return default_nan(is_double);
+        if (is_nm && !a_snan && !b_snan && a_nan != b_nan)
+            return a_nan ? b : a;
+        return pick_nan_bits(a, b, is_double);
     }
-    const double x = load(a, dbl);
-    const double y = load(b, dbl);
+    const double x = load(a, is_double);
+    const double y = load(b, is_double);
     if (x == y) {
         if (x == 0.0) {
-            if (op == 0)
-                return a | b | (dbl ? (1ull << 63) : 0x80000000u);
-            return (a & b) & ~(dbl ? (1ull << 63) : 0x80000000u);
+            const uint64_t sign = is_double ? (1ull << 63) : 0x80000000u;
+            /* min: any -0 wins (sign OR); max: -0 only if both are -0 (sign AND). */
+            return want_max ? (a & b) : (a | b | sign);
         }
         return a;
     }
-    return (op == 0 ? x < y : x > y) ? a : b;
+    return (want_max ? x > y : x < y) ? a : b;
+}
+
+} // namespace
+
+extern "C" uint64_t xlt_fp_minmax(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double,
+                                  uint32_t fpcr)
+{
+    return minmax_bits(op, a, b, is_double != 0, fpcr);
+}
+
+extern "C" void xlt_vec_fp_minmax(uint32_t op, uint32_t eb, uint32_t lanes, uint64_t alo,
+                                  uint64_t ahi, uint64_t blo, uint64_t bhi, uint32_t fpcr,
+                                  uint64_t *dlo, uint64_t *dhi)
+{
+    const uint64_t mask = (eb >= 8) ? ~0ull : ((1ull << (eb * 8)) - 1);
+    uint64_t out_lo = 0;
+    uint64_t out_hi = 0;
+    for (uint32_t i = 0; i < lanes; ++i) {
+        const uint32_t off = i * eb; /* byte offset inside the 16-byte vector */
+        const uint64_t a = (off < 8) ? ((alo >> (off * 8)) & mask) : ((ahi >> ((off - 8) * 8)) & mask);
+        const uint64_t b = (off < 8) ? ((blo >> (off * 8)) & mask) : ((bhi >> ((off - 8) * 8)) & mask);
+        const uint64_t r = minmax_bits(op, a, b, eb == 8, fpcr) & mask;
+        if (off < 8)
+            out_lo |= r << (off * 8);
+        else
+            out_hi |= r << ((off - 8) * 8);
+    }
+    *dlo = out_lo;
+    *dhi = out_hi;
 }
 
 extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr)

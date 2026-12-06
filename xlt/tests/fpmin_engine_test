@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# FMINNM/FMAXNM (scalar and vector) must produce the TCG-recorded output.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+elf="$repo/xlt/build/fixtures/p2/fpmin.elf"
+"$here/fixtures/p2/fpmin/build.sh" "$elf" >/dev/null
+expected="$here/fixtures/p2/fpmin/expected.txt"
+out="$("$repo/xlt/build/xlt" run "$elf" 2>/dev/null)"
+if [ "$out" != "$(cat "$expected")" ]; then
+    echo "fpmin_engine_test: JIT output differs from expected" >&2
+    diff <(printf '%s\n' "$out") "$expected" >&2 || true
+    exit 1
+fi
+out="$(XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run "$elf" 2>/dev/null)"
+if [ "$out" != "$(cat "$expected")" ]; then
+    echo "fpmin_engine_test: P2 output differs from expected" >&2
+    diff <(printf '%s\n' "$out") "$expected" >&2 || true
+    exit 1
+fi
+echo "FMINNM/FMAXNM scalar+vector (JIT and P2) passed"

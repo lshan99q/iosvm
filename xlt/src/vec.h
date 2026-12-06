@@ -114,3 +114,51 @@ void xlt_vec_ld_struct(const uint8_t *mem, uint8_t *regs, unsigned count, unsign
                        unsigned eb, unsigned lanes, unsigned replicate, int laneidx);
 void xlt_vec_st_struct(uint8_t *mem, const uint8_t *regs, unsigned count, unsigned s,
                        unsigned eb, unsigned lanes, int laneidx);
+
+/* NEON two-register miscellaneous: cnt and rbit operate on `width` bytes (8 or 16). */
+void xlt_vec_cnt(unsigned width, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi);
+void xlt_vec_rbit(unsigned width, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi);
+
+/* SQABS/SQNEG: op 0 = sqabs, 1 = sqneg; signed saturating. */
+void xlt_vec_sq_unary(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                      uint64_t *dlo, uint64_t *dhi);
+
+/* SABD/UABD/SABA/UABA: op 0 = sabd, 1 = uabd, 2 = saba, 3 = uaba; old is the
+ * destination accumulator for the *ABA forms. */
+void xlt_vec_abd(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, uint64_t *dlo,
+                 uint64_t *dhi);
+
+/* ADDP vector form: out[2i] = a[2i]+a[2i+1], out[2i+1] = b[2i]+b[2i+1]. */
+void xlt_vec_addp(unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi, uint64_t blo,
+                  uint64_t bhi, uint64_t *dlo, uint64_t *dhi);
+/* AdvSIMD three-same integer min/max: op 0 smax, 1 umax, 2 smin, 3 umin. */
+void xlt_vec_minmax(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                    uint64_t blo, uint64_t bhi, uint64_t *dlo, uint64_t *dhi);
+
+/* AdvSIMD pairwise integer min/max, same op encoding as xlt_vec_minmax. */
+void xlt_vec_minmaxp(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                     uint64_t blo, uint64_t bhi, uint64_t *dlo, uint64_t *dhi);
+
+/* ADDP scalar form: sum of the two source elements, placed in lane 0. */
+void xlt_vec_addp_scalar(unsigned eb, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi);
+
+/* ARMv8.1 LSE atomic helpers. op: 0=add,1=clr,2=eor,3=set,4=smax,5=smin,6=umax,7=umin,
+ * 8=swp. size is 1,2,4 or 8 bytes. Returns the value to store (masked to size). */
+uint64_t xlt_lse_op(unsigned op, unsigned size, uint64_t oldv, uint64_t srcv);
+
+/* CAS compare: 1 when the old memory value equals cmpv within `size` bytes. */
+int xlt_lse_cas_match(unsigned size, uint64_t oldv, uint64_t cmpv);
+
+/* Ordering fence for the a/l/al suffixed forms; single-threaded otherwise a no-op. */
+void xlt_lse_fence(unsigned order);
+
+/* AdvSIMD modified-immediate helpers (t179). `pattern` is the already expanded
+ * 64-bit element pattern (32-bit patterns are repeated into both halves). */
+void xlt_vec_movi_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned eb,
+                      unsigned lanes);
+void xlt_vec_fmov_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned eb,
+                      unsigned lanes);
+/* BIC (vector, immediate): dest = dest & ~((imm8 & 0xff) << shift) per lane. */
+void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
+                     unsigned eb, unsigned lanes, unsigned shift);

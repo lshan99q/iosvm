@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "vec.h"
 
+#include <atomic>
+
 #include <cstring>
 
 namespace {
@@ -97,7 +99,10 @@ void xlt_vec_cmp(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
         case 2: r = sext(x, eb) > sext(y, eb); break;
         case 3: r = x > y; break;
         case 4: r = x >= y; break;
-        default: r = (x & y) != 0; break;
+        case 5: r = (x & y) != 0; break;
+        case 6: r = sext(x, eb) <= 0; break;
+        case 7: r = sext(x, eb) < 0; break;
+        default: r = false; break;
         }
         put_lane(d, i, eb, r ? lane_mask(eb) : 0);
     }
@@ -164,7 +169,7 @@ void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
     uint64_t plo, phi;
     xlt_vec_movi(&plo, &phi, imm, eb, lanes, shift, 0);
     *dlo = alo | plo;
-    *dhi = ahi | phi;
+    *dhi = (eb * lanes < 16) ? 0 : (ahi | phi);
 }
 
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
@@ -328,7 +333,26 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
             v = lane(old, di, dst_eb) + ((x >> shift) & dm);
         else if (op == 10) /* sli: keep the low shift bits of the destination */
             v = (lane(old, di, dst_eb) & ((1ull << shift) - 1ull)) | ((x << shift) & dm);
-        else { /* sri: keep the top shift bits of the destination, insert src >> shift */
+        else if (op >= 12 && op <= 15) { /* sqshrn/uqshrn/sqrshrn/uqrshrn */
+            const bool unsigned_sat = op == 13 || op == 15;
+            const bool rounding = op >= 14;
+            const uint64_t half = shift > 0 ? (1ull << (shift - 1)) : 0ull;
+            if (unsigned_sat) {
+                uint64_t y = x;
+                if (rounding)
+                    y += half;
+                y >>= shift;
+                v = y > dm ? dm : y;
+            } else {
+                int64_t z = sx;
+                if (rounding)
+                    z += static_cast<int64_t>(half);
+                z >>= shift;
+                const int64_t lo = -(int64_t)(1ull << (dbits - 1));
+                const int64_t hi = (int64_t)((1ull << (dbits - 1)) - 1);
+                v = static_cast<uint64_t>(z < lo ? lo : z > hi ? hi : z) & dm;
+            }
+        } else { /* sri: keep the top shift bits of the destination, insert src >> shift */
             const uint64_t low = dbits >= shift ? ((1ull << (dbits - shift)) - 1ull) : 0ull;
             v = (lane(old, di, dst_eb) & ~low) | ((x >> shift) & low);
         }
@@ -574,4 +598,234 @@ void xlt_vec_st_struct(uint8_t *mem, const uint8_t *regs, unsigned count, unsign
             }
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Batch 4: NEON two-register miscellaneous (cnt/rbit/sqabs/sqneg/abd/addp). */
+
+void xlt_vec_cnt(unsigned width, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi)
+{
+    unsigned char in[16] = {}, out[16] = {};
+    std::memcpy(in, &alo, 8);
+    std::memcpy(in + 8, &ahi, 8);
+    for (unsigned i = 0; i < width; ++i)
+        out[i] = static_cast<unsigned char>(__builtin_popcount(in[i]));
+    std::memcpy(dlo, out, 8);
+    std::memcpy(dhi, out + 8, 8);
+}
+
+void xlt_vec_rbit(unsigned width, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi)
+{
+    unsigned char in[16] = {}, out[16] = {};
+    std::memcpy(in, &alo, 8);
+    std::memcpy(in + 8, &ahi, 8);
+    for (unsigned i = 0; i < width; ++i) {
+        unsigned char v = in[i];
+        unsigned char r = 0;
+        for (unsigned b = 0; b < 8; ++b)
+            r = static_cast<unsigned char>((r << 1) | ((v >> b) & 1u));
+        out[i] = r;
+    }
+    std::memcpy(dlo, out, 8);
+    std::memcpy(dhi, out + 8, 8);
+}
+
+void xlt_vec_sq_unary(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                      uint64_t *dlo, uint64_t *dhi)
+{
+    V a = get(alo, ahi), d{};
+    const unsigned bits = eb * 8;
+    const int64_t hi = (int64_t)((1ull << (bits - 1)) - 1);
+    for (unsigned i = 0; i < lanes; ++i) {
+        const int64_t x = sext(lane(a, i, eb), eb);
+        int64_t v;
+        if (x < 0) {
+            const uint64_t m = ~static_cast<uint64_t>(x) + 1ull;
+            v = m > static_cast<uint64_t>(hi) ? hi : static_cast<int64_t>(m);
+        } else if (op == 1) {
+            v = -x;
+        } else {
+            v = x;
+        }
+        put_lane(d, i, eb, static_cast<uint64_t>(v));
+    }
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+void xlt_vec_abd(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                 uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, uint64_t *dlo,
+                 uint64_t *dhi)
+{
+    V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
+    const bool sgn = op == 0 || op == 2;
+    const bool acc = op >= 2;
+    const uint64_t m = lane_mask(eb);
+    for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t diff;
+        if (sgn) {
+            const int64_t x = sext(lane(a, i, eb), eb), y = sext(lane(b, i, eb), eb);
+            const int64_t z = x - y;
+            diff = z < 0 ? ~static_cast<uint64_t>(z) + 1ull : static_cast<uint64_t>(z);
+        } else {
+            const uint64_t x = lane(a, i, eb), y = lane(b, i, eb);
+            diff = x > y ? x - y : y - x;
+        }
+        uint64_t v = diff & m;
+        if (acc)
+            v = (v + lane(old, i, eb)) & m;
+        put_lane(d, i, eb, v);
+    }
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+void xlt_vec_addp(unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi, uint64_t blo,
+                  uint64_t bhi, uint64_t *dlo, uint64_t *dhi)
+{
+    V a = get(alo, ahi), b = get(blo, bhi), d{};
+    const unsigned half = lanes / 2;
+    for (unsigned i = 0; i < half; ++i) {
+        put_lane(d, i, eb, lane(a, 2 * i, eb) + lane(a, 2 * i + 1, eb));
+        put_lane(d, half + i, eb,
+                 lane(b, 2 * i, eb) + lane(b, 2 * i + 1, eb));
+    }
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+/* Three-same and pairwise integer min/max: op 0 smax, 1 umax, 2 smin, 3 umin. */
+static bool mm_take(unsigned op, unsigned eb, uint64_t x, uint64_t y)
+{
+    switch (op) {
+    case 0: return sext(x, eb) >= sext(y, eb); /* smax */
+    case 1: return x >= y;                     /* umax */
+    case 2: return sext(x, eb) <= sext(y, eb); /* smin */
+    default: return x <= y;                    /* umin */
+    }
+}
+
+void xlt_vec_minmax(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                    uint64_t blo, uint64_t bhi, uint64_t *dlo, uint64_t *dhi)
+{
+    V a = get(alo, ahi), b = get(blo, bhi), d{};
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t x = lane(a, i, eb), y = lane(b, i, eb);
+        put_lane(d, i, eb, mm_take(op, eb, x, y) ? x : y);
+    }
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+void xlt_vec_minmaxp(unsigned op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                     uint64_t blo, uint64_t bhi, uint64_t *dlo, uint64_t *dhi)
+{
+    V a = get(alo, ahi), b = get(blo, bhi), d{};
+    const unsigned half = lanes / 2;
+    for (unsigned i = 0; i < half; ++i) {
+        const uint64_t ax = lane(a, 2 * i, eb), ay = lane(a, 2 * i + 1, eb);
+        put_lane(d, i, eb, mm_take(op, eb, ax, ay) ? ax : ay);
+        const uint64_t bx = lane(b, 2 * i, eb), by = lane(b, 2 * i + 1, eb);
+        put_lane(d, half + i, eb, mm_take(op, eb, bx, by) ? bx : by);
+    }
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+void xlt_vec_addp_scalar(unsigned eb, uint64_t alo, uint64_t ahi, uint64_t *dlo, uint64_t *dhi)
+{
+    V a = get(alo, ahi), d{};
+    put_lane(d, 0, eb, lane(a, 0, eb) + lane(a, 1, eb));
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+uint64_t xlt_lse_op(unsigned op, unsigned size, uint64_t oldv, uint64_t srcv)
+{
+    const unsigned bits = size * 8;
+    const uint64_t mask = size == 8 ? ~0ull : ((1ull << bits) - 1);
+    const uint64_t a = oldv & mask;
+    const uint64_t b = srcv & mask;
+    uint64_t v = 0;
+    switch (op) {
+    case 0: /* add */
+        v = a + b;
+        break;
+    case 1: /* clr */
+        v = a & ~b;
+        break;
+    case 2: /* eor */
+        v = a ^ b;
+        break;
+    case 3: /* set */
+        v = a | b;
+        break;
+    case 4: /* smax */
+    case 5: /* smin */
+    case 6: /* umax */
+    case 7: /* umin */ {
+        const bool sgn = op == 4 || op == 5;
+        const bool want_max = op == 4 || op == 6;
+        int64_t sa = 0, sb = 0;
+        if (sgn) {
+            const uint64_t sign = 1ull << (bits - 1);
+            sa = static_cast<int64_t>((a ^ sign) - sign);
+            sb = static_cast<int64_t>((b ^ sign) - sign);
+        } else {
+            sa = static_cast<int64_t>(a);
+            sb = static_cast<int64_t>(b);
+        }
+        v = (want_max ? (sa >= sb) : (sa <= sb)) ? a : b;
+        break;
+    }
+    case 8: /* swp */
+    default:
+        v = b;
+        break;
+    }
+    return v & mask;
+}
+
+int xlt_lse_cas_match(unsigned size, uint64_t oldv, uint64_t cmpv)
+{
+    const unsigned bits = size * 8;
+    const uint64_t mask = size == 8 ? ~0ull : ((1ull << bits) - 1);
+    return (oldv & mask) == (cmpv & mask) ? 1 : 0;
+}
+
+void xlt_lse_fence(unsigned order)
+{
+    if (order != 0)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void xlt_vec_movi_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned eb,
+                      unsigned lanes)
+{
+    V d{};
+    for (unsigned i = 0; i < lanes; ++i)
+        put_lane(d, i, eb, pattern);
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+void xlt_vec_fmov_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned eb,
+                      unsigned lanes)
+{
+    V d{};
+    for (unsigned i = 0; i < lanes; ++i)
+        put_lane(d, i, eb, pattern);
+    *dlo = d.lo;
+    *dhi = d.hi;
+}
+
+void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
+                     unsigned eb, unsigned lanes, unsigned shift)
+{
+    V a = get(alo, ahi), d{};
+    const uint64_t v = (imm & 0xffull) << shift;
+    for (unsigned i = 0; i < lanes; ++i)
+        put_lane(d, i, eb, lane(a, i, eb) & ~v);
+    *dlo = d.lo;
+    *dhi = d.hi;  /* d is zero-filled, so 64-bit forms already clear the top */
 }

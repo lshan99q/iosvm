@@ -117,6 +117,7 @@ struct P2Engine::Impl {
     uint64_t fpsr = 0;
     uint64_t pan = 0;
     uint64_t contextidr_el1 = 0;
+    uint64_t par_el1 = 0;
     /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
     uint32_t pstate = 0x3c5;
     static constexpr uint32_t kPstateMask = 0x001003cf;
@@ -868,14 +869,24 @@ struct P2Engine::Impl {
         return 3;
     }
 
-    bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc)
+    struct WalkExtra {
+        uint32_t attrs = 0;
+        uint32_t sh = 0;
+    };
+
+    bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc,
+                   int el0_override = -1, WalkExtra *extra = nullptr, bool allow_tlb = true)
     {
         if ((sctlr & 1) == 0) {
             *pa = va;
             *fsc = 0;
+            if (extra != nullptr) {
+                extra->attrs = 0;
+                extra->sh = 0;
+            }
             return true;
         }
-        if (tlb_lookup(va, write, execute, pa))
+        if (allow_tlb && tlb_lookup(va, write, execute, pa))
             return true;
 
         const bool use_ttbr1 = (va >> 63) != 0;
@@ -934,7 +945,7 @@ struct P2Engine::Impl {
                 const bool ap_user = (desc & (1ULL << 6)) != 0;
                 const bool uxn = (desc & (1ULL << 54)) != 0;
                 const bool pxn = (desc & (1ULL << 53)) != 0;
-                const bool el0 = current_el() == 0;
+                const bool el0 = el0_override >= 0 ? el0_override != 0 : current_el() == 0;
                 const bool user_rw = ap_user && !ap_readonly;
                 /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
                  * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
@@ -953,8 +964,14 @@ struct P2Engine::Impl {
                     fault = 0x0c + static_cast<uint32_t>(level);
                     valid = false;
                 }
-                if (valid)
+                if (valid) {
                     tlb_store(va, result, af, ap_readonly, ap_user, uxn, pxn);
+                    if (extra != nullptr) {
+                        const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
+                        extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
+                        extra->sh = static_cast<uint32_t>((desc >> 8) & 3u);
+                    }
+                }
                 break;
             }
             table = desc & 0x0000fffffffff000ULL;
@@ -1031,6 +1048,19 @@ struct P2Engine::Impl {
                     (unsigned long long)regs->sp);
         }
         take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
+    }
+
+    /* Natural alignment is a precondition for atomics and for exclusive
+     * accesses.  Arm ARM: for STXR an alignment fault is guaranteed when
+     * AArch64_ExclusiveMonitorsPass() is TRUE; otherwise it is IMPLEMENTATION
+     * DEFINED, and (like QEMU/TCG) we return status 1 without a fault.  LSE
+     * atomics always fault.  Returns true when a fault was delivered. */
+    bool alignment_fault(uint64_t addr, unsigned size, bool write)
+    {
+        if ((addr & (size - 1)) == 0)
+            return false;
+        deliver_fault(false, cur_pc, addr, write, 0x21);
+        return true;
     }
 
     void deliver_illegal_state(uint64_t pc)
@@ -1368,8 +1398,8 @@ struct P2Engine::Impl {
         case 0xc213: /* PAN */
             *value = pan;
             return true;
-        case 0xc3a0: /* PAR_EL1 */
-            *value = 0;
+        case 0xc3a0: /* PAR_EL1: last AT result; MRS must return what AT wrote */
+            *value = par_el1;
             return true;
         case 0xc081: /* ACTLR_EL1 */
             *value = 0;
@@ -1516,6 +1546,9 @@ struct P2Engine::Impl {
             host->write_sysreg(host->opaque, reg, value);
         }
         switch (reg) {
+        case 0xc3a0: /* PAR_EL1 is software-visible and writable */
+            par_el1 = value;
+            return true;
         case 0xc080:
             sctlr = value;
             invalidate_tlb();
@@ -1592,7 +1625,6 @@ struct P2Engine::Impl {
         case 0xc681:
             contextidr_el1 = value;
             return true;
-        case 0xc3a0:
         case 0xc081:
         case 0xc608:
         case 0xc807:
@@ -2108,7 +2140,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const uint64_t result = sub ? a - b - (carry() ? 0 : 1) : a + b + (carry() ? 1 : 0);
         if (insn.sets_flags) {
             uint64_t flags_result = 0;
-            add_flags(a, b, sub, true, carry(), w, &flags_result);
+            /* add_flags() subtracts its carry_in argument, i.e. it wants the BORROW for
+             * subtraction (borrow = !C).  Passing C here inverts it: SBC with C=1 would
+             * subtract an extra 1 and set Z wrongly.  ADC keeps the architectural carry. */
+            add_flags(a, b, sub, true, sub ? !carry() : carry(), w, &flags_result);
         }
         write(0, result);
         return true;
@@ -2417,7 +2452,12 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                           insn.opcode == Opcode::kLdxp || insn.opcode == Opcode::kLdaxp;
         const bool pair = insn.opcode == Opcode::kLdxp || insn.opcode == Opcode::kLdaxp ||
                           insn.opcode == Opcode::kStxp || insn.opcode == Opcode::kStlxp;
+        const unsigned align = pair ? size * 2 : size;
         if (load) {
+            if (alignment_fault(addr, align, false)) {
+                *pc_written = true;
+                return true;
+            }
             uint64_t v0 = 0;
             if (!read_data(addr, size, &v0)) {
                 *pc_written = true;
@@ -2439,6 +2479,11 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         }
         const bool ok = pair ? xlt_excl_claim_pair(addr, size) : xlt_excl_claim(addr, size);
         if (ok) {
+            /* The monitor passed, so the architectural alignment fault applies. */
+            if (alignment_fault(addr, align, true)) {
+                *pc_written = true;
+                return true;
+            }
             if (!write_data(addr, size, read(1))) {
                 *pc_written = true;
                 return true;
@@ -2489,6 +2534,67 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         xlt_excl_clrex();
         return true;
 
+    case Opcode::kLseAt: {
+        if (n < 3)
+            return false;
+        const uint64_t addr = mem_addr(op(insn, 1));
+        const unsigned size = insn.access_width;
+        if (size == 0)
+            return false;
+        if (alignment_fault(addr, size, false)) {
+            /* LSE atomics require natural alignment: alignment fault (DFSC 0x21). */
+            *pc_written = true;
+            return true;
+        }
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        uint64_t old = 0;
+        if (!read_data(addr, size, &old)) {
+            *pc_written = true;
+            return true;
+        }
+        const uint64_t nv = xlt_lse_op(insn.lse_op, size, old, read(0));
+        xlt_excl_invalidate(addr, size);
+        if (!write_data(addr, size, nv)) {
+            *pc_written = true;
+            return true;
+        }
+        if (op(insn, 2).reg.valid() && !op(insn, 2).reg.is_zero())
+            write(2, old);
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        return true;
+    }
+    case Opcode::kLseCas: {
+        if (n < 3)
+            return false;
+        const uint64_t addr = mem_addr(op(insn, 2));
+        const unsigned size = insn.access_width;
+        if (size == 0)
+            return false;
+        if (alignment_fault(addr, size, false)) {
+            *pc_written = true;
+            return true;
+        }
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        uint64_t old = 0;
+        if (!read_data(addr, size, &old)) {
+            *pc_written = true;
+            return true;
+        }
+        if (xlt_lse_cas_match(size, old, read(0))) {
+            xlt_excl_invalidate(addr, size);
+            if (!write_data(addr, size, read(1))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        write(0, old);
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        return true;
+    }
     case Opcode::kLse:
         xlt_lse_unsupported(regs->pc, insn.raw);
         return true;
@@ -2544,15 +2650,21 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kFmul:
     case Opcode::kFdiv:
     case Opcode::kFmin:
-    case Opcode::kFmax: {
+    case Opcode::kFmax:
+    case Opcode::kFminnm:
+    case Opcode::kFmaxnm: {
         if (n != 3 || op(insn, 0).kind != OperandKind::kVec ||
             op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec)
             return false;
-        if (insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax) {
+        if (insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax ||
+            insn.opcode == Opcode::kFminnm || insn.opcode == Opcode::kFmaxnm) {
+            const uint32_t mmop = insn.opcode == Opcode::kFmin    ? 0u
+                                  : insn.opcode == Opcode::kFmax  ? 1u
+                                  : insn.opcode == Opcode::kFminnm ? 2u
+                                                                   : 3u;
             write_fp(op(insn, 0),
-                     xlt_fp_minmax(insn.opcode == Opcode::kFmin ? 0 : 1, read_fp(op(insn, 1)),
-                                   read_fp(op(insn, 2)), op(insn, 0).vec_width == 8,
-                                   static_cast<uint32_t>(fpcr)));
+                     xlt_fp_minmax(mmop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
+                                   op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
             return true;
         }
         uint32_t fop = insn.opcode == Opcode::kFadd   ? 0
@@ -2688,9 +2800,26 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         {
             VecReg &dst = regs->v[op(insn, 0).vec];
-            xlt_vec_movi(&dst.lo, &dst.hi, op(insn, 1).imm, insn.access_width,
-                         insn.access_count, op(insn, 1).shift_amount,
-                         insn.opcode == Opcode::kVecMvni ? 1 : 0);
+            xlt_vec_movi_imm(&dst.lo, &dst.hi, op(insn, 1).imm, insn.access_width,
+                             insn.access_count);
+        }
+        return true;
+    case Opcode::kVecFmovImm:
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        {
+            VecReg &dst = regs->v[op(insn, 0).vec];
+            xlt_vec_fmov_imm(&dst.lo, &dst.hi, op(insn, 1).imm, insn.access_width,
+                             insn.access_count);
+        }
+        return true;
+    case Opcode::kVecBicImm:
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        {
+            VecReg &dst = regs->v[op(insn, 0).vec];
+            xlt_vec_bic_imm(&dst.lo, &dst.hi, dst.lo, dst.hi, op(insn, 1).imm,
+                            insn.access_width, insn.access_count, op(insn, 1).shift_amount);
         }
         return true;
     case Opcode::kVecCopy:
@@ -2851,6 +2980,18 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
+    case Opcode::kVecFpMinMax: {
+        if (n != 3 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec)
+            return false;
+        const unsigned rd = op(insn, 0).vec;
+        const unsigned rn = op(insn, 1).vec;
+        const unsigned rm = op(insn, 2).vec;
+        xlt_vec_fp_minmax(insn.vec_op, insn.access_width, insn.access_count, regs->v[rn].lo,
+                          regs->v[rn].hi, regs->v[rm].lo, regs->v[rm].hi,
+                          static_cast<uint32_t>(fpcr), &regs->v[rd].lo, &regs->v[rd].hi);
+        return true;
+    }
     case Opcode::kVecRev: {
         if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
             return false;
@@ -2986,6 +3127,68 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
+    case Opcode::kVecCnt:
+    case Opcode::kVecRbit: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        if (insn.opcode == Opcode::kVecCnt)
+            xlt_vec_cnt(insn.access_count, a.lo, a.hi, &d.lo, &d.hi);
+        else
+            xlt_vec_rbit(insn.access_count, a.lo, a.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecSqUnary: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_sq_unary(static_cast<int>(insn.vec_op), insn.access_width,
+                         insn.access_count, a.lo, a.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAbdAba: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec];
+        VecReg old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_abd(static_cast<int>(insn.vec_op), insn.access_width, insn.access_count,
+                    a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecMinMax:
+    case Opcode::kVecMinMaxP: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        if (insn.opcode == Opcode::kVecMinMaxP)
+            xlt_vec_minmaxp(static_cast<int>(insn.vec_op), insn.access_width,
+                            insn.access_count, a.lo, a.hi, b.lo, b.hi, &d.lo, &d.hi);
+        else
+            xlt_vec_minmax(static_cast<int>(insn.vec_op), insn.access_width,
+                           insn.access_count, a.lo, a.hi, b.lo, b.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAddp: {
+        if (insn.vec_op == 1) {
+            if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+                return false;
+            VecReg a = regs->v[op(insn, 1).vec], d{};
+            xlt_vec_addp_scalar(insn.access_width, a.lo, a.hi, &d.lo, &d.hi);
+            regs->v[op(insn, 0).vec] = d;
+            return true;
+        }
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_addp(insn.access_width, insn.access_count, a.lo, a.hi, b.lo, b.hi, &d.lo,
+                     &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
     case Opcode::kVecCmp: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1))
             return false;
@@ -3029,6 +3232,33 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
 
+    case Opcode::kVecLdrLit: {
+        int imm_index = -1;
+        for (unsigned i = 1; i < n; i++) {
+            if (is_imm(insn, i)) {
+                imm_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (imm_index < 0 || !is_vec(insn, 0) || op(insn, 0).vec >= 32)
+            return false;
+        const uint64_t addr = op(insn, static_cast<unsigned>(imm_index)).imm;
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
+        uint64_t value = 0, hi = 0;
+        if (width == 16) {
+            if (!read_data(addr, 8, &value) || !read_data(addr + 8, 8, &hi)) {
+                *pc_written = true;
+                return true;
+            }
+        } else if (!read_data(addr, width, &value)) {
+            *pc_written = true;
+            return true;
+        }
+        const unsigned v0 = op(insn, 0).vec;
+        regs->v[v0].lo = value;
+        regs->v[v0].hi = hi;
+        return true;
+    }
     case Opcode::kVecLd:
     case Opcode::kVecSt: {
         int mem_index = -1;
@@ -3262,6 +3492,33 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         eret();
         *pc_written = true;
         return true;
+    case Opcode::kAt: {
+        /* AT performs a stage-1 translation for the requested regime and reports the
+         * result in PAR_EL1; a fault is reported only through PAR and never raises a
+         * synchronous exception.  S12E1* are identical to S1E1* here because the
+         * engine models no stage-2 translation (HCR_EL2.VM == 0). */
+        const unsigned sel = insn.at_op;
+        const bool write = (sel & 1u) != 0;
+        const bool as_el0 = (sel == 2u || sel == 3u);
+        const uint64_t va = read(1);
+        uint64_t pa = 0;
+        uint32_t fsc = 0;
+        WalkExtra extra;
+        const bool ok = translate(va, write, false, &pa, &fsc, as_el0 ? 1 : 0, &extra, false);
+        if (ok) {
+            /* Device and Normal-NC memory is always Outer Shareable in PAR_EL1; the
+             * attribute byte comes from the MAIR entry selected by the descriptor. */
+            uint32_t sh = extra.sh & 3u;
+            if ((extra.attrs & 0xf0u) == 0 || extra.attrs == 0x44u || extra.attrs == 0x40u)
+                sh = 2;
+            par_el1 = (1ULL << 11) | (pa & ~0xfffULL) | (1ULL << 9) |
+                      (static_cast<uint64_t>(extra.attrs) << 56) |
+                      (static_cast<uint64_t>(sh) << 7);
+        } else {
+            par_el1 = (1ULL << 11) | 1ULL | (static_cast<uint64_t>(fsc & 0x3fu) << 1);
+        }
+        return true;
+    }
     case Opcode::kTlbi:
     case Opcode::kDc:
     case Opcode::kIc:

@@ -21,7 +21,11 @@ enum class FpBinOp : uint32_t {
 extern "C" {
 uint64_t xlt_fp_binary(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double, uint32_t fpcr);
 uint64_t xlt_fp_unary(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr);
+/* op: 0 fmin, 1 fmax, 2 fminnm, 3 fmaxnm. */
 uint64_t xlt_fp_minmax(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double, uint32_t fpcr);
+/* Vector fmin/fmax/fminnm/fmaxnm: op 0..3, eb = element bytes (4 or 8). */
+void xlt_vec_fp_minmax(uint32_t op, uint32_t eb, uint32_t lanes, uint64_t alo, uint64_t ahi,
+                       uint64_t blo, uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi);
 uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr);
 uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double);
 uint64_t xlt_fp_from_int(uint64_t value, uint32_t is_signed, uint32_t width, uint32_t to_double);

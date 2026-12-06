@@ -646,6 +646,24 @@ void emitExclusiveClear(Region &r)
     r.B.CreateCall(f, {});
 }
 
+/* LSE atomics and exclusive accesses require natural alignment; the flat JIT has no guest
+ * exception model, so a misaligned access is reported through the host-facing helper (the P2
+ * engine delivers the architectural abort with DFSC 0x21 instead). */
+void emitAlignFaultCheck(Region &r, Value *addr, unsigned align, uint64_t pc)
+{
+    Value *mask = c64(r, (uint64_t)(align - 1));
+    Value *mis = r.B.CreateICmpNE(r.B.CreateAnd(addr, mask), c64(r, 0));
+    BasicBlock *bad = BasicBlock::Create(r.C, "align.bad", r.F);
+    BasicBlock *ok = BasicBlock::Create(r.C, "align.ok", r.F);
+    r.B.CreateCondBr(mis, bad, ok);
+    r.B.SetInsertPoint(bad);
+    Function *f = declFn(r, "xlt_lse_align_fault", r.B.getVoidTy(),
+                         {i64T(r), i64T(r), i32T(r)}, true);
+    r.B.CreateCall(f, {c64(r, pc), addr, c32(r, align)});
+    r.B.CreateUnreachable();
+    r.B.SetInsertPoint(ok);
+}
+
 Value *exclusiveAddress(Region &r, const Insn &insn)
 {
     for (unsigned i = 0; i < insn.operand_count; ++i) {
@@ -738,6 +756,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kDc:
     case Opcode::kIc:
         return false;
+    case Opcode::kAt: {
+        /* PAR_EL1 and the stage-1 walker live in the P2 engine; the flat JIT cannot
+         * produce a guest translation, so trap with a precise diagnostic. */
+        Function *f =
+            declFn(r, "xlt_at_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
+        b.CreateCall(f, {c64(r, pc), c64(r, static_cast<uint64_t>(insn.at_op))});
+        emitExit(r, c64(r, 0));
+        return true;
+    }
 
     // --- branches -----------------------------------------------------------
     case Opcode::kB:
@@ -1378,6 +1405,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
         if (!addr)
             return false;
+        emitAlignFaultCheck(r, addr, size, pc);
         Value *v = emitLoad(r, addr, size);
         if (size < 8)
             v = b.CreateZExt(v, i64T(r));
@@ -1393,6 +1421,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
         if (!addr || n < 3)
             return false;
+        emitAlignFaultCheck(r, addr, size * 2, pc);
         Value *v0 = emitLoad(r, addr, size);
         Value *v1 = emitLoad(r, b.CreateAdd(addr, c64(r, size)), size);
         if (size < 8) {
@@ -1419,6 +1448,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         BasicBlock *donebb = BasicBlock::Create(r.C, "x.done", r.F);
         b.CreateCondBr(ok, okbb, failbb);
         b.SetInsertPoint(okbb);
+        /* The monitor passed: the architecture guarantees the alignment fault. */
+        emitAlignFaultCheck(r, addr, size, pc);
         emitStore(r, addr, read(1), size, false);
         BasicBlock *okend = b.GetInsertBlock();
         b.CreateBr(donebb);
@@ -1446,6 +1477,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         BasicBlock *donebb = BasicBlock::Create(r.C, "x.done", r.F);
         b.CreateCondBr(ok, okbb, failbb);
         b.SetInsertPoint(okbb);
+        emitAlignFaultCheck(r, addr, size * 2, pc);
         emitStore(r, addr, read(1), size, false);
         emitStore(r, b.CreateAdd(addr, c64(r, size)), read(2), size, false);
         BasicBlock *okend = b.GetInsertBlock();
@@ -1485,6 +1517,58 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kClrex:
         emitExclusiveClear(r);
         return false;
+    case Opcode::kLseAt: {
+        Value *addr = exclusiveAddress(r, insn);
+        const unsigned size = insn.access_width;
+        if (addr == nullptr || size == 0 || n < 3)
+            return false;
+        emitAlignFaultCheck(r, addr, size, pc);
+        if (insn.lse_order != 0) {
+            Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(fence, {c32(r, insn.lse_order)});
+        }
+        Value *old = emitLoad(r, addr, size);
+        Value *old64 = size < 8 ? b.CreateZExt(old, i64T(r)) : old;
+        Function *f = declFn(r, "xlt_lse_op", i64T(r),
+                             {i32T(r), i32T(r), i64T(r), i64T(r)});
+        Value *nv = b.CreateCall(f, {c32(r, insn.lse_op), c32(r, size), old64, read(0)});
+        emitStore(r, addr, nv, size);
+        if (op(2).kind == OperandKind::kReg && op(2).reg.valid() && !op(2).reg.is_zero())
+            write(2, old64);
+        if (insn.lse_order != 0) {
+            Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(fence, {c32(r, insn.lse_order)});
+        }
+        return false;
+    }
+    case Opcode::kLseCas: {
+        Value *addr = exclusiveAddress(r, insn);
+        const unsigned size = insn.access_width;
+        if (addr == nullptr || size == 0 || n < 3)
+            return false;
+        emitAlignFaultCheck(r, addr, size, pc);
+        if (insn.lse_order != 0) {
+            Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(fence, {c32(r, insn.lse_order)});
+        }
+        Value *old = emitLoad(r, addr, size);
+        Value *old64 = size < 8 ? b.CreateZExt(old, i64T(r)) : old;
+        Function *f = declFn(r, "xlt_lse_cas_match", i32T(r), {i32T(r), i64T(r), i64T(r)});
+        Value *match = b.CreateCall(f, {c32(r, size), old64, read(0)});
+        BasicBlock *okbb = BasicBlock::Create(r.C, "cas.ok", r.F);
+        BasicBlock *donebb = BasicBlock::Create(r.C, "cas.done", r.F);
+        b.CreateCondBr(b.CreateICmpNE(match, c32(r, 0)), okbb, donebb);
+        b.SetInsertPoint(okbb);
+        emitStore(r, addr, read(1), size);
+        b.CreateBr(donebb);
+        b.SetInsertPoint(donebb);
+        write(0, old64);
+        if (insn.lse_order != 0) {
+            Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(fence, {c32(r, insn.lse_order)});
+        }
+        return false;
+    }
     case Opcode::kLse: {
         Function *f = declFn(r, "xlt_lse_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
         b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});
@@ -1561,6 +1645,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kFdiv:
     case Opcode::kFmin:
     case Opcode::kFmax:
+    case Opcode::kFminnm:
+    case Opcode::kFmaxnm:
     case Opcode::kFabs:
     case Opcode::kFneg:
     case Opcode::kFsqrt:
@@ -1572,7 +1658,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kFrintx: {
         const bool binary = insn.opcode == Opcode::kFadd || insn.opcode == Opcode::kFsub ||
                             insn.opcode == Opcode::kFmul || insn.opcode == Opcode::kFdiv ||
-                            insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax;
+                            insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax ||
+                            insn.opcode == Opcode::kFminnm || insn.opcode == Opcode::kFmaxnm;
         if ((binary && n != 3) || (!binary && n != 2) || op(0).kind != OperandKind::kVec)
             return false;
         const uint32_t fop = insn.opcode == Opcode::kFadd    ? 0
@@ -1583,7 +1670,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                              : insn.opcode == Opcode::kFneg  ? 5
                              : insn.opcode == Opcode::kFsqrt ? 6
                              : insn.opcode == Opcode::kFmin  ? 7
-                                                             : 8;
+                             : insn.opcode == Opcode::kFmax  ? 8
+                             : insn.opcode == Opcode::kFminnm ? 9
+                                                              : 10;
         Value *v;
         if (insn.opcode == Opcode::kFrinta || insn.opcode == Opcode::kFrintn ||
             insn.opcode == Opcode::kFrintp || insn.opcode == Opcode::kFrintm ||
@@ -1719,12 +1808,35 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kVecMvni: {
         if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kImm)
             return false;
-        Function *f = declFn(r, "xlt_vec_movi", r.B.getVoidTy(),
-                              {ptrT(r), ptrT(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
+        Function *f = declFn(r, "xlt_vec_movi_imm", r.B.getVoidTy(),
+                              {ptrT(r), ptrT(r), i64T(r), i32T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
         r.B.CreateCall(f, {dlo, dhi, c64(r, op(1).imm), c32(r, insn.access_width),
-                           c32(r, insn.access_count), c32(r, op(1).shift_amount),
-                           c32(r, insn.opcode == Opcode::kVecMvni ? 1 : 0)});
+                           c32(r, insn.access_count)});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kVecFmovImm: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kImm)
+            return false;
+        Function *f = declFn(r, "xlt_vec_fmov_imm", r.B.getVoidTy(),
+                              {ptrT(r), ptrT(r), i64T(r), i32T(r), i32T(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {dlo, dhi, c64(r, op(1).imm), c32(r, insn.access_width),
+                           c32(r, insn.access_count)});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kVecBicImm: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kImm)
+            return false;
+        Function *f = declFn(r, "xlt_vec_bic_imm", r.B.getVoidTy(),
+                              {ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r),
+                               i32T(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {dlo, dhi, getVlo(r, op(0).vec), getVhi(r, op(0).vec),
+                           c64(r, op(1).imm), c32(r, insn.access_width), c32(r, insn.access_count),
+                           c32(r, op(1).shift_amount)});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
@@ -1923,6 +2035,24 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
+    case Opcode::kVecFpMinMax: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_vec_fp_minmax", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              i32T(r), ptrT(r), ptrT(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+        Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
+                           r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
     case Opcode::kVecRev: {
         if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
             return false;
@@ -2075,6 +2205,92 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
+    case Opcode::kVecCnt:
+    case Opcode::kVecRbit: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, insn.opcode == Opcode::kVecCnt ? "xlt_vec_cnt" : "xlt_vec_rbit",
+                             r.B.getVoidTy(), {i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               insn.access_count == 8 ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kVecSqUnary: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_vec_sq_unary", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               vec_is_64(op(0).vas) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kVecAbdAba: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_vec_abd", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              i64T(r), i64T(r), ptrT(r), ptrT(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
+                           getVlo(r, op(0).vec), getVhi(r, op(0).vec), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               vec_is_64(op(0).vas) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kVecMinMax:
+    case Opcode::kVecMinMaxP: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        const bool pairwise = insn.opcode == Opcode::kVecMinMaxP;
+        Function *f = declFn(r, pairwise ? "xlt_vec_minmaxp" : "xlt_vec_minmax",
+                             r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              ptrT(r), ptrT(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
+                           dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               vec_is_64(op(0).vas) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kVecAddp: {
+        if (insn.vec_op == 1) {
+            if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+                return false;
+            Function *f = declFn(r, "xlt_vec_addp_scalar", r.B.getVoidTy(),
+                                 {i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
+            Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+            r.B.CreateCall(f, {c32(r, insn.access_width), getVlo(r, op(1).vec),
+                               getVhi(r, op(1).vec), dlo, dhi});
+            setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), c64(r, 0));
+            return false;
+        }
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_vec_addp", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r), ptrT(r),
+                              ptrT(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.access_width), c32(r, insn.access_count),
+                           getVlo(r, op(1).vec), getVhi(r, op(1).vec), getVlo(r, op(2).vec),
+                           getVhi(r, op(2).vec), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
     case Opcode::kVecCmp: {
         if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
             return false;
@@ -2127,6 +2343,32 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (width == 8)
             hi = c64(r, 0);
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), hi);
+        return false;
+    }
+    case Opcode::kVecLdrLit: {
+        int li = -1;
+        for (unsigned i = 1; i < n; ++i) {
+            if (is_imm(i)) {
+                li = static_cast<int>(i);
+                break;
+            }
+        }
+        if (li < 0 || op(0).kind != OperandKind::kVec)
+            return false;
+        Value *addr = c64(r, op(static_cast<unsigned>(li)).imm);
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
+        const int v0 = op(0).vec;
+        Value *lo0 = nullptr;
+        Value *hi0 = c64(r, 0);
+        if (width == 16) {
+            lo0 = emitLoad(r, addr, 8);
+            hi0 = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8);
+        } else {
+            lo0 = emitLoad(r, addr, width);
+            if (width < 8)
+                lo0 = b.CreateZExt(lo0, i64T(r));
+        }
+        setVec(r, v0, lo0, hi0);
         return false;
     }
     case Opcode::kVecLd: {

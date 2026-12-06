@@ -180,6 +180,30 @@ extern "C" void xlt_unsupported(uint64_t pc, uint64_t insn)
     xlt::host_fatal("xlt: unsupported instruction at " + xlt::hex_value(pc), 71);
 }
 
+extern "C" void xlt_at_unsupported(uint64_t pc, uint64_t at_op)
+{
+    static const char *names[] = {"s1e1r", "s1e1w", "s1e0r", "s1e0w",
+                                  "s1e2r", "s1e2w", "s12e1r", "s12e1w",
+                                  "s12e0r", "s12e0w"};
+    const char *name = at_op < 10 ? names[at_op] : "?";
+    xlt::host_fatal("xlt: AT " + std::string(name) + " at " + xlt::hex_value(pc) +
+                        " needs the P2 guest walker (the flat JIT has no exception "
+                        "model); run this code with the P2 engine",
+                    70);
+}
+
+extern "C" void xlt_lse_align_fault(uint64_t pc, uint64_t addr, uint32_t size)
+{
+    /* The flat JIT has no guest exception model, so this is a host-side trap rather than a
+     * synchronous data abort.  The diagnostic carries the architectural ESR bits: EC 0x25
+     * (data abort, same EL) and DFSC 0x21 (alignment fault), matching what the P2 engine
+     * delivers to the guest vector. */
+    xlt::host_fatal("xlt: alignment fault (exclusive or atomic access, ESR 0x96000021) at " +
+                        xlt::hex_value(pc) + " addr=" + xlt::hex_value(addr) + " size=" +
+                        std::to_string(size),
+                    70);
+}
+
 extern "C" void xlt_lse_unsupported(uint64_t pc, uint64_t insn)
 {
     (void)insn;

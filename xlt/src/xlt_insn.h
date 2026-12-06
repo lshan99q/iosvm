@@ -263,6 +263,7 @@ enum class Opcode : uint16_t {
     kStp,
     kStzero,  /* legacy zero-store alias; no longer produced for vector stores */
     kVecLd,   /* q-register load; access_width 16, access_count 1 or 2 */
+    kVecLdrLit, /* SIMD PC-relative literal load; operand 1 imm = target address */
     kVecSt,   /* q-register store */
     kIns,     /* vector element insert */
     kUmov,    /* vector lane to GPR, zero extend */
@@ -278,6 +279,8 @@ enum class Opcode : uint16_t {
     kVecOrn,
     kVecOrrImm,
     kVecMvni,
+    kVecBicImm,  /* bic vector, immediate (2 operand, reads dest) */
+    kVecFmovImm, /* fmov vector, immediate (h/s/d) */
     kVecAdd,
     kVecSub,
     kVecNeg,
@@ -303,6 +306,14 @@ enum class Opcode : uint16_t {
     kVecLdStruct,   /* ld1..ld4/ld1r..ld4r; access_width = elem bytes, access_count =
                      * lanes, vec_op = structure count, lane index in the last vector operand */
     kVecStStruct,   /* st1..st4, same encoding of access_width/access_count/vec_op */
+    kVecFpMinMax,   /* fmin/fmax/fminnm/fmaxnm (vector), vec_op 0..3 */
+    kVecCnt,        /* cnt: per-byte population count; access_width 1, access_count 8/16 */
+    kVecRbit,       /* rbit (vector): per-byte bit reversal; access_width 1 */
+    kVecSqUnary,    /* sqabs/sqneg, vec_op 0/1 */
+    kVecAbdAba,     /* sabd/uabd/saba/uaba, vec_op 0..3 */
+    kVecAddp,       /* addp; vec_op 0 = vector pairwise, 1 = scalar pairwise */
+    kVecMinMax,     /* smax/umax/smin/umin (three same); vec_op 0..3 */
+    kVecMinMaxP,    /* smaxp/umaxp/sminp/uminp; vec_op 0..3 */
 
     /* Scalar floating point (raw low bits of v[32]). */
     kFmov,
@@ -315,6 +326,8 @@ enum class Opcode : uint16_t {
     kFsub,
     kFmin,
     kFmax,
+    kFminnm, /* fminnm (scalar) */
+    kFmaxnm, /* fmaxnm (scalar) */
     kFmul,
     kFdiv,
     kFabs,
@@ -352,7 +365,9 @@ enum class Opcode : uint16_t {
     kLdar,
     kStlr,
     kClrex,
-    kLse,
+    kLse, /* unsupported LSE atomic trap */
+    kLseAt, /* ARMv8.1 LSE atomic read-modify-write (ldadd/ldclr/.../swp) */
+    kLseCas, /* ARMv8.1 LSE compare-and-swap */
 
     /* System and hints. */
     kMrs,
@@ -366,6 +381,7 @@ enum class Opcode : uint16_t {
     kTlbi,
     kDc,
     kIc,
+    kAt, /* AT address translation: writes PAR_EL1, raises no exception */
     kWfe,
     kWfi,
     kSev,
@@ -437,6 +453,16 @@ struct Insn {
     /* SBFM/UBFM insertion forms (SBFIZ/UBFIZ/SXT*) insert a field in zeros;
      * extract forms (SBFX/UBFX) shift the field down. */
     bool bitfield_insert = false;
+
+    /* ARMv8.1 LSE atomics: operation selector (vec_op) and ordering:
+     * 0 relaxed, 1 acquire (a), 2 release (l), 3 acq_rel (al). */
+    unsigned lse_op = 0;
+    unsigned lse_order = 0;
+
+    /* AT address-translation selector:
+     * 0 S1E1R, 1 S1E1W, 2 S1E0R, 3 S1E0W, 4 S1E2R, 5 S1E2W,
+     * 6 S12E1R, 7 S12E1W, 8 S12E0R, 9 S12E0W. */
+    unsigned at_op = 0;
 
     bool unsupported = false;
 };

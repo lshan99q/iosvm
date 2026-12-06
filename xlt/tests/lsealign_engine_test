@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# F1 regression: an unaligned LSE atomic must fault on every engine.  The P2 interpreter
+# delivers the architectural data abort (DFSC 0x21) to the guest vector; the flat JIT has no
+# guest exception model, so it must trap on the host with the same ESR information instead of
+# silently performing the access.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+elf=$("$repo/xlt/tests/fixtures/p2/lsealign/build.sh")
+
+out=$(mktemp); err=$(mktemp); trap 'rm -f "$out" "$err"' EXIT
+
+if ! XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run "$elf" >"$out" 2>/dev/null; then
+    echo "lsealign_engine_test: P2 run failed" >&2
+    exit 1
+fi
+if ! diff -u "$repo/xlt/tests/fixtures/p2/lsealign/expected.txt" "$out" >/dev/null; then
+    echo "lsealign_engine_test: P2 output differs from TCG" >&2
+    diff -u "$repo/xlt/tests/fixtures/p2/lsealign/expected.txt" "$out" >&2 || true
+    exit 1
+fi
+
+set +e
+"$repo/xlt/build/xlt" run "$elf" >"$out" 2>"$err"
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then
+    echo "lsealign_engine_test: JIT silently completed an unaligned LSE atomic" >&2
+    exit 1
+fi
+if ! grep -q "alignment fault (exclusive or atomic access, ESR 0x96000021)" "$err"; then
+    echo "lsealign_engine_test: JIT did not report the alignment fault" >&2
+    sed -n '1,5p' "$err" >&2
+    exit 1
+fi
+if grep -q "unaligned-nofault" "$out"; then
+    echo "lsealign_engine_test: JIT executed the faulting instruction" >&2
+    exit 1
+fi
+echo "lsealign_engine_test: unaligned LSE alignment fault (JIT trap, P2 abort) passed"

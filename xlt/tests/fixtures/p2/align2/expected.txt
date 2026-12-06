@@ -1,0 +1,58 @@
+c1 ldxr64
+fault esr far elr:
+12000069
+10018004
+03008004
+c2 ldaxr64
+fault esr far elr:
+12000069
+10018004
+c5008004
+c3 ldxr32
+fault esr far elr:
+12000069
+20018004
+88008004
+c4 ldxrh
+fault esr far elr:
+12000069
+10018004
+4b008004
+c5 ldxp-w
+fault esr far elr:
+12000069
+40018004
+0e008004
+c6 ldxp-x
+fault esr far elr:
+12000069
+80018004
+c0108004
+c7 ldxrb
+val 00000000
+c8 stxr32
+status 10000000
+c9 stlxr
+status 10000000
+c10 stxrh
+status 10000000
+c11 stxp-w
+status 10000000
+c12 stxrb
+status 10000000
+c13 tail-ldxr
+fault esr far elr:
+12000069
+5ff28004
+88208004
+c14 aligned-ldxr-stxr
+status 00000000
+c15 aligned-ldxp-stxp
+status 00000000
+c16 ldaxp-w
+fault esr far elr:
+12000069
+40018004
+c2308004
+c17 stlxp-w
+status 10000000

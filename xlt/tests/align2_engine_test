@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# t175 regression: exclusive-access alignment.
+#   * P2 must deliver the architectural data abort (DFSC 0x21) for unaligned exclusive loads,
+#     return status 1 without faulting for unaligned stores whose monitor is not held (the
+#     Arm ARM only guarantees the fault when ExclusiveMonitorsPass() is TRUE), and commit
+#     the aligned controls.
+#   * The flat JIT has no guest exception model, so the first unaligned exclusive load is a
+#     host trap carrying the same ESR information; that is recorded separately and is not
+#     architectural parity.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+elf=$("$repo/xlt/tests/fixtures/p2/align2/build.sh")
+
+out=$(mktemp); err=$(mktemp); trap 'rm -f "$out" "$err"' EXIT
+
+if ! XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run "$elf" >"$out" 2>/dev/null; then
+    echo "align2_engine_test: P2 run failed" >&2
+    exit 1
+fi
+if ! diff -u "$repo/xlt/tests/fixtures/p2/align2/expected.txt" "$out" >/dev/null; then
+    echo "align2_engine_test: P2 output differs from TCG" >&2
+    diff -u "$repo/xlt/tests/fixtures/p2/align2/expected.txt" "$out" >&2 || true
+    exit 1
+fi
+
+# JIT host-trap semantics (not architectural): it must stop at the first unaligned LDXR.
+set +e
+"$repo/xlt/build/xlt" run "$elf" >"$out" 2>"$err"
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then
+    echo "align2_engine_test: JIT silently completed an unaligned exclusive load" >&2
+    exit 1
+fi
+if ! grep -q "alignment fault (exclusive or atomic access, ESR 0x96000021)" "$err"; then
+    echo "align2_engine_test: JIT did not report the alignment fault" >&2
+    sed -n '1,5p' "$err" >&2
+    exit 1
+fi
+if grep -q "nofault" "$out"; then
+    echo "align2_engine_test: JIT continued after an unaligned exclusive load" >&2
+    exit 1
+fi
+
+# QEMU -M xlt runs the same libxlt JIT, so it must take the same host trap.
+qemu=${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}
+if [ -x "$qemu" ]; then
+    set +e
+    "$qemu" -M xlt -accel xlt -cpu cortex-a76 -smp 1 -m 256M -kernel "$elf" \
+        -display none -monitor none -no-reboot -serial file:"$out" >"$err" 2>&1
+    qrc=$?
+    set -e
+    if [ "$qrc" -eq 0 ]; then
+        echo "align2_engine_test: -M xlt silently completed an unaligned exclusive load" >&2
+        exit 1
+    fi
+    if ! grep -q "alignment fault (exclusive or atomic access, ESR 0x96000021)" "$err"; then
+        echo "align2_engine_test: -M xlt did not report the alignment fault" >&2
+        sed -n '1,5p' "$err" >&2
+        exit 1
+    fi
+fi
+
+echo "align2_engine_test: exclusive alignment (P2 abort/status, JIT host trap) passed"

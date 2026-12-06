@@ -555,11 +555,11 @@ void test_exclusive_and_barriers()
     CHECK(i.operand_count == 0);
     CHECK(!i.trap);
 
-    i = at(0xb8200041u); // ldadd w0, w1, [x2] (LSE)
-    CHECK(i.opcode == Opcode::kLse);
-    CHECK(i.trap);
-    CHECK(!i.unsupported);
-    CHECK(std::strcmp(i.mnemonic, "lse") == 0);
+    i = at(0xb8200041u); // ldadd w0, w1, [x2] (LSE, now decoded natively)
+    CHECK(i.opcode == Opcode::kLseAt);
+    CHECK(!i.trap && !i.unsupported);
+    CHECK(i.operands[0].reg.gpr == Gpr::k0 && i.operands[2].reg.gpr == Gpr::k1);
+    CHECK(i.operands[1].kind == OperandKind::kMem && i.operands[1].base.gpr == Gpr::k2);
 }
 
 void test_unsupported()
@@ -939,6 +939,379 @@ void test_vector_batch3()
     CHECK(sri.opcode == Opcode::kVecShiftImm && sri.vec_op == 11 && sri.operands[2].imm == 3);
 }
 
+static void test_aliases()
+{
+    // mneg x11, x1, x3 is MSUB x11, x1, x3, XZR: capstone reports MNEG (id 417) and
+    // omits the accumulator, the decoder must synthesise the XZR operand.
+    Insn a = at(0x9b03fc2bu);
+    CHECK(a.opcode == Opcode::kMsub && !a.unsupported && a.operand_count == 4);
+    CHECK(a.operands[0].kind == OperandKind::kReg && a.operands[0].reg.gpr == Gpr::k11);
+    CHECK(a.operands[1].reg.gpr == Gpr::k1 && a.operands[2].reg.gpr == Gpr::k3);
+    CHECK(a.operands[3].kind == OperandKind::kReg && a.operands[3].reg.gpr == Gpr::kZr);
+    CHECK(a.operands[3].reg.width == 64 && a.operands[3].reg.is_zero());
+    // The explicit msub x0, x1, x2, xzr spelling decodes to the identical shape.
+    Insn b = at(0x9b02fc20u);
+    CHECK(b.opcode == Opcode::kMsub && b.operand_count == 4 &&
+          b.operands[3].reg.gpr == Gpr::kZr);
+    // 32-bit MNEG carries the 32-bit XZR width.
+    Insn bw = at(0x1b03fc2bu);
+    CHECK(bw.opcode == Opcode::kMsub && bw.operand_count == 4 &&
+          bw.operands[3].reg.gpr == Gpr::kZr && bw.operands[3].reg.width == 32);
+
+    // ngc/ngcs are SBC/SBCS with Rn = XZR; NGC leaves NZCV alone, NGCS updates it.
+    Insn c = at(0xda0103e0u);
+    CHECK(c.opcode == Opcode::kSbc && !c.unsupported && c.operand_count == 3);
+    CHECK(c.operands[0].kind == OperandKind::kReg && c.operands[0].reg.gpr == Gpr::k0);
+    CHECK(c.operands[1].kind == OperandKind::kReg && c.operands[1].reg.gpr == Gpr::kZr);
+    CHECK(c.operands[2].kind == OperandKind::kReg && c.operands[2].reg.gpr == Gpr::k1);
+    CHECK(!c.sets_flags);
+    Insn d = at(0xfa0103e0u);
+    CHECK(d.opcode == Opcode::kSbc && d.operand_count == 3 &&
+          d.operands[1].reg.gpr == Gpr::kZr && d.operands[1].reg.width == 64);
+    CHECK(d.sets_flags);
+
+    // Plain SBC/SBCS/ADC keep their register operands and flag behaviour.
+    Insn e = at(0xda020020u);
+    CHECK(e.opcode == Opcode::kSbc && e.operand_count == 3 &&
+          e.operands[1].reg.gpr == Gpr::k1 && !e.sets_flags);
+    Insn f = at(0xfa020020u);
+    CHECK(f.opcode == Opcode::kSbc && f.operand_count == 3 && f.sets_flags);
+    Insn g = at(0x9a020020u);
+    CHECK(g.opcode == Opcode::kAdc && g.operand_count == 3 && !g.sets_flags);
+    // MUL/MADD/MSUB/NEG still decode with their historical operand counts.
+    Insn h = at(0x9b027c20u);
+    CHECK(h.opcode == Opcode::kMul && h.operand_count == 3);
+    Insn i = at(0xcb0103e0u);
+    CHECK(i.opcode == Opcode::kNeg && i.operand_count == 2);
+}
+
+void test_fp_minmax_nm()
+{
+    /* ARMv8.1 fused min/max: scalar S/D and Advanced SIMD 2S/4S/2D. */
+    const Insn s = at(0x1e257883u); /* fminnm s3, s4, s5 */
+    CHECK(s.opcode == Opcode::kFminnm);
+    CHECK(!s.unsupported && !s.trap);
+    CHECK(s.operand_count == 3);
+    CHECK(s.access_width == 4);
+    CHECK(s.operands[0].kind == OperandKind::kVec && s.operands[0].vec == 3);
+
+    const Insn d = at(0x1e656883u); /* fmaxnm d3, d4, d5 */
+    CHECK(d.opcode == Opcode::kFmaxnm);
+    CHECK(!d.unsupported);
+    CHECK(d.access_width == 8);
+
+    const Insn v4s = at(0x4ea8c4e6u); /* fminnm v6.4s, v7.4s, v8.4s */
+    CHECK(v4s.opcode == Opcode::kVecFpMinMax);
+    CHECK(!v4s.unsupported);
+    CHECK(v4s.vec_op == 2);
+    CHECK(v4s.access_width == 4 && v4s.access_count == 4);
+
+    const Insn v2d = at(0x4e65c483u); /* fmaxnm v3.2d, v4.2d, v5.2d */
+    CHECK(v2d.opcode == Opcode::kVecFpMinMax);
+    CHECK(v2d.vec_op == 3);
+    CHECK(v2d.access_width == 8 && v2d.access_count == 2);
+
+    const Insn v2s = at(0x0ea8c4e6u); /* fminnm v6.2s, v7.2s, v8.2s */
+    CHECK(v2s.opcode == Opcode::kVecFpMinMax);
+    CHECK(v2s.vec_op == 2);
+    CHECK(v2s.access_width == 4 && v2s.access_count == 2);
+
+    const Insn plain = at(0x1e225820u); /* fmin s0, s1, s2 stays scalar */
+    CHECK(plain.opcode == Opcode::kFmin);
+    CHECK(plain.access_width == 4);
+}
+
+void test_lse()
+{
+    /* ARMv8.1 LSE atomics: capstone 4.0.2 cannot decode them, so decode_lse()
+     * parses the word directly. LDADD family: size in 31-30, A in 23, R in 22,
+     * opc in 15-12, Rn in 9-5, Rt in 4-0. */
+    Insn add = at(0xb8280028u); // ldadd w8, w8, [x1]
+    CHECK(add.opcode == Opcode::kLseAt);
+    CHECK(add.access_width == 4 && add.access_count == 1 && add.lse_op == 0);
+    CHECK(add.lse_order == 0);
+    CHECK(add.operand_count == 3);
+    CHECK(add.operands[0].kind == OperandKind::kReg && add.operands[0].reg.width == 32);
+    CHECK(add.operands[1].kind == OperandKind::kMem && add.operands[1].base.gpr == Gpr::k1);
+    CHECK(add.operands[2].kind == OperandKind::kReg && add.operands[2].reg.gpr == Gpr::k8);
+    CHECK(std::strcmp(add.mnemonic, "ldadd") == 0);
+    CHECK(at(0xb8a80028u).lse_order == 1); // ldadda
+    CHECK(at(0xb8680028u).lse_order == 2); // ldaddl
+    CHECK(at(0xb8e80028u).lse_order == 3); // ldaddal
+    CHECK(at(0x38280028u).access_width == 1); // ldaddb
+    CHECK(at(0x78280028u).access_width == 2); // ldaddh
+    const Insn x = at(0xf8280028u); // ldadd x8, x8, [x1]
+    CHECK(x.access_width == 8 && x.operands[0].reg.width == 64);
+    const Insn st = at(0xb828003fu); // stadd w8, [x1]
+    CHECK(st.opcode == Opcode::kLseAt && st.operands[2].reg.is_zero());
+    CHECK(std::strcmp(st.mnemonic, "stadd") == 0);
+    CHECK(at(0xb8221083u).lse_op == 1); // ldclr
+    CHECK(at(0xb8222083u).lse_op == 2); // ldeor
+    CHECK(at(0xb8223083u).lse_op == 3); // ldset
+    CHECK(at(0xb8224083u).lse_op == 4); // ldsmax
+    CHECK(at(0xb8225083u).lse_op == 5); // ldsmin
+    CHECK(at(0xb8226083u).lse_op == 6); // ldumax
+    CHECK(at(0xb8227083u).lse_op == 7); // ldumin
+    CHECK(at(0xb8228083u).lse_op == 8); // swp
+
+    /* CAS family: size in 31-30, A in 22, Rs in 20-16, L in 15, Rn in 9-5,
+     * Rt in 4-0; bit 23 is set (the CASP class has it clear). */
+    const Insn cas = at(0x88a27c83u); // cas w2, w3, [x4]
+    CHECK(cas.opcode == Opcode::kLseCas && cas.access_width == 4 && cas.lse_order == 0);
+    CHECK(cas.operand_count == 3);
+    CHECK(cas.operands[0].reg.gpr == Gpr::k2 && cas.operands[1].reg.gpr == Gpr::k3);
+    CHECK(cas.operands[2].kind == OperandKind::kMem && cas.operands[2].base.gpr == Gpr::k4);
+    CHECK(at(0x88e27c83u).lse_order == 1); // casa
+    CHECK(at(0x88a2fc83u).lse_order == 2); // casl
+    CHECK(at(0x88e2fc83u).lse_order == 3); // casal
+    CHECK(at(0x08a27c83u).access_width == 1); // casb
+    CHECK(at(0x48a27c83u).access_width == 2); // cash
+    CHECK(at(0xc8a27c83u).access_width == 8); // cas x
+    CHECK(std::strcmp(at(0x08e2fc83u).mnemonic, "casalb") == 0);
+
+    /* CASP and the RCpc loads are not part of this class. */
+    CHECK(at(0x08227cc4u).opcode != Opcode::kLseAt);
+    CHECK(at(0x08227cc4u).opcode != Opcode::kLseCas);
+    CHECK(at(0xb8bfc082u).opcode != Opcode::kLseAt);
+    CHECK(at(0xb8bfc082u).opcode != Opcode::kLseCas);
+}
+
+void test_vector_literal()
+{
+    /* ldr <s|d|q>n, <label>: SIMD&FP PC-relative literal load. The target is
+     * the instruction address plus the sign-extended imm19 * 4, resolved by
+     * the decoder into an absolute address operand. */
+    Insn q = at(0x9cfff7c1u, 0x40080000u); // ldr q1, target (target = pc - 0x108)
+    CHECK(q.opcode == Opcode::kVecLdrLit);
+    CHECK(q.access_width == 16 && q.access_count == 1);
+    CHECK(q.operand_count == 2);
+    CHECK(q.operands[0].kind == OperandKind::kVec && q.operands[0].vec == 1);
+    CHECK(q.operands[1].kind == OperandKind::kImm && q.operands[1].imm == 0x4007fef8u);
+    Insn s = at(0x1c000020u, 0x40080000u); // ldr s0, target (pc + 4)
+    CHECK(s.opcode == Opcode::kVecLdrLit && s.access_width == 4);
+    CHECK(s.operands[1].kind == OperandKind::kImm && s.operands[1].imm == 0x40080004u);
+    Insn d = at(0x5c000020u, 0x40080000u); // ldr d0, target (pc + 4)
+    CHECK(d.opcode == Opcode::kVecLdrLit && d.access_width == 8);
+    /* Scalar literal loads keep the scalar load path. */
+    Insn x = at(0x58000040u, 0x40080000u); // ldr x0, target (pc + 8)
+    CHECK(x.opcode == Opcode::kLdr && x.access_width == 8);
+    CHECK(x.operands[1].kind == OperandKind::kImm && x.operands[1].imm == 0x40080008u);
+    Insn w = at(0x18000020u, 0x40080000u); // ldr w0, target (pc + 4)
+    CHECK(w.opcode == Opcode::kLdr && w.access_width == 4);
+    Insn prfm = at(0xdc000020u, 0x40080000u); // prfm literal stays unsupported
+    CHECK(prfm.opcode == Opcode::kUnsupported && prfm.unsupported);
+}
+
+
+static void test_at()
+{
+    // AT uses the SYS encoding with CRn=7/CRm=8; the op1/op2 fields select the regime and
+    // PAR_EL1 reports the result.  GPRs are untouched and faults are PAR-only.
+    Insn a = decode(0x40080000, 0xd5087800);
+    CHECK(a.opcode == Opcode::kAt && !a.unsupported && !a.trap);
+    CHECK(a.at_op == 0 && std::strcmp(a.mnemonic, "at s1e1r") == 0);
+    CHECK(a.operand_count == 2 && a.operands[1].kind == OperandKind::kReg);
+    Insn b = decode(0x40080000, 0xd5087820);
+    CHECK(b.opcode == Opcode::kAt && b.at_op == 1);
+    Insn c = decode(0x40080000, 0xd5087840);
+    CHECK(c.opcode == Opcode::kAt && c.at_op == 2);
+    Insn d = decode(0x40080000, 0xd5087860);
+    CHECK(d.opcode == Opcode::kAt && d.at_op == 3);
+    // S12E1* is a stage-1 walk with stage 2 disabled in this engine.
+    Insn e = decode(0x40080000, 0xd50c7880);
+    CHECK(e.opcode == Opcode::kAt && e.at_op == 6);
+    Insn f = decode(0x40080000, 0xd50c78a0);
+    CHECK(f.opcode == Opcode::kAt && f.at_op == 7);
+    // S1E2* / S12E0* need EL2 tables or a stage-2 walker: explicit traps.
+    Insn g = decode(0x40080000, 0xd50c7800);
+    CHECK(g.opcode == Opcode::kAt && g.unsupported);
+    Insn h = decode(0x40080000, 0xd50c78c0);
+    CHECK(h.opcode == Opcode::kAt && h.unsupported);
+    // AT S1E1RP/WP and unknown CRm keep the generic trap.
+    Insn i = decode(0x40080000, 0xd5087c00);
+    CHECK(i.opcode == Opcode::kUnsupported || i.unsupported);
+    Insn j = decode(0x40080000, 0xd5087000); // CRm=0, not an AT
+    CHECK(j.opcode == Opcode::kUnsupported || j.unsupported);
+    // PAR_EL1 is readable/writable via MRS/MSR (sysreg encoding 3,0,7,8,0 = 0xc3a0).
+    Insn k = decode(0x40080000, 0xd5387401);
+    CHECK(k.opcode == Opcode::kMrs && k.operands[1].kind == OperandKind::kSysReg);
+    CHECK(k.operands[1].sysreg == 0xc3a0);
+    Insn l = decode(0x40080000, 0xd5187402);
+    CHECK(l.opcode == Opcode::kMsr && l.operands[0].kind == OperandKind::kSysReg);
+    CHECK(l.operands[0].sysreg == 0xc3a0);
+}
+
+static void test_twomisc()
+{
+    // cnt v0.8b/v2.16b: access_width 1, access_count Q-driven (8/16).
+    Insn a = decode(0x40080000, 0x0e205820);
+    CHECK(a.opcode == Opcode::kVecCnt && !a.unsupported);
+    CHECK(a.access_width == 1 && a.access_count == 8);
+    Insn b = decode(0x40080000, 0x4e205862);
+    CHECK(b.opcode == Opcode::kVecCnt && b.access_count == 16);
+    // rbit vector (scalar rbit stays kRbit when operands are GPRs).
+    Insn c = decode(0x40080000, 0x6e605820);
+    CHECK(c.opcode == Opcode::kVecRbit && c.access_count == 16);
+    Insn d = decode(0x40080000, 0x2e605862);
+    CHECK(d.opcode == Opcode::kVecRbit && d.access_count == 8);
+    // compare with #0: cmeq/cmgt/cmge/|cmle/cmlt.
+    Insn e = decode(0x40080000, 0x4ea09820);
+    CHECK(e.opcode == Opcode::kVecCmp && e.vec_op == 0 && e.access_width == 4);
+    CHECK(e.operands[2].kind == OperandKind::kImm && e.operands[2].imm == 0);
+    Insn f = decode(0x40080000, 0x4e608820);
+    CHECK(f.opcode == Opcode::kVecCmp && f.vec_op == 2 && f.access_count == 8);
+    Insn g = decode(0x40080000, 0x6ee08820);
+    CHECK(g.opcode == Opcode::kVecCmp && g.vec_op == 1 && g.access_count == 2);
+    Insn h = decode(0x40080000, 0x6ea09820);
+    CHECK(h.opcode == Opcode::kVecCmp && h.vec_op == 6);
+    Insn i = decode(0x40080000, 0x4ea0a820);
+    CHECK(i.opcode == Opcode::kVecCmp && i.vec_op == 7);
+    // sqabs/sqneg.
+    Insn j = decode(0x40080000, 0x4ea07820);
+    CHECK(j.opcode == Opcode::kVecSqUnary && j.vec_op == 0 && j.access_width == 4);
+    Insn k = decode(0x40080000, 0x6e207820);
+    CHECK(k.opcode == Opcode::kVecSqUnary && k.vec_op == 1 && k.access_width == 1);
+    // sabd/uabd/saba/uaba.
+    Insn l = decode(0x40080000, 0x4ea27420);
+    CHECK(l.opcode == Opcode::kVecAbdAba && l.vec_op == 0);
+    Insn m = decode(0x40080000, 0x6e627420);
+    CHECK(m.opcode == Opcode::kVecAbdAba && m.vec_op == 1 && m.access_width == 2);
+    Insn n = decode(0x40080000, 0x4ea27c20);
+    CHECK(n.opcode == Opcode::kVecAbdAba && n.vec_op == 2);
+    Insn o = decode(0x40080000, 0x6e227c20);
+    CHECK(o.opcode == Opcode::kVecAbdAba && o.vec_op == 3);
+    // addp vector and scalar.
+    Insn p = decode(0x40080000, 0x4ea2bc20);
+    CHECK(p.opcode == Opcode::kVecAddp && p.vec_op == 0 && p.access_count == 4);
+    Insn q = decode(0x40080000, 0x4ee2bc20);
+    CHECK(q.opcode == Opcode::kVecAddp && q.vec_op == 0 && q.access_width == 8 && q.access_count == 2);
+    Insn r = decode(0x40080000, 0x5ef1b820);
+    CHECK(r.opcode == Opcode::kVecAddp && r.vec_op == 1 && r.access_width == 8 && r.access_count == 2);
+    // shll/shll2 -> widen shift signed with shift 8; shll2 uses the upper half.
+    Insn s = decode(0x40080000, 0x2e213820);
+    CHECK(s.opcode == Opcode::kVecWidenShift && s.vec_op == 0 && !s.vec_upper);
+    CHECK(s.access_width == 2 && s.operands[2].imm == 8);
+    Insn t = decode(0x40080000, 0x6e213820);
+    CHECK(t.opcode == Opcode::kVecWidenShift && t.vec_upper);
+    // saturating narrow shifts.
+    Insn u = decode(0x40080000, 0x0f089420);
+    CHECK(u.opcode == Opcode::kVecShiftImm && u.vec_op == 12 && u.access_width == 1);
+    Insn v = decode(0x40080000, 0x2f189420);
+    CHECK(v.opcode == Opcode::kVecShiftImm && v.vec_op == 13 && v.access_width == 2);
+    // rev kept working for the intra-8-byte form.
+    Insn w = decode(0x40080000, 0x4e201820);
+    CHECK(w.opcode == Opcode::kVecRev && w.vec_op == 0);
+}
+
+static void test_vecmax()
+{
+    // smax/umax/smin/umin: 16B, 8B, 8H, 4H, 4S, 2S.
+    Insn a = decode(0x40080000, 0x4e226420u); // smax v0.16b, v1.16b, v2.16b
+    CHECK(a.opcode == Opcode::kVecMinMax && !a.unsupported);
+    CHECK(a.vec_op == 0 && a.access_width == 1 && a.access_count == 16);
+    Insn b = decode(0x40080000, 0x2e226420u); // umax v0.8b
+    CHECK(b.opcode == Opcode::kVecMinMax && b.vec_op == 1);
+    CHECK(b.access_width == 1 && b.access_count == 8);
+    Insn c = decode(0x40080000, 0x4e626c20u); // smin v0.8h
+    CHECK(c.opcode == Opcode::kVecMinMax && c.vec_op == 2);
+    CHECK(c.access_width == 2 && c.access_count == 8);
+    Insn d = decode(0x40080000, 0x6e626420u); // umax v0.8h
+    CHECK(d.opcode == Opcode::kVecMinMax && d.vec_op == 1);
+    Insn e = decode(0x40080000, 0x4ea26c20u); // smin v0.4s
+    CHECK(e.opcode == Opcode::kVecMinMax && e.vec_op == 2);
+    CHECK(e.access_width == 4 && e.access_count == 4);
+    Insn f = decode(0x40080000, 0x2ea26420u); // umax v0.2s
+    CHECK(f.opcode == Opcode::kVecMinMax && f.vec_op == 1);
+    CHECK(f.access_width == 4 && f.access_count == 2);
+    // UMIN (vec_op 3) byte and 16-bit forms.
+    Insn g = decode(0x40080000, 0x2e226c20u); // umin v0.8b
+    CHECK(g.opcode == Opcode::kVecMinMax && g.vec_op == 3 && g.access_count == 8);
+    Insn h = decode(0x40080000, 0x6e626c20u); // umin v0.8h
+    CHECK(h.opcode == Opcode::kVecMinMax && h.vec_op == 3 && h.access_width == 2);
+
+    // Pairwise forms.
+    Insn p = decode(0x40080000, 0x4e22a420u); // smaxp v0.16b
+    CHECK(p.opcode == Opcode::kVecMinMaxP && p.vec_op == 0);
+    CHECK(p.access_width == 1 && p.access_count == 16);
+    Insn q = decode(0x40080000, 0x2e22ac20u); // uminp v0.8b
+    CHECK(q.opcode == Opcode::kVecMinMaxP && q.vec_op == 3 && q.access_count == 8);
+    Insn r = decode(0x40080000, 0x6e22a420u); // umaxp v0.16b
+    CHECK(r.opcode == Opcode::kVecMinMaxP && r.vec_op == 1);
+    Insn t = decode(0x40080000, 0x4ea2ac20u); // sminp v0.4s
+    CHECK(t.opcode == Opcode::kVecMinMaxP && t.vec_op == 2);
+    CHECK(t.access_width == 4 && t.access_count == 4);
+
+    // The 2D forms do not exist; the closest encodings must not decode as min/max.
+    Insn u = decode(0x40080000, 0x4ee26420u);
+    CHECK(u.opcode != Opcode::kVecMinMax || u.unsupported);
+}
+
+static void test_vecimm()
+{
+    // MOVI 16B/8B (cmode 1110, op=0): byte replicated pattern.
+    Insn a = decode(0x40080000, 0x4f00e640u); // movi v0.16b, #0x12
+    CHECK(a.opcode == Opcode::kVecMovi && !a.unsupported);
+    CHECK(a.access_width == 1 && a.access_count == 16);
+    CHECK(a.operands[1].kind == OperandKind::kImm && a.operands[1].imm == 0x12121212ull);
+    Insn b = decode(0x40080000, 0x0f00e640u); // movi v0.8b, #0x12
+    CHECK(b.opcode == Opcode::kVecMovi && b.access_count == 8);
+    // MOVI 8H lsl #0/#8 (cmode 1000/1010).
+    Insn c = decode(0x40080000, 0x4f008640u);
+    CHECK(c.opcode == Opcode::kVecMovi && c.access_width == 2 && c.access_count == 8);
+    CHECK(c.operands[1].imm == 0x00120012ull);
+    Insn d = decode(0x40080000, 0x4f00a640u);
+    CHECK(d.access_width == 2 && d.operands[1].imm == 0x12001200ull);
+    // MOVI 4S all LSL amounts and the MSL forms.
+    Insn e = decode(0x40080000, 0x4f006640u); // lsl #24
+    CHECK(e.opcode == Opcode::kVecMovi && e.access_width == 4 && e.access_count == 4);
+    CHECK(e.operands[1].imm == 0x12000000ull);
+    Insn f = decode(0x40080000, 0x4f00c640u); // msl #8 -> 0x12ff
+    CHECK(f.access_width == 4 && f.operands[1].imm == 0x12ffull);
+    Insn g = decode(0x40080000, 0x4f00d640u); // msl #16 -> 0x12ffff
+    CHECK(g.operands[1].imm == 0x12ffffull);
+    // MVNI (op=1): inverted pattern, including MSL.
+    Insn h = decode(0x40080000, 0x6f000640u);
+    CHECK(h.opcode == Opcode::kVecMvni && h.operands[1].imm == 0xffffffedull);
+    Insn i = decode(0x40080000, 0x6f00c640u);
+    CHECK(i.opcode == Opcode::kVecMvni && i.operands[1].imm == 0xffffed00ull);
+    // 64-bit: byte-replicated (op=0) and expanded (op=1), D and 2D forms.
+    Insn j = decode(0x40080000, 0x6f00e420u); // movi v0.2d, #0xff
+    CHECK(j.opcode == Opcode::kVecMovi && j.access_width == 8 && j.access_count == 2);
+    CHECK(j.operands[1].imm == 0xffull);
+    Insn k = decode(0x40080000, 0x2f00e5e0u); // movi d0, #0x000000ffffffff
+    CHECK(k.opcode == Opcode::kVecMovi && k.access_count == 1);
+    CHECK(k.operands[1].imm == 0xffffffffull);
+    Insn l = decode(0x40080000, 0x6f01e7e0u); // movi v0.2d, #0x00ffffffffffff
+    CHECK(l.operands[1].imm == 0x00ffffffffffffull);
+    // ORR/BIC (vector, immediate): two operands, destination is also the source.
+    Insn m = decode(0x40080000, 0x4f0717e0u); // orr v0.4s, #0xff
+    CHECK(m.opcode == Opcode::kVecOrrImm && m.access_width == 4 && m.access_count == 4);
+    CHECK(m.operands[1].imm == 0xff && m.operands[1].shift_amount == 0);
+    Insn n = decode(0x40080000, 0x4f07b7e0u); // orr v0.8h, #0xff, lsl #8
+    CHECK(n.opcode == Opcode::kVecOrrImm && n.access_width == 2 && n.access_count == 8);
+    CHECK(n.operands[1].shift_amount == 8);
+    Insn o = decode(0x40080000, 0x6f0717e0u); // bic v0.4s, #0xff
+    CHECK(o.opcode == Opcode::kVecBicImm && o.access_width == 4 && o.operands[1].imm == 0xff);
+    // FMOV (vector, immediate): single, double and half precision.
+    Insn p = decode(0x40080000, 0x4f03f600u); // fmov v0.4s, #1.0
+    CHECK(p.opcode == Opcode::kVecFmovImm && p.access_width == 4 && p.access_count == 4);
+    CHECK(p.operands[1].imm == 0x3f800000ull);
+    Insn q = decode(0x40080000, 0x6f03f600u); // fmov v0.2d, #1.0
+    CHECK(q.opcode == Opcode::kVecFmovImm && q.access_width == 8 && q.access_count == 2);
+    CHECK(q.operands[1].imm == 0x3ff0000000000000ull);
+    Insn r = decode(0x40080000, 0x4f03fe00u); // fmov v0.8h, #1.0
+    CHECK(r.opcode == Opcode::kVecFmovImm && r.access_width == 2 && r.access_count == 8);
+    CHECK(r.operands[1].imm == 0x3c00ull);
+    // The scalar FMOV (immediate) encodings stay on the FP path.
+    Insn t = decode(0x40080000, 0x1e2e1000u); // fmov s0, #1.0
+    CHECK(t.opcode == Opcode::kFmov && t.access_width == 4);
+    // Unallocated: MVNI with 16-bit lanes and FMOV half with op=1.
+    Insn u = decode(0x40080000, 0x6f008640u);
+    CHECK(u.unsupported);
+    Insn v = decode(0x40080000, 0x6f03fe00u); // fmov v0.8h with op=1
+    CHECK(v.unsupported);
+}
+
 int main()
 {
     test_arithmetic();
@@ -955,6 +1328,14 @@ int main()
     test_vector_batch();
     test_fp_scalar();
     test_vector_batch3();
+    test_vector_literal();
+    test_lse();
+    test_twomisc();
+    test_at();
+    test_fp_minmax_nm();
+    test_aliases();
+    test_vecimm();
+    test_vecmax();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

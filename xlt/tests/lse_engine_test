@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+"$repo/xlt/tests/fixtures/p2/lse/build.sh" >/dev/null
+jout=$(mktemp)
+pout=$(mktemp)
+trap 'rm -f "$jout" "$pout"' EXIT
+if ! "$repo/xlt/build/xlt" run "$repo/xlt/build/fixtures/p2/lse.elf" >"$jout" 2>/dev/null; then
+    echo "lse_engine_test: JIT run failed" >&2
+    exit 1
+fi
+if ! XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run \
+        "$repo/xlt/build/fixtures/p2/lse.elf" >"$pout" 2>/dev/null; then
+    echo "lse_engine_test: P2 run failed" >&2
+    exit 1
+fi
+want=64dae1a807323568399fde869e1b912350fd774de6efad3e2ad3cd12972290d7
+jsum=$(sha256sum "$jout" | cut -d' ' -f1)
+psum=$(sha256sum "$pout" | cut -d' ' -f1)
+if [ "$jsum" != "$want" ] || [ "$psum" != "$want" ]; then
+    echo "lse_engine_test: JIT sha '$jsum', P2 sha '$psum', want '$want'" >&2
+    exit 1
+fi
+echo "lse_engine_test: LSE atomics (JIT and P2) passed"
