@@ -1240,9 +1240,10 @@ static void test_undefined_encoding()
     Insn c = decode(0x40080000, 0xdeadbeefu); // unallocated
     CHECK(c.unsupported);
     CHECK(c.undefined_encoding);
-    // CASP is a valid instruction that the engine does not implement: host trap,
-    // not a guest undefined instruction.
-    Insn d = decode(0x40080000, 0x08227cc4u);
+    // LDAPR is a valid instruction that the engine does not implement: host
+    // trap, not a guest undefined instruction.  (CASP used to be in this spot
+    // and is now implemented as kLseCasP.)
+    Insn d = decode(0x40080000, 0xb8bfc082u); // ldapr w2, [x4]
     CHECK(d.unsupported);
     CHECK(!d.undefined_encoding);
     // PRFM (literal) is a prefetch hint: already a kNop, never "undefined".
@@ -1449,6 +1450,33 @@ static void test_vecimm()
     CHECK(v.unsupported);
 }
 
+static void test_casp()
+{
+    /* CASP family: class 001000 with bit 23 clear (the CAS class has it set).
+     * Rs (bits 20-16) starts the compare pair, Rt (bits 4-0) the store pair,
+     * Rn (bits 9-5) is the base; pairs are even and consecutive. */
+    const Insn c = at(0x48207d02u); // casp x0, x1, x2, x3, [x8]
+    CHECK(c.opcode == Opcode::kLseCasP);
+    CHECK(c.access_width == 8 && c.access_count == 2 && c.lse_order == 0);
+    CHECK(c.operand_count == 5);
+    CHECK(c.operands[0].reg.gpr == Gpr::k0 && c.operands[0].reg.width == 64);
+    CHECK(c.operands[1].reg.gpr == Gpr::k1);
+    CHECK(c.operands[2].reg.gpr == Gpr::k2 && c.operands[3].reg.gpr == Gpr::k3);
+    CHECK(c.operands[4].kind == OperandKind::kMem && c.operands[4].base.gpr == Gpr::k8);
+    CHECK(std::strcmp(c.mnemonic, "casp") == 0);
+    CHECK(at(0x48607d02u).lse_order == 1); // caspa
+    CHECK(at(0x4820fd02u).lse_order == 2); // caspl
+    CHECK(at(0x4860fd02u).lse_order == 3); // caspal
+    const Insn w = at(0x08207d02u); // casp w0, w1, w2, w3, [x8]
+    CHECK(w.opcode == Opcode::kLseCasP && w.access_width == 4);
+    CHECK(w.operands[0].reg.width == 32 && w.operands[2].reg.width == 32);
+    /* Odd pair starts are unallocated (QEMU trans_CASP rejects them). */
+    const Insn odd_cmp = at(0x48217d02u); // Rs = 1
+    CHECK(odd_cmp.unsupported && odd_cmp.undefined_encoding);
+    const Insn odd_store = at(0x48207d03u); // Rt = 3
+    CHECK(odd_store.unsupported && odd_store.undefined_encoding);
+}
+
 int main()
 {
     test_arithmetic();
@@ -1467,6 +1495,7 @@ int main()
     test_vector_batch3();
     test_vector_literal();
     test_lse();
+    test_casp();
     test_twomisc();
     test_at();
     test_pan();

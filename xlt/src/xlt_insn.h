@@ -368,6 +368,7 @@ enum class Opcode : uint16_t {
     kLse, /* unsupported LSE atomic trap */
     kLseAt, /* ARMv8.1 LSE atomic read-modify-write (ldadd/ldclr/.../swp) */
     kLseCas, /* ARMv8.1 LSE compare-and-swap */
+    kLseCasP, /* ARMv8.1 LSE 128-bit pair compare-and-swap (casp) */
 
     /* System and hints. */
     kMrs,

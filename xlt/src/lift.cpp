@@ -1569,6 +1569,40 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         }
         return false;
     }
+    case Opcode::kLseCasP: {
+        Value *addr = exclusiveAddress(r, insn);
+        const unsigned size = insn.access_width; /* bytes per half: 4 or 8 */
+        if (addr == nullptr || size == 0 || n != 5)
+            return false;
+        emitAlignFaultCheck(r, addr, 2 * size, pc);
+        if (insn.lse_order != 0) {
+            Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(fence, {c32(r, insn.lse_order)});
+        }
+        Value *addrhi = b.CreateAdd(addr, c64(r, size));
+        Value *oldlo = emitLoad(r, addr, size);
+        Value *oldhi = emitLoad(r, addrhi, size);
+        Value *oldlo64 = size < 8 ? b.CreateZExt(oldlo, i64T(r)) : oldlo;
+        Value *oldhi64 = size < 8 ? b.CreateZExt(oldhi, i64T(r)) : oldhi;
+        Value *mask = c64(r, size == 8 ? ~0ull : 0xffffffffull);
+        Value *eqlo = b.CreateICmpEQ(b.CreateAnd(read(0), mask), b.CreateAnd(oldlo64, mask));
+        Value *eqhi = b.CreateICmpEQ(b.CreateAnd(read(1), mask), b.CreateAnd(oldhi64, mask));
+        BasicBlock *okbb = BasicBlock::Create(r.C, "casp.ok", r.F);
+        BasicBlock *donebb = BasicBlock::Create(r.C, "casp.done", r.F);
+        b.CreateCondBr(b.CreateAnd(eqlo, eqhi), okbb, donebb);
+        b.SetInsertPoint(okbb);
+        emitStore(r, addr, read(2), size);
+        emitStore(r, addrhi, read(3), size);
+        b.CreateBr(donebb);
+        b.SetInsertPoint(donebb);
+        write(0, oldlo64);
+        write(1, oldhi64);
+        if (insn.lse_order != 0) {
+            Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(fence, {c32(r, insn.lse_order)});
+        }
+        return false;
+    }
     case Opcode::kLse: {
         Function *f = declFn(r, "xlt_lse_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
         b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});

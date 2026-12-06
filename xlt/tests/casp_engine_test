@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+fix="$repo/xlt/tests/fixtures/p2/casp"
+"$fix/build.sh" >/dev/null
+
+jout=$(mktemp)
+pout=$(mktemp)
+aout=$(mktemp)
+jerr=$(mktemp)
+trap 'rm -f "$jout" "$pout" "$aout" "$jerr"' EXIT
+
+# Aligned semantics: TCG reference must be reproduced by JIT and P2.
+if ! "$repo/xlt/build/xlt" run "$repo/xlt/build/fixtures/p2/casp.elf" >"$jout" 2>/dev/null; then
+    echo "casp_engine_test: JIT run failed" >&2
+    exit 1
+fi
+if ! XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run \
+        "$repo/xlt/build/fixtures/p2/casp.elf" >"$pout" 2>/dev/null; then
+    echo "casp_engine_test: P2 run failed" >&2
+    exit 1
+fi
+if ! diff -q "$fix/expected.txt" "$jout" >/dev/null; then
+    echo "casp_engine_test: JIT output differs from expected.txt" >&2
+    diff "$fix/expected.txt" "$jout" >&2 || true
+    exit 1
+fi
+if ! diff -q "$fix/expected.txt" "$pout" >/dev/null; then
+    echo "casp_engine_test: P2 output differs from expected.txt" >&2
+    diff "$fix/expected.txt" "$pout" >&2 || true
+    exit 1
+fi
+
+# Alignment faults: P2 delivers the architectural abort; the flat JIT has no
+# guest exception model and must host-trap with the CASP alignment message.
+if ! XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run \
+        "$repo/xlt/build/fixtures/p2/casp-align.elf" >"$aout" 2>/dev/null; then
+    echo "casp_engine_test: P2 alignment run failed" >&2
+    exit 1
+fi
+if ! diff -q "$fix/expected-align.txt" "$aout" >/dev/null; then
+    echo "casp_engine_test: P2 alignment output differs from expected-align.txt" >&2
+    diff "$fix/expected-align.txt" "$aout" >&2 || true
+    exit 1
+fi
+set +e
+"$repo/xlt/build/xlt" run "$repo/xlt/build/fixtures/p2/casp-align.elf" >/dev/null 2>"$jerr"
+rc=$?
+set -e
+if [ "$rc" -eq 0 ] || ! grep -q "alignment fault (exclusive or atomic access" "$jerr"; then
+    echo "casp_engine_test: JIT did not host-trap on unaligned CASP (rc=$rc)" >&2
+    cat "$jerr" >&2
+    exit 1
+fi
+
+# Optional fourth engine: the in-tree QEMU with the XLT accel.
+if [ -x "${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}" ]; then
+    qout=$(mktemp)
+    timeout 30 "${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}" \
+        -M xlt -accel xlt -cpu cortex-a76 -smp 1 -m 256M -display none -monitor none \
+        -no-reboot -serial file:"$qout" -kernel "$repo/xlt/build/fixtures/p2/casp.elf" >/dev/null 2>&1 || true
+    if ! diff -q "$fix/expected.txt" "$qout" >/dev/null; then
+        echo "casp_engine_test: -M xlt output differs from expected.txt" >&2
+        diff "$fix/expected.txt" "$qout" >&2 || true
+        rm -f "$qout"
+        exit 1
+    fi
+    rm -f "$qout"
+fi
+echo "casp_engine_test: CASP pair atomics (JIT, P2, -M xlt) passed"

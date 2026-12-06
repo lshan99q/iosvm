@@ -1160,6 +1160,43 @@ bool decode_lse(uint32_t word, Insn *out)
         out->mnemonic = lse_rmw_name(opc, rt == 31 && opc < 8);
         return true;
     }
+    if (class_bits == 0x08000000u && ((word >> 23) & 1u) == 0) {
+        /* CASP family (128-bit pair CAS): class 001000, bit 23 clear.  The
+         * compare pair starts at Rs (bits 20-16), the store pair at Rt
+         * (bits 4-0), the base at Rn (bits 9-5); all pairs are even and the
+         * halves are consecutive.  QEMU rejects odd pairs as unallocated. */
+        if (((word >> 21) & 1u) == 0 || ((word >> 10) & 0x1fu) != 0x1fu)
+            return false;
+        /* bit 30 selects the element size: 0 = 32-bit pair, 1 = 64-bit pair. */
+        const unsigned size = ((word >> 30) & 1u) ? 8u : 4u;
+        const unsigned rs = (word >> 16) & 0x1fu;
+        const unsigned rt = word & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        if (((rs | rt) & 1u) != 0 || rs >= 31 || rt >= 31)
+            return false;
+        const bool acquire = ((word >> 22) & 1u) != 0;
+        const bool release = ((word >> 15) & 1u) != 0;
+        const unsigned ord = (acquire ? 1u : 0u) | (release ? 2u : 0u);
+        static const char *casp_names[] = {"casp", "caspa", "caspl", "caspal"};
+        out->opcode = Opcode::kLseCasP;
+        out->mnemonic = casp_names[ord];
+        out->lse_order = ord;
+        out->access_width = static_cast<uint8_t>(size);
+        out->access_count = 2;
+        const uint8_t rwidth = static_cast<uint8_t>(size == 8 ? 64 : 32);
+        out->operand_count = 5;
+        out->operands[0].kind = OperandKind::kReg;
+        out->operands[0].reg = RegRef{static_cast<Gpr>(rs), rwidth};
+        out->operands[1].kind = OperandKind::kReg;
+        out->operands[1].reg = RegRef{static_cast<Gpr>(rs + 1), rwidth};
+        out->operands[2].kind = OperandKind::kReg;
+        out->operands[2].reg = RegRef{static_cast<Gpr>(rt), rwidth};
+        out->operands[3].kind = OperandKind::kReg;
+        out->operands[3].reg = RegRef{static_cast<Gpr>(rt + 1), rwidth};
+        out->operands[4].kind = OperandKind::kMem;
+        out->operands[4].base = RegRef{static_cast<Gpr>(rn), 64};
+        return true;
+    }
     if (class_bits == 0x08000000u) {
         /* CAS family: bit 23 is 1 (the CASP class has it clear). */
         if (((word >> 23) & 1u) == 0 || ((word >> 21) & 1u) == 0 ||
@@ -1680,7 +1717,13 @@ Insn decode(uint64_t pc, uint32_t word)
          * architecturally undefined encoding (UDF, the Apple 0xe7ffdeff
          * sentinel, unallocated space).  P2 turns that into EC 0x00. */
         const unsigned lse_class = word & 0x3f000000u;
-        out.undefined_encoding = lse_class != 0x38000000u && lse_class != 0x08000000u;
+        /* Valid-but-unimplemented LSE space stays a host trap: 0x38000000 is
+         * the LDAPR/SWP class; 0x08000000 with bit 23 set is the CAS class.
+         * Everything else here (including malformed CASP) is undefined. */
+        const bool reserved_lse =
+            lse_class == 0x38000000u ||
+            (lse_class == 0x08000000u && ((word >> 23) & 1u) != 0);
+        out.undefined_encoding = !reserved_lse;
         out.unsupported = true;
         return out;
     }
@@ -3029,6 +3072,10 @@ const char *opcode_name(Opcode opcode)
         return "stlr";
     case Opcode::kClrex:
         return "clrex";
+    case Opcode::kLseCas:
+        return "cas";
+    case Opcode::kLseCasP:
+        return "casp";
     case Opcode::kLse:
         return "lse";
     case Opcode::kMrs:

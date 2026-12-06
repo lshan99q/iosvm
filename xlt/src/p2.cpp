@@ -2629,6 +2629,41 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             xlt_lse_fence(insn.lse_order);
         return true;
     }
+    case Opcode::kLseCasP: {
+        if (n != 5)
+            return false;
+        const uint64_t addr = mem_addr(op(insn, 4));
+        const unsigned size = insn.access_width; /* bytes per half: 4 or 8 */
+        if (size == 0 || size > 8)
+            return false;
+        /* CASP performs the compare read before the store, and the reference
+         * TCG model reports the alignment abort with WnR=0 (a read fault). */
+        if (alignment_fault(addr, 2 * size, false)) {
+            *pc_written = true;
+            return true;
+        }
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        uint64_t oldlo = 0;
+        uint64_t oldhi = 0;
+        if (!read_data(addr, size, &oldlo) || !read_data(addr + size, size, &oldhi)) {
+            *pc_written = true;
+            return true;
+        }
+        const uint64_t mask = size == 8 ? ~0ull : 0xffffffffull;
+        if ((oldlo & mask) == (read(0) & mask) && (oldhi & mask) == (read(1) & mask)) {
+            xlt_excl_invalidate(addr, 2 * size);
+            if (!write_data(addr, size, read(2)) || !write_data(addr + size, size, read(3))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        write(0, oldlo);
+        write(1, oldhi);
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        return true;
+    }
     case Opcode::kLse:
         xlt_lse_unsupported(regs->pc, insn.raw);
         return true;
