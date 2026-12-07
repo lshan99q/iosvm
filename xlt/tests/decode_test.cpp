@@ -1341,6 +1341,38 @@ static void test_vecdup()
     CHECK(m.operands[1].vec_width == 1 && m.operands[1].vec_index == 3);
 }
 
+static void test_adalp()
+{
+    Insn a = decode(0x1000, 0x4e206820u); /* sadalp v0.8h, v1.16b */
+    CHECK(a.opcode == Opcode::kVecAdalp);
+    CHECK(!a.unsupported);
+    CHECK(a.vec_op == 0);
+    CHECK(a.access_width == 1);
+    CHECK(a.access_count == 16);
+
+    Insn b = decode(0x1000, 0x6e606820u); /* uadalp v0.4s, v1.8h */
+    CHECK(b.opcode == Opcode::kVecAdalp);
+    CHECK(b.vec_op == 1);
+    CHECK(b.access_width == 2);
+    CHECK(b.access_count == 8);
+
+    Insn c = decode(0x1000, 0x6ea06880u); /* uadalp v0.2d, v4.4s (kernel stop word) */
+    CHECK(c.opcode == Opcode::kVecAdalp);
+    CHECK(c.vec_op == 1);
+    CHECK(c.access_width == 4);
+    CHECK(c.access_count == 4);
+
+    Insn d = decode(0x1000, 0x0ea06820u); /* sadalp v0.1d, v1.2s */
+    CHECK(d.opcode == Opcode::kVecAdalp);
+    CHECK(d.access_width == 4);
+    CHECK(d.access_count == 2);
+
+    Insn e = decode(0x1000, 0x0e606820u); /* sadalp v0.2s, v1.4h */
+    CHECK(e.opcode == Opcode::kVecAdalp);
+    CHECK(e.access_width == 2);
+    CHECK(e.access_count == 4);
+}
+
 static void test_vecmax()
 {
     // smax/umax/smin/umin: 16B, 8B, 8H, 4H, 4S, 2S.
@@ -1505,6 +1537,7 @@ int main()
     test_vecmax();
     test_vecdup();
     test_hint();
+    test_adalp();
     test_undefined_encoding();
 
     if (g_failures != 0) {

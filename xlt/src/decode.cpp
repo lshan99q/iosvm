@@ -493,6 +493,9 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SADDLV:
     case ARM64_INS_UADDLV:
         return Opcode::kVecReduce;
+    case ARM64_INS_SADALP:
+    case ARM64_INS_UADALP:
+        return Opcode::kVecAdalp;
     case ARM64_INS_LD1:
     case ARM64_INS_LD1R:
     case ARM64_INS_LD2:
@@ -1964,6 +1967,25 @@ Insn decode(uint64_t pc, uint32_t word)
         default:
             break;
         }
+        /* sadalp/uadalp: narrow source arrangement, destination is twice as wide. */
+        if (out.opcode == Opcode::kVecAdalp) {
+            const unsigned seb = out.operand_count == 2 ? vec_elem_bytes(out.operands[1].vas) : 0;
+            const unsigned slanes = out.operand_count == 2 ? vec_lanes(out.operands[1].vas) : 0;
+            const bool ok = out.operand_count == 2 && v0 && v1 && seb != 0 && slanes != 0 &&
+                            (seb == 1u || seb == 2u || seb == 4u) &&
+                            vec_elem_bytes(out.operands[0].vas) == 2u * seb &&
+                            slanes * seb == (vec_is_64(out.operands[1].vas) ? 8u : 16u);
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.mnemonic = ci->id == ARM64_INS_UADALP ? "uadalp" : "sadalp";
+            out.vec_op = ci->id == ARM64_INS_UADALP ? 1 : 0;
+            out.access_width = static_cast<uint8_t>(seb);
+            out.access_count = static_cast<uint8_t>(slanes);
+            return out;
+        }
+
         /* tbl/tbx: Vd, one to four 16-byte table registers, Vm index. */
         if (out.opcode == Opcode::kVecTbl) {
             bool ok = out.operand_count >= 3 && out.operand_count <= 6;
@@ -2981,6 +3003,8 @@ const char *opcode_name(Opcode opcode)
         return "vecminmax";
     case Opcode::kVecMinMaxP:
         return "vecminmaxp";
+    case Opcode::kVecAdalp:
+        return "vecadalp";
     case Opcode::kDup:
         return "dup";
     case Opcode::kVecMov:

@@ -303,6 +303,7 @@ enum class Opcode : uint16_t {
     kVecZip,        /* zip1/zip2/uzp1/uzp2/trn1/trn2, vec_op 0..5 */
     kVecRev,        /* rev16/rev32/rev64 vector, vec_op 0..2; access_width = bytes */
     kVecReduce,     /* addv/smaxv/umaxv/sminv/uminv/saddlv/uaddlv, vec_op 0..6 */
+    kVecAdalp,      /* sadalp/uadalp (pairwise add and accumulate long), vec_op 0/1 */
     kVecLdStruct,   /* ld1..ld4/ld1r..ld4r; access_width = elem bytes, access_count =
                      * lanes, vec_op = structure count, lane index in the last vector operand */
     kVecStStruct,   /* st1..st4, same encoding of access_width/access_count/vec_op */

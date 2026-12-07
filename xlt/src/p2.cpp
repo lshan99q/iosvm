@@ -3093,6 +3093,15 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
+    case Opcode::kVecAdalp: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d = regs->v[op(insn, 0).vec], o{};
+        xlt_vec_adalp(insn.vec_op, insn.access_width, insn.access_count, a.lo, a.hi, d.lo,
+                      d.hi, &o.lo, &o.hi);
+        regs->v[op(insn, 0).vec] = o;
+        return true;
+    }
     case Opcode::kVecLdStruct:
     case Opcode::kVecStStruct: {
         const bool load = insn.opcode == Opcode::kVecLdStruct;

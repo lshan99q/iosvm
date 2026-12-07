@@ -562,6 +562,33 @@ void xlt_vec_reduce(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t 
     *dhi = 0;
 }
 
+void xlt_vec_adalp(int op, unsigned seb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                   uint64_t dlo, uint64_t dhi, uint64_t *olo, uint64_t *ohi)
+{
+    V a = get(alo, ahi);
+    V d = get(dlo, dhi);
+    const unsigned deb = seb * 2;
+    /* SADALP/UADALP have no saturating form: the pair sum is sign/zero extended and
+     * added to the destination element, and the result is truncated to the element
+     * width.  This matches the ARM pseudocode and QEMU's neon_addl_u16/u32 helpers. */
+    for (unsigned i = 0; i < lanes / 2; ++i) {
+        const uint64_t e0 = lane(a, 2 * i, seb);
+        const uint64_t e1 = lane(a, 2 * i + 1, seb);
+        uint64_t acc;
+        if (op) {
+            acc = lane(d, i, deb) + e0 + e1;
+        } else {
+            const int64_t sum = sext(e0, seb) + sext(e1, seb);
+            acc = static_cast<uint64_t>(sext(lane(d, i, deb), deb) + sum);
+        }
+        put_lane(d, i, deb, acc);
+    }
+    if (lanes * seb == 8)
+        d.hi = 0; /* 64-bit destination: the upper half is cleared */
+    *olo = d.lo;
+    *ohi = d.hi;
+}
+
 void xlt_vec_ld_struct(const uint8_t *mem, uint8_t *regs, unsigned count, unsigned s,
                        unsigned eb, unsigned lanes, unsigned replicate, int laneidx)
 {

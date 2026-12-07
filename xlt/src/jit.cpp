@@ -161,6 +161,7 @@ bool Jit::init(std::string *error)
     add_symbol("xlt_vec_zip", &xlt_vec_zip);
     add_symbol("xlt_vec_rev", &xlt_vec_rev);
     add_symbol("xlt_vec_reduce", &xlt_vec_reduce);
+    add_symbol("xlt_vec_adalp", &xlt_vec_adalp);
     add_symbol("xlt_lse_op", &xlt_lse_op);
     add_symbol("xlt_lse_cas_match", &xlt_lse_cas_match);
     add_symbol("xlt_lse_fence", &xlt_lse_fence);

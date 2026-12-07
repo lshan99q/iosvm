@@ -2140,6 +2140,20 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), c64(r, 0));
         return false;
     }
+    case Opcode::kVecAdalp: {
+        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_vec_adalp", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              ptrT(r), ptrT(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), getVlo(r, op(0).vec), getVhi(r, op(0).vec),
+                           dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
     case Opcode::kVecLdStruct:
     case Opcode::kVecStStruct: {
         const bool load = insn.opcode == Opcode::kVecLdStruct;
