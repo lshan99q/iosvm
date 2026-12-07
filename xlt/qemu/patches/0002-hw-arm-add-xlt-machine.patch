@@ -2,7 +2,7 @@ diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/arm/xltm.c
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,688 @@
 +/*
 + * xlt machine: map guest RAM/PL011/devices and run an AArch64 image through libxlt.
 + *
@@ -23,6 +23,7 @@ new file mode 100644
 +#include "hw/block/flash.h"
 +#include "hw/boards.h"
 +#include "hw/char/pl011.h"
++#include "hw/display/ramfb.h"
 +#include "hw/irq.h"
 +#include "hw/loader.h"
 +#include "hw/nvram/fw_cfg.h"
@@ -463,10 +464,14 @@ new file mode 100644
 +    qemu_fdt_add_subnode(fdt, "/cpus");
 +    qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
 +    qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
-+    qemu_fdt_add_subnode(fdt, "/cpus/cpu@0");
-+    qemu_fdt_setprop_string(fdt, "/cpus/cpu@0", "device_type", "cpu");
-+    qemu_fdt_setprop_string(fdt, "/cpus/cpu@0", "compatible", "arm,cortex-a76");
-+    qemu_fdt_setprop_cell(fdt, "/cpus/cpu@0", "reg", 0);
++    for (int i = 0; i < MACHINE(s)->smp.cpus; i++) {
++        char *cpu = g_strdup_printf("/cpus/cpu@%d", i);
++        qemu_fdt_add_subnode(fdt, cpu);
++        qemu_fdt_setprop_string(fdt, cpu, "device_type", "cpu");
++        qemu_fdt_setprop_string(fdt, cpu, "compatible", "arm,cortex-a76");
++        qemu_fdt_setprop_cell(fdt, cpu, "reg", i);
++        g_free(cpu);
++    }
 +
 +    qemu_fdt_add_subnode(fdt, "/timer");
 +    xltm_fdt_stringlist(fdt, "/timer", "compatible", timer_compat);
@@ -551,10 +556,18 @@ new file mode 100644
 +    s->ram_size = machine->ram_size;
 +    s->ram_end = XLT_RAM_BASE + s->ram_size;
 +
-+    memory_region_init_ram(&s->ram, NULL, "xlt.ram", s->ram_size,
-+                           &error_fatal);
-+    memory_region_add_subregion(get_system_memory(), XLT_RAM_BASE, &s->ram);
-+    s->ram_ptr = memory_region_get_ram_ptr(&s->ram);
++    if (machine->ram != NULL) {
++        /* -machine memory-backend=<file backend>: the backend owns the RAM. */
++        memory_region_add_subregion(get_system_memory(), XLT_RAM_BASE,
++                                    machine->ram);
++        s->ram_ptr = memory_region_get_ram_ptr(machine->ram);
++    } else {
++        memory_region_init_ram(&s->ram, NULL, "xlt.ram", s->ram_size,
++                               &error_fatal);
++        memory_region_add_subregion(get_system_memory(), XLT_RAM_BASE,
++                                    &s->ram);
++        s->ram_ptr = memory_region_get_ram_ptr(&s->ram);
++    }
 +
 +    s->flash[0] = xltm_flash_create(s, "xlt.flash0", "pflash0");
 +    s->flash[1] = xltm_flash_create(s, "xlt.flash1", "pflash1");
@@ -577,7 +590,7 @@ new file mode 100644
 +    s->fw_cfg = fw_cfg_init_mem_wide(XLT_FW_CFG_BASE + 8, XLT_FW_CFG_BASE, 8,
 +                                     XLT_FW_CFG_BASE + 16,
 +                                     &address_space_memory);
-+    fw_cfg_add_i16(s->fw_cfg, FW_CFG_NB_CPUS, 1);
++    fw_cfg_add_i16(s->fw_cfg, FW_CFG_NB_CPUS, (uint16_t)machine->smp.cpus);
 +
 +    s->sysregs.current_el = 4;
 +    memset(&s->regs, 0, sizeof(s->regs));
@@ -655,13 +668,14 @@ new file mode 100644
 +
 +    mc->desc = "xlt AArch64-to-x86-64 translator (P2.4)";
 +    mc->init = xltm_init;
-+    mc->max_cpus = 1;
++    mc->max_cpus = 4;
 +    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a57");
 +    mc->no_parallel = 1;
 +    mc->no_floppy = 1;
 +    mc->no_cdrom = 1;
 +    mc->no_sdcard = 1;
 +    mc->default_ram_size = 256 * MiB;
++    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_RAMFB_DEVICE);
 +}
 +
 +static const TypeInfo xltm_type_info = {

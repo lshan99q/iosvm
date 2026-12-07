@@ -229,17 +229,20 @@ if [ "$machine" = virt ]; then
     # shellcheck disable=SC2054  # comma-separated QEMU option values
     device_opts=(
         -drive "file=fat:rw:$esp,format=raw,if=virtio,readonly=off"
-        -device virtio-tablet-device,id=tablet
-        -device virtio-keyboard-device,id=keys
+        -device virtio-tablet-device,id=tablet,bus=virtio-mmio-bus.1
+        -device virtio-keyboard-device,id=keys,bus=virtio-mmio-bus.2
         -device ramfb
     )
 else
     machine_opts=(-M xlt -accel xlt)
-    # P2.4 machine: no PCI, ramfb or virtio-input; ESP is a virtio-mmio block device.
+    # P2.5.0: ESP block plus ramfb and virtio tablet/keyboard on virtio-mmio.
     # shellcheck disable=SC2054  # comma-separated QEMU option values
     device_opts=(
         -drive "file=fat:rw:$esp,if=none,id=esp0,format=raw"
-        -device virtio-blk-device,drive=esp0
+        -device virtio-blk-device,drive=esp0,bus=virtio-mmio-bus.0
+        -device virtio-tablet-device,id=tablet
+        -device virtio-keyboard-device,id=keys
+        -device ramfb
     )
 fi
 qemu_cmd=("$qemu" "${machine_opts[@]}" "${device_opts[@]}" "${common_opts[@]}")
@@ -527,7 +530,7 @@ if [ -n "$last_shot_png" ] && [ -f "$last_shot_png" ]; then
     printf 'screen:   %s (%s bytes, lit=%s, sha256 %s)\n' \
         "$last_shot_png" "$last_shot_bytes" "$last_shot_lit" "${last_shot_sha:-}"
 elif [ "$machine" = xlt ]; then
-    printf 'screen:   (unavailable: -M xlt has no ramfb; serial-only P2.4 diagnostic)\n'
+    printf 'screen:   (no screenshot captured)\n'
 else
     printf 'screen:   (no screenshot)\n'
 fi

@@ -26,6 +26,15 @@ fps_interval=1.0
 fps_pairs=4
 keep=0
 label="run"
+machine=""
+smp=""
+mem=""
+assets=""
+ram_img=""
+efi=""
+vars=""
+esp=""
+argv_mode=0
 
 log() { printf 'bench.sh: %s\n' "$*" >&2; }
 die() { printf 'bench.sh: %s\n' "$*" >&2; exit 2; }
@@ -42,6 +51,14 @@ usage: bench.sh --out DIR --serial FILE --qmp SOCK --timeout SEC
   --cmd-file FILE    shell command to run (one line; QEMU must include
                      -serial file:<serial> -qmp unix:<qmp>,server,nowait)
   --cmd STRING       same, inline
+  --machine virt|xlt  front-end mode: build the command with boot.sh --dry-run
+  --smp N            guest CPUs for --machine (default boot.sh: 4 virt, 1 xlt)
+  --mem SIZE         guest RAM for --machine (default 12G)
+  --assets DIR       boot assets for --machine (default P25_BOOT_ASSETS)
+  --ram-img FILE     file-backed RAM image for --machine
+  --efi FILE         EDK2 firmware image for --machine
+  --vars FILE        EDK2 vars seed for --machine
+  --esp DIR          ESP tree for --machine
   --shot-start SEC   seconds after the 'frames in' marker before the
                      first screendump (default 40)
   --shot-every SEC   screendump interval (default 15)
@@ -63,6 +80,14 @@ while [ $# -gt 0 ]; do
         --timeout) timeout_s="$2"; shift 2 ;;
         --cmd-file) cmd_file="$2"; shift 2 ;;
         --cmd) cmd_str="$2"; shift 2 ;;
+        --machine) machine="$2"; shift 2 ;;
+        --smp) smp="$2"; shift 2 ;;
+        --mem) mem="$2"; shift 2 ;;
+        --assets) assets="$2"; shift 2 ;;
+        --ram-img) ram_img="$2"; shift 2 ;;
+        --efi) efi="$2"; shift 2 ;;
+        --vars) vars="$2"; shift 2 ;;
+        --esp) esp="$2"; shift 2 ;;
         --shot-start) shot_start="$2"; shift 2 ;;
         --shot-every) shot_every="$2"; shift 2 ;;
         --max-shots) max_shots="$2"; shift 2 ;;
@@ -78,16 +103,36 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$out_dir" ] || die "--out is required"
+mkdir -p "$out_dir"
+command_txt="$out_dir/command.txt"
+
+if [ -n "$machine" ]; then
+    boot="$(dirname -- "$0")/boot.sh"
+    [ -x "$boot" ] || die "missing $boot"
+    boot_args=(--machine "$machine" --out "$out_dir" --dry-run)
+    [ -n "$smp" ] && boot_args+=(--smp "$smp")
+    [ -n "$mem" ] && boot_args+=(--mem "$mem")
+    [ -n "$assets" ] && boot_args+=(--assets "$assets")
+    [ -n "$ram_img" ] && boot_args+=(--ram-img "$ram_img")
+    [ -n "$efi" ] && boot_args+=(--efi "$efi")
+    [ -n "$vars" ] && boot_args+=(--vars "$vars")
+    [ -n "$esp" ] && boot_args+=(--esp "$esp")
+    "$boot" "${boot_args[@]}" >/dev/null || die "boot.sh --dry-run failed"
+    [ -r "$command_txt" ] || die "boot.sh did not write $command_txt"
+    serial="${serial:-$out_dir/serial.log}"
+    qmp="${qmp:-$out_dir/qmp.sock}"
+    cmd_file="$command_txt"
+    argv_mode=1
+fi
+
 [ -n "$serial" ] || die "--serial is required"
 [ -n "$qmp" ] || die "--qmp is required"
-[ -n "$cmd_file$cmd_str" ] || die "--cmd-file or --cmd is required"
-mkdir -p "$out_dir"
+[ -n "$cmd_file$cmd_str" ] || die "--cmd-file, --cmd or --machine is required"
 
-command_txt="$out_dir/command.txt"
-if [ -n "$cmd_file" ]; then
+if [ -n "$cmd_file" ] && [ "$cmd_file" != "$command_txt" ]; then
     [ -r "$cmd_file" ] || die "cannot read $cmd_file"
     cp "$cmd_file" "$command_txt"
-else
+elif [ -z "$cmd_file" ]; then
     printf '%s\n' "$cmd_str" > "$command_txt"
 fi
 
@@ -252,7 +297,12 @@ elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", a - b }'; }
 
 start_ts=$(date +%s.%N)
 printf 'bench: cmd=%s\n' "$command_txt" >&2
-bash -c "$(cat "$command_txt")" >"$out_dir/qemu.out" 2>"$out_dir/qemu.err" &
+if [ "$argv_mode" = 1 ]; then
+    mapfile -t qemu_argv < "$command_txt"
+    "${qemu_argv[@]}" >"$out_dir/qemu.out" 2>"$out_dir/qemu.err" &
+else
+    bash -c "$(cat "$command_txt")" >"$out_dir/qemu.out" 2>"$out_dir/qemu.err" &
+fi
 qpid=$!
 qrc=0
 
