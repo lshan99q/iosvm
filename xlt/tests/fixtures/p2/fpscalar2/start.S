@@ -119,6 +119,15 @@ _start:
     add d0, d0, d2
     PRINT_V0
 
+    // 13: fmov xN, vD.d[1] reads the top lane (t233); pair with the lane-1
+    // write above and print the extracted 64-bit value.
+    ADDR x3, pat_high
+    ldr x0, [x3]
+    fmov v0.d[1], x0
+    fmov x5, v0.d[1]
+    fmov d0, x5
+    PRINT_V0
+
     mov x0, #0x18
     mov x1, #0
     hlt #0xf000

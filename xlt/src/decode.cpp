@@ -2446,6 +2446,19 @@ Insn decode(uint64_t pc, uint32_t word)
             out.access_count = 1;
             return out;
         }
+        /* fmov xN, vD.d[1] / fmov wN, vS.s[1] read the top lane.  Capstone
+         * reports the vector source with vector_index=1 but no arrangement
+         * (vas=0), so record an explicit single-element extract: the lift/P2
+         * read helpers then fetch the high half instead of lane 0. */
+        if (a.kind == OperandKind::kReg && (a.reg.width == 32 || a.reg.width == 64) && c_vec &&
+            c.vec_index == 1) {
+            const uint8_t eb = static_cast<uint8_t>(a.reg.width == 32 ? 4 : 8);
+            out.operands[1].vec_width = eb;
+            out.operands[1].vec_index = 1;
+            out.access_width = eb;
+            out.access_count = 1;
+            return out;
+        }
         if (a_vec && (a.vec_width != 4 && a.vec_width != 8)) {
             out.unsupported = true;
             return out;

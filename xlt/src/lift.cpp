@@ -285,7 +285,9 @@ void writeRegRef(Region &r, RegRef reg, Value *v)
 
 Value *readFp(Region &r, const Operand &operand)
 {
-    Value *v = getVlo(r, operand.vec);
+    /* vec_index 1 names the top lane of a 128-bit vector (fmov xN, vD.d[1]);
+     * lane 1 always lives in the high half. */
+    Value *v = operand.vec_index > 0 ? getVhi(r, operand.vec) : getVlo(r, operand.vec);
     if (operand.vec_width == 4)
         v = r.B.CreateAnd(v, c64(r, 0xffffffffu));
     return v;

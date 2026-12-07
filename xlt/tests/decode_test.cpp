@@ -1118,6 +1118,17 @@ void test_fp_scalar2()
     CHECK(lane5.opcode == Opcode::kIns && lane5.operands[0].vec == 3 &&
           lane5.operands[0].vec_index == 1 && (int)lane5.operands[1].reg.gpr == 5);
 
+    /* t233: the read direction fmov xN, vD.d[1] (0x9eae0000): a 64-bit lane-1
+     * extract.  The vector operand must carry vec_width 8 / vec_index 1 so both
+     * engines read the high half instead of lane 0. */
+    Insn read1 = at(0x9eae0009u); // fmov x9, v0.d[1]
+    CHECK(read1.opcode == Opcode::kFmov && read1.operand_count == 2);
+    CHECK(read1.operands[0].kind == OperandKind::kReg && read1.operands[0].reg.width == 64 &&
+          (int)read1.operands[0].reg.gpr == 9);
+    CHECK(read1.operands[1].kind == OperandKind::kVec && read1.operands[1].vec == 0 &&
+          read1.operands[1].vec_index == 1 && read1.operands[1].vec_width == 8);
+    CHECK(read1.access_width == 8 && read1.access_count == 1);
+
     /* Scalar fmov dN, xN keeps the full scalar move semantics. */
     Insn scalar = at(0x9e670000u);
     CHECK(scalar.opcode == Opcode::kFmov);

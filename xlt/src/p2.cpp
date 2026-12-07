@@ -713,7 +713,8 @@ struct P2Engine::Impl {
     {
         if (operand.kind != OperandKind::kVec || operand.vec >= 32)
             return 0;
-        const uint64_t lo = regs->v[operand.vec].lo;
+        /* vec_index 1 names the top lane (fmov xN, vD.d[1]). */
+        const uint64_t lo = operand.vec_index > 0 ? regs->v[operand.vec].hi : regs->v[operand.vec].lo;
         return operand.vec_width == 4 ? static_cast<uint32_t>(lo) : lo;
     }
 
