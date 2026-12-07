@@ -3739,6 +3739,13 @@ void finalizeRegion(Region &r)
                        : r.x_arg[i];
     }
     auto emitFlushHotRegs = [&]() {
+        /* The P2/exception paths restore SP from the sp_el0/sp_el1 bank, so a block
+         * that wrote SP must publish the new value through xlt_sp_write (which also
+         * updates the active bank) instead of a raw CpuRegs.sp store. */
+        if (r.sp_written && r.a_sp != nullptr) {
+            Function *sf = declFn(r, "xlt_sp_write", r.B.getVoidTy(), {i64T(r)});
+            r.B.CreateCall(sf, {cur_sp});
+        }
         r.B.CreateAlignedStore(cur_sp, cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
         for (int i = 0; i < 4; i++) {
             r.B.CreateAlignedStore(
