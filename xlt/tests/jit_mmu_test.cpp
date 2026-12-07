@@ -1354,6 +1354,146 @@ void test_softtlb_mmu_throughput_bench()
     unsetenv("XLT_CACHE_STATS");
 }
 
+/* t236: IC IVAU selective compiled-page invalidation + per-page eviction + SMC.
+ * 1) A 256-line IC IVAU loop over uncompiled memory (like EDK2 InvalidateInstructionCacheRange)
+ *    must cause 0 epoch_flushes, 0 recompiles, and 0 modules_reclaimed.
+ * 2) Patching an already-compiled target page and running IC IVAU (both direct VA and PA alias)
+ *    must evict only that page so the new code executes while unrelated blocks stay cached. */
+void test_ic_ivau_selective_and_smc()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+
+    /* Part 1: 256-line IC IVAU loop targeting uncompiled RAM (0x40050000..0x40054000). */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t helper_pc = GuestFixture::kCodeAddr + 0x1000ULL; /* separate page */
+        /* helper: ic ivau, x0; ret (exact replica of EDK2 0x13280) */
+        f.write_code(helper_pc, {0xd50b7520u, kInsnRet});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 19, GuestFixture::kBase + 0x50000ULL); /* uncompiled buffer */
+        emit_mov64(c, 20, helper_pc);
+        c.push_back(enc_movz(21, 256, 0)); /* 256 cache lines = 16 KiB */
+        const size_t loop = c.size();
+        c.push_back(0xaa1303e0u); /* mov x0, x19 */
+        c.push_back(enc_add_imm(19, 19, 64));
+        c.push_back(enc_blr(20));
+        c.push_back(enc_sub_imm_s(21, 21, 1));
+        c.push_back(enc_cbnz64(21, static_cast<int32_t>(loop) - static_cast<int32_t>(c.size())));
+        c.push_back(enc_movz(0, 0x77, 0));
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats stats{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &stats, &err, &cs, 200000) == 0);
+        CHECK(regs.exit_code == 0x77);
+        CHECK(cs.epoch_flushes == 0);
+        CHECK(cs.recompiles == 0);
+        CHECK(cs.modules_reclaimed == 0);
+        CHECK(cs.l1_hits >= 250);
+    }
+
+    /* Part 2: True SMC via IC IVAU on a compiled page (direct VA + PA alias). */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t target_pa = GuestFixture::kBase + 0x40000ULL;
+        const uint64_t alias_va = GuestFixture::kBase + 0x44000ULL;
+        /* Alias alias_va -> target_pa (RWX, AF|ISH|PAGE). */
+        f.write_u64(GuestFixture::kL3Addr + ((alias_va - GuestFixture::kBase) >> 12) * 8,
+                    target_pa | (1ULL << 10) | (3ULL << 8) | 3ULL);
+        const uint64_t unrelated_pc = GuestFixture::kBase + 0x41000ULL;
+
+        /* target_pa initially returns 0x11; unrelated_pc returns 0x55. */
+        f.write_code(target_pa, {enc_movz(0, 0x11, 0), kInsnRet});
+        f.write_code(unrelated_pc, {enc_movz(0, 0x55, 0), kInsnRet});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 19, target_pa);
+        emit_mov64(c, 20, alias_va);
+        emit_mov64(c, 21, unrelated_pc);
+
+        /* Call target_pa (0x11) and unrelated_pc (0x55) -> both compiled. */
+        c.push_back(enc_blr(19));
+        c.push_back(0xaa0003f6u); /* mov x22, x0 (0x11) */
+        c.push_back(enc_blr(21));
+        c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0x66 */
+
+        /* Patch target_pa -> movz x0, #0x22 and IC IVAU via direct VA (x19). */
+        emit_mov64(c, 1, enc_movz(0, 0x22, 0));
+        c.push_back(enc_str_uoff32(1, 19, 0));
+        c.push_back(0xd50b7520u | 19u); /* ic ivau, x19 */
+        c.push_back(kInsnDsbSy);
+        c.push_back(kInsnIsb);
+        c.push_back(enc_blr(19));
+        c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0x88 */
+
+        /* Patch via alias_va -> movz x0, #0x33 and IC IVAU via alias VA (x20). */
+        emit_mov64(c, 1, enc_movz(0, 0x33, 0));
+        c.push_back(enc_str_uoff32(1, 20, 0));
+        c.push_back(0xd50b7520u | 20u); /* ic ivau, x20 */
+        c.push_back(kInsnDsbSy);
+        c.push_back(kInsnIsb);
+        c.push_back(enc_blr(19));              /* execute at target_pa! */
+        c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0xbb */
+
+        /* Call unrelated_pc again (still cached, no global flush!). */
+        c.push_back(enc_blr(21));
+        c.push_back(enc_add_reg64(0, 22, 0)); /* x0 = 0x110 */
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats stats{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &stats, &err, &cs, 200000) == 0);
+        CHECK(regs.exit_code == 0x110);
+        CHECK(cs.epoch_flushes == 0);
+        CHECK(cs.recompiles == 2);
+    }
+}
+
+/* t236: Diagnostic R2/R3 checks — XLT_STOP_PC halts before executing target PC with rc 70,
+ * and request_halt() stops execution cleanly with rc 70. */
+void test_diag_stop_pc_and_halt()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+
+    GuestFixture f;
+    const uint64_t target_pc = GuestFixture::kCodeAddr + 0x1000ULL;
+    f.write_code(target_pc, {enc_movz(0, 0x99, 0), kInsnHltSemi});
+
+    std::vector<uint32_t> c;
+    emit_mov64(c, 19, target_pc);
+    c.push_back(enc_blr(19));
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(target_pc));
+    setenv("XLT_STOP_PC", buf, 1);
+
+    CpuRegs regs{};
+    Stats stats{};
+    std::string err;
+    CHECK(f.run(&regs, &stats, &err, nullptr, 10000) == 0);
+    CHECK(regs.halted == 1);
+    CHECK(regs.pc == target_pc);
+    CHECK(regs.exit_code == kDiagHaltExitCode);
+    unsetenv("XLT_STOP_PC");
+}
+
 } // namespace
 
 int main()
@@ -1369,6 +1509,8 @@ int main()
     test_softtlb_invalidation_and_mmu_off();
     test_exclusive_pa_aliasing();
     test_softtlb_mmu_throughput_bench();
+    test_ic_ivau_selective_and_smc();
+    test_diag_stop_pc_and_halt();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);

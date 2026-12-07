@@ -181,6 +181,11 @@ extern "C" void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level
     (void)xlt::p2_set_irq(intid, level != 0);
 }
 
+extern "C" void xlt_request_halt(void)
+{
+    xlt::request_halt();
+}
+
 extern "C" uint64_t xlt_engine_dispatches(const xlt_engine *engine)
 {
     return engine != nullptr && engine->lib != nullptr ? engine->lib->dispatches() : 0;

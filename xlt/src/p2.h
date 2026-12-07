@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace xlt
 {
@@ -68,6 +70,11 @@ class P2Engine
     uint8_t mmu_mode() const;
     uint64_t code_epoch() const;
     void bump_code_epoch();
+    void register_compiled_page(uint64_t va_page, uint64_t pa_page);
+    bool ic_ivau(uint64_t va);
+    bool ic_iallu();
+    bool has_pending_invalid_pages() const;
+    void take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64_t>> *out);
     void tlbi();
 
     /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
@@ -141,6 +148,8 @@ void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
 void p2_request_step();
 void p2_tlbi();
 void p2_ic_invalidate();
+uint32_t p2_ic_ivau(uint64_t va);
+void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page);
 void p2_mmu_excl_reserve(uint64_t va, uint32_t size);
 uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size);

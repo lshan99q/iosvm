@@ -209,6 +209,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_request_p2_step", &xlt_request_p2_step);
         add_symbol("xlt_tlbi", &xlt_tlbi);
         add_symbol("xlt_ic_invalidate", &xlt_ic_invalidate);
+        add_symbol("xlt_ic_ivau", &xlt_ic_ivau);
         add_symbol("xlt_mmu_excl_reserve", &xlt_mmu_excl_reserve);
         add_symbol("xlt_mmu_excl_claim", &xlt_mmu_excl_claim);
         add_symbol("xlt_mmu_excl_claim_pair", &xlt_mmu_excl_claim_pair);

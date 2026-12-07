@@ -51,6 +51,11 @@ struct HostOps {
 void set_host_ops(const HostOps *ops);
 const HostOps *host_ops();
 
+/* Signal-safe halt request (SIGUSR1/SIGTERM or QEMU accel callback). */
+constexpr uint64_t kDiagHaltExitCode = 70;
+void request_halt();
+bool halt_requested();
+
 /* Generated-code entry points; these dispatch through the installed HostOps. */
 extern "C" {
 uint64_t xlt_host_read(uint64_t addr, uint64_t size);
@@ -75,6 +80,7 @@ void xlt_record_align_fault(uint64_t pc, uint64_t addr, uint32_t is_write);
 void xlt_request_p2_step();
 void xlt_tlbi();
 void xlt_ic_invalidate();
+uint32_t xlt_ic_ivau(uint64_t va);
 void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);
 uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size);

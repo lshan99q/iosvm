@@ -1005,6 +1005,22 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     case Opcode::kIc:
         if (r.jit_mmu) {
+            if ((insn.raw & 0xffffffe0u) == 0xd50b7520u) {
+                /* IC IVAU, Xt: selective invalidation. Only bump code_epoch and exit
+                 * the region when the targeted VA/PA page actually holds compiled code;
+                 * otherwise stay in JIT so firmware loader flush loops run at full speed. */
+                const uint32_t rt = insn.raw & 0x1fu;
+                Value *va = rt == 31u ? c64(r, 0) : getReg(r, static_cast<int>(rt));
+                Function *f = declFn(r, "xlt_ic_ivau", i32T(r), {i64T(r)});
+                Value *hit = b.CreateCall(f, {va});
+                BasicBlock *icExit = BasicBlock::Create(r.C, "ic.exit", r.F);
+                BasicBlock *icCont = BasicBlock::Create(r.C, "ic.cont", r.F);
+                b.CreateCondBr(b.CreateICmpNE(hit, c32(r, 0)), icExit, icCont);
+                b.SetInsertPoint(icExit);
+                emitExit(r, c64(r, pc + 4));
+                b.SetInsertPoint(icCont);
+                return false;
+            }
             Function *f = declFn(r, "xlt_ic_invalidate", b.getVoidTy(), {});
             b.CreateCall(f, {});
             emitExit(r, c64(r, pc + 4));
@@ -3133,6 +3149,11 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.instruction_count = &count;
     r.page_splits = opts.page_splits;
     buildEntry(r, entry_pc);
+    uint64_t last_reg_page = std::numeric_limits<uint64_t>::max();
+    if (r.jit_mmu) {
+        last_reg_page = entry_pc & ~0xfffULL;
+        p2_register_compiled_page(last_reg_page, r.mmu_on ? r.pa_page : last_reg_page);
+    }
 
     while (!r.wl.empty()) {
         uint64_t pc = r.wl.front();
@@ -3160,6 +3181,13 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 break;
             }
             uint32_t word = 0;
+            if (r.jit_mmu && !r.mmu_on) {
+                const uint64_t cur_page = p & ~0xfffULL;
+                if (cur_page != last_reg_page) {
+                    p2_register_compiled_page(cur_page, cur_page);
+                    last_reg_page = cur_page;
+                }
+            }
             if (r.mmu_on) {
                 const uint64_t pa = r.pa_page | (p & 0xfffULL);
                 if (pa >= r.ram_base_addr && pa + 4 <= r.ram_base_addr + r.ram_size_addr) {

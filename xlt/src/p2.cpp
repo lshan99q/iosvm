@@ -26,6 +26,7 @@
 #include <ctime>
 #include <limits>
 #include <string>
+#include <unordered_set>
 
 namespace xlt
 {
@@ -294,6 +295,85 @@ struct P2Engine::Impl {
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
     uint64_t code_epoch = 0;
+
+    /* P3.3 compiled-page presence index for selective per-page IC IVAU invalidation.
+     * Avoids flushing the entire keyed code cache and ORC JIT modules when firmware
+     * (e.g. EDK2 InvalidateInstructionCacheRange) runs IC IVAU over freshly loaded
+     * buffers or single reused pool pages. */
+    static constexpr uint64_t kNoInvalidPage = ~0ULL;
+    uint64_t compiled_page_bloom[64] = {};
+    std::unordered_set<uint64_t> compiled_va_pages;
+    std::unordered_set<uint64_t> compiled_pa_pages;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_invalid_pages;
+
+    void register_compiled_page(uint64_t va_page, uint64_t pa_page)
+    {
+        va_page &= ~0xfffULL;
+        pa_page &= ~0xfffULL;
+        const uint64_t vb = (va_page >> 12) & 4095ULL;
+        const uint64_t pb = (pa_page >> 12) & 4095ULL;
+        compiled_page_bloom[vb >> 6] |= (1ULL << (vb & 63ULL));
+        compiled_page_bloom[pb >> 6] |= (1ULL << (pb & 63ULL));
+        compiled_va_pages.insert(va_page);
+        compiled_pa_pages.insert(pa_page);
+    }
+
+    void clear_compiled_pages()
+    {
+        std::memset(compiled_page_bloom, 0, sizeof(compiled_page_bloom));
+        compiled_va_pages.clear();
+        compiled_pa_pages.clear();
+        pending_invalid_pages.clear();
+    }
+
+    bool bloom_test(uint64_t page) const
+    {
+        const uint64_t idx = (page >> 12) & 4095ULL;
+        return (compiled_page_bloom[idx >> 6] & (1ULL << (idx & 63ULL))) != 0;
+    }
+
+    bool ic_ivau(uint64_t va)
+    {
+        if (compiled_va_pages.empty() && compiled_pa_pages.empty())
+            return false;
+        const uint64_t va_page = va & ~0xfffULL;
+        bool va_hit =
+            bloom_test(va_page) && compiled_va_pages.find(va_page) != compiled_va_pages.end();
+        uint64_t pa_page = kNoInvalidPage;
+        bool pa_hit = false;
+        if ((sctlr & 1ULL) != 0) {
+            if (!compiled_pa_pages.empty()) {
+                uint64_t pa = 0;
+                uint32_t fsc = 0;
+                if (translate(va_page, false, false, &pa, &fsc)) {
+                    pa_page = pa & ~0xfffULL;
+                    pa_hit = bloom_test(pa_page) &&
+                             compiled_pa_pages.find(pa_page) != compiled_pa_pages.end();
+                }
+            }
+        } else {
+            pa_page = va_page;
+            pa_hit = va_hit;
+        }
+        if (!va_hit && !pa_hit)
+            return false;
+        if (va_hit)
+            compiled_va_pages.erase(va_page);
+        if (pa_hit && pa_page != kNoInvalidPage)
+            compiled_pa_pages.erase(pa_page);
+        pending_invalid_pages.push_back(
+            {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
+        return true;
+    }
+
+    bool ic_iallu()
+    {
+        if (compiled_va_pages.empty() && compiled_pa_pages.empty())
+            return false;
+        code_epoch++;
+        clear_compiled_pages();
+        return true;
+    }
 
     /* P3.1 unified JIT-to-P2 exit/fault handoff state. Populated by slow paths without
      * mutating architectural exception registers mid-block; committed in LibXlt::run()
@@ -1845,9 +1925,17 @@ struct P2Engine::Impl {
         const uint64_t trace_end = getenv("XLT_TRACE_END") != nullptr
                                        ? strtoull(getenv("XLT_TRACE_END"), nullptr, 0)
                                        : (~static_cast<uint64_t>(0));
+        const char *stop_env = getenv("XLT_STOP_PC");
+        const uint64_t stop_pc = stop_env != nullptr ? strtoull(stop_env, nullptr, 0)
+                                                     : (~static_cast<uint64_t>(0));
         bool at_block_start = true;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
+            if (halt_requested() || (stop_env != nullptr && cur_pc == stop_pc)) {
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                break;
+            }
             timer_update();
             uint32_t irq = 0;
             if (at_block_start && (pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
@@ -2340,6 +2428,33 @@ uint64_t P2Engine::code_epoch() const
 void P2Engine::bump_code_epoch()
 {
     impl_->code_epoch++;
+    impl_->clear_compiled_pages();
+}
+
+void P2Engine::register_compiled_page(uint64_t va_page, uint64_t pa_page)
+{
+    impl_->register_compiled_page(va_page, pa_page);
+}
+
+bool P2Engine::ic_ivau(uint64_t va)
+{
+    return impl_->ic_ivau(va);
+}
+
+bool P2Engine::ic_iallu()
+{
+    return impl_->ic_iallu();
+}
+
+bool P2Engine::has_pending_invalid_pages() const
+{
+    return !impl_->pending_invalid_pages.empty();
+}
+
+void P2Engine::take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64_t>> *out)
+{
+    out->swap(impl_->pending_invalid_pages);
+    impl_->pending_invalid_pages.clear();
 }
 
 void P2Engine::tlbi()
@@ -2517,7 +2632,18 @@ void p2_tlbi()
 void p2_ic_invalidate()
 {
     if (g_engine != nullptr)
-        g_engine->bump_code_epoch();
+        (void)g_engine->ic_iallu();
+}
+
+uint32_t p2_ic_ivau(uint64_t va)
+{
+    return (g_engine != nullptr && g_engine->ic_ivau(va)) ? 1u : 0u;
+}
+
+void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page)
+{
+    if (g_engine != nullptr)
+        g_engine->register_compiled_page(va_page, pa_page);
 }
 
 void p2_mmu_excl_reserve(uint64_t va, uint32_t size)
@@ -4156,9 +4282,17 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                 }
             }
         }
-        if (insn.opcode == Opcode::kIc)
-            code_epoch++;
-        invalidate_tlb();
+        if (insn.opcode == Opcode::kIc) {
+            if ((insn.raw & 0xffffffe0u) == 0xd50b7520u) {
+                const uint32_t rt = insn.raw & 0x1fu;
+                const uint64_t va = rt == 31u ? 0ULL : regs->x[rt];
+                (void)ic_ivau(va);
+            } else {
+                (void)ic_iallu();
+            }
+        }
+        if (insn.opcode == Opcode::kTlbi)
+            invalidate_tlb();
         return true;
     case Opcode::kSvc: {
         const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;
