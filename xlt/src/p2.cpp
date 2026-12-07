@@ -2283,6 +2283,34 @@ struct P2Engine::Impl {
         return 0;
     }
 
+    int step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
+    {
+        uint64_t steps = 0;
+        const uint64_t start_page = regs->pc & ~0xfffULL;
+        const uint64_t start_cepoch = code_epoch;
+        const uint8_t start_mode = mmu_mode();
+        while (regs->halted == 0 && steps < max_steps) {
+            const uint64_t pc_before = regs->pc;
+            if (step_one(error) != 0) {
+                if (executed != nullptr)
+                    *executed = steps;
+                return -1;
+            }
+            steps++;
+            if (regs->halted != 0)
+                break;
+            if (regs->pc != pc_before + 4)
+                break;
+            if ((regs->pc & ~0xfffULL) != start_page)
+                break;
+            if (code_epoch != start_cepoch || mmu_mode() != start_mode)
+                break;
+        }
+        if (executed != nullptr)
+            *executed = steps;
+        return 0;
+    }
+
     uint8_t mmu_mode() const
     {
         if ((sctlr & 1) == 0)
@@ -2559,6 +2587,11 @@ void P2Engine::commit_pending_fault()
 int P2Engine::step_one(std::string *error)
 {
     return impl_->step_one(error);
+}
+
+int P2Engine::step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
+{
+    return impl_->step_block(max_steps, executed, error);
 }
 
 bool P2Engine::has_illegal_state() const

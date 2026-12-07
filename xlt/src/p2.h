@@ -127,6 +127,7 @@ class P2Engine
     void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
     void commit_pending_fault();
     int step_one(std::string *error);
+    int step_block(uint64_t max_steps, uint64_t *executed, std::string *error);
 
     bool has_illegal_state() const;
     bool poll_irq(bool check_timer = true);

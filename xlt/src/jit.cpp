@@ -16,8 +16,15 @@
 #include "libxlt.h"
 #include "lift.h"
 
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -245,49 +252,72 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     if (!module)
         return nullptr;
 
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    PassBuilder pb;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
     const char *opt_env = std::getenv("XLT_OPT");
-    if (opt_env != nullptr) {
-        ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(optimizationLevel());
-        mpm.run(*module, mam);
-    } else if (opts.jit_mmu && opts.opt_tier == 0) {
-        /* Cold-block tier: promote the 97 register allocas to SSA and strip dead vector
-         * loads/stores without paying the full O1/O2 loop+IPA optimization pipeline cost. */
+    if (opt_env == nullptr && opts.jit_mmu && opts.opt_tier == 0) {
+        /* Cold-block tier: direct FunctionAnalysisManager with only the 4 analyses
+         * required by Mem2Reg/EarlyCSE/DCE/SimplifyCFG, skipping PassBuilder + 40+
+         * unused module/loop/CGSCC analyses. */
+        FunctionAnalysisManager fam;
+        fam.registerPass([] { return PassInstrumentationAnalysis(); });
+        fam.registerPass([] { return DominatorTreeAnalysis(); });
+        fam.registerPass([] { return AssumptionAnalysis(); });
+        fam.registerPass([] { return TargetIRAnalysis(); });
+        fam.registerPass([] { return TargetLibraryAnalysis(); });
         FunctionPassManager fpm;
         fpm.addPass(PromotePass());
         fpm.addPass(EarlyCSEPass(false));
         fpm.addPass(DCEPass());
         fpm.addPass(SimplifyCFGPass());
-        ModulePassManager mpm;
-        mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
-        mpm.run(*module, mam);
-    } else if (opts.jit_mmu && opts.opt_tier == 1) {
-        ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
-        mpm.run(*module, mam);
-    } else if (opts.jit_mmu) {
-        /* Hot-block tier: targeted scalar JIT pipeline without quadratic module/loop/SLP
-         * passes that explode on Inline SoftTLB diamond CFGs (was ~150 ms/block at O2). */
+        for (Function &fn : *module) {
+            if (!fn.isDeclaration())
+                fpm.run(fn, fam);
+        }
+    } else if (opt_env == nullptr && opts.jit_mmu && opts.opt_tier != 1) {
+        /* Hot-block tier: targeted scalar JIT pipeline on a lean FunctionAnalysisManager
+         * without quadratic module/loop/SLP passes or full PassBuilder setup. */
+        ModuleAnalysisManager mam;
+        mam.registerPass([] { return PassInstrumentationAnalysis(); });
+        FunctionAnalysisManager fam;
+        fam.registerPass([] { return PassInstrumentationAnalysis(); });
+        fam.registerPass([&] { return ModuleAnalysisManagerFunctionProxy(mam); });
+        fam.registerPass([] { return DominatorTreeAnalysis(); });
+        fam.registerPass([] { return PostDominatorTreeAnalysis(); });
+        fam.registerPass([] { return AssumptionAnalysis(); });
+        fam.registerPass([] { return TargetIRAnalysis(); });
+        fam.registerPass([] { return TargetLibraryAnalysis(); });
+        fam.registerPass([] { return AAManager(); });
+        fam.registerPass([] { return OptimizationRemarkEmitterAnalysis(); });
         FunctionPassManager fpm;
         fpm.addPass(PromotePass());
         fpm.addPass(EarlyCSEPass(false));
         fpm.addPass(InstCombinePass());
         fpm.addPass(SimplifyCFGPass());
         fpm.addPass(ADCEPass());
-        ModulePassManager mpm;
-        mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
-        mpm.run(*module, mam);
+        for (Function &fn : *module) {
+            if (!fn.isDeclaration())
+                fpm.run(fn, fam);
+        }
     } else {
-        ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
-        mpm.run(*module, mam);
+        LoopAnalysisManager lam;
+        FunctionAnalysisManager fam;
+        CGSCCAnalysisManager cgam;
+        ModuleAnalysisManager mam;
+        PassBuilder pb;
+        pb.registerModuleAnalyses(mam);
+        pb.registerCGSCCAnalyses(cgam);
+        pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam);
+        pb.crossRegisterProxies(lam, fam, cgam, mam);
+        if (opt_env != nullptr) {
+            ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(optimizationLevel());
+            mpm.run(*module, mam);
+        } else if (opts.jit_mmu && opts.opt_tier == 1) {
+            ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
+            mpm.run(*module, mam);
+        } else {
+            ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
+            mpm.run(*module, mam);
+        }
     }
 
     if (const char *dump = std::getenv("XLT_DUMP_IR")) {

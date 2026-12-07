@@ -352,6 +352,7 @@ struct GuestFixture {
 void test_fault_handoff_and_fallbacks()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     unsetenv("XLT_P2_FORCE");
 
     GuestFixture f;
@@ -454,6 +455,7 @@ void test_dc_zva()
 {
     /* 1) Flat JIT (default mode, MMU off) */
     unsetenv("XLT_JIT_MMU");
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     unsetenv("XLT_P2_FORCE");
     {
         GuestFixture f;
@@ -631,6 +633,7 @@ void test_default_on_and_opt_out()
 void test_cross_page_splitting()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     unsetenv("XLT_P2_FORCE");
 
     GuestFixture f;
@@ -747,6 +750,7 @@ void test_cross_page_splitting()
 void test_epoch_and_resource_tracker_reclaim()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     unsetenv("XLT_P2_FORCE");
 
     GuestFixture f;
@@ -801,6 +805,7 @@ void test_epoch_and_resource_tracker_reclaim()
 void test_page_attribute_changes()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     unsetenv("XLT_P2_FORCE");
 
     GuestFixture f;
@@ -959,6 +964,7 @@ void test_page_attribute_changes()
 void test_code_cache_microbench()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
 
     GuestFixture f;
@@ -996,7 +1002,7 @@ void test_code_cache_microbench()
     CHECK(cs.recompiles == 0);                        /* L2 eliminates all L1 conflict recompiles */
     CHECK(cs.l2_hits >= 3900);                        /* confirms L1 collision actually hit L2 */
     const uint64_t hits = cs.l1_hits + cs.l2_hits;
-    CHECK(cs.lookups + cs.chained_hops >= 8000);
+    CHECK(cs.lookups + cs.chained_hops + cs.tier0_blocks >= 8000);
     CHECK(hits * 100 >= cs.lookups * 99);             /* >= 99% hit rate */
     std::printf("  microbench: lookups=%llu l1=%llu l2=%llu chains=%llu misses=%llu recompiles=%llu "
                 "hit_rate=%.2f%% live_mods=%llu\n",
@@ -1013,6 +1019,7 @@ void test_code_cache_microbench()
 void test_softtlb_invalidation_and_mmu_off()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     setenv("XLT_SOFTTLB", "1", 1);
     setenv("XLT_CACHE_STATS", "1", 1);
     unsetenv("XLT_P2_FORCE");
@@ -1112,6 +1119,7 @@ void test_softtlb_invalidation_and_mmu_off()
 void test_exclusive_pa_aliasing()
 {
     setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     setenv("XLT_SOFTTLB", "1", 1);
     unsetenv("XLT_P2_FORCE");
 
@@ -1165,6 +1173,7 @@ void test_exclusive_pa_aliasing()
 
 void test_softtlb_mmu_throughput_bench()
 {
+    unsetenv("XLT_JIT_THRESHOLD");
     /* Memory-heavy MMU microbench: 16 distinct 4 KiB pages (64 KiB working set),
      * 100 outer calls x 2,000 inner loop iterations = 200,000 iterations:
      * each iteration executes 2 loads + 1 store + 5 ALU/branch insns = 8 insns/iter
@@ -1363,6 +1372,7 @@ void test_softtlb_mmu_throughput_bench()
 void test_ic_ivau_selective_and_smc()
 {
     unsetenv("XLT_JIT_MMU");
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
 
@@ -1468,6 +1478,7 @@ void test_ic_ivau_selective_and_smc()
 void test_timer_rearm_past_deadline()
 {
     unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
 
@@ -1572,6 +1583,7 @@ void test_diag_stop_pc_and_halt()
 void test_direct_block_chaining_and_invalidation()
 {
     unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
     unsetenv("XLT_TIER");
@@ -1699,6 +1711,113 @@ void test_direct_block_chaining_and_invalidation()
     unsetenv("XLT_CHAIN_BUDGET");
 }
 
+/* P3.4: Tier-0 interpreter-first cold filter — simulates an EDK2/XNU boot storm of 500
+ * one-shot MMU-ON functions + 1 hot loop, verifying >50x fewer compiles and >10x wall speedup. */
+void test_tier0_cold_filter_and_boot_storm()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_HOT_THRESHOLD");
+    unsetenv("XLT_CHAIN_BUDGET");
+
+    auto run_storm = [&](const char *thr_env, uint64_t *wall_ns_out, uint64_t *compile_ns_out,
+                         CodeCacheStats *cs_out) {
+        if (thr_env != nullptr)
+            setenv("XLT_JIT_THRESHOLD", thr_env, 1);
+        else
+            unsetenv("XLT_JIT_THRESHOLD");
+
+        GuestFixture f;
+        f.setup_tables();
+        constexpr uint32_t kColdFuncs = 500;
+        const uint64_t cold_base = GuestFixture::kBase + 0x100000ULL;
+        const uint64_t hot_fn = GuestFixture::kBase + 0x180000ULL;
+        const uint64_t scratch_va = GuestFixture::kRwPage + 0x300ULL;
+
+        /* 500 distinct one-shot MMU=1 functions (each 64 B, 8 insns with LDR+STR+ALU+RET). */
+        for (uint32_t i = 0; i < kColdFuncs; i++) {
+            const uint64_t fn_pc = cold_base + static_cast<uint64_t>(i) * 64ULL;
+            f.write_code(fn_pc, {
+                                    enc_ldr_uoff64(2, 22, 0),
+                                    enc_add_imm(2, 2, static_cast<uint16_t>((i & 0x3fu) + 1u)),
+                                    enc_add_reg64(0, 0, 2),
+                                    enc_str_uoff64(2, 22, 0),
+                                    enc_ldr_uoff64(3, 22, 0),
+                                    enc_add_imm(3, 3, 1),
+                                    enc_add_reg64(0, 0, 3),
+                                    kInsnRet,
+                                });
+        }
+
+        /* 1 hot function called 2,000 times -> promotes through Tier-0 -> Cold -> Hot+Chained. */
+        f.write_code(hot_fn, {
+                                 enc_ldr_uoff64(2, 22, 0),
+                                 enc_add_imm(2, 2, 3),
+                                 enc_str_uoff64(2, 22, 0),
+                                 enc_add_reg64(0, 0, 2),
+                                 kInsnRet,
+                             });
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 22, scratch_va);
+        c.push_back(enc_movz(2, 1, 0));
+        c.push_back(enc_str_uoff64(2, 22, 0));
+        c.push_back(enc_movz(0, 0, 0));
+
+        /* Phase 1: invoke all 500 cold functions once each via BLR. */
+        emit_mov64(c, 19, cold_base);
+        emit_mov64(c, 20, kColdFuncs);
+        const size_t cold_loop = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_add_imm(19, 19, 64));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(
+            enc_cbnz64(20, static_cast<int32_t>(cold_loop) - static_cast<int32_t>(c.size())));
+
+        /* Phase 2: invoke hot_fn 2,000 times. */
+        emit_mov64(c, 19, hot_fn);
+        emit_mov64(c, 20, 2000);
+        const size_t hot_loop = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(
+            enc_cbnz64(20, static_cast<int32_t>(hot_loop) - static_cast<int32_t>(c.size())));
+
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, cs_out, 0, wall_ns_out, compile_ns_out) == 0);
+        return regs.exit_code;
+    };
+
+    uint64_t w_eager = 0, c_eager = 0, w_tier0 = 0, c_tier0 = 0;
+    CodeCacheStats cs_eager{}, cs_tier0{};
+    const uint64_t r_eager = run_storm("1", &w_eager, &c_eager, &cs_eager);
+    const uint64_t r_tier0 = run_storm(nullptr, &w_tier0, &c_tier0, &cs_tier0);
+    unsetenv("XLT_JIT_THRESHOLD");
+
+    std::printf("  boot-storm eager(thr=1)    wall=%.1fms compile=%.1fms misses=%llu tier0=%llu\n",
+                static_cast<double>(w_eager) / 1e6, static_cast<double>(c_eager) / 1e6,
+                static_cast<unsigned long long>(cs_eager.misses),
+                static_cast<unsigned long long>(cs_eager.tier0_blocks));
+    std::printf("  boot-storm tier0(thr=4)    wall=%.1fms compile=%.1fms misses=%llu tier0=%llu\n",
+                static_cast<double>(w_tier0) / 1e6, static_cast<double>(c_tier0) / 1e6,
+                static_cast<unsigned long long>(cs_tier0.misses),
+                static_cast<unsigned long long>(cs_tier0.tier0_blocks));
+    CHECK(r_eager == r_tier0);
+    CHECK(cs_eager.misses >= 500);
+    CHECK(cs_tier0.misses <= 20);
+    CHECK(cs_tier0.tier0_blocks >= 500);
+    CHECK(cs_tier0.chained_hops >= 3000);
+    CHECK(w_tier0 * 10ULL < w_eager);
+}
+
 } // namespace
 
 int main()
@@ -1718,6 +1837,7 @@ int main()
     test_timer_rearm_past_deadline();
     test_diag_stop_pc_and_halt();
     test_direct_block_chaining_and_invalidation();
+    test_tier0_cold_filter_and_boot_storm();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);

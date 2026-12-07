@@ -477,7 +477,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
             "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
-            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu\n",
+            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu tier0=%llu\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
             static_cast<unsigned long long>(cs.l1_hits),
@@ -497,7 +497,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             static_cast<unsigned long long>(ptw),
             static_cast<unsigned long long>(cs.p2_steps),
             static_cast<unsigned long long>(cs.sync_faults),
-            static_cast<unsigned long long>(chains));
+            static_cast<unsigned long long>(chains),
+            static_cast<unsigned long long>(cs.tier0_blocks));
         std::fflush(stats_fp);
     };
 
@@ -528,6 +529,12 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
         const uint32_t hot_threshold =
             hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 64u;
+        const char *jit_thr_env = std::getenv("XLT_JIT_THRESHOLD");
+        uint32_t jit_threshold =
+            jit_thr_env != nullptr ? static_cast<uint32_t>(std::strtoul(jit_thr_env, nullptr, 0))
+                                   : 4u;
+        if (jit_threshold == 0)
+            jit_threshold = 1u;
         const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
         const uint64_t raw_chain_budget =
             chain_env != nullptr ? std::strtoull(chain_env, nullptr, 0) : 64ULL;
@@ -577,6 +584,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
 
         std::vector<L1Slot> l1(1u << 14);
         std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
+        std::unordered_map<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
         std::unordered_set<uint64_t> seen_vas;
         std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
         uint64_t orphan_evictions = 0;
@@ -623,6 +631,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     slot.fn = nullptr;
                 }
             }
+            tier0_hits.clear();
             impl_->jit->reclaim_before(cur_epoch);
             impl_->cache_stats.epoch_flushes++;
             impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
@@ -837,6 +846,63 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     slot.exec_count = it->second.exec_count;
                     slot.tier = it->second.tier;
                 } else {
+                    if (mmu_now && jit_threshold > 1u && !has_stop_pc &&
+                        after_pc == std::numeric_limits<uint64_t>::max()) {
+                        if (tier0_hits.size() >= 65536u) {
+                            tier0_hits.clear();
+                        }
+                        uint32_t &hits = tier0_hits[key];
+                        hits++;
+                        if (hits < jit_threshold) {
+                            uint64_t step_cap = 64ULL;
+                            if (max_instructions != 0) {
+                                const uint64_t rem =
+                                    max_instructions > impl_->stats.instructions_executed
+                                        ? (max_instructions - impl_->stats.instructions_executed)
+                                        : 0ULL;
+                                if (rem == 0) {
+                                    if (error != nullptr) {
+                                        *error = "instruction limit exceeded at " + hex_value(pc);
+                                    }
+                                    close_stats();
+                                    return -1;
+                                }
+                                step_cap = std::min<uint64_t>(step_cap, rem);
+                            }
+                            regs->pc = pc;
+                            uint64_t stepped = 0;
+                            if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                                close_stats();
+                                return -1;
+                            }
+                            impl_->stats.instructions_executed += stepped;
+                            impl_->stats.blocks_executed++;
+                            impl_->cache_stats.lookups--;
+                            impl_->cache_stats.tier0_blocks++;
+                            impl_->dispatch_count++;
+                            if (stats_interval_ns != 0 && (impl_->dispatch_count & 63ULL) == 0) {
+                                const uint64_t now = now_ns();
+                                if (now - last_stats_ns >= stats_interval_ns) {
+                                    emit_cache_stats_line(regs->pc, now);
+                                    last_stats_ns = now;
+                                }
+                            }
+                            if (max_instructions != 0 &&
+                                impl_->stats.instructions_executed > max_instructions) {
+                                if (error != nullptr) {
+                                    *error = "instruction limit exceeded at " + hex_value(pc);
+                                }
+                                close_stats();
+                                return -1;
+                            }
+                            if (regs->halted != 0) {
+                                break;
+                            }
+                            pc = regs->pc;
+                            continue;
+                        }
+                        tier0_hits.erase(key);
+                    }
                     dbg_level = "miss";
                     was_miss = true;
                     impl_->cache_stats.misses++;
