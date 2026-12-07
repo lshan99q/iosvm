@@ -1721,7 +1721,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         } else if (!bfm) {
             res = b.CreateAnd(b.CreateLShr(a, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb)), vm);
             if (sign) {
-                unsigned top = bits - (lsb + width);
+                /* The field has already been moved down to bit 0, so the
+                 * sign bit sits at `width - 1`; shifting by bits - width
+                 * (not bits - lsb - width, which undershoots whenever the
+                 * field was extracted from a nonzero lsb) puts the sign bit
+                 * at bit `bits - 1`. */
+                unsigned top = bits - width;
                 res =
                     b.CreateAShr(b.CreateShl(res, w ? (Value *)c32(r, top) : (Value *)c64(r, top)),
                                  w ? (Value *)c32(r, top) : (Value *)c64(r, top));
