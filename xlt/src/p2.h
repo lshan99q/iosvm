@@ -100,7 +100,7 @@ class P2Engine
     int step_one(std::string *error);
 
     bool has_illegal_state() const;
-    bool poll_irq();
+    bool poll_irq(bool check_timer = true);
 
     /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);

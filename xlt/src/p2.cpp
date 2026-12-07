@@ -176,6 +176,7 @@ struct P2Engine::Impl {
     mutable bool active[kGicIntids] = {};
     uint8_t gic_line[kGicIntids] = {};
     mutable uint8_t gic_line_armed[kGicIntids] = {};
+    mutable uint32_t gic_line_pending_words[kGicWords] = {};
     mutable bool timer_active = false;
     bool wait_yield = false;
 
@@ -203,18 +204,19 @@ struct P2Engine::Impl {
             if (level && gic_line[id] == 0)
                 gic_line_armed[id] = 1;
             gic_line[id] = level ? 1 : 0;
+            const unsigned w = id / 32;
+            const uint32_t bit = 1u << (id % 32);
+            if (gic_line[id] != 0 && gic_line_armed[id] != 0)
+                gic_line_pending_words[w] |= bit;
+            else
+                gic_line_pending_words[w] &= ~bit;
         }
     }
 
     uint32_t gic_pending_word(unsigned word) const
     {
-        uint32_t v = word == 0 ? gicr_ispendr0 : gicd_ispendr[word];
-        for (unsigned bit = 0; bit < 32; bit++) {
-            const unsigned id = word * 32 + bit;
-            if (id < kGicIntids && gic_line[id] != 0 && gic_line_armed[id] != 0)
-                v |= 1u << bit;
-        }
-        return v;
+        const uint32_t latch = word == 0 ? gicr_ispendr0 : gicd_ispendr[word];
+        return latch | gic_line_pending_words[word];
     }
 
     bool gic_enabled(unsigned id) const
@@ -396,9 +398,18 @@ struct P2Engine::Impl {
 
     void timer_update()
     {
+        const bool p_en = (cntp_ctl & 3u) == 1u;
+        const bool v_en = (cntv_ctl & 3u) == 1u;
+        if (!p_en && !v_en) {
+            if (gic_line[30] != 0)
+                gic_set_line(30, false);
+            if (gic_line[27] != 0)
+                gic_set_line(27, false);
+            return;
+        }
         const uint64_t now = monotonic_ticks();
-        gic_set_line(30, (cntp_ctl & 1u) != 0 && (cntp_ctl & 2u) == 0 && now >= cntp_cval);
-        gic_set_line(27, (cntv_ctl & 1u) != 0 && (cntv_ctl & 2u) == 0 && now >= cntv_cval);
+        gic_set_line(30, p_en && now >= cntp_cval);
+        gic_set_line(27, v_en && now >= cntv_cval);
     }
 
     /* A level source is deasserted when its deadline is moved into the future
@@ -411,6 +422,7 @@ struct P2Engine::Impl {
         if (intid < kGicIntids) {
             gic_line[intid] = 0;
             gic_line_armed[intid] = 0;
+            gic_line_pending_words[intid / 32] &= ~(1u << (intid % 32));
         }
         timer_update();
     }
@@ -441,15 +453,26 @@ struct P2Engine::Impl {
     {
         uint32_t best = 1023;
         uint32_t best_prio = 0x100;
-        for (unsigned id = 0; id < kGicIntids; id++) {
-            if (!gic_pending(id) || !gic_enabled(id) || !gic_group1(id) || active[id])
+        for (unsigned w = 0; w < kGicWords; w++) {
+            uint32_t pend = gic_pending_word(w);
+            if (pend == 0)
                 continue;
-            const uint32_t prio = gic_priority[id];
-            if (respect_pmr && prio >= icc_pmr)
-                continue;
-            if (prio < best_prio) {
-                best_prio = prio;
-                best = id;
+            const uint32_t en = w == 0 ? gicr_ienabler0 : gicd_ienabler[w];
+            const uint32_t grp = w == 0 ? gicr_igroupr0 : gicd_igroupr[w];
+            pend &= en & grp;
+            while (pend != 0) {
+                const unsigned bit = static_cast<unsigned>(__builtin_ctz(pend));
+                pend &= pend - 1u;
+                const unsigned id = w * 32u + bit;
+                if (active[id])
+                    continue;
+                const uint32_t prio = gic_priority[id];
+                if (respect_pmr && prio >= icc_pmr)
+                    continue;
+                if (prio < best_prio) {
+                    best_prio = prio;
+                    best = id;
+                }
             }
         }
         return best;
@@ -476,6 +499,7 @@ struct P2Engine::Impl {
         const uint32_t before = gic_pending_word(id / 32);
         gic_clear_pending(id);
         gic_line_armed[id] = 0;
+        gic_line_pending_words[id / 32] &= ~(1u << (id % 32));
         const uint32_t after = gic_pending_word(id / 32);
         gic_set_active(id, true);
         active[id] = true;
@@ -2189,11 +2213,14 @@ struct P2Engine::Impl {
         return pa;
     }
 
-    bool poll_irq()
+    bool poll_irq(bool check_timer = true)
     {
-        timer_update();
+        if (check_timer)
+            timer_update();
+        if ((pstate & 0x80u) != 0 || in_exception)
+            return false;
         uint32_t irq = 0;
-        if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
+        if (gic_irq_pending(&irq)) {
             take_irq(irq);
             return true;
         }
@@ -2539,9 +2566,9 @@ bool P2Engine::has_illegal_state() const
     return (impl_->pstate & (1u << 20)) != 0;
 }
 
-bool P2Engine::poll_irq()
+bool P2Engine::poll_irq(bool check_timer)
 {
-    return impl_->poll_irq();
+    return impl_->poll_irq(check_timer);
 }
 
 bool P2Engine::mmu_excl_pa(uint64_t va, uint64_t *pa)

@@ -89,8 +89,12 @@ struct Region {
     AllocaInst *a_sp = nullptr;
     AllocaInst *a_nz = nullptr;
     AllocaInst *a_slow_val = nullptr;
+    AllocaInst *a_slow_val2 = nullptr;
     AllocaInst *a_loop_budget = nullptr;
+    BasicBlock *entry_bb = nullptr;
     BasicBlock *exit_bb = nullptr;
+    MDNode *likely_md = nullptr;
+    MDNode *unlikely_md = nullptr;
     std::vector<std::pair<Value *, BasicBlock *>> exits;
 
     std::map<uint64_t, BasicBlock *> bbs;
@@ -151,34 +155,125 @@ Value *cpuField(Region &r, unsigned off)
     return r.B.CreateGEP(i8T(r), r.cpu_arg, c64(r, off));
 }
 
+/* Lazy register materialization: allocate and load a guest register slot into the entry
+ * block ONLY when the region actually reads or writes that register. Eliminates ~350 dead
+ * entry IR instructions (64 VFP + unused GPRs) per region. */
+AllocaInst *ensureX(Region &r, int i)
+{
+    if (r.a_x[i] != nullptr)
+        return r.a_x[i];
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    AllocaInst *a = eb.CreateAlloca(i64T(r), nullptr, "a" + std::to_string(i));
+    Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg,
+                              c64(r, (unsigned)offsetof(CpuRegs, x) + (unsigned)i * 8));
+    eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep, Align(8)), a, Align(8));
+    r.a_x[i] = a;
+    return a;
+}
+
+void ensureV(Region &r, int i)
+{
+    if (r.a_vlo[i] != nullptr)
+        return;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    const unsigned off = (unsigned)offsetof(CpuRegs, v) + (unsigned)i * sizeof(VecReg);
+    r.a_vlo[i] = eb.CreateAlloca(i64T(r), nullptr, "avlo" + std::to_string(i));
+    r.a_vhi[i] = eb.CreateAlloca(i64T(r), nullptr, "avhi" + std::to_string(i));
+    Value *gep_lo = eb.CreateGEP(i8T(r), r.cpu_arg, c64(r, off));
+    Value *gep_hi = eb.CreateGEP(i8T(r), r.cpu_arg, c64(r, off + 8));
+    eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep_lo, Align(8)), r.a_vlo[i], Align(8));
+    eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep_hi, Align(8)), r.a_vhi[i], Align(8));
+}
+
+AllocaInst *ensureSP(Region &r)
+{
+    if (r.a_sp != nullptr)
+        return r.a_sp;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_sp = eb.CreateAlloca(i64T(r), nullptr, "asp");
+    Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg, c64(r, (unsigned)offsetof(CpuRegs, sp)));
+    eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep, Align(8)), r.a_sp, Align(8));
+    return r.a_sp;
+}
+
+AllocaInst *ensureNZ(Region &r)
+{
+    if (r.a_nz != nullptr)
+        return r.a_nz;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_nz = eb.CreateAlloca(i32T(r), nullptr, "anz");
+    Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg, c64(r, (unsigned)offsetof(CpuRegs, nzcv)));
+    eb.CreateAlignedStore(eb.CreateAlignedLoad(i32T(r), gep, Align(4)), r.a_nz, Align(4));
+    return r.a_nz;
+}
+
+AllocaInst *ensureSlowVal(Region &r)
+{
+    if (r.a_slow_val != nullptr)
+        return r.a_slow_val;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_slow_val = eb.CreateAlloca(i64T(r), nullptr, "aslow");
+    return r.a_slow_val;
+}
+
+AllocaInst *ensureSlowVal2(Region &r)
+{
+    if (r.a_slow_val2 != nullptr)
+        return r.a_slow_val2;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_slow_val2 = eb.CreateAlloca(i64T(r), nullptr, "aslow2");
+    return r.a_slow_val2;
+}
+
+AllocaInst *ensureLoopBudget(Region &r)
+{
+    if (r.a_loop_budget != nullptr)
+        return r.a_loop_budget;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_loop_budget = eb.CreateAlloca(i32T(r), nullptr, "aloop");
+    eb.CreateAlignedStore(c32(r, 4096u), r.a_loop_budget, Align(4));
+    return r.a_loop_budget;
+}
+
+BranchInst *createWeightedBr(Region &r, Value *cond, BasicBlock *tbb, BasicBlock *fbb,
+                             bool likely_true)
+{
+    BranchInst *br = r.B.CreateCondBr(cond, tbb, fbb);
+    MDNode *md = likely_true ? r.likely_md : r.unlikely_md;
+    if (md != nullptr)
+        br->setMetadata(LLVMContext::MD_prof, md);
+    return br;
+}
+
 Value *loadX(Region &r, int i)
 {
-    return r.B.CreateAlignedLoad(i64T(r), r.a_x[i], Align(8));
+    return r.B.CreateAlignedLoad(i64T(r), ensureX(r, i), Align(8));
 }
 void storeX(Region &r, int i, Value *v)
 {
-    r.B.CreateAlignedStore(v, r.a_x[i], Align(8));
+    r.B.CreateAlignedStore(v, ensureX(r, i), Align(8));
 }
 Value *loadSP(Region &r)
 {
-    return r.B.CreateAlignedLoad(i64T(r), r.a_sp, Align(8));
+    return r.B.CreateAlignedLoad(i64T(r), ensureSP(r), Align(8));
 }
 void storeSP(Region &r, Value *v)
 {
-    r.B.CreateAlignedStore(v, r.a_sp, Align(8));
+    r.B.CreateAlignedStore(v, ensureSP(r), Align(8));
 }
 Value *loadNZ(Region &r)
 {
-    return r.B.CreateAlignedLoad(i32T(r), r.a_nz, Align(4));
+    return r.B.CreateAlignedLoad(i32T(r), ensureNZ(r), Align(4));
 }
 void storeNZ(Region &r, Value *v)
 {
-    r.B.CreateAlignedStore(v, r.a_nz, Align(4));
+    r.B.CreateAlignedStore(v, ensureNZ(r), Align(4));
 }
 
 Value *getVlo(Region &r, int i)
 {
     if (!r.vvalid[i]) {
+        ensureV(r, i);
         r.vlo[i] = r.B.CreateAlignedLoad(i64T(r), r.a_vlo[i], Align(8));
         r.vhi[i] = r.B.CreateAlignedLoad(i64T(r), r.a_vhi[i], Align(8));
         r.vvalid[i] = true;
@@ -192,6 +287,7 @@ Value *getVhi(Region &r, int i)
 }
 void setVec(Region &r, int i, Value *lo, Value *hi)
 {
+    ensureV(r, i);
     r.vlo[i] = lo;
     r.vhi[i] = hi;
     r.vvalid[i] = true;
@@ -588,34 +684,50 @@ Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> par
 
 void emitExit(Region &r, Value *next_pc);
 
+/* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
+ * Returns (hit_i1, entry_ptr). */
+std::pair<Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned span_bytes,
+                                             bool is_write, bool notify_exclusive)
+{
+    Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
+    Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
+    Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
+    Value *tag_p = is_write ? r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, tag_w))) : ent;
+    Value *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
+    Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
+    Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
+    Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
+    Value *cmp_tag = va_page;
+    if (span_bytes > 1) {
+        Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
+        Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, span_bytes - 1)), c64(r, 12));
+        cmp_tag = r.B.CreateOr(va_page, cross);
+    }
+    Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
+    if (is_write && notify_exclusive) {
+        GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
+        if (!active)
+            active = new GlobalVariable(*r.M, i32T(r), false, GlobalValue::ExternalLinkage, nullptr,
+                                        "xlt_excl_active");
+        Value *armed = r.B.CreateZExt(r.B.CreateAlignedLoad(i32T(r), active, Align(4)), i64T(r));
+        diff = r.B.CreateOr(diff, armed);
+    }
+    return {r.B.CreateICmpEQ(diff, c64(r, 0)), ent};
+}
+
 Value *emitLoad(Region &r, Value *addr, unsigned size)
 {
     if (r.mmu_on) {
+        AllocaInst *slow_slot = ensureSlowVal(r);
         if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
-            /* P3.3 Inline SoftTLB fast path: 3-table direct-mapped cache indexed by
-             * (va >> 12) & kSoftTlbMask, checking (tag_r == cmp_tag && gen == tlb_epoch).
-             * Cross-page accesses fold bit 0 = 1 into cmp_tag so they always miss to slow. */
-            Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
-            Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
-            Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
-            Value *tag = r.B.CreateAlignedLoad(i64T(r), ent, Align(8));
-            Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
-            Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
-            Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
-            Value *cmp_tag = va_page;
-            if (size > 1) {
-                Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
-                Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, size - 1)), c64(r, 12));
-                cmp_tag = r.B.CreateOr(va_page, cross);
-            }
-            Value *hit = r.B.CreateAnd(r.B.CreateICmpEQ(tag, cmp_tag),
-                                       r.B.CreateICmpEQ(gen, r.tlb_epoch));
+            /* P3.4 compact Inline SoftTLB fast path: 4 BBs (fast/slow/fault/merge),
+             * single branchless compare, !prof weights so fast path stays straight-line. */
+            auto [hit, ent] = emitSoftTlbProbe(r, addr, size, false, false);
             BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
             BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
             BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
-            BasicBlock *slowokbb = BasicBlock::Create(r.C, "m.slowok", r.F);
             BasicBlock *mergebb = BasicBlock::Create(r.C, "m.merge", r.F);
-            r.B.CreateCondBr(hit, fastbb, slowbb);
+            createWeightedBr(r, hit, fastbb, slowbb, true);
 
             r.B.SetInsertPoint(fastbb);
             if (r.tlb_hits_ptr != nullptr) {
@@ -632,35 +744,32 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
             Function *slow = declFn(r, "xlt_mmu_slow_ld", i32T(r),
                                     {i64T(r), i32T(r), i64T(r), ptrT(r)});
             Value *faulted =
-                r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), r.a_slow_val});
-            r.B.CreateCondBr(r.B.CreateICmpNE(faulted, c32(r, 0)), faultbb, slowokbb);
+                r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), slow_slot});
+            Value *raw = r.B.CreateAlignedLoad(i64T(r), slow_slot, Align(8));
+            Value *slow_val = size == 8 ? raw : r.B.CreateTrunc(raw, intT(r, size * 8));
+            createWeightedBr(r, r.B.CreateICmpNE(faulted, c32(r, 0)), faultbb, mergebb, false);
 
             r.B.SetInsertPoint(faultbb);
             emitExit(r, c64(r, r.cur_insn_pc));
 
-            r.B.SetInsertPoint(slowokbb);
-            Value *raw = r.B.CreateAlignedLoad(i64T(r), r.a_slow_val, Align(8));
-            Value *slow_val = size == 8 ? raw : r.B.CreateTrunc(raw, intT(r, size * 8));
-            r.B.CreateBr(mergebb);
-
             r.B.SetInsertPoint(mergebb);
             PHINode *phi = r.B.CreatePHI(intT(r, size * 8), 2);
             phi->addIncoming(fast_val, fastbb);
-            phi->addIncoming(slow_val, slowokbb);
+            phi->addIncoming(slow_val, slowbb);
             return phi;
         }
         Function *slow = declFn(r, "xlt_mmu_slow_ld", i32T(r),
                                 {i64T(r), i32T(r), i64T(r), ptrT(r)});
         Value *faulted =
-            r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), r.a_slow_val});
+            r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), slow_slot});
         Value *is_fault = r.B.CreateICmpNE(faulted, c32(r, 0));
         BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
         BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
-        r.B.CreateCondBr(is_fault, faultbb, okbb);
+        createWeightedBr(r, is_fault, faultbb, okbb, false);
         r.B.SetInsertPoint(faultbb);
         emitExit(r, c64(r, r.cur_insn_pc));
         r.B.SetInsertPoint(okbb);
-        Value *raw = r.B.CreateAlignedLoad(i64T(r), r.a_slow_val, Align(8));
+        Value *raw = r.B.CreateAlignedLoad(i64T(r), slow_slot, Align(8));
         return size == 8 ? raw : r.B.CreateTrunc(raw, intT(r, size * 8));
     }
     Value *off = r.B.CreateSub(addr, c64(r, r.ram_base_addr));
@@ -668,7 +777,7 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
     BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
     BasicBlock *mmiobb = BasicBlock::Create(r.C, "m.mmio", r.F);
     BasicBlock *mergebb = BasicBlock::Create(r.C, "m.merge", r.F);
-    r.B.CreateCondBr(ok, okbb, mmiobb);
+    createWeightedBr(r, ok, okbb, mmiobb, true);
     r.B.SetInsertPoint(okbb);
     Value *p = r.B.CreateGEP(i8T(r), r.ram_base, off);
     Value *direct = r.B.CreateAlignedLoad(intT(r, size * 8), p, Align(1));
@@ -689,37 +798,12 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
 {
     if (r.mmu_on) {
         if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
-            Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
-            Value *byte_off = r.B.CreateShl(idx, c64(r, 5));
-            Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
-            Value *tag_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, tag_w)));
-            Value *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
-            Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
-            Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
-            Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
-            Value *cmp_tag = va_page;
-            if (size > 1) {
-                Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
-                Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, size - 1)), c64(r, 12));
-                cmp_tag = r.B.CreateOr(va_page, cross);
-            }
-            Value *hit = r.B.CreateAnd(r.B.CreateICmpEQ(tag, cmp_tag),
-                                       r.B.CreateICmpEQ(gen, r.tlb_epoch));
-            if (notify_exclusive) {
-                /* If a local exclusive reservation is armed, fall through to slow path so
-                 * xlt_excl_invalidate receives the exact translated PA. */
-                GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
-                if (!active)
-                    active = new GlobalVariable(*r.M, i32T(r), false, GlobalValue::ExternalLinkage,
-                                                nullptr, "xlt_excl_active");
-                Value *armed = r.B.CreateAlignedLoad(i32T(r), active, Align(4));
-                hit = r.B.CreateAnd(hit, r.B.CreateICmpEQ(armed, c32(r, 0)));
-            }
+            auto [hit, ent] = emitSoftTlbProbe(r, addr, size, true, notify_exclusive);
             BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
             BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
             BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
             BasicBlock *donebb = BasicBlock::Create(r.C, "m.done", r.F);
-            r.B.CreateCondBr(hit, fastbb, slowbb);
+            createWeightedBr(r, hit, fastbb, slowbb, true);
 
             r.B.SetInsertPoint(fastbb);
             if (r.tlb_hits_ptr != nullptr) {
@@ -737,7 +821,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             Function *slow = declFn(r, "xlt_mmu_slow_st", i32T(r),
                                     {i64T(r), i64T(r), i32T(r), i64T(r)});
             Value *faulted = r.B.CreateCall(slow, {addr, val, c32(r, size), c64(r, r.cur_insn_pc)});
-            r.B.CreateCondBr(r.B.CreateICmpNE(faulted, c32(r, 0)), faultbb, donebb);
+            createWeightedBr(r, r.B.CreateICmpNE(faulted, c32(r, 0)), faultbb, donebb, false);
 
             r.B.SetInsertPoint(faultbb);
             emitExit(r, c64(r, r.cur_insn_pc));
@@ -752,7 +836,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
         Value *is_fault = r.B.CreateICmpNE(faulted, c32(r, 0));
         BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
         BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
-        r.B.CreateCondBr(is_fault, faultbb, okbb);
+        createWeightedBr(r, is_fault, faultbb, okbb, false);
         r.B.SetInsertPoint(faultbb);
         emitExit(r, c64(r, r.cur_insn_pc));
         r.B.SetInsertPoint(okbb);
@@ -767,7 +851,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
         Value *need = r.B.CreateICmpNE(armed, c32(r, 0));
         BasicBlock *invbb = BasicBlock::Create(r.C, "x.inv", r.F);
         BasicBlock *contbb = BasicBlock::Create(r.C, "x.cont", r.F);
-        r.B.CreateCondBr(need, invbb, contbb);
+        createWeightedBr(r, need, invbb, contbb, false);
         r.B.SetInsertPoint(invbb);
         Function *inv = declFn(r, "xlt_excl_invalidate", r.B.getVoidTy(), {i64T(r), i64T(r)});
         r.B.CreateCall(inv, {addr, c64(r, size)});
@@ -779,7 +863,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
     BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
     BasicBlock *mmiobb = BasicBlock::Create(r.C, "m.mmio", r.F);
     BasicBlock *donebb = BasicBlock::Create(r.C, "m.done", r.F);
-    r.B.CreateCondBr(ok, okbb, mmiobb);
+    createWeightedBr(r, ok, okbb, mmiobb, true);
     r.B.SetInsertPoint(okbb);
     Value *p = r.B.CreateGEP(i8T(r), r.ram_base, off);
     Value *v = size == 8 ? val : r.B.CreateTrunc(val, intT(r, size * 8));
@@ -790,6 +874,113 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
     r.B.CreateCall(host, {addr, val, c64(r, size)});
     r.B.CreateBr(donebb);
     r.B.SetInsertPoint(donebb);
+}
+
+/* Coalesced single-SoftTLB-probe paired load (LDP/LDPSW) for 50% fewer probes & BBs. */
+std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size)
+{
+    if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
+        AllocaInst *s0 = ensureSlowVal(r);
+        AllocaInst *s1 = ensureSlowVal2(r);
+        auto [hit, ent] = emitSoftTlbProbe(r, addr, size * 2, false, false);
+        BasicBlock *fastbb = BasicBlock::Create(r.C, "tlbp.fast", r.F);
+        BasicBlock *slowbb = BasicBlock::Create(r.C, "tlbp.slow", r.F);
+        BasicBlock *slow2bb = BasicBlock::Create(r.C, "tlbp.slow2", r.F);
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "mp.fault", r.F);
+        BasicBlock *mergebb = BasicBlock::Create(r.C, "mp.merge", r.F);
+        createWeightedBr(r, hit, fastbb, slowbb, true);
+
+        r.B.SetInsertPoint(fastbb);
+        if (r.tlb_hits_ptr != nullptr) {
+            Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
+            r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 2)), r.tlb_hits_ptr, Align(8));
+        }
+        Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+        Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+        Value *hp0 = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
+        Value *hp1 = r.B.CreateGEP(i8T(r), hp0, c64(r, size));
+        Type *ty = intT(r, size * 8);
+        Value *fv0 = r.B.CreateAlignedLoad(ty, hp0, Align(1));
+        Value *fv1 = r.B.CreateAlignedLoad(ty, hp1, Align(1));
+        r.B.CreateBr(mergebb);
+
+        r.B.SetInsertPoint(slowbb);
+        Function *slow = declFn(r, "xlt_mmu_slow_ld", i32T(r),
+                                {i64T(r), i32T(r), i64T(r), ptrT(r)});
+        Value *f0 = r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), s0});
+        createWeightedBr(r, r.B.CreateICmpNE(f0, c32(r, 0)), faultbb, slow2bb, false);
+
+        r.B.SetInsertPoint(slow2bb);
+        Value *addr2 = r.B.CreateAdd(addr, c64(r, size));
+        Value *f1 = r.B.CreateCall(slow, {addr2, c32(r, size), c64(r, r.cur_insn_pc), s1});
+        Value *r0 = r.B.CreateAlignedLoad(i64T(r), s0, Align(8));
+        Value *r1 = r.B.CreateAlignedLoad(i64T(r), s1, Align(8));
+        Value *sv0 = size == 8 ? r0 : r.B.CreateTrunc(r0, ty);
+        Value *sv1 = size == 8 ? r1 : r.B.CreateTrunc(r1, ty);
+        createWeightedBr(r, r.B.CreateICmpNE(f1, c32(r, 0)), faultbb, mergebb, false);
+
+        r.B.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
+
+        r.B.SetInsertPoint(mergebb);
+        PHINode *p0 = r.B.CreatePHI(ty, 2);
+        p0->addIncoming(fv0, fastbb);
+        p0->addIncoming(sv0, slow2bb);
+        PHINode *p1 = r.B.CreatePHI(ty, 2);
+        p1->addIncoming(fv1, fastbb);
+        p1->addIncoming(sv1, slow2bb);
+        return {p0, p1};
+    }
+    Value *v0 = emitLoad(r, addr, size);
+    Value *v1 = emitLoad(r, r.B.CreateAdd(addr, c64(r, size)), size);
+    return {v0, v1};
+}
+
+/* Coalesced single-SoftTLB-probe paired store (STP) for 50% fewer probes & BBs. */
+void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size)
+{
+    if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
+        auto [hit, ent] = emitSoftTlbProbe(r, addr, size * 2, true, true);
+        BasicBlock *fastbb = BasicBlock::Create(r.C, "tlbp.fast", r.F);
+        BasicBlock *slowbb = BasicBlock::Create(r.C, "tlbp.slow", r.F);
+        BasicBlock *slow2bb = BasicBlock::Create(r.C, "tlbp.slow2", r.F);
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "mp.fault", r.F);
+        BasicBlock *donebb = BasicBlock::Create(r.C, "mp.done", r.F);
+        createWeightedBr(r, hit, fastbb, slowbb, true);
+
+        r.B.SetInsertPoint(fastbb);
+        if (r.tlb_hits_ptr != nullptr) {
+            Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
+            r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 2)), r.tlb_hits_ptr, Align(8));
+        }
+        Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+        Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+        Value *hp0 = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
+        Value *hp1 = r.B.CreateGEP(i8T(r), hp0, c64(r, size));
+        Type *ty = intT(r, size * 8);
+        r.B.CreateAlignedStore(size == 8 ? v0 : r.B.CreateTrunc(v0, ty), hp0, Align(1));
+        r.B.CreateAlignedStore(size == 8 ? v1 : r.B.CreateTrunc(v1, ty), hp1, Align(1));
+        r.B.CreateBr(donebb);
+
+        r.B.SetInsertPoint(slowbb);
+        Function *slow = declFn(r, "xlt_mmu_slow_st", i32T(r),
+                                {i64T(r), i64T(r), i32T(r), i64T(r)});
+        Value *f0 = r.B.CreateCall(slow, {addr, v0, c32(r, size), c64(r, r.cur_insn_pc)});
+        createWeightedBr(r, r.B.CreateICmpNE(f0, c32(r, 0)), faultbb, slow2bb, false);
+
+        r.B.SetInsertPoint(slow2bb);
+        Value *addr2 = r.B.CreateAdd(addr, c64(r, size));
+        Value *f1 = r.B.CreateCall(slow, {addr2, v1, c32(r, size), c64(r, r.cur_insn_pc)});
+        createWeightedBr(r, r.B.CreateICmpNE(f1, c32(r, 0)), faultbb, donebb, false);
+
+        r.B.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
+
+        r.B.SetInsertPoint(donebb);
+        return;
+    }
+    emitStore(r, addr, v0, size);
+    emitStore(r, r.B.CreateAdd(addr, c64(r, size)), v1, size);
 }
 
 void emitExclusiveReserve(Region &r, Value *addr, unsigned size)
@@ -938,16 +1129,17 @@ BasicBlock *branchTarget(Region &r, uint64_t target, uint64_t cur_pc)
     }
 
     BasicBlock *dst = ensureBB(r, target);
-    if (target <= cur_pc && r.a_loop_budget != nullptr) {
+    if (target <= cur_pc) {
+        AllocaInst *budget_slot = ensureLoopBudget(r);
         BasicBlock *saved = r.B.GetInsertBlock();
         BasicBlock *chk = BasicBlock::Create(r.C, "loop.chk", r.F);
         BasicBlock *lexit = BasicBlock::Create(r.C, "loop.exit", r.F);
         r.B.SetInsertPoint(chk);
-        Value *rem = r.B.CreateAlignedLoad(i32T(r), r.a_loop_budget, Align(4));
+        Value *rem = r.B.CreateAlignedLoad(i32T(r), budget_slot, Align(4));
         Value *next = r.B.CreateSub(rem, c32(r, 1));
-        r.B.CreateAlignedStore(next, r.a_loop_budget, Align(4));
+        r.B.CreateAlignedStore(next, budget_slot, Align(4));
         Value *expired = r.B.CreateICmpEQ(next, c32(r, 0));
-        r.B.CreateCondBr(expired, lexit, dst);
+        createWeightedBr(r, expired, lexit, dst, false);
         r.B.SetInsertPoint(lexit);
         emitExit(r, c64(r, target));
         r.B.SetInsertPoint(saved);
@@ -1040,8 +1232,54 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             }
             if (addr != nullptr) {
                 Value *line = b.CreateAnd(addr, c64(r, ~63ULL));
-                for (unsigned off = 0; off < 64; off += 8) {
-                    emitStore(r, b.CreateAdd(line, c64(r, off)), c64(r, 0), 8, true);
+                if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
+                    /* 64-byte aligned DC ZVA never crosses a 4 KiB page: single SoftTLB probe
+                     * + 4x128-bit zero stores instead of 8 separate probes (32 -> 4 BBs). */
+                    auto [hit, ent] = emitSoftTlbProbe(r, line, 1, true, true);
+                    BasicBlock *fastbb = BasicBlock::Create(r.C, "zva.fast", r.F);
+                    BasicBlock *slowbb = BasicBlock::Create(r.C, "zva.slow", r.F);
+                    BasicBlock *donebb = BasicBlock::Create(r.C, "zva.done", r.F);
+                    createWeightedBr(r, hit, fastbb, slowbb, true);
+
+                    r.B.SetInsertPoint(fastbb);
+                    if (r.tlb_hits_ptr != nullptr) {
+                        Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
+                        r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 8)), r.tlb_hits_ptr,
+                                               Align(8));
+                    }
+                    Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+                    Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+                    Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(line, addend), ptrT(r));
+                    Type *i128t = IntegerType::get(r.C, 128);
+                    Value *z128 = ConstantInt::get(i128t, 0);
+                    for (unsigned off = 0; off < 64; off += 16) {
+                        Value *p = off == 0 ? hp : r.B.CreateGEP(i8T(r), hp, c64(r, off));
+                        r.B.CreateAlignedStore(z128, p, Align(1));
+                    }
+                    r.B.CreateBr(donebb);
+
+                    r.B.SetInsertPoint(slowbb);
+                    Function *slow = declFn(r, "xlt_mmu_slow_st", i32T(r),
+                                            {i64T(r), i64T(r), i32T(r), i64T(r)});
+                    BasicBlock *faultbb = BasicBlock::Create(r.C, "zva.fault", r.F);
+                    for (unsigned off = 0; off < 64; off += 8) {
+                        Value *a = off == 0 ? line : b.CreateAdd(line, c64(r, off));
+                        Value *f = b.CreateCall(slow, {a, c64(r, 0), c32(r, 8),
+                                                       c64(r, r.cur_insn_pc)});
+                        BasicBlock *nextbb = off == 56 ? donebb
+                                                       : BasicBlock::Create(r.C, "zva.s", r.F);
+                        createWeightedBr(r, b.CreateICmpNE(f, c32(r, 0)), faultbb, nextbb, false);
+                        if (off != 56)
+                            r.B.SetInsertPoint(nextbb);
+                    }
+                    r.B.SetInsertPoint(faultbb);
+                    emitExit(r, c64(r, r.cur_insn_pc));
+
+                    r.B.SetInsertPoint(donebb);
+                } else {
+                    for (unsigned off = 0; off < 64; off += 8) {
+                        emitStore(r, b.CreateAdd(line, c64(r, off)), c64(r, 0), 8, true);
+                    }
                 }
             }
         }
@@ -2980,11 +3218,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 emitStore(r, addr, read(0), size);
             }
         } else {
-            Value *addr2 = b.CreateAdd(addr, c64(r, size));
             bool w = is_reg(0) && op(0).reg.width == 32;
             if (load) {
-                Value *v0 = emitLoad(r, addr, size);
-                Value *v1 = emitLoad(r, addr2, size);
+                auto [v0, v1] = emitLoadPair(r, addr, size);
                 if (sext) {
                     v0 = b.CreateSExt(v0, i64T(r));
                     v1 = b.CreateSExt(v1, i64T(r));
@@ -2995,8 +3231,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 write(0, v0);
                 write(1, v1);
             } else {
-                emitStore(r, addr, read(0), size);
-                emitStore(r, addr2, read(1), size);
+                emitStorePair(r, addr, read(0), read(1), size);
             }
             (void)w;
         }
@@ -3046,11 +3281,13 @@ void finalizeRegion(Region &r)
     for (auto &e : r.exits)
         phi->addIncoming(e.first, e.second);
     for (int i : r.written) {
+        if (r.a_x[i] == nullptr)
+            continue;
         Value *v = r.B.CreateAlignedLoad(i64T(r), r.a_x[i], Align(8));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, x) + i * 8), Align(8));
     }
     for (int i = 0; i < 32; i++) {
-        if (!r.v_written[i])
+        if (!r.v_written[i] || r.a_vlo[i] == nullptr)
             continue;
         const unsigned off = (unsigned)offsetof(CpuRegs, v) + (unsigned)i * sizeof(VecReg);
         r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), r.a_vlo[i], Align(8)),
@@ -3058,11 +3295,11 @@ void finalizeRegion(Region &r)
         r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), r.a_vhi[i], Align(8)),
                                cpuField(r, off + 8), Align(8));
     }
-    if (r.sp_written) {
+    if (r.sp_written && r.a_sp != nullptr) {
         Value *v = r.B.CreateAlignedLoad(i64T(r), r.a_sp, Align(8));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
     }
-    if (r.any_flag_write) {
+    if (r.any_flag_write && r.a_nz != nullptr) {
         Value *v = r.B.CreateAlignedLoad(i32T(r), r.a_nz, Align(4));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)), Align(4));
     }
@@ -3072,8 +3309,17 @@ void finalizeRegion(Region &r)
 void buildEntry(Region &r, uint64_t entry_pc)
 {
     BasicBlock *entry = BasicBlock::Create(r.C, "entry", r.F);
+    r.entry_bb = entry;
     r.B.SetInsertPoint(entry);
     r.exit_bb = BasicBlock::Create(r.C, "exit", r.F);
+    Constant *w_hi = ConstantInt::get(i32T(r), 999u);
+    Constant *w_lo = ConstantInt::get(i32T(r), 1u);
+    r.likely_md = MDNode::get(r.C, {MDString::get(r.C, "branch_weights"),
+                                    ConstantAsMetadata::get(w_hi),
+                                    ConstantAsMetadata::get(w_lo)});
+    r.unlikely_md = MDNode::get(r.C, {MDString::get(r.C, "branch_weights"),
+                                      ConstantAsMetadata::get(w_lo),
+                                      ConstantAsMetadata::get(w_hi)});
     r.ram_base = r.B.CreateIntToPtr(c64(r, (uint64_t)r.ram), ptrT(r));
     if (r.soft_tlb && r.tlb_table_addr != nullptr && r.tlb_epoch_addr != nullptr) {
         r.tlb_base = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_table_addr), ptrT(r));
@@ -3084,36 +3330,8 @@ void buildEntry(Region &r, uint64_t entry_pc)
                 r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_hits_addr), ptrT(r));
         }
     }
-    for (int i = 0; i < 31; i++) {
-        r.a_x[i] = r.B.CreateAlloca(i64T(r), nullptr, "a" + std::to_string(i));
-        Value *v = r.B.CreateAlignedLoad(
-            i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, x) + i * 8), Align(8));
-        r.B.CreateAlignedStore(v, r.a_x[i], Align(8));
-    }
-    for (int i = 0; i < 32; i++) {
-        r.a_vlo[i] = r.B.CreateAlloca(i64T(r), nullptr, "avlo" + std::to_string(i));
-        r.a_vhi[i] = r.B.CreateAlloca(i64T(r), nullptr, "avhi" + std::to_string(i));
-        const unsigned off = (unsigned)offsetof(CpuRegs, v) + (unsigned)i * sizeof(VecReg);
-        r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), cpuField(r, off), Align(8)),
-                               r.a_vlo[i], Align(8));
-        r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), cpuField(r, off + 8), Align(8)),
-                               r.a_vhi[i], Align(8));
-    }
-    r.a_sp = r.B.CreateAlloca(i64T(r), nullptr, "asp");
-    r.a_nz = r.B.CreateAlloca(i32T(r), nullptr, "anz");
-    if (r.mmu_on) {
-        r.a_slow_val = r.B.CreateAlloca(i64T(r), nullptr, "aslow");
-    }
-    if (r.jit_mmu) {
-        r.a_loop_budget = r.B.CreateAlloca(i32T(r), nullptr, "aloop");
-        r.B.CreateAlignedStore(c32(r, 4096u), r.a_loop_budget, Align(4));
-    }
-    r.B.CreateAlignedStore(
-        r.B.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8)),
-        r.a_sp, Align(8));
-    r.B.CreateAlignedStore(
-        r.B.CreateAlignedLoad(i32T(r), cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)), Align(4)),
-        r.a_nz, Align(4));
+    /* All guest register allocas (x0-x30, v0-v31, sp, nzcv, slow_val, loop_budget) are
+     * materialized lazily into entry_bb before its terminator on first use. */
     r.B.CreateBr(ensureBB(r, entry_pc));
 }
 

@@ -628,7 +628,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 pc = regs->pc;
                 continue;
             }
-            if (impl_->p2->poll_irq()) {
+            if (impl_->p2->poll_irq((impl_->dispatch_count & 63ULL) == 0)) {
                 pc = regs->pc;
                 continue;
             }
