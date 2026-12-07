@@ -3336,6 +3336,7 @@ void finalizeRegion(Region &r)
 
     BasicBlock *probe_bb = BasicBlock::Create(r.C, "chain.probe", r.F);
     BasicBlock *hit_bb = BasicBlock::Create(r.C, "chain.hit", r.F);
+    BasicBlock *miss_bb = BasicBlock::Create(r.C, "chain.miss", r.F);
     BasicBlock *ret_bb = BasicBlock::Create(r.C, "chain.ret", r.F);
     createWeightedBr(r, try_chain, probe_bb, ret_bb, true);
 
@@ -3352,7 +3353,7 @@ void finalizeRegion(Region &r)
         i64T(r), r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, active_epoch_mode))),
         Align(8));
     Value *mismatch = r.B.CreateOr(r.B.CreateXor(key_va, phi), r.B.CreateXor(key_ep, active_ep));
-    createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, ret_bb, true);
+    createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, miss_bb, true);
 
     r.B.SetInsertPoint(hit_bb);
     r.B.CreateAlignedStore(r.B.CreateSub(budget, c64(r, 1)), budget_p, Align(8));
@@ -3371,6 +3372,13 @@ void finalizeRegion(Region &r)
     CallInst *tc = r.B.CreateCall(block_ft, fn_ptr, {r.cpu_arg});
     tc->setTailCallKind(CallInst::TCK_MustTail);
     r.B.CreateRet(tc);
+
+    r.B.SetInsertPoint(miss_bb);
+    Value *cmiss_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chain_misses)));
+    r.B.CreateAlignedStore(
+        r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), cmiss_p, Align(8)), c64(r, 1)), cmiss_p,
+        Align(8));
+    r.B.CreateRet(phi);
 
     r.B.SetInsertPoint(ret_bb);
     r.B.CreateRet(phi);

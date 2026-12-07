@@ -341,7 +341,96 @@ struct LibXlt::Impl {
     uint64_t translate_ns_value = 0;
     uint64_t opt_jit_ns_value = 0;
     uint64_t dispatch_count = 0;
+    uint64_t last_pc = 0;
+    uint64_t run_begin_ns = 0;
+    uint64_t prev_emit_lookups = 0;
+    uint64_t prev_emit_chains = 0;
+    uint64_t prev_emit_opt_ns = 0;
+    FILE *stats_fp = nullptr;
+    bool close_stats_fp = false;
+    bool emit_final_stats = false;
+
+    static Impl *active_stats_impl;
+    static bool stats_atexit_registered;
+
+    static void emit_cache_stats(Impl *impl, uint64_t cur_pc, uint64_t now, bool is_final)
+    {
+        if (impl == nullptr || impl->stats_fp == nullptr)
+            return;
+        const CodeCacheStats &cs = impl->cache_stats;
+        const double elapsed_s = static_cast<double>(now - impl->run_begin_ns) / 1e9;
+        const uint64_t stlb_hits = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_hits : 0;
+        const uint64_t stlb_misses = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_misses : 0;
+        const uint64_t stlb_fills = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_fills : 0;
+        const uint64_t stlb_flushes = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_flushes : 0;
+        const uint64_t ptw = impl->p2 != nullptr ? impl->p2->ptw_walks() : 0;
+        const uint64_t live = impl->jit != nullptr ? impl->jit->live_modules() : cs.live_modules;
+        const uint64_t reclaimed =
+            impl->jit != nullptr ? impl->jit->reclaimed_modules() : cs.modules_reclaimed;
+        const uint64_t chains =
+            impl->chain_state != nullptr ? impl->chain_state->chained_hops : cs.chained_hops;
+        const uint64_t chain_misses =
+            impl->chain_state != nullptr ? impl->chain_state->chain_misses : cs.chain_misses;
+        const uint64_t chain_gen =
+            impl->chain_state != nullptr ? impl->chain_state->active_epoch_mode : 0;
+        const uint64_t d_lookups = cs.lookups - impl->prev_emit_lookups;
+        const uint64_t d_chains = chains - impl->prev_emit_chains;
+        const double d_opt_ms =
+            static_cast<double>(impl->opt_jit_ns_value - impl->prev_emit_opt_ns) / 1e6;
+        impl->prev_emit_lookups = cs.lookups;
+        impl->prev_emit_chains = chains;
+        impl->prev_emit_opt_ns = impl->opt_jit_ns_value;
+        std::fprintf(
+            impl->stats_fp,
+            "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
+            "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
+            "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
+            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
+            "chain_gen=%llu tier0=%llu d_lookups=%llu d_chains=%llu d_opt_ms=%.1f%s\n",
+            elapsed_s, static_cast<unsigned long long>(cur_pc),
+            static_cast<unsigned long long>(cs.lookups),
+            static_cast<unsigned long long>(cs.l1_hits),
+            static_cast<unsigned long long>(cs.l2_hits),
+            static_cast<unsigned long long>(cs.misses),
+            static_cast<unsigned long long>(cs.recompiles),
+            static_cast<unsigned long long>(cs.tier_promotions),
+            static_cast<unsigned long long>(cs.epoch_flushes),
+            static_cast<unsigned long long>(live), static_cast<unsigned long long>(reclaimed),
+            static_cast<unsigned long long>(impl->translate_ns_value),
+            static_cast<unsigned long long>(impl->opt_jit_ns_value),
+            static_cast<unsigned long long>(stlb_hits),
+            static_cast<unsigned long long>(stlb_misses),
+            static_cast<unsigned long long>(stlb_fills),
+            static_cast<unsigned long long>(stlb_flushes), static_cast<unsigned long long>(ptw),
+            static_cast<unsigned long long>(cs.p2_steps),
+            static_cast<unsigned long long>(cs.sync_faults),
+            static_cast<unsigned long long>(chains),
+            static_cast<unsigned long long>(chain_misses),
+            static_cast<unsigned long long>(chain_gen),
+            static_cast<unsigned long long>(cs.tier0_blocks),
+            static_cast<unsigned long long>(d_lookups), static_cast<unsigned long long>(d_chains),
+            d_opt_ms, is_final ? " final=1" : "");
+        std::fflush(impl->stats_fp);
+    }
+
+    static void emit_at_exit()
+    {
+        Impl *impl = active_stats_impl;
+        if (impl == nullptr || !impl->emit_final_stats)
+            return;
+        impl->emit_final_stats = false;
+        active_stats_impl = nullptr;
+        emit_cache_stats(impl, impl->last_pc, now_ns(), true);
+        if (impl->close_stats_fp && impl->stats_fp != nullptr) {
+            std::fclose(impl->stats_fp);
+            impl->stats_fp = nullptr;
+            impl->close_stats_fp = false;
+        }
+    }
 };
+
+LibXlt::Impl *LibXlt::Impl::active_stats_impl = nullptr;
+bool LibXlt::Impl::stats_atexit_registered = false;
 
 LibXlt::LibXlt(const HostOps &ops) : impl_(std::make_unique<Impl>())
 {
@@ -351,6 +440,9 @@ LibXlt::LibXlt(const HostOps &ops) : impl_(std::make_unique<Impl>())
 
 LibXlt::~LibXlt()
 {
+    if (Impl::active_stats_impl == impl_.get()) {
+        Impl::active_stats_impl = nullptr;
+    }
     if (host_ops() == &impl_->host) {
         set_host_ops(nullptr);
     }
@@ -422,11 +514,17 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         impl_->chain_state->budget = 0;
         impl_->chain_state->chained_hops = 0;
         impl_->chain_state->chained_insns = 0;
+        impl_->chain_state->chain_misses = 0;
     }
     impl_->p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
 
     uint64_t pc = regs->pc;
     const uint64_t begin = now_ns();
+    impl_->run_begin_ns = begin;
+    impl_->last_pc = pc;
+    impl_->prev_emit_lookups = 0;
+    impl_->prev_emit_chains = 0;
+    impl_->prev_emit_opt_ns = 0;
     SignalHaltGuard sig_guard;
 
     const char *stop_env = std::getenv("XLT_STOP_PC");
@@ -458,55 +556,39 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         }
     }
     uint64_t last_stats_ns = begin;
+    impl_->stats_fp = stats_fp;
+    impl_->close_stats_fp = close_stats_fp;
+    impl_->emit_final_stats = cache_stats_en || stats_interval_ns != 0;
+    if (impl_->emit_final_stats) {
+        Impl::active_stats_impl = impl_.get();
+        if (!Impl::stats_atexit_registered) {
+            Impl::stats_atexit_registered = true;
+            std::atexit(Impl::emit_at_exit);
+        }
+    }
 
-    auto emit_cache_stats_line = [&](uint64_t cur_pc, uint64_t now) {
-        const CodeCacheStats &cs = impl_->cache_stats;
-        const double elapsed_s = static_cast<double>(now - begin) / 1e9;
-        const uint64_t stlb_hits = impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_hits : 0;
-        const uint64_t stlb_misses = impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_misses : 0;
-        const uint64_t stlb_fills = impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_fills : 0;
-        const uint64_t stlb_flushes = impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_flushes : 0;
-        const uint64_t ptw = impl_->p2 != nullptr ? impl_->p2->ptw_walks() : 0;
-        const uint64_t live = impl_->jit != nullptr ? impl_->jit->live_modules() : cs.live_modules;
-        const uint64_t reclaimed =
-            impl_->jit != nullptr ? impl_->jit->reclaimed_modules() : cs.modules_reclaimed;
-        const uint64_t chains =
-            impl_->chain_state != nullptr ? impl_->chain_state->chained_hops : cs.chained_hops;
-        std::fprintf(
-            stats_fp,
-            "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
-            "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
-            "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
-            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu tier0=%llu\n",
-            elapsed_s, static_cast<unsigned long long>(cur_pc),
-            static_cast<unsigned long long>(cs.lookups),
-            static_cast<unsigned long long>(cs.l1_hits),
-            static_cast<unsigned long long>(cs.l2_hits),
-            static_cast<unsigned long long>(cs.misses),
-            static_cast<unsigned long long>(cs.recompiles),
-            static_cast<unsigned long long>(cs.tier_promotions),
-            static_cast<unsigned long long>(cs.epoch_flushes),
-            static_cast<unsigned long long>(live),
-            static_cast<unsigned long long>(reclaimed),
-            static_cast<unsigned long long>(impl_->translate_ns_value),
-            static_cast<unsigned long long>(impl_->opt_jit_ns_value),
-            static_cast<unsigned long long>(stlb_hits),
-            static_cast<unsigned long long>(stlb_misses),
-            static_cast<unsigned long long>(stlb_fills),
-            static_cast<unsigned long long>(stlb_flushes),
-            static_cast<unsigned long long>(ptw),
-            static_cast<unsigned long long>(cs.p2_steps),
-            static_cast<unsigned long long>(cs.sync_faults),
-            static_cast<unsigned long long>(chains),
-            static_cast<unsigned long long>(cs.tier0_blocks));
-        std::fflush(stats_fp);
+    auto emit_cache_stats_line = [&](uint64_t cur_pc, uint64_t now, bool is_final = false) {
+        impl_->last_pc = cur_pc;
+        Impl::emit_cache_stats(impl_.get(), cur_pc, now, is_final);
+        if (is_final) {
+            impl_->emit_final_stats = false;
+            if (Impl::active_stats_impl == impl_.get()) {
+                Impl::active_stats_impl = nullptr;
+            }
+        }
     };
 
     auto close_stats = [&]() {
+        impl_->emit_final_stats = false;
+        if (Impl::active_stats_impl == impl_.get()) {
+            Impl::active_stats_impl = nullptr;
+        }
         if (close_stats_fp && stats_fp != nullptr) {
             std::fclose(stats_fp);
             stats_fp = stderr;
             close_stats_fp = false;
+            impl_->stats_fp = nullptr;
+            impl_->close_stats_fp = false;
         }
     };
 
@@ -541,7 +623,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         const bool chain_enabled =
             raw_chain_budget > 0 && !has_stop_pc &&
             after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
-            !sampling_enabled;
+            !sampling_pc_enabled;
         const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
         const bool count_tlb_hits = cache_stats_en;
 
@@ -766,6 +848,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 if (chain_gen == 0)
                     chain_gen = 1;
                 impl_->chain_state->active_epoch_mode = chain_gen;
+                impl_->cache_stats.chain_flushes++;
                 chain_last_cepoch = cepoch;
                 chain_last_tlb_epoch = tlb_ep;
                 chain_last_mode = mode;
@@ -981,8 +1064,6 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 std::fflush(stats_fp);
                 debug_dispatches++;
             }
-            if (sampling_enabled)
-                sampling_jit(pc, insns);
             if (stats_interval_ns != 0 && (was_miss || (impl_->dispatch_count & 63ULL) == 0)) {
                 const uint64_t now = now_ns();
                 if (now - last_stats_ns >= stats_interval_ns) {
@@ -1003,6 +1084,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             } else {
                 impl_->chain_state->budget = 0;
             }
+            impl_->last_pc = pc;
             const uint64_t hops_before = impl_->chain_state->chained_hops;
             const uint64_t cinsns_before = impl_->chain_state->chained_insns;
             impl_->p2->clear_exit_reason();
@@ -1011,6 +1093,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             const uint64_t cinsns_done = impl_->chain_state->chained_insns - cinsns_before;
             impl_->stats.blocks_executed += 1ULL + hops_done;
             impl_->cache_stats.chained_hops += hops_done;
+            if (sampling_enabled)
+                sampling_jit(pc, insns + cinsns_done);
             const JitExitReason reason = impl_->p2->exit_reason();
             if (reason == JitExitReason::kSyncFault) {
                 impl_->stats.instructions_executed += cinsns_done;
@@ -1066,10 +1150,11 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         impl_->cache_stats.softtlb_fills = impl_->soft_tlb->tlb_fills;
         impl_->cache_stats.softtlb_flushes = impl_->soft_tlb->tlb_flushes;
         impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
+        impl_->cache_stats.chain_misses = impl_->chain_state->chain_misses;
         const uint64_t end_ns = now_ns();
         impl_->wall_ns_value = end_ns - begin;
         if (cache_stats_en || stats_interval_ns != 0 || diag_halted) {
-            emit_cache_stats_line(pc, end_ns);
+            emit_cache_stats_line(pc, end_ns, true);
         }
         close_stats();
         if (stats != nullptr) {
@@ -1182,7 +1267,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
     const uint64_t end_ns = now_ns();
     impl_->wall_ns_value = end_ns - begin;
     if (cache_stats_en || stats_interval_ns != 0 || legacy_diag_halted) {
-        emit_cache_stats_line(pc, end_ns);
+        emit_cache_stats_line(pc, end_ns, true);
     }
     close_stats();
     if (stats != nullptr) {

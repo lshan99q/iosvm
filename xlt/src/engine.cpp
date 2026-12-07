@@ -344,7 +344,7 @@ int Engine::run(const RunOptions &options, std::string *error)
                      "tiers=%llu hit_rate=%.2f%% page_splits=%llu epoch_flushes=%llu "
                      "reclaimed_mods=%llu live_mods=%llu p2_steps=%llu sync_faults=%llu "
                      "stlb_hits=%llu stlb_misses=%llu stlb_hit_rate=%.2f%% stlb_fills=%llu "
-                     "stlb_flushes=%llu ptw_walks=%llu chains=%llu tier0=%llu\n",
+                     "stlb_flushes=%llu ptw_walks=%llu chains=%llu chain_misses=%llu tier0=%llu\n",
                      static_cast<unsigned long long>(cs.lookups),
                      static_cast<unsigned long long>(cs.l1_hits),
                      static_cast<unsigned long long>(cs.l2_hits),
@@ -363,6 +363,7 @@ int Engine::run(const RunOptions &options, std::string *error)
                      static_cast<unsigned long long>(cs.softtlb_flushes),
                      static_cast<unsigned long long>(cs.ptw_walks),
                      static_cast<unsigned long long>(cs.chained_hops),
+                     static_cast<unsigned long long>(cs.chain_misses),
                      static_cast<unsigned long long>(cs.tier0_blocks));
     }
     std::fflush(stderr);

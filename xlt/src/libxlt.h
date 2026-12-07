@@ -106,6 +106,8 @@ struct CodeCacheStats {
     uint64_t softtlb_flushes = 0;
     uint64_t ptw_walks = 0;
     uint64_t chained_hops = 0;
+    uint64_t chain_misses = 0;
+    uint64_t chain_flushes = 0;
     uint64_t tier0_blocks = 0;
 };
 

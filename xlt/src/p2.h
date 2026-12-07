@@ -78,7 +78,8 @@ struct alignas(64) JitChainState {
     uint64_t budget = 0;
     uint64_t chained_hops = 0;
     uint64_t chained_insns = 0;
-    uint64_t pad[4] = {};
+    uint64_t chain_misses = 0;
+    uint64_t pad[3] = {};
     JitChainEntry slots[kChainEntries];
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");

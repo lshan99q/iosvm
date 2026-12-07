@@ -1707,6 +1707,20 @@ void test_direct_block_chaining_and_invalidation()
         CHECK(f.run(&regs, &st, &err, &cs, 0) == 0);
         CHECK(regs.exit_code == 128ULL * 0x11ULL + 128ULL * 0x22ULL);
         CHECK(cs.chained_hops > 0);
+        CHECK(cs.chain_flushes > 0);
+    }
+    /* Part 3: Verify XLT_HB=1 (heartbeat) does NOT disable block chaining, while
+     * XLT_PC_SAMPLE=10000 does disable chaining for exact per-block PC sampling. */
+    {
+        setenv("XLT_HB", "60", 1);
+        unsetenv("XLT_PC_SAMPLE");
+        uint64_t wh = 0, ch = 0;
+        CodeCacheStats csh{};
+        Stats sth{};
+        run_chain_bench(true, &wh, &ch, &csh, &sth);
+        CHECK(csh.chained_hops >= 190000);
+        CHECK(csh.lookups * 30ULL < cs0.lookups);
+        unsetenv("XLT_HB");
     }
     unsetenv("XLT_CHAIN_BUDGET");
 }

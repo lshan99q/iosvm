@@ -9,7 +9,10 @@ namespace xlt
 /* True when XLT_HB or XLT_PC_SAMPLE is configured. */
 extern bool sampling_enabled;
 
-/* Initialise sampling once. Parse environment variables here. */
+/* True only when XLT_PC_SAMPLE is configured (requires per-block PC tracking; XLT_HB does not). */
+extern bool sampling_pc_enabled;
+
+/* Initialise sampling and optional XLT_HOST_PROF=1 SIGPROF host profiler. */
 void sampling_init();
 
 /* Slow paths; callers guard with sampling_enabled. */
