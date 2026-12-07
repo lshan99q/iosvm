@@ -1462,6 +1462,78 @@ void test_ic_ivau_selective_and_smc()
     }
 }
 
+/* t236: Reprogramming CNTV_CVAL_EL0 to an already-elapsed deadline inside a JIT timer IRQ
+ * handler must re-arm the virtual timer line so subsequent timer IRQs are never permanently lost. */
+void test_timer_rearm_past_deadline()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+
+    GuestFixture f;
+    f.setup_tables();
+    const uint64_t count_addr = GuestFixture::kRwPage + 0x100ULL;
+
+    /* IRQ vector at VBAR + 0x280: ack IAR1, EOI, increment counter, rearm CNTV_CVAL = 1
+     * (already in the past!) while counter < 3, else mask timer (CNTV_CTL = 2), then ERET. */
+    std::vector<uint32_t> irq;
+    irq.push_back(enc_mrs(1, 0, 12, 12, 0, 10)); /* mrs x10, icc_iar1_el1 */
+    irq.push_back(enc_msr(1, 0, 12, 12, 1, 10)); /* msr icc_eoir1_el1, x10 */
+    emit_mov64(irq, 11, count_addr);
+    irq.push_back(enc_ldr_uoff64(12, 11, 0));
+    irq.push_back(enc_add_imm(12, 12, 1));
+    irq.push_back(enc_str_uoff64(12, 11, 0));
+    /* If count < 3, write CNTV_CVAL_EL0 = 1 (already past!); else write CNTV_CTL_EL0 = 2. */
+    irq.push_back(0xf1000d9fu); /* cmp x12, #3 */
+    irq.push_back(0x5400008au); /* b.ge +4 insns (skip past-cval rearm) */
+    irq.push_back(enc_movz(13, 1, 0));
+    irq.push_back(enc_msr(1, 3, 14, 3, 2, 13)); /* msr cntv_cval_el0, x13 */
+    irq.push_back(enc_b(3));
+    irq.push_back(enc_movz(13, 2, 0));
+    irq.push_back(enc_msr(1, 3, 14, 3, 1, 13)); /* msr cntv_ctl_el0, x13 (IMASK=1) */
+    irq.push_back(kInsnEret);
+    f.write_code(GuestFixture::kVbarAddr + 0x280ULL, irq);
+
+    /* Main: enable MMU, enable GICv3 PPI 27, set CNTV_CVAL = 1, CNTV_CTL = 1, unmask DAIF.I,
+     * spin until counter >= 3, then return counter. */
+    std::vector<uint32_t> c;
+    f.emit_enable_mmu(c);
+    /* Enable GICD_CTLR (0x08000000) = 0x13, GICR_ISENABLER0 (0x080b0100) = 1<<27,
+     * GICR_IGROUPR0 (0x080b0080) = 1<<27, ICC_PMR_EL1 = 0xff, ICC_IGRPEN1_EL1 = 1. */
+    emit_mov64(c, 2, 0x08000000ULL);
+    c.push_back(enc_movz(3, 0x13, 0));
+    c.push_back(enc_str_uoff32(3, 2, 0));
+    emit_mov64(c, 2, 0x080b0000ULL);
+    c.push_back(enc_movz(3, 0x0800, 1)); /* 1u << 27 */
+    c.push_back(enc_str_uoff32(3, 2, 0x80));
+    c.push_back(enc_str_uoff32(3, 2, 0x100));
+    c.push_back(enc_movz(3, 0xff, 0));
+    c.push_back(enc_msr(1, 0, 4, 6, 0, 3));   /* msr icc_pmr_el1, x3 */
+    c.push_back(enc_movz(3, 1, 0));
+    c.push_back(enc_msr(1, 0, 12, 12, 7, 3)); /* msr icc_igrpen1_el1, x3 */
+    c.push_back(enc_msr(1, 3, 14, 3, 2, 3));  /* msr cntv_cval_el0, x3 (1 -> past!) */
+    c.push_back(enc_msr(1, 3, 14, 3, 1, 3));  /* msr cntv_ctl_el0, x3 (ENABLE=1) */
+    c.push_back(0xd50342ffu);                 /* msr daifclr, #2 (unmask IRQ) */
+
+    emit_mov64(c, 19, count_addr);
+    emit_mov64(c, 20, 200000);
+    const size_t spin = c.size();
+    c.push_back(enc_ldr_uoff64(0, 19, 0));
+    c.push_back(0xf1000c1fu); /* cmp x0, #3 */
+    c.push_back(0x5400006au); /* b.ge done (+3 insns) */
+    c.push_back(enc_sub_imm_s(20, 20, 1));
+    c.push_back(enc_cbnz64(20, static_cast<int32_t>(spin) - static_cast<int32_t>(c.size())));
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    CpuRegs regs{};
+    Stats stats{};
+    CodeCacheStats cs{};
+    std::string err;
+    CHECK(f.run(&regs, &stats, &err, &cs, 2000000) == 0);
+    CHECK(regs.exit_code == 3);
+}
+
 /* t236: Diagnostic R2/R3 checks — XLT_STOP_PC halts before executing target PC with rc 70,
  * and request_halt() stops execution cleanly with rc 70. */
 void test_diag_stop_pc_and_halt()
@@ -1510,6 +1582,7 @@ int main()
     test_exclusive_pa_aliasing();
     test_softtlb_mmu_throughput_bench();
     test_ic_ivau_selective_and_smc();
+    test_timer_rearm_past_deadline();
     test_diag_stop_pc_and_halt();
 
     if (g_failures != 0) {

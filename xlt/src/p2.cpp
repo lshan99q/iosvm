@@ -402,10 +402,16 @@ struct P2Engine::Impl {
     }
 
     /* A level source is deasserted when its deadline is moved into the future
-     * or the timer is disabled/reprogrammed.  Clear a stale pending bit so a
-     * rearm cannot immediately re-deliver the previous expiry. */
-    void timer_rearm()
+     * or the timer is disabled/reprogrammed.  If the guest explicitly writes a
+     * new deadline that has already elapsed (e.g. across a JIT compile pause),
+     * clearing gic_line[intid] first guarantees timer_update() observes a fresh
+     * 0->1 assertion instead of leaving gic_line_armed[intid] stuck at 0. */
+    void timer_rearm(unsigned intid)
     {
+        if (intid < kGicIntids) {
+            gic_line[intid] = 0;
+            gic_line_armed[intid] = 0;
+        }
         timer_update();
     }
 
@@ -1844,29 +1850,29 @@ struct P2Engine::Impl {
             return true;
         case 0xdf11: /* CNTP_CTL_EL0 */
             cntp_ctl = static_cast<uint32_t>(value) & 7u;
-            timer_rearm();
+            timer_rearm(30);
             return true;
         case 0xdf10: /* CNTP_TVAL_EL0: signed 32-bit tick delta */
             cntp_cval = monotonic_ticks() +
                         static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
-            timer_rearm();
+            timer_rearm(30);
             return true;
         case 0xdf12: /* CNTP_CVAL_EL0 */
             cntp_cval = value;
-            timer_rearm();
+            timer_rearm(30);
             return true;
         case 0xdf19: /* CNTV_CTL_EL0 */
             cntv_ctl = static_cast<uint32_t>(value) & 7u;
-            timer_rearm();
+            timer_rearm(27);
             return true;
         case 0xdf18: /* CNTV_TVAL_EL0 */
             cntv_cval = monotonic_ticks() +
                         static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
-            timer_rearm();
+            timer_rearm(27);
             return true;
         case 0xdf1a: /* CNTV_CVAL_EL0 */
             cntv_cval = value;
-            timer_rearm();
+            timer_rearm(27);
             return true;
         case 0xc708: /* CNTKCTL_EL1 */
             cntkctl = value;
