@@ -1,0 +1,7 @@
+bfm-w-low=0x00000000ffffff56
+bfm-w-high=0x00000000ffffff12
+bfm-x=0xffffffffffff9abc
+bfxil-w=0x00000000ffffff67
+bfi-w=0x00000000ff78ffff
+ubfm-w-uxtb=0x0000000000000056
+sbfm-w=0x0000000000000067

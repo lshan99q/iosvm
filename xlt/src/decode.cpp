@@ -1050,6 +1050,19 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
             lsb = immr;
             width = imms - immr + 1u;
             out->mnemonic = "bfxil";
+            out->opcode = Opcode::kBfxil;
+            out->operand_count = 4;
+            out->operands[0].kind = OperandKind::kReg;
+            out->operands[0].reg =
+                RegRef{static_cast<Gpr>((word >> 0) & 0x1fu), static_cast<uint8_t>(bits)};
+            out->operands[1].kind = OperandKind::kReg;
+            out->operands[1].reg =
+                RegRef{static_cast<Gpr>((word >> 5) & 0x1fu), static_cast<uint8_t>(bits)};
+            out->operands[2].kind = OperandKind::kImm;
+            out->operands[2].imm = lsb;
+            out->operands[3].kind = OperandKind::kImm;
+            out->operands[3].imm = width;
+            return true;
         }
         out->opcode = Opcode::kBfm;
     } else if (opc == 2u) {

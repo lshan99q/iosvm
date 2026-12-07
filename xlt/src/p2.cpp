@@ -2304,7 +2304,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const uint64_t dst = read(0);
         const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm);
         const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
-        write(0, (dst & ~(mask_width(width) << lsb)) | ((src & mask_width(width)) << lsb));
+        /* BFXIL places source bits [lsb+width-1:lsb] into the low width bits. */
+        write(0, (dst & ~mask_width(width)) | ((src >> lsb) & mask_width(width)));
         return true;
     }
     case Opcode::kExtr: {

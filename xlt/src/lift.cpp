@@ -1127,7 +1127,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *vm = w ? (Value *)c32(r, (uint32_t)vmask) : (Value *)c64(r, vmask);
         Value *res;
         bool sign = insn.opcode == Opcode::kSbfx || insn.opcode == Opcode::kSbfm;
-        bool bfm = insn.opcode == Opcode::kBfxil || insn.opcode == Opcode::kBfm;
+        /* BFXIL inserts at bit 0 (source bits [lsb+width-1:lsb] are placed in
+         * the low width bits), whereas BFI/BFM place the field at lsb. */
+        bool bfxil = insn.opcode == Opcode::kBfxil;
+        bool bfm = bfxil || insn.opcode == Opcode::kBfm;
         if (insn.bitfield_insert && !bfm) {
             /* SBFIZ/UBFIZ/SXT* insert a field in zeros: sign/zero-extend the
              * field first, then shift it into place. */
@@ -1146,6 +1149,13 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                     b.CreateAShr(b.CreateShl(res, w ? (Value *)c32(r, top) : (Value *)c64(r, top)),
                                  w ? (Value *)c32(r, top) : (Value *)c64(r, top));
             }
+        } else if (bfxil) {
+            Value *old = read(0);
+            if (w)
+                old = trunc32(r, old);
+            Value *t = b.CreateAnd(b.CreateLShr(a, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb)), vm);
+            Value *kept = b.CreateAnd(old, w ? (Value *)c32(r, (uint32_t)~vmask) : (Value *)c64(r, ~vmask));
+            res = b.CreateOr(kept, t);
         } else {
             Value *old = read(0);
             if (w)
@@ -1157,7 +1167,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 keep &= 0xffffffffull;
             Value *kept =
                 b.CreateAnd(old, w ? (Value *)c32(r, (uint32_t)keep) : (Value *)c64(r, keep));
-            res = b.CreateOr(kept, b.CreateZExt(t, i64T(r)));
+            /* kept and t have the operand width (i32 for W forms, i64 for X);
+             * they must not be mixed, so no widening here. */
+            res = b.CreateOr(kept, t);
             if (w)
                 res = b.CreateTrunc(res, i32T(r));
         }
