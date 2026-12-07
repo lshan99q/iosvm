@@ -29,12 +29,26 @@ namespace xlt
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 
+struct TranslateOptions {
+    bool jit_mmu = false;            /* XLT_JIT_MMU=1 safety net enabled */
+    bool mmu_on = false;             /* SCTLR_EL1.M == 1 for this block */
+    bool soft_tlb = false;           /* P3.3 inline SoftTLB fast path enabled */
+    uint8_t opt_tier = 2;            /* 0=cold fast-mem2reg, 1=O1, 2=O2 (or XLT_OPT override) */
+    uint64_t pa_page = 0;            /* translated physical page of entry_pc when mmu_on */
+    uint64_t code_epoch = 0;         /* current code_epoch for ORC ResourceTracker binding */
+    void *tlb_table = nullptr;       /* &JitTlbState::tables[mmu_mode - 1][0] */
+    uint64_t *tlb_epoch_ptr = nullptr; /* &JitTlbState::tlb_epoch */
+    uint64_t *tlb_hits_ptr = nullptr;  /* optional &JitTlbState::tlb_hits (XLT_CACHE_STATS=1) */
+    uint64_t *page_splits = nullptr; /* optional counter of 4 KiB boundary splits in this region */
+};
+
 /* Translate the region starting at entry_pc. On success returns a module containing the
  * function "g<entry_pc>" and writes the number of guest instructions that were translated to
  * *instruction_count. On failure returns nullptr and fills *error. */
 std::unique_ptr<llvm::Module> translate_region(llvm::LLVMContext &context, uint64_t entry_pc,
                                                uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
-                                               uint64_t *instruction_count, std::string *error);
+                                               uint64_t *instruction_count, std::string *error,
+                                               const TranslateOptions &opts = TranslateOptions{});
 
 /* Host helpers called from generated code. The JIT registers these addresses as absolute
  * symbols; they are declared here so lift.cpp can emit calls with the right prototypes. */
@@ -50,6 +64,16 @@ void xlt_host_write(uint64_t addr, uint64_t value, uint64_t size);
 uint64_t xlt_sysreg_read(uint32_t reg);
 void xlt_sysreg_write(uint32_t reg, uint64_t value);
 void xlt_hvc(CpuRegs *regs, uint64_t imm);
+uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, uint64_t *out_val);
+uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc);
+void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, uint32_t set_far);
+void xlt_record_align_fault(uint64_t pc, uint64_t addr, uint32_t is_write);
+void xlt_request_p2_step();
+void xlt_tlbi();
+void xlt_ic_invalidate();
+void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size);
 }
 
 } // namespace xlt

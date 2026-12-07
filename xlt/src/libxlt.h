@@ -68,7 +68,38 @@ void xlt_unsupported(uint64_t pc, uint64_t insn);
 void xlt_at_unsupported(uint64_t pc, uint64_t at_op);
 void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_lse_align_fault(uint64_t pc, uint64_t addr, uint32_t size);
+uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, uint64_t *out_val);
+uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc);
+void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, uint32_t set_far);
+void xlt_record_align_fault(uint64_t pc, uint64_t addr, uint32_t is_write);
+void xlt_request_p2_step();
+void xlt_tlbi();
+void xlt_ic_invalidate();
+void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size);
 }
+
+/* P3.2/P3.3 keyed code-cache, Inline SoftTLB & ORC ResourceTracker telemetry. */
+struct CodeCacheStats {
+    uint64_t lookups = 0;
+    uint64_t l1_hits = 0;
+    uint64_t l2_hits = 0;
+    uint64_t misses = 0;
+    uint64_t recompiles = 0;
+    uint64_t tier_promotions = 0;
+    uint64_t page_splits = 0;
+    uint64_t epoch_flushes = 0;
+    uint64_t modules_reclaimed = 0;
+    uint64_t live_modules = 0;
+    uint64_t p2_steps = 0;
+    uint64_t sync_faults = 0;
+    uint64_t softtlb_hits = 0;
+    uint64_t softtlb_misses = 0;
+    uint64_t softtlb_fills = 0;
+    uint64_t softtlb_flushes = 0;
+    uint64_t ptw_walks = 0;
+};
 
 /* A host-neutral translation engine over one flat guest RAM window. */
 class LibXlt
@@ -90,6 +121,7 @@ class LibXlt
     int run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *stats, std::string *error);
 
     const Stats &stats() const;
+    const CodeCacheStats &cache_stats() const;
     uint64_t wall_ns() const;
     uint64_t translate_ns() const;
     uint64_t opt_jit_ns() const;

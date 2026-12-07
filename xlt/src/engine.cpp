@@ -329,6 +329,40 @@ int Engine::run(const RunOptions &options, std::string *error)
                  static_cast<unsigned long long>(stats_.instructions_executed),
                  static_cast<unsigned long long>(impl_->lib->dispatches()),
                  static_cast<unsigned long long>(regs_.exit_code));
+    if (std::getenv("XLT_CACHE_STATS") != nullptr) {
+        const CodeCacheStats &cs = impl_->lib->cache_stats();
+        const uint64_t hits = cs.l1_hits + cs.l2_hits;
+        const double hit_pct = cs.lookups != 0 ? (100.0 * static_cast<double>(hits) /
+                                                  static_cast<double>(cs.lookups))
+                                               : 0.0;
+        const uint64_t tlb_total = cs.softtlb_hits + cs.softtlb_misses;
+        const double tlb_pct = tlb_total != 0 ? (100.0 * static_cast<double>(cs.softtlb_hits) /
+                                                 static_cast<double>(tlb_total))
+                                              : 0.0;
+        std::fprintf(stderr,
+                     "xlt: cache lookups=%llu l1=%llu l2=%llu misses=%llu recompiles=%llu "
+                     "tiers=%llu hit_rate=%.2f%% page_splits=%llu epoch_flushes=%llu "
+                     "reclaimed_mods=%llu live_mods=%llu p2_steps=%llu sync_faults=%llu "
+                     "stlb_hits=%llu stlb_misses=%llu stlb_hit_rate=%.2f%% stlb_fills=%llu "
+                     "stlb_flushes=%llu ptw_walks=%llu\n",
+                     static_cast<unsigned long long>(cs.lookups),
+                     static_cast<unsigned long long>(cs.l1_hits),
+                     static_cast<unsigned long long>(cs.l2_hits),
+                     static_cast<unsigned long long>(cs.misses),
+                     static_cast<unsigned long long>(cs.recompiles),
+                     static_cast<unsigned long long>(cs.tier_promotions), hit_pct,
+                     static_cast<unsigned long long>(cs.page_splits),
+                     static_cast<unsigned long long>(cs.epoch_flushes),
+                     static_cast<unsigned long long>(cs.modules_reclaimed),
+                     static_cast<unsigned long long>(cs.live_modules),
+                     static_cast<unsigned long long>(cs.p2_steps),
+                     static_cast<unsigned long long>(cs.sync_faults),
+                     static_cast<unsigned long long>(cs.softtlb_hits),
+                     static_cast<unsigned long long>(cs.softtlb_misses), tlb_pct,
+                     static_cast<unsigned long long>(cs.softtlb_fills),
+                     static_cast<unsigned long long>(cs.softtlb_flushes),
+                     static_cast<unsigned long long>(cs.ptw_walks));
+    }
     std::fflush(stderr);
 
     if (regs_.exit_code > static_cast<uint64_t>(std::numeric_limits<int>::max())) {

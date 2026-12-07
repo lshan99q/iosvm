@@ -19,23 +19,85 @@
 namespace xlt
 {
 
+enum class JitExitReason : uint8_t {
+    kNormal = 0,
+    kSyncFault = 1,
+    kStepInP2 = 2,
+};
+
+/* P3.3 3-table Inline SoftTLB (indexed by mmu_mode - 1: 0=El1Pan0, 1=El1Pan1, 2=El0).
+ * Every entry is 32 bytes (2 entries per 64B cache line) and carries the tlb_epoch at fill time
+ * so TLBI / SCTLR / TTBR / TCR / MAIR invalidation is O(1) (tlb_epoch++ with zero memset). */
+constexpr uint32_t kSoftTlbBits = 11;
+constexpr uint32_t kSoftTlbEntries = 1u << kSoftTlbBits;
+constexpr uint64_t kSoftTlbMask = kSoftTlbEntries - 1;
+constexpr uint64_t kSoftTlbInvalid = 1ULL; /* low bit 1 never matches a 4 KiB aligned va_page */
+
+struct alignas(32) JitTlbEntry {
+    uint64_t tag_r = kSoftTlbInvalid;
+    uint64_t tag_w = kSoftTlbInvalid;
+    int64_t addend = 0;
+    uint64_t gen = 0;
+};
+static_assert(sizeof(JitTlbEntry) == 32, "JitTlbEntry must be 32 bytes for shift-indexed GEP");
+static_assert(std::is_standard_layout<JitTlbEntry>::value, "JIT computes offsets on JitTlbEntry");
+
+struct JitTlbState {
+    JitTlbEntry tables[3][kSoftTlbEntries];
+    uint64_t tlb_epoch = 1;
+    uint64_t tlb_hits = 0;    /* populated when XLT_CACHE_STATS=1 */
+    uint64_t tlb_misses = 0;  /* slow-path data accesses */
+    uint64_t tlb_fills = 0;   /* RAM entries inserted into Inline SoftTLB */
+    uint64_t tlb_flushes = 0; /* O(1) tlb_epoch increments */
+    uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
+};
+
 class P2Engine
 {
   public:
-    P2Engine(const HostOps *host, CpuRegs *regs);
+    P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb = nullptr);
     ~P2Engine();
     P2Engine(const P2Engine &) = delete;
     P2Engine &operator=(const P2Engine &) = delete;
 
     bool enabled() const;
+    bool p2_forced() const;
     void activate();
     bool mmu_on() const;
+    bool jit_mmu_enabled() const;
+    uint8_t mmu_mode() const;
+    uint64_t code_epoch() const;
+    void bump_code_epoch();
+    void tlbi();
 
     /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
     bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
     bool mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
     bool mmu_fetch(uint64_t pc, uint32_t *word);
     uint64_t epoch() const;
+
+    /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
+     * mutating architectural exception state mid-block, plus exact fault/step handoff. */
+    bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
+    bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
+    bool mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc);
+    bool read_phys_u32(uint64_t pa, uint32_t *word) const;
+    void deliver_insn_abort(uint64_t pc, uint32_t fsc);
+
+    JitExitReason exit_reason() const;
+    void clear_exit_reason();
+    void request_p2_step();
+    void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
+    void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
+    void commit_pending_fault();
+    int step_one(std::string *error);
+
+    bool has_illegal_state() const;
+    bool poll_irq();
+
+    /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
+    bool mmu_excl_pa(uint64_t va, uint64_t *pa);
+    uint64_t ptw_walks() const;
 
     /* Execute until halted or until SCTLR_EL1.M is cleared. Returns 0, or -1 with error set. */
     int run(uint64_t max_instructions, uint64_t *executed, std::string *error);
@@ -71,6 +133,17 @@ void p2_fpsr_or(uint32_t value);
 bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value);
 bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value);
 bool p2_set_irq(unsigned intid, bool level);
+bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
+bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
+bool p2_read_phys_u32(uint64_t pa, uint32_t *word);
+void p2_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
+void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
+void p2_request_step();
+void p2_tlbi();
+void p2_ic_invalidate();
+void p2_mmu_excl_reserve(uint64_t va, uint32_t size);
+uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size);
+uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size);
 
 } // namespace xlt
 

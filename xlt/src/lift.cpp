@@ -13,6 +13,7 @@
 
 #include "decode.h"
 #include "exclusive.h"
+#include "p2.h"
 #include "xlt_insn.h"
 
 #include "llvm/IR/BasicBlock.h"
@@ -66,14 +67,29 @@ struct Region {
     uint8_t *ram = nullptr;
     uint64_t ram_base_addr = kRamBase;
     uint64_t ram_size_addr = kRamSize;
+    bool jit_mmu = false;
+    bool mmu_on = false;
+    bool soft_tlb = false;
+    uint64_t page_base = 0;
+    uint64_t page_end = 0;
+    uint64_t pa_page = 0;
+    uint64_t cur_insn_pc = 0;
+    void *tlb_table_addr = nullptr;
+    uint64_t *tlb_epoch_addr = nullptr;
+    uint64_t *tlb_hits_addr = nullptr;
     Value *cpu_arg = nullptr;
     Value *ram_base = nullptr;
+    Value *tlb_base = nullptr;
+    Value *tlb_epoch = nullptr;
+    Value *tlb_hits_ptr = nullptr;
 
     AllocaInst *a_x[31] = {};
     AllocaInst *a_vlo[32] = {};
     AllocaInst *a_vhi[32] = {};
     AllocaInst *a_sp = nullptr;
     AllocaInst *a_nz = nullptr;
+    AllocaInst *a_slow_val = nullptr;
+    AllocaInst *a_loop_budget = nullptr;
     BasicBlock *exit_bb = nullptr;
     std::vector<std::pair<Value *, BasicBlock *>> exits;
 
@@ -96,6 +112,7 @@ struct Region {
     bool any_flag_write = false;
 
     uint64_t *instruction_count = nullptr;
+    uint64_t *page_splits = nullptr;
 
     Region(LLVMContext &ctx, Module *module, Function *fn) : C(ctx), M(module), B(ctx), F(fn) {}
 };
@@ -567,8 +584,83 @@ Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> par
     return f;
 }
 
+void emitExit(Region &r, Value *next_pc);
+
 Value *emitLoad(Region &r, Value *addr, unsigned size)
 {
+    if (r.mmu_on) {
+        if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
+            /* P3.3 Inline SoftTLB fast path: 3-table direct-mapped cache indexed by
+             * (va >> 12) & kSoftTlbMask, checking (tag_r == cmp_tag && gen == tlb_epoch).
+             * Cross-page accesses fold bit 0 = 1 into cmp_tag so they always miss to slow. */
+            Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
+            Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
+            Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
+            Value *tag = r.B.CreateAlignedLoad(i64T(r), ent, Align(8));
+            Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
+            Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
+            Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
+            Value *cmp_tag = va_page;
+            if (size > 1) {
+                Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
+                Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, size - 1)), c64(r, 12));
+                cmp_tag = r.B.CreateOr(va_page, cross);
+            }
+            Value *hit = r.B.CreateAnd(r.B.CreateICmpEQ(tag, cmp_tag),
+                                       r.B.CreateICmpEQ(gen, r.tlb_epoch));
+            BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
+            BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
+            BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
+            BasicBlock *slowokbb = BasicBlock::Create(r.C, "m.slowok", r.F);
+            BasicBlock *mergebb = BasicBlock::Create(r.C, "m.merge", r.F);
+            r.B.CreateCondBr(hit, fastbb, slowbb);
+
+            r.B.SetInsertPoint(fastbb);
+            if (r.tlb_hits_ptr != nullptr) {
+                Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
+                r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 1)), r.tlb_hits_ptr, Align(8));
+            }
+            Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+            Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+            Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
+            Value *fast_val = r.B.CreateAlignedLoad(intT(r, size * 8), hp, Align(1));
+            r.B.CreateBr(mergebb);
+
+            r.B.SetInsertPoint(slowbb);
+            Function *slow = declFn(r, "xlt_mmu_slow_ld", i32T(r),
+                                    {i64T(r), i32T(r), i64T(r), ptrT(r)});
+            Value *faulted =
+                r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), r.a_slow_val});
+            r.B.CreateCondBr(r.B.CreateICmpNE(faulted, c32(r, 0)), faultbb, slowokbb);
+
+            r.B.SetInsertPoint(faultbb);
+            emitExit(r, c64(r, r.cur_insn_pc));
+
+            r.B.SetInsertPoint(slowokbb);
+            Value *raw = r.B.CreateAlignedLoad(i64T(r), r.a_slow_val, Align(8));
+            Value *slow_val = size == 8 ? raw : r.B.CreateTrunc(raw, intT(r, size * 8));
+            r.B.CreateBr(mergebb);
+
+            r.B.SetInsertPoint(mergebb);
+            PHINode *phi = r.B.CreatePHI(intT(r, size * 8), 2);
+            phi->addIncoming(fast_val, fastbb);
+            phi->addIncoming(slow_val, slowokbb);
+            return phi;
+        }
+        Function *slow = declFn(r, "xlt_mmu_slow_ld", i32T(r),
+                                {i64T(r), i32T(r), i64T(r), ptrT(r)});
+        Value *faulted =
+            r.B.CreateCall(slow, {addr, c32(r, size), c64(r, r.cur_insn_pc), r.a_slow_val});
+        Value *is_fault = r.B.CreateICmpNE(faulted, c32(r, 0));
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
+        BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
+        r.B.CreateCondBr(is_fault, faultbb, okbb);
+        r.B.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
+        r.B.SetInsertPoint(okbb);
+        Value *raw = r.B.CreateAlignedLoad(i64T(r), r.a_slow_val, Align(8));
+        return size == 8 ? raw : r.B.CreateTrunc(raw, intT(r, size * 8));
+    }
     Value *off = r.B.CreateSub(addr, c64(r, r.ram_base_addr));
     Value *ok = r.B.CreateICmpULE(off, c64(r, r.ram_size_addr - size));
     BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
@@ -593,6 +685,77 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
 
 void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_exclusive = true)
 {
+    if (r.mmu_on) {
+        if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
+            Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
+            Value *byte_off = r.B.CreateShl(idx, c64(r, 5));
+            Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
+            Value *tag_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, tag_w)));
+            Value *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
+            Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
+            Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
+            Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
+            Value *cmp_tag = va_page;
+            if (size > 1) {
+                Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
+                Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, size - 1)), c64(r, 12));
+                cmp_tag = r.B.CreateOr(va_page, cross);
+            }
+            Value *hit = r.B.CreateAnd(r.B.CreateICmpEQ(tag, cmp_tag),
+                                       r.B.CreateICmpEQ(gen, r.tlb_epoch));
+            if (notify_exclusive) {
+                /* If a local exclusive reservation is armed, fall through to slow path so
+                 * xlt_excl_invalidate receives the exact translated PA. */
+                GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
+                if (!active)
+                    active = new GlobalVariable(*r.M, i32T(r), false, GlobalValue::ExternalLinkage,
+                                                nullptr, "xlt_excl_active");
+                Value *armed = r.B.CreateAlignedLoad(i32T(r), active, Align(4));
+                hit = r.B.CreateAnd(hit, r.B.CreateICmpEQ(armed, c32(r, 0)));
+            }
+            BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
+            BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
+            BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
+            BasicBlock *donebb = BasicBlock::Create(r.C, "m.done", r.F);
+            r.B.CreateCondBr(hit, fastbb, slowbb);
+
+            r.B.SetInsertPoint(fastbb);
+            if (r.tlb_hits_ptr != nullptr) {
+                Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
+                r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 1)), r.tlb_hits_ptr, Align(8));
+            }
+            Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+            Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+            Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
+            Value *v = size == 8 ? val : r.B.CreateTrunc(val, intT(r, size * 8));
+            r.B.CreateAlignedStore(v, hp, Align(1));
+            r.B.CreateBr(donebb);
+
+            r.B.SetInsertPoint(slowbb);
+            Function *slow = declFn(r, "xlt_mmu_slow_st", i32T(r),
+                                    {i64T(r), i64T(r), i32T(r), i64T(r)});
+            Value *faulted = r.B.CreateCall(slow, {addr, val, c32(r, size), c64(r, r.cur_insn_pc)});
+            r.B.CreateCondBr(r.B.CreateICmpNE(faulted, c32(r, 0)), faultbb, donebb);
+
+            r.B.SetInsertPoint(faultbb);
+            emitExit(r, c64(r, r.cur_insn_pc));
+
+            r.B.SetInsertPoint(donebb);
+            return;
+        }
+        (void)notify_exclusive;
+        Function *slow = declFn(r, "xlt_mmu_slow_st", i32T(r),
+                                {i64T(r), i64T(r), i32T(r), i64T(r)});
+        Value *faulted = r.B.CreateCall(slow, {addr, val, c32(r, size), c64(r, r.cur_insn_pc)});
+        Value *is_fault = r.B.CreateICmpNE(faulted, c32(r, 0));
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
+        BasicBlock *okbb = BasicBlock::Create(r.C, "m.ok", r.F);
+        r.B.CreateCondBr(is_fault, faultbb, okbb);
+        r.B.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
+        r.B.SetInsertPoint(okbb);
+        return;
+    }
     if (notify_exclusive) {
         GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
         if (!active)
@@ -629,12 +792,22 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
 
 void emitExclusiveReserve(Region &r, Value *addr, unsigned size)
 {
+    if (r.mmu_on) {
+        Function *f = declFn(r, "xlt_mmu_excl_reserve", r.B.getVoidTy(), {i64T(r), i32T(r)});
+        r.B.CreateCall(f, {addr, c32(r, size)});
+        return;
+    }
     Function *f = declFn(r, "xlt_excl_reserve", r.B.getVoidTy(), {i64T(r), i64T(r)});
     r.B.CreateCall(f, {addr, c64(r, size)});
 }
 
 Value *emitExclusiveClaim(Region &r, Value *addr, unsigned size, bool pair)
 {
+    if (r.mmu_on) {
+        Function *f = declFn(r, pair ? "xlt_mmu_excl_claim_pair" : "xlt_mmu_excl_claim", i32T(r),
+                             {i64T(r), i32T(r)});
+        return r.B.CreateCall(f, {addr, c32(r, size)});
+    }
     Function *f =
         declFn(r, pair ? "xlt_excl_claim_pair" : "xlt_excl_claim", i32T(r), {i64T(r), i64T(r)});
     return r.B.CreateCall(f, {addr, c64(r, size)});
@@ -646,10 +819,10 @@ void emitExclusiveClear(Region &r)
     r.B.CreateCall(f, {});
 }
 
-/* LSE atomics and exclusive accesses require natural alignment; the flat JIT has no guest
- * exception model, so a misaligned access is reported through the host-facing helper (the P2
- * engine delivers the architectural abort with DFSC 0x21 instead). */
-void emitAlignFaultCheck(Region &r, Value *addr, unsigned align, uint64_t pc)
+/* LSE atomics and exclusive accesses require natural alignment; under XLT_JIT_MMU=1 we
+ * record a pending alignment fault (DFSC 0x21) and exit through finalizeRegion so P2 delivers
+ * the exact architectural Data Abort. On the legacy flat path, keep the host-facing trap. */
+void emitAlignFaultCheck(Region &r, Value *addr, unsigned align, uint64_t pc, bool is_write = false)
 {
     Value *mask = c64(r, (uint64_t)(align - 1));
     Value *mis = r.B.CreateICmpNE(r.B.CreateAnd(addr, mask), c64(r, 0));
@@ -657,10 +830,17 @@ void emitAlignFaultCheck(Region &r, Value *addr, unsigned align, uint64_t pc)
     BasicBlock *ok = BasicBlock::Create(r.C, "align.ok", r.F);
     r.B.CreateCondBr(mis, bad, ok);
     r.B.SetInsertPoint(bad);
-    Function *f = declFn(r, "xlt_lse_align_fault", r.B.getVoidTy(),
-                         {i64T(r), i64T(r), i32T(r)}, true);
-    r.B.CreateCall(f, {c64(r, pc), addr, c32(r, align)});
-    r.B.CreateUnreachable();
+    if (r.mmu_on) {
+        Function *f = declFn(r, "xlt_record_align_fault", r.B.getVoidTy(),
+                             {i64T(r), i64T(r), i32T(r)});
+        r.B.CreateCall(f, {c64(r, pc), addr, c32(r, is_write ? 1u : 0u)});
+        emitExit(r, c64(r, pc));
+    } else {
+        Function *f = declFn(r, "xlt_lse_align_fault", r.B.getVoidTy(),
+                             {i64T(r), i64T(r), i32T(r)}, true);
+        r.B.CreateCall(f, {c64(r, pc), addr, c32(r, align)});
+        r.B.CreateUnreachable();
+    }
     r.B.SetInsertPoint(ok);
 }
 
@@ -725,10 +905,60 @@ void emitExit(Region &r, Value *next_pc)
     r.B.CreateBr(r.exit_bb);
 }
 
+void emitFallbackToP2(Region &r, uint64_t pc)
+{
+    Function *f = declFn(r, "xlt_request_p2_step", r.B.getVoidTy(), {});
+    r.B.CreateCall(f, {});
+    emitExit(r, c64(r, pc));
+}
+
+/* Resolve a direct branch target. Under XLT_JIT_MMU=1 enforce single-page boundaries (when
+ * mmu_on), cap total region size, and insert a backward-edge IRQ budget check on intra-page
+ * loops so a tight spin loop cannot starve timer/device interrupts. */
+BasicBlock *branchTarget(Region &r, uint64_t target, uint64_t cur_pc)
+{
+    if (!r.jit_mmu)
+        return ensureBB(r, target);
+
+    const bool cross_page = r.mmu_on && (target < r.page_base || target >= r.page_end);
+    const bool over_cap =
+        !r.bbs.count(target) &&
+        (r.bbs.size() >= 64 || (r.instruction_count != nullptr && *r.instruction_count >= 128));
+    if (cross_page || over_cap) {
+        if (cross_page && r.page_splits != nullptr)
+            (*r.page_splits)++;
+        BasicBlock *saved = r.B.GetInsertBlock();
+        BasicBlock *tramp = BasicBlock::Create(r.C, "br.exit", r.F);
+        r.B.SetInsertPoint(tramp);
+        emitExit(r, c64(r, target));
+        r.B.SetInsertPoint(saved);
+        return tramp;
+    }
+
+    BasicBlock *dst = ensureBB(r, target);
+    if (target <= cur_pc && r.a_loop_budget != nullptr) {
+        BasicBlock *saved = r.B.GetInsertBlock();
+        BasicBlock *chk = BasicBlock::Create(r.C, "loop.chk", r.F);
+        BasicBlock *lexit = BasicBlock::Create(r.C, "loop.exit", r.F);
+        r.B.SetInsertPoint(chk);
+        Value *rem = r.B.CreateAlignedLoad(i32T(r), r.a_loop_budget, Align(4));
+        Value *next = r.B.CreateSub(rem, c32(r, 1));
+        r.B.CreateAlignedStore(next, r.a_loop_budget, Align(4));
+        Value *expired = r.B.CreateICmpEQ(next, c32(r, 0));
+        r.B.CreateCondBr(expired, lexit, dst);
+        r.B.SetInsertPoint(lexit);
+        emitExit(r, c64(r, target));
+        r.B.SetInsertPoint(saved);
+        return chk;
+    }
+    return dst;
+}
+
 bool lift(Region &r, const Insn &insn, uint64_t pc);
 
 bool lift(Region &r, const Insn &insn, uint64_t pc)
 {
+    r.cur_insn_pc = pc;
     IRBuilder<> &b = r.B;
     unsigned n = insn.operand_count;
     auto is_reg = [&](unsigned i) {
@@ -742,21 +972,68 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     auto write = [&](unsigned i, Value *v) { writeRegRef(r, op(i).reg, v); };
 
     switch (insn.opcode) {
-    // --- no-ops -------------------------------------------------------------
+    // --- no-ops / cache / barriers / system ---------------------------------
     case Opcode::kNop:
-    case Opcode::kWfe:
-    case Opcode::kWfi:
     case Opcode::kSev:
     case Opcode::kSevl:
     case Opcode::kYield:
-    case Opcode::kIsb:
     case Opcode::kDsb:
     case Opcode::kDmb:
-    case Opcode::kTlbi:
-    case Opcode::kDc:
-    case Opcode::kIc:
         return false;
+    case Opcode::kWfe:
+    case Opcode::kWfi:
+        if (r.jit_mmu) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
+        return false;
+    case Opcode::kIsb:
+        if (r.jit_mmu) {
+            emitExit(r, c64(r, pc + 4));
+            return true;
+        }
+        return false;
+    case Opcode::kTlbi:
+        if (r.jit_mmu) {
+            Function *f = declFn(r, "xlt_tlbi", b.getVoidTy(), {});
+            b.CreateCall(f, {});
+            emitExit(r, c64(r, pc + 4));
+            return true;
+        }
+        return false;
+    case Opcode::kIc:
+        if (r.jit_mmu) {
+            Function *f = declFn(r, "xlt_ic_invalidate", b.getVoidTy(), {});
+            b.CreateCall(f, {});
+            emitExit(r, c64(r, pc + 4));
+            return true;
+        }
+        return false;
+    case Opcode::kDc: {
+        /* DC ZVA (0xd50b7420 | Rt) zeroes a 64-byte cache line containing VA.
+         * Other DC operations (CIVAC/CVAU/...) remain no-ops so hot flush loops stay fast. */
+        if ((insn.raw & 0xffffffe0u) == 0xd50b7420u) {
+            Value *addr = nullptr;
+            for (unsigned i = 0; i < n; i++) {
+                if (op(i).kind == OperandKind::kReg) {
+                    addr = read(i);
+                    break;
+                }
+            }
+            if (addr != nullptr) {
+                Value *line = b.CreateAnd(addr, c64(r, ~63ULL));
+                for (unsigned off = 0; off < 64; off += 8) {
+                    emitStore(r, b.CreateAdd(line, c64(r, off)), c64(r, 0), 8, true);
+                }
+            }
+        }
+        return false;
+    }
     case Opcode::kAt: {
+        if (r.jit_mmu) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
         /* PAR_EL1 and the stage-1 walker live in the P2 engine; the flat JIT cannot
          * produce a guest translation, so trap with a precise diagnostic. */
         Function *f =
@@ -765,15 +1042,25 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         emitExit(r, c64(r, 0));
         return true;
     }
+    case Opcode::kEret: {
+        if (r.jit_mmu) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
+        Function *f = declFn(r, "xlt_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
+        b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});
+        emitExit(r, c64(r, 0));
+        return true;
+    }
 
     // --- branches -----------------------------------------------------------
     case Opcode::kB:
-        b.CreateBr(ensureBB(r, insn.target));
+        b.CreateBr(branchTarget(r, insn.target, pc));
         return true;
     case Opcode::kBCond: {
         Value *cond = evalCond(r, insn.cond);
-        BasicBlock *tt = ensureBB(r, insn.target);
-        BasicBlock *ft = ensureBB(r, pc + 4);
+        BasicBlock *tt = branchTarget(r, insn.target, pc);
+        BasicBlock *ft = branchTarget(r, pc + 4, pc);
         b.CreateCondBr(cond, tt, ft);
         return true;
     }
@@ -802,7 +1089,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *cond = b.CreateICmpEQ(v, w ? (Value *)c32(r, 0) : (Value *)c64(r, 0));
         if (insn.opcode == Opcode::kCbnz)
             cond = b.CreateXor(cond, b.getTrue());
-        b.CreateCondBr(cond, ensureBB(r, insn.target), ensureBB(r, pc + 4));
+        b.CreateCondBr(cond, branchTarget(r, insn.target, pc), branchTarget(r, pc + 4, pc));
         return true;
     }
     case Opcode::kTbz:
@@ -815,7 +1102,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *bitv = b.CreateTrunc(
             b.CreateLShr(v, w ? (Value *)c32(r, bit) : (Value *)c64(r, bit)), b.getInt1Ty());
         Value *cond = insn.opcode == Opcode::kTbz ? b.CreateXor(bitv, b.getTrue()) : bitv;
-        b.CreateCondBr(cond, ensureBB(r, insn.target), ensureBB(r, pc + 4));
+        b.CreateCondBr(cond, branchTarget(r, insn.target, pc), branchTarget(r, pc + 4, pc));
         return true;
     }
     case Opcode::kHlt: {
@@ -833,7 +1120,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         r.written.insert(0);
         Value *halted = b.CreateAlignedLoad(
             i32T(r), cpuField(r, (unsigned)offsetof(CpuRegs, halted)), Align(4));
-        BasicBlock *cont = ensureBB(r, pc + 4);
+        BasicBlock *cont = branchTarget(r, pc + 4, pc);
         BasicBlock *halt = BasicBlock::Create(r.C, "halt", r.F);
         b.CreateCondBr(b.CreateICmpNE(halted, c32(r, 0)), halt, cont);
         b.SetInsertPoint(halt);
@@ -854,6 +1141,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                                       b.CreateShl(b.CreateZExt(r.fl.v, i32T(r)), c32(r, 28))));
             v = b.CreateZExt(p, i64T(r));
         } else {
+            if (sr == 0xc208 || sr == 0xe208) {
+                b.CreateAlignedStore(getSPV(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
+                                     Align(8));
+            }
             Function *f = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
             v = b.CreateCall(f, {c32(r, (uint32_t)sr)});
         }
@@ -862,12 +1153,18 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
     case Opcode::kMsr: {
         if (op(0).kind == OperandKind::kPstate) {
+            if (op(0).pstate == 0x05) {
+                b.CreateAlignedStore(getSPV(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
+                                     Align(8));
+            }
             Function *pf = declFn(r, "xlt_pstate_write", b.getVoidTy(), {i32T(r), i64T(r)});
             b.CreateCall(pf, {c32(r, op(0).pstate), is_imm(1) ? c64(r, op(1).imm) : c64(r, 0)});
             /* SPSel changes the active bank and therefore CpuRegs.sp. Reload it so the
              * region epilogue cannot write the stale cached SP back over the switch. */
-            setSPV(r, b.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
-                                          Align(8)));
+            if (op(0).pstate == 0x05) {
+                setSPV(r, b.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
+                                              Align(8)));
+            }
             emitExit(r, c64(r, pc + 4));
             return true;
         }
@@ -876,6 +1173,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         }
         uint64_t sr = op(0).sysreg;
         Value *v = is_reg(1) ? read(1) : c64(r, 0);
+        if (sr == 0xc208 || sr == 0xe208) {
+            b.CreateAlignedStore(getSPV(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
+        }
         Function *f = declFn(r, "xlt_sysreg_write", b.getVoidTy(), {i32T(r), i64T(r)});
         b.CreateCall(f, {c32(r, (uint32_t)sr), v});
         /* MSR NZCV bypasses the SSA flag cache: reload the architectural word into the
@@ -893,10 +1193,16 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             setSPV(r, b.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)),
                                           Align(8)));
         }
-        /* A translation-control write changes how the next fetch is interpreted. End the flat
-         * block so the dispatcher can re-enter the MMU-aware interpreter at the next instruction.
-         */
-        if (sr == 0xc080 || sr == 0xc100 || sr == 0xc101 || sr == 0xc102 || sr == 0xc600) {
+        /* A translation-control or interrupt/state-control write changes how subsequent
+         * instructions execute or whether an IRQ can fire; end the block here. */
+        const bool mmu_ctl = sr == 0xc080 || sr == 0xc100 || sr == 0xc101 || sr == 0xc102 ||
+                             sr == 0xc600;
+        const bool jit_ctl = r.jit_mmu && (sr == 0xc510 || sr == 0xda11 || sr == 0xc213 ||
+                                           sr == 0xda13 || sr == 0xc661 || sr == 0xc65d ||
+                                           sr == 0xc667 || sr == 0xc230 || sr == 0xdf10 ||
+                                           sr == 0xdf11 || sr == 0xdf12 || sr == 0xdf18 ||
+                                           sr == 0xdf19 || sr == 0xdf1a);
+        if (mmu_ctl || jit_ctl) {
             emitExit(r, c64(r, pc + 4));
             return true;
         }
@@ -1470,7 +1776,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         b.CreateCondBr(ok, okbb, failbb);
         b.SetInsertPoint(okbb);
         /* The monitor passed: the architecture guarantees the alignment fault. */
-        emitAlignFaultCheck(r, addr, size, pc);
+        emitAlignFaultCheck(r, addr, size, pc, true);
         emitStore(r, addr, read(1), size, false);
         BasicBlock *okend = b.GetInsertBlock();
         b.CreateBr(donebb);
@@ -1498,7 +1804,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         BasicBlock *donebb = BasicBlock::Create(r.C, "x.done", r.F);
         b.CreateCondBr(ok, okbb, failbb);
         b.SetInsertPoint(okbb);
-        emitAlignFaultCheck(r, addr, size * 2, pc);
+        emitAlignFaultCheck(r, addr, size * 2, pc, true);
         emitStore(r, addr, read(1), size, false);
         emitStore(r, b.CreateAdd(addr, c64(r, size)), read(2), size, false);
         BasicBlock *okend = b.GetInsertBlock();
@@ -1625,6 +1931,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kLse: {
+        if (r.mmu_on) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
         Function *f = declFn(r, "xlt_lse_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
         b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});
         b.CreateUnreachable();
@@ -2681,10 +2991,23 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
 
     // --- unsupported / traps ------------------------------------------------
-    case Opcode::kUnsupported:
     case Opcode::kBrk:
-    case Opcode::kSvc:
+    case Opcode::kSvc: {
+        if (r.jit_mmu) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
+        Function *f = declFn(r, "xlt_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
+        b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});
+        emitExit(r, c64(r, 0));
+        return true;
+    }
+    case Opcode::kUnsupported:
     default: {
+        if (r.mmu_on) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
         Function *f = declFn(r, "xlt_unsupported", b.getVoidTy(), {i64T(r), i64T(r)}, true);
         b.CreateCall(f, {c64(r, pc), c64(r, insn.raw)});
         emitExit(r, c64(r, 0));
@@ -2734,6 +3057,15 @@ void buildEntry(Region &r, uint64_t entry_pc)
     r.B.SetInsertPoint(entry);
     r.exit_bb = BasicBlock::Create(r.C, "exit", r.F);
     r.ram_base = r.B.CreateIntToPtr(c64(r, (uint64_t)r.ram), ptrT(r));
+    if (r.soft_tlb && r.tlb_table_addr != nullptr && r.tlb_epoch_addr != nullptr) {
+        r.tlb_base = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_table_addr), ptrT(r));
+        Value *ep_ptr = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_epoch_addr), ptrT(r));
+        r.tlb_epoch = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        if (r.tlb_hits_addr != nullptr) {
+            r.tlb_hits_ptr =
+                r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_hits_addr), ptrT(r));
+        }
+    }
     for (int i = 0; i < 31; i++) {
         r.a_x[i] = r.B.CreateAlloca(i64T(r), nullptr, "a" + std::to_string(i));
         Value *v = r.B.CreateAlignedLoad(
@@ -2751,6 +3083,13 @@ void buildEntry(Region &r, uint64_t entry_pc)
     }
     r.a_sp = r.B.CreateAlloca(i64T(r), nullptr, "asp");
     r.a_nz = r.B.CreateAlloca(i32T(r), nullptr, "anz");
+    if (r.mmu_on) {
+        r.a_slow_val = r.B.CreateAlloca(i64T(r), nullptr, "aslow");
+    }
+    if (r.jit_mmu) {
+        r.a_loop_budget = r.B.CreateAlloca(i32T(r), nullptr, "aloop");
+        r.B.CreateAlignedStore(c32(r, 4096u), r.a_loop_budget, Align(4));
+    }
     r.B.CreateAlignedStore(
         r.B.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8)),
         r.a_sp, Align(8));
@@ -2764,7 +3103,8 @@ void buildEntry(Region &r, uint64_t entry_pc)
 
 std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t entry_pc,
                                                uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
-                                               uint64_t *instruction_count, std::string *error)
+                                               uint64_t *instruction_count, std::string *error,
+                                               const TranslateOptions &opts)
 {
     auto module = std::make_unique<Module>("r" + std::to_string(entry_pc), context);
     FunctionType *ft =
@@ -2777,9 +3117,19 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.ram = ram;
     r.ram_base_addr = ram_base;
     r.ram_size_addr = ram_size;
+    r.jit_mmu = opts.jit_mmu;
+    r.mmu_on = opts.jit_mmu && opts.mmu_on;
+    r.soft_tlb = r.mmu_on && opts.soft_tlb;
+    r.tlb_table_addr = opts.tlb_table;
+    r.tlb_epoch_addr = opts.tlb_epoch_ptr;
+    r.tlb_hits_addr = opts.tlb_hits_ptr;
+    r.page_base = entry_pc & ~0xfffULL;
+    r.page_end = r.page_base + 0x1000ULL;
+    r.pa_page = opts.pa_page & ~0xfffULL;
     r.cpu_arg = fn->getArg(0);
     uint64_t count = 0;
     r.instruction_count = &count;
+    r.page_splits = opts.page_splits;
     buildEntry(r, entry_pc);
 
     while (!r.wl.empty()) {
@@ -2793,6 +3143,11 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
             r.rvalid[i] = false;
             r.rv[i] = nullptr;
         }
+        for (int i = 0; i < 32; i++) {
+            r.vvalid[i] = false;
+            r.vlo[i] = nullptr;
+            r.vhi[i] = nullptr;
+        }
         r.spvalid = false;
         r.fl = Flags();
         uint64_t p = pc;
@@ -2803,7 +3158,14 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 break;
             }
             uint32_t word = 0;
-            if (p >= r.ram_base_addr && p + 4 <= r.ram_base_addr + r.ram_size_addr) {
+            if (r.mmu_on) {
+                const uint64_t pa = r.pa_page | (p & 0xfffULL);
+                if (pa >= r.ram_base_addr && pa + 4 <= r.ram_base_addr + r.ram_size_addr) {
+                    std::memcpy(&word, ram + (pa - r.ram_base_addr), 4);
+                } else if (!p2_read_phys_u32(pa, &word)) {
+                    word = static_cast<uint32_t>(xlt_host_read(pa, 4));
+                }
+            } else if (p >= r.ram_base_addr && p + 4 <= r.ram_base_addr + r.ram_size_addr) {
                 std::memcpy(&word, ram + (p - r.ram_base_addr), 4);
             } else {
                 /* Firmware can execute from pflash or another MMIO-backed region.
@@ -2816,6 +3178,12 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
             ++count;
             ended = lift(r, insn, p);
             p += 4;
+            if (!ended && r.mmu_on && p >= r.page_end) {
+                if (r.page_splits != nullptr)
+                    (*r.page_splits)++;
+                emitExit(r, c64(r, p));
+                ended = true;
+            }
             // Bound straight-line runs; huge single blocks make LLVM's scheduler and
             // register allocator superlinear, so re-enter through the dispatcher.
             if (!ended && p - pc > 256 * 4) {

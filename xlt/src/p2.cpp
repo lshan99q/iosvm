@@ -138,6 +138,9 @@ struct P2Engine::Impl {
     };
     TlbEntry tlb[512];
     uint32_t generation = 1;
+    JitTlbState *soft_tlb = nullptr;
+    std::unique_ptr<JitTlbState> owned_soft_tlb;
+    uint64_t ptw_walk_count = 0;
 
     /* Minimal single-CPU GICv3 model for the P2.3 oracle. QEMU's GICv3 CPU
      * interface is tied to a real ARMCPU's sysreg environment, which the xlt
@@ -284,9 +287,23 @@ struct P2Engine::Impl {
     bool has_exception = false;
     bool in_exception = false;
     bool force_active = false;
+    bool jit_mmu = false;
+    bool force_flat = false;
+    bool legacy_mmu_jit = false;
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
+    uint64_t code_epoch = 0;
+
+    /* P3.1 unified JIT-to-P2 exit/fault handoff state. Populated by slow paths without
+     * mutating architectural exception registers mid-block; committed in LibXlt::run()
+     * only after the region epilogue has flushed CpuRegs/SP/NZCV. */
+    JitExitReason exit_reason = JitExitReason::kNormal;
+    uint32_t pending_ec = 0;
+    uint32_t pending_iss = 0;
+    uint64_t pending_elr = 0;
+    uint64_t pending_far = 0;
+    bool pending_set_far = false;
 
     static uint64_t monotonic_ticks()
     {
@@ -809,7 +826,15 @@ struct P2Engine::Impl {
         return pstate & 0x3c0u;
     }
 
-    bool tlb_lookup(uint64_t va, bool write, bool execute, uint64_t *pa) const
+    struct WalkExtra {
+        uint32_t attrs = 0;
+        uint32_t sh = 0;
+        bool read_ok = false;
+        bool write_ok = false;
+    };
+
+    bool tlb_lookup(uint64_t va, bool write, bool execute, uint64_t *pa,
+                    WalkExtra *extra = nullptr) const
     {
         const TlbEntry &entry = tlb[(va >> 12) & 511];
         if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL))
@@ -829,6 +854,10 @@ struct P2Engine::Impl {
         if (!write && !execute && !read_ok)
             return false;
         *pa = entry.pa_page | (va & kPageMask);
+        if (extra != nullptr) {
+            extra->read_ok = read_ok;
+            extra->write_ok = write_ok;
+        }
         return true;
     }
 
@@ -853,6 +882,35 @@ struct P2Engine::Impl {
         epoch++;
         for (auto &entry : tlb)
             entry.valid = false;
+        if (soft_tlb != nullptr) {
+            /* O(1) flush across all 3 Inline SoftTLB tables (zero memset). */
+            soft_tlb->tlb_epoch++;
+            soft_tlb->tlb_flushes++;
+        }
+    }
+
+    void soft_tlb_fill(uint64_t va, uint64_t pa, bool can_r, bool can_w)
+    {
+        if (soft_tlb == nullptr || host == nullptr || host->ram == nullptr)
+            return;
+        const uint8_t mode = mmu_mode();
+        if (mode < 1 || mode > 3)
+            return;
+        const uint64_t pa_page = pa & ~0xfffULL;
+        /* Only cache flat RAM pages in the Inline SoftTLB; MMIO/GIC/pflash always take
+         * the slow path so device side-effects are preserved. */
+        if (pa_page < host->ram_base || pa_page - host->ram_base + kPageSize > host->ram_size)
+            return;
+        const uint64_t va_page = va & ~0xfffULL;
+        const intptr_t addend = reinterpret_cast<intptr_t>(host->ram) +
+                                static_cast<intptr_t>(pa_page - host->ram_base) -
+                                static_cast<intptr_t>(va_page);
+        JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
+        e.tag_r = can_r ? va_page : kSoftTlbInvalid;
+        e.tag_w = can_w ? va_page : kSoftTlbInvalid;
+        e.addend = static_cast<int64_t>(addend);
+        e.gen = soft_tlb->tlb_epoch;
+        soft_tlb->tlb_fills++;
     }
 
     unsigned va_bits_for(bool use_ttbr1) const
@@ -872,11 +930,6 @@ struct P2Engine::Impl {
         return 3;
     }
 
-    struct WalkExtra {
-        uint32_t attrs = 0;
-        uint32_t sh = 0;
-    };
-
     bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc,
                    int el0_override = -1, WalkExtra *extra = nullptr, bool allow_tlb = true)
     {
@@ -886,11 +939,17 @@ struct P2Engine::Impl {
             if (extra != nullptr) {
                 extra->attrs = 0;
                 extra->sh = 0;
+                extra->read_ok = true;
+                extra->write_ok = true;
             }
             return true;
         }
-        if (allow_tlb && tlb_lookup(va, write, execute, pa))
+        if (allow_tlb && tlb_lookup(va, write, execute, pa, extra))
             return true;
+
+        ptw_walk_count++;
+        if (soft_tlb != nullptr)
+            soft_tlb->ptw_walks++;
 
         const bool use_ttbr1 = (va >> 63) != 0;
         const unsigned va_bits = va_bits_for(use_ttbr1);
@@ -958,7 +1017,11 @@ struct P2Engine::Impl {
                 write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
                 const bool xn = el0 ? uxn : (pxn || user_rw);
                 exec_ok = af && !xn;
-                if (execute && !exec_ok) {
+                if (!af) {
+                    /* Access Flag fault (Arm ARM D8.2.3): L1=0x09, L2=0x0a, L3=0x0b. */
+                    fault = 0x08 + static_cast<uint32_t>(level);
+                    valid = false;
+                } else if (execute && !exec_ok) {
                     fault = 0x0c + static_cast<uint32_t>(level);
                     valid = false;
                 } else if (write && !write_ok) {
@@ -974,6 +1037,8 @@ struct P2Engine::Impl {
                         const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
                         extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
                         extra->sh = static_cast<uint32_t>((desc >> 8) & 3u);
+                        extra->read_ok = read_ok;
+                        extra->write_ok = write_ok;
                     }
                 }
                 break;
@@ -1176,6 +1241,8 @@ struct P2Engine::Impl {
                 deliver_fault(false, cur_pc, address, true, fsc);
                 return false;
             }
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pa, size);
             write_phys(pa, size, value);
             return true;
         }
@@ -1188,6 +1255,8 @@ struct P2Engine::Impl {
                 deliver_fault(false, cur_pc, address + i, true, fsc);
                 return false;
             }
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pa, 1);
             write_phys(pa, 1, static_cast<uint8_t>(value >> (8 * i)));
         }
         return true;
@@ -1875,26 +1944,272 @@ struct P2Engine::Impl {
         return 0;
     }
 
+    void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr_pc, uint64_t fault_addr,
+                           bool set_far_flag)
+    {
+        exit_reason = JitExitReason::kSyncFault;
+        pending_ec = ec;
+        pending_iss = iss;
+        pending_elr = elr_pc;
+        pending_far = fault_addr;
+        pending_set_far = set_far_flag;
+    }
+
+    void record_align_fault(uint64_t fault_pc, uint64_t addr, bool is_write)
+    {
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+        const uint32_t iss = (is_write ? 0x40u : 0u) | 0x21u;
+        last_fault_write = is_write;
+        last_fault_fsc = 0x21u;
+        record_sync_fault(ec, iss, fault_pc, addr, true);
+    }
+
+    void commit_pending_fault()
+    {
+        if (exit_reason != JitExitReason::kSyncFault)
+            return;
+        const uint32_t ec = pending_ec;
+        const uint32_t iss = pending_iss;
+        const uint64_t trap_pc = pending_elr;
+        const uint64_t fault_addr = pending_far;
+        const bool set_far_flag = pending_set_far;
+        exit_reason = JitExitReason::kNormal;
+        /* Architectural exceptions clear the local exclusive monitor. */
+        exclusive_monitor().clear();
+        if (getenv("XLT_P2_FAULT") != nullptr && set_far_flag) {
+            fprintf(stderr,
+                    "P2FAULT(JIT) ec=%x pc=%llx far=%llx iss=%x el=%u sctlr=%llx ttbr0=%llx "
+                    "ttbr1=%llx tcr=%llx vbar=%llx sp=%llx\n",
+                    ec, (unsigned long long)trap_pc, (unsigned long long)fault_addr, iss,
+                    current_el(), (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                    (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
+                    (unsigned long long)regs->sp);
+        }
+        take_exception(ec, iss, trap_pc, fault_addr, set_far_flag);
+    }
+
+    bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
+    {
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_misses++;
+        uint64_t result = 0;
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+        if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            WalkExtra extra;
+            if (!translate(address, false, false, &pa, &fsc, -1, &extra)) {
+                last_fault_write = false;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, fsc & 0x3fu, pc, address, true);
+                return false;
+            }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            uint8_t bytes[8] = {};
+            read_phys(pa, size, bytes);
+            for (unsigned i = 0; i < size; i++)
+                result |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+            *value = result;
+            return true;
+        }
+        uint64_t pas[8] = {};
+        const unsigned capped = size <= 8 ? size : 8;
+        for (unsigned i = 0; i < capped; i++) {
+            uint32_t fsc = 0;
+            if (!translate(address + i, false, false, &pas[i], &fsc)) {
+                last_fault_write = false;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, fsc & 0x3fu, pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            uint8_t byte = 0;
+            read_phys(pas[i], 1, &byte);
+            result |= static_cast<uint64_t>(byte) << (8 * i);
+        }
+        *value = result;
+        return true;
+    }
+
+    bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
+    {
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_misses++;
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+        if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            WalkExtra extra;
+            if (!translate(address, true, false, &pa, &fsc, -1, &extra)) {
+                last_fault_write = true;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, 0x40u | (fsc & 0x3fu), pc, address, true);
+                return false;
+            }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pa, size);
+            write_phys(pa, size, value);
+            return true;
+        }
+        /* Validate all bytes before writing any byte to avoid partial cross-page writes on fault. */
+        uint64_t pas[8] = {};
+        const unsigned capped = size <= 8 ? size : 8;
+        for (unsigned i = 0; i < capped; i++) {
+            uint32_t fsc = 0;
+            if (!translate(address + i, true, false, &pas[i], &fsc)) {
+                last_fault_write = true;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, 0x40u | (fsc & 0x3fu), pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pas[i], 1);
+            write_phys(pas[i], 1, static_cast<uint8_t>(value >> (8 * i)));
+        }
+        return true;
+    }
+
+    bool mmu_excl_pa(uint64_t va, uint64_t *pa)
+    {
+        if ((sctlr & 1) == 0) {
+            *pa = va;
+            return true;
+        }
+        uint32_t fsc = 0;
+        return translate(va, false, false, pa, &fsc);
+    }
+
+    uint64_t excl_key(uint64_t va)
+    {
+        uint64_t pa = va;
+        if ((sctlr & 1) != 0)
+            (void)mmu_excl_pa(va, &pa);
+        return pa;
+    }
+
+    bool poll_irq()
+    {
+        timer_update();
+        uint32_t irq = 0;
+        if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
+            take_irq(irq);
+            return true;
+        }
+        return false;
+    }
+
+    int step_one(std::string *error)
+    {
+        cur_pc = regs->pc;
+        if ((pstate & (1u << 20)) != 0) {
+            deliver_illegal_state(cur_pc);
+            return 0;
+        }
+        uint32_t word = 0;
+        if (!fetch(cur_pc, &word)) {
+            return 0;
+        }
+        if (sampling_enabled)
+            sampling_p2(cur_pc, current_el(), uses_sp_elx());
+        const Insn insn = decode(cur_pc, word);
+        if (insn.unsupported) {
+            if (insn.undefined_encoding) {
+                take_exception(0x00, 0, cur_pc, 0, false);
+                return 0;
+            }
+            if (error != nullptr) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at %llx", word,
+                              static_cast<unsigned long long>(cur_pc));
+                *error = buf;
+            }
+            return -1;
+        }
+        bool pc_written = false;
+        const uint32_t fp_flags = xlt_fp_take_flags();
+        if (fp_flags != 0)
+            fpsr |= fp_flags;
+        if (!execute(insn, &pc_written)) {
+            if (error != nullptr) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "P2 execution error at %llx insn %08x",
+                              static_cast<unsigned long long>(cur_pc), word);
+                *error = buf;
+            }
+            return -1;
+        }
+        if (!pc_written && regs->halted == 0)
+            regs->pc = cur_pc + 4;
+        if (wait_yield) {
+            wait_yield = false;
+            timer_update();
+            uint32_t irq = 0;
+            if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
+                take_irq(irq);
+            } else {
+                struct timespec delay = {0, 1000000};
+                nanosleep(&delay, nullptr);
+            }
+        }
+        return 0;
+    }
+
+    uint8_t mmu_mode() const
+    {
+        if ((sctlr & 1) == 0)
+            return 0;
+        if (current_el() == 0)
+            return 3;
+        return (pstate & kPstatePan) != 0 ? 2 : 1;
+    }
+
+    bool p2_forced() const
+    {
+        return force_active || force_flat;
+    }
+
     bool enabled() const
     {
-        /* Firmware uses the low EL1 vector at 0x4800. Fixtures use high RAM vectors and need
-         * the full interpreter (EL0, exceptions and ERET); EDK2 after MMU is identity mapped
-         * and uses the JIT Stage-A helpers. */
-        static const bool force_flat = getenv("XLT_P2_FORCE") != nullptr;
-        static const bool mmu_jit = getenv("XLT_MMU_JIT") != nullptr;
-        if (mmu_jit && (sctlr & 1) != 0)
+        /* Keep enabled() unchanged for direct P2Engine::run() callers (e.g. p2_irq_test) and
+         * legacy XLT_JIT_MMU=0 mode. Under XLT_JIT_MMU=1, LibXlt::run() checks p2_forced()
+         * instead so SCTLR.M and gic_active do not lock execution into the interpreter. */
+        if (legacy_mmu_jit && (sctlr & 1) != 0)
             return false;
         return (sctlr & 1) != 0 || gic_active || force_active || force_flat;
     }
 };
 
-P2Engine::P2Engine(const HostOps *host, CpuRegs *regs) : impl_(std::make_unique<Impl>())
+P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
+    : impl_(std::make_unique<Impl>())
 {
     impl_->host = host;
     impl_->regs = regs;
     impl_->sp_el1 = regs->sp;
     impl_->sp_el0 = 0;
     impl_->pstate = 0x3c5;
+    if (soft_tlb != nullptr) {
+        impl_->soft_tlb = soft_tlb;
+    } else {
+        impl_->owned_soft_tlb = std::make_unique<JitTlbState>();
+        impl_->soft_tlb = impl_->owned_soft_tlb.get();
+    }
+    const char *jm = std::getenv("XLT_JIT_MMU");
+    const char *legacy = std::getenv("XLT_MMU_JIT");
+    if (jm != nullptr) {
+        impl_->jit_mmu = jm[0] != '\0' && std::strcmp(jm, "0") != 0;
+    } else {
+        /* P3.2 default: XLT_JIT_MMU=1 unless disabled with XLT_JIT_MMU=0 or legacy XLT_MMU_JIT. */
+        impl_->jit_mmu = (legacy == nullptr);
+    }
+    impl_->force_flat = std::getenv("XLT_P2_FORCE") != nullptr;
+    impl_->legacy_mmu_jit = legacy != nullptr;
     g_engine = this;
 }
 
@@ -1907,6 +2222,11 @@ P2Engine::~P2Engine()
 bool P2Engine::enabled() const
 {
     return impl_->enabled();
+}
+
+bool P2Engine::p2_forced() const
+{
+    return impl_->p2_forced();
 }
 
 void P2Engine::activate()
@@ -2001,6 +2321,117 @@ uint64_t P2Engine::epoch() const
     return impl_->epoch;
 }
 
+bool P2Engine::jit_mmu_enabled() const
+{
+    return impl_->jit_mmu;
+}
+
+uint8_t P2Engine::mmu_mode() const
+{
+    return impl_->mmu_mode();
+}
+
+uint64_t P2Engine::code_epoch() const
+{
+    return impl_->code_epoch;
+}
+
+void P2Engine::bump_code_epoch()
+{
+    impl_->code_epoch++;
+}
+
+void P2Engine::tlbi()
+{
+    impl_->invalidate_tlb();
+}
+
+bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
+{
+    return impl_->mmu_slow_read(address, size, pc, value);
+}
+
+bool P2Engine::mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
+{
+    return impl_->mmu_slow_write(address, size, pc, value);
+}
+
+bool P2Engine::mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc)
+{
+    return impl_->translate(pc, false, true, pa, fsc);
+}
+
+bool P2Engine::read_phys_u32(uint64_t pa, uint32_t *word) const
+{
+    uint8_t bytes[4] = {};
+    if (impl_->read_phys(pa, 4, bytes) != 4)
+        return false;
+    *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+            (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+    return true;
+}
+
+void P2Engine::deliver_insn_abort(uint64_t pc, uint32_t fsc)
+{
+    impl_->deliver_fault(true, pc, pc, false, fsc);
+}
+
+JitExitReason P2Engine::exit_reason() const
+{
+    return impl_->exit_reason;
+}
+
+void P2Engine::clear_exit_reason()
+{
+    impl_->exit_reason = JitExitReason::kNormal;
+}
+
+void P2Engine::request_p2_step()
+{
+    impl_->exit_reason = JitExitReason::kStepInP2;
+}
+
+void P2Engine::record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far,
+                                 bool set_far)
+{
+    impl_->record_sync_fault(ec, iss, elr, far, set_far);
+}
+
+void P2Engine::record_align_fault(uint64_t pc, uint64_t addr, bool is_write)
+{
+    impl_->record_align_fault(pc, addr, is_write);
+}
+
+void P2Engine::commit_pending_fault()
+{
+    impl_->commit_pending_fault();
+}
+
+int P2Engine::step_one(std::string *error)
+{
+    return impl_->step_one(error);
+}
+
+bool P2Engine::has_illegal_state() const
+{
+    return (impl_->pstate & (1u << 20)) != 0;
+}
+
+bool P2Engine::poll_irq()
+{
+    return impl_->poll_irq();
+}
+
+bool P2Engine::mmu_excl_pa(uint64_t va, uint64_t *pa)
+{
+    return impl_->mmu_excl_pa(va, pa);
+}
+
+uint64_t P2Engine::ptw_walks() const
+{
+    return impl_->ptw_walk_count;
+}
+
 bool p2_sysreg_read(uint32_t reg, uint64_t *value)
 {
     return g_engine != nullptr && g_engine->sysreg_read(reg, value);
@@ -2041,6 +2472,75 @@ bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool p2_set_irq(unsigned intid, bool level)
 {
     return g_engine != nullptr && g_engine->set_irq(intid, level);
+}
+
+bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->mmu_slow_read(addr, size, pc, value);
+}
+
+bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->mmu_slow_write(addr, size, pc, value);
+}
+
+bool p2_read_phys_u32(uint64_t pa, uint32_t *word)
+{
+    return g_engine != nullptr && g_engine->read_phys_u32(pa, word);
+}
+
+void p2_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far)
+{
+    if (g_engine != nullptr)
+        g_engine->record_sync_fault(ec, iss, elr, far, set_far);
+}
+
+void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write)
+{
+    if (g_engine != nullptr)
+        g_engine->record_align_fault(pc, addr, is_write);
+}
+
+void p2_request_step()
+{
+    if (g_engine != nullptr)
+        g_engine->request_p2_step();
+}
+
+void p2_tlbi()
+{
+    if (g_engine != nullptr)
+        g_engine->tlbi();
+}
+
+void p2_ic_invalidate()
+{
+    if (g_engine != nullptr)
+        g_engine->bump_code_epoch();
+}
+
+void p2_mmu_excl_reserve(uint64_t va, uint32_t size)
+{
+    uint64_t pa = va;
+    if (g_engine != nullptr)
+        (void)g_engine->mmu_excl_pa(va, &pa);
+    xlt_excl_reserve(pa, size);
+}
+
+uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size)
+{
+    uint64_t pa = va;
+    if (g_engine != nullptr && !g_engine->mmu_excl_pa(va, &pa))
+        return 0u;
+    return xlt_excl_claim(pa, size);
+}
+
+uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size)
+{
+    uint64_t pa = va;
+    if (g_engine != nullptr && !g_engine->mmu_excl_pa(va, &pa))
+        return 0u;
+    return xlt_excl_claim_pair(pa, size);
 }
 
 bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
@@ -2510,13 +3010,14 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                     return true;
                 }
                 write_reg(op(insn, 1).reg, v1);
-                xlt_excl_reserve(addr, size * 2);
+                xlt_excl_reserve(excl_key(addr), size * 2);
             } else {
-                xlt_excl_reserve(addr, size);
+                xlt_excl_reserve(excl_key(addr), size);
             }
             return true;
         }
-        const bool ok = pair ? xlt_excl_claim_pair(addr, size) : xlt_excl_claim(addr, size);
+        const uint64_t ekey = excl_key(addr);
+        const bool ok = pair ? xlt_excl_claim_pair(ekey, size) : xlt_excl_claim(ekey, size);
         if (ok) {
             /* The monitor passed, so the architectural alignment fault applies. */
             if (alignment_fault(addr, align, true)) {
@@ -3654,6 +4155,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                 }
             }
         }
+        if (insn.opcode == Opcode::kIc)
+            code_epoch++;
         invalidate_tlb();
         return true;
     case Opcode::kSvc: {

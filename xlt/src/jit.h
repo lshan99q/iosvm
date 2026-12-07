@@ -9,6 +9,7 @@
 #ifndef XLT_JIT_H
 #define XLT_JIT_H
 
+#include "lift.h"
 #include "xlt.h"
 
 #include <cstdint>
@@ -31,7 +32,15 @@ class Jit
 
     /* Translate, optimise and JIT the region at pc. Returns nullptr on failure. */
     BlockFn get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
-                uint64_t *instruction_count, std::string *error);
+                uint64_t *instruction_count, std::string *error,
+                const TranslateOptions &opts = TranslateOptions{});
+
+    /* Reclaim all ORC JIT modules bound to code_epoch < min_live_epoch via ResourceTracker.
+     * Must only be called when no translated block from those epochs is on the call stack. */
+    uint64_t reclaim_before(uint64_t min_live_epoch);
+    uint64_t live_modules() const;
+    uint64_t reclaimed_modules() const;
+    uint64_t reclaimed_epochs() const;
 
     /* Timings of the most recent get(), in nanoseconds. */
     struct Timing {
