@@ -342,6 +342,52 @@ struct LibXlt::Impl {
     uint64_t opt_jit_ns_value = 0;
     uint64_t dispatch_count = 0;
     uint64_t last_pc = 0;
+    /* ENGINE_LOST_PC bookkeeping: when a block hands back no successor (or the
+     * guest stops at XLT_STOP_PC) keep the register state and a short ring of
+     * recent block transitions instead of exiting silently. */
+    struct LostPc {
+        uint64_t events = 0;
+        uint64_t pc = 0;
+        uint64_t next = 0;
+        uint64_t hist_pc[8] = {};
+        uint64_t hist_next[8] = {};
+        unsigned hist_pos = 0;
+        void note(uint64_t p, uint64_t n)
+        {
+            hist_pc[hist_pos] = p;
+            hist_next[hist_pos] = n;
+            hist_pos = (hist_pos + 1) & 7u;
+        }
+    } lost_pc;
+
+    void report_lost_pc(const char *reason, uint64_t pc, uint64_t next, const CpuRegs *regs)
+    {
+        lost_pc.events++;
+        stats.lost_pc_events++;
+        lost_pc.pc = pc;
+        lost_pc.next = next;
+        std::fprintf(stderr,
+                     "XLT ENGINE_LOST_PC reason=%s pc=%016llx next=%016llx sp=%016llx nzcv=%08x\n",
+                     reason, (unsigned long long)pc, (unsigned long long)next,
+                     (unsigned long long)regs->sp, regs->nzcv);
+        for (unsigned i = 0; i < 31; i += 4) {
+            std::fprintf(stderr, "XLT ENGINE_LOST_PC regs");
+            for (unsigned j = i; j < i + 4 && j < 31; j++)
+                std::fprintf(stderr, " x%u=%016llx", j, (unsigned long long)regs->x[j]);
+            std::fprintf(stderr, "\n");
+        }
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned slot = (lost_pc.hist_pos + i) & 7u;
+            if (lost_pc.hist_pc[slot] == 0 && lost_pc.hist_next[slot] == 0)
+                continue;
+            std::fprintf(stderr,
+                         "XLT ENGINE_LOST_PC hist[%u] pc=%016llx successor=%016llx\n", i,
+                         (unsigned long long)lost_pc.hist_pc[slot],
+                         (unsigned long long)lost_pc.hist_next[slot]);
+        }
+        std::fflush(stderr);
+    }
+
     uint64_t run_begin_ns = 0;
     uint64_t prev_emit_lookups = 0;
     uint64_t prev_emit_chains = 0;
@@ -726,6 +772,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         impl_->chain_state->pending_patch_edge = kNoDirectEdge;
         while (regs->halted == 0) {
             if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
+                if (has_stop_pc && pc == stop_pc)
+                    impl_->report_lost_pc("stop_pc", pc, 0, regs);
                 regs->pc = pc;
                 regs->halted = 1;
                 regs->exit_code = kDiagHaltExitCode;
@@ -1129,6 +1177,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             impl_->chain_state->pending_patch_edge = kNoDirectEdge;
             impl_->p2->clear_exit_reason();
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            impl_->lost_pc.note(pc, next);
             const uint64_t b_after = impl_->chain_state->budget;
             const uint64_t hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;
             impl_->chain_state->chained_hops += hops_done;
@@ -1177,10 +1226,14 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 break;
             }
             if (next == 0) {
-                if (error != nullptr) {
-                    *error = "block at " + hex_value(pc) + " returned no successor";
-                }
-                return -1;
+                /* The engine lost the guest thread. Preserve the state on stderr,
+                 * stop the guest cleanly and count it; do not hand back a bare -1. */
+                impl_->report_lost_pc("lost_successor", pc, next, regs);
+                regs->pc = pc;
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                diag_halted = true;
+                break;
             }
             impl_->dispatch_count++;
             pc = next;
@@ -1214,6 +1267,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
     bool legacy_diag_halted = false;
     while (regs->halted == 0) {
         if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
+            if (has_stop_pc && pc == stop_pc)
+                impl_->report_lost_pc("stop_pc", pc, 0, regs);
             regs->pc = pc;
             regs->halted = 1;
             regs->exit_code = kDiagHaltExitCode;
@@ -1288,6 +1343,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         const BlockFn fn = slot.fn;
         const uint64_t insns = slot.insns;
         const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+        impl_->lost_pc.note(pc, next);
         impl_->stats.blocks_executed++;
         impl_->stats.instructions_executed += insns;
         if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {
@@ -1300,10 +1356,12 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             break;
         }
         if (next == 0) {
-            if (error != nullptr) {
-                *error = "block at " + hex_value(pc) + " returned no successor";
-            }
-            return -1;
+            impl_->report_lost_pc("lost_successor", pc, next, regs);
+            regs->pc = pc;
+            regs->halted = 1;
+            regs->exit_code = kDiagHaltExitCode;
+            legacy_diag_halted = true;
+            break;
         }
         impl_->dispatch_count++;
         pc = next;

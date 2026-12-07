@@ -77,6 +77,9 @@ struct Stats {
     uint64_t blocks_executed = 0;
     uint64_t instructions_translated = 0;
     uint64_t instructions_executed = 0;
+    /* Times the engine lost the guest thread (a block returned no successor) or
+     * reached a requested stop PC; see ENGINE_LOST_PC in libxlt.cpp. */
+    uint64_t lost_pc_events = 0;
 };
 
 /* One guest process: its memory, its translated blocks and its register state.
