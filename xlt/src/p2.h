@@ -64,6 +64,13 @@ constexpr uint32_t kChainEntries = 1u << kChainBits;
 constexpr uint64_t kChainMask = kChainEntries - 1;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
 
+/* P3.5 direct patchable jump slots for compile-time constant block exits (BL/B/fallthrough).
+ * Each slot is owned permanently by one compiled static edge (never reused for another VA);
+ * runtime probe checks only key_epoch == active_epoch_mode (zero hash, zero key_va compare,
+ * zero 16K table conflicts). */
+constexpr uint32_t kDirectEdges = 65536u;
+constexpr uint32_t kNoDirectEdge = 0xffffffffu;
+
 struct alignas(32) JitChainEntry {
     uint64_t key_va = kChainInvalidVa;
     uint64_t key_epoch = 0;
@@ -73,14 +80,26 @@ struct alignas(32) JitChainEntry {
 static_assert(sizeof(JitChainEntry) == 32, "JitChainEntry must be 32 bytes for shift-indexed GEP");
 static_assert(std::is_standard_layout<JitChainEntry>::value, "JIT computes offsets on JitChainEntry");
 
+struct alignas(32) JitDirectEdge {
+    uint64_t key_epoch = 0;
+    uint64_t expected_va = kChainInvalidVa;
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+};
+static_assert(sizeof(JitDirectEdge) == 32, "JitDirectEdge must be 32 bytes");
+static_assert(std::is_standard_layout<JitDirectEdge>::value, "JIT computes offsets on JitDirectEdge");
+
 struct alignas(64) JitChainState {
     uint64_t active_epoch_mode = 0;
     uint64_t budget = 0;
     uint64_t chained_hops = 0;
     uint64_t chained_insns = 0;
     uint64_t chain_misses = 0;
-    uint64_t pad[3] = {};
+    uint32_t next_direct_edge = 0;
+    uint32_t pending_patch_edge = kNoDirectEdge;
+    uint64_t pad[2] = {};
     JitChainEntry slots[kChainEntries];
+    JitDirectEdge direct_edges[kDirectEdges];
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
 

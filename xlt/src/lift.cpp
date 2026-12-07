@@ -3478,6 +3478,53 @@ void finalizeRegion(Region &r)
         for (auto &e : r.exits)
             can_chain_phi->addIncoming(r.B.getInt1(e.chainable), e.from_bb);
     }
+
+    /* P3.5 direct patchable static-target jump slots: if every chainable exit in this
+     * region has a compile-time constant target VA, allocate permanent JitDirectEdge
+     * slot(s) from JitChainState::direct_edges[] to bypass the 16K hash + key_va check. */
+    bool use_direct_edge = false;
+    uint32_t single_edge_id = kNoDirectEdge;
+    PHINode *edge_id_phi = nullptr;
+    auto *cs_host = static_cast<JitChainState *>(r.chain_state_addr);
+    if (cs_host != nullptr && any_chainable) {
+        bool all_const = true;
+        std::unordered_map<uint64_t, uint32_t> unique_targets;
+        for (auto &e : r.exits) {
+            if (!e.chainable)
+                continue;
+            auto *ci = dyn_cast<ConstantInt>(e.next_pc);
+            if (ci == nullptr) {
+                all_const = false;
+                break;
+            }
+            unique_targets.emplace(ci->getZExtValue(), kNoDirectEdge);
+        }
+        if (all_const && !unique_targets.empty() &&
+            cs_host->next_direct_edge + unique_targets.size() <= kDirectEdges) {
+            for (auto &kv : unique_targets) {
+                uint32_t eid = cs_host->next_direct_edge++;
+                cs_host->direct_edges[eid].key_epoch = 0;
+                cs_host->direct_edges[eid].expected_va = kv.first;
+                cs_host->direct_edges[eid].fn = nullptr;
+                cs_host->direct_edges[eid].insns = 0;
+                kv.second = eid;
+            }
+            use_direct_edge = true;
+            if (unique_targets.size() == 1) {
+                single_edge_id = unique_targets.begin()->second;
+            } else {
+                edge_id_phi = r.B.CreatePHI(i32T(r), (unsigned)r.exits.size(), "edge.id");
+                for (auto &e : r.exits) {
+                    uint32_t eid = kNoDirectEdge;
+                    if (e.chainable) {
+                        uint64_t tva = cast<ConstantInt>(e.next_pc)->getZExtValue();
+                        eid = unique_targets[tva];
+                    }
+                    edge_id_phi->addIncoming(c32(r, eid), e.from_bb);
+                }
+            }
+        }
+    }
     for (int i : r.written) {
         if (r.a_x[i] == nullptr)
             continue;
@@ -3522,39 +3569,67 @@ void finalizeRegion(Region &r)
     createWeightedBr(r, try_chain, probe_bb, ret_bb, true);
 
     r.B.SetInsertPoint(probe_bb);
-    Value *idx = r.B.CreateAnd(
-        r.B.CreateXor(r.B.CreateLShr(phi, c64(r, 2)), r.B.CreateLShr(phi, c64(r, 16))),
-        c64(r, kChainMask));
-    Value *slots_base = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, slots)));
-    Value *ent = r.B.CreateGEP(i8T(r), slots_base, r.B.CreateShl(idx, c64(r, 5)));
-    Value *key_va = r.B.CreateAlignedLoad(i64T(r), ent, Align(8));
-    Value *key_ep = r.B.CreateAlignedLoad(
-        i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, key_epoch))), Align(8));
+    Value *ent = nullptr;
+    Value *edge_id_val = nullptr;
+    size_t fn_off = offsetof(JitChainEntry, fn);
+    size_t insns_off = offsetof(JitChainEntry, insns);
     Value *active_ep = r.B.CreateAlignedLoad(
         i64T(r), r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, active_epoch_mode))),
         Align(8));
-    Value *mismatch = r.B.CreateOr(r.B.CreateXor(key_va, phi), r.B.CreateXor(key_ep, active_ep));
-    createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, miss_bb, true);
+    if (use_direct_edge) {
+        fn_off = offsetof(JitDirectEdge, fn);
+        insns_off = offsetof(JitDirectEdge, insns);
+        if (edge_id_phi != nullptr) {
+            edge_id_val = edge_id_phi;
+            Value *edges_base =
+                r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, direct_edges)));
+            Value *edge_off =
+                r.B.CreateShl(r.B.CreateZExt(edge_id_val, i64T(r)), c64(r, 5));
+            ent = r.B.CreateGEP(i8T(r), edges_base, edge_off);
+        } else {
+            edge_id_val = c32(r, single_edge_id);
+            ent = r.B.CreateIntToPtr(
+                c64(r, (uint64_t)(uintptr_t)&cs_host->direct_edges[single_edge_id]), ptrT(r));
+        }
+        Value *key_ep = r.B.CreateAlignedLoad(
+            i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitDirectEdge, key_epoch))),
+            Align(8));
+        createWeightedBr(r, r.B.CreateICmpEQ(key_ep, active_ep), hit_bb, miss_bb, true);
+    } else {
+        Value *idx = r.B.CreateAnd(
+            r.B.CreateXor(r.B.CreateLShr(phi, c64(r, 2)), r.B.CreateLShr(phi, c64(r, 16))),
+            c64(r, kChainMask));
+        Value *slots_base = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, slots)));
+        ent = r.B.CreateGEP(i8T(r), slots_base, r.B.CreateShl(idx, c64(r, 5)));
+        Value *key_va = r.B.CreateAlignedLoad(i64T(r), ent, Align(8));
+        Value *key_ep = r.B.CreateAlignedLoad(
+            i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, key_epoch))),
+            Align(8));
+        Value *mismatch = r.B.CreateOr(r.B.CreateXor(key_va, phi), r.B.CreateXor(key_ep, active_ep));
+        createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, miss_bb, true);
+    }
 
     r.B.SetInsertPoint(hit_bb);
     r.B.CreateAlignedStore(r.B.CreateSub(budget, c64(r, 1)), budget_p, Align(8));
-    Value *hops_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chained_hops)));
-    r.B.CreateAlignedStore(r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), hops_p, Align(8)), c64(r, 1)),
-                           hops_p, Align(8));
-    Value *tgt_insns = r.B.CreateAlignedLoad(
-        i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, insns))), Align(8));
+    Value *tgt_insns =
+        r.B.CreateAlignedLoad(i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, insns_off)), Align(8));
     Value *cinsns_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chained_insns)));
     r.B.CreateAlignedStore(
         r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), cinsns_p, Align(8)), tgt_insns), cinsns_p,
         Align(8));
-    Value *fn_ptr = r.B.CreateAlignedLoad(
-        ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, fn))), Align(8));
+    Value *fn_ptr =
+        r.B.CreateAlignedLoad(ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, fn_off)), Align(8));
     FunctionType *block_ft = FunctionType::get(i64T(r), {ptrT(r)}, false);
     CallInst *tc = r.B.CreateCall(block_ft, fn_ptr, {r.cpu_arg});
     tc->setTailCallKind(CallInst::TCK_MustTail);
     r.B.CreateRet(tc);
 
     r.B.SetInsertPoint(miss_bb);
+    if (use_direct_edge) {
+        Value *pend_p =
+            r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, pending_patch_edge)));
+        r.B.CreateAlignedStore(edge_id_val, pend_p, Align(4));
+    }
     Value *cmiss_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chain_misses)));
     r.B.CreateAlignedStore(
         r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), cmiss_p, Align(8)), c64(r, 1)), cmiss_p,

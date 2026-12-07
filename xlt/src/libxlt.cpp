@@ -722,6 +722,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         };
 
         bool diag_halted = false;
+        uint32_t patch_edge = kNoDirectEdge;
+        impl_->chain_state->pending_patch_edge = kNoDirectEdge;
         while (regs->halted == 0) {
             if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
                 regs->pc = pc;
@@ -747,10 +749,12 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     break;
                 }
                 pc = regs->pc;
+                patch_edge = kNoDirectEdge;
                 continue;
             }
             if (impl_->p2->poll_irq((impl_->dispatch_count & 15ULL) == 0)) {
                 pc = regs->pc;
+                patch_edge = kNoDirectEdge;
                 continue;
             }
             if (impl_->p2->has_illegal_state()) {
@@ -761,6 +765,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 impl_->stats.instructions_executed++;
                 impl_->cache_stats.p2_steps++;
                 pc = regs->pc;
+                patch_edge = kNoDirectEdge;
                 continue;
             }
 
@@ -775,6 +780,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     impl_->stats.instructions_executed++;
                     impl_->cache_stats.p2_steps++;
                     pc = regs->pc;
+                    patch_edge = kNoDirectEdge;
                     continue;
                 }
                 uint32_t fsc = 0;
@@ -788,6 +794,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                         return -1;
                     }
                     pc = regs->pc;
+                    patch_edge = kNoDirectEdge;
                     continue;
                 }
                 fault_streak = 0;
@@ -852,6 +859,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 chain_last_cepoch = cepoch;
                 chain_last_tlb_epoch = tlb_ep;
                 chain_last_mode = mode;
+                patch_edge = kNoDirectEdge;
             }
             const BlockKey key{pc, pa, cepoch, mode};
             const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
@@ -892,6 +900,12 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                         }
                         impl_->cache_stats.tier_promotions++;
                         impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                        if (chain_enabled) {
+                            chain_gen++;
+                            if (chain_gen == 0)
+                                chain_gen = 1;
+                            impl_->chain_state->active_epoch_mode = chain_gen;
+                        }
                     }
                 }
                 fn = slot.fn;
@@ -919,6 +933,12 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                             it->second.tier = 2;
                             impl_->cache_stats.tier_promotions++;
                             impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                            if (chain_enabled) {
+                                chain_gen++;
+                                if (chain_gen == 0)
+                                    chain_gen = 1;
+                                impl_->chain_state->active_epoch_mode = chain_gen;
+                            }
                         }
                     }
                     fn = it->second.fn;
@@ -982,6 +1002,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                                 break;
                             }
                             pc = regs->pc;
+                            patch_edge = kNoDirectEdge;
                             continue;
                         }
                         tier0_hits.erase(key);
@@ -1033,6 +1054,19 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     ce.fn = fn;
                     ce.insns = insns;
                 }
+                if (patch_edge != kNoDirectEdge) {
+                    if (patch_edge < kDirectEdges) {
+                        JitDirectEdge &de = impl_->chain_state->direct_edges[patch_edge];
+                        if (de.expected_va == pc) {
+                            de.fn = fn;
+                            de.insns = insns;
+                            de.key_epoch = chain_gen;
+                        }
+                    }
+                    patch_edge = kNoDirectEdge;
+                }
+            } else {
+                patch_edge = kNoDirectEdge;
             }
             if (log_dispatch) {
                 if (had_evict) {
@@ -1072,6 +1106,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 }
             }
 
+            uint64_t b_init = 0;
             if (chain_enabled) {
                 /* Occasionally step budget by -1 so even-length call/return cycles do not
                  * phase-lock on a single block while keeping 87.5% BPU alignment. */
@@ -1084,16 +1119,21 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                                              : 0ULL;
                     b = rem < 1024ULL ? 0ULL : std::min<uint64_t>(b, rem / 256ULL);
                 }
+                b_init = b;
                 impl_->chain_state->budget = b;
             } else {
                 impl_->chain_state->budget = 0;
             }
             impl_->last_pc = pc;
-            const uint64_t hops_before = impl_->chain_state->chained_hops;
             const uint64_t cinsns_before = impl_->chain_state->chained_insns;
+            impl_->chain_state->pending_patch_edge = kNoDirectEdge;
             impl_->p2->clear_exit_reason();
             const uint64_t next = fn(regs);
-            const uint64_t hops_done = impl_->chain_state->chained_hops - hops_before;
+            const uint64_t b_after = impl_->chain_state->budget;
+            const uint64_t hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;
+            impl_->chain_state->chained_hops += hops_done;
+            const uint32_t returned_patch_edge = impl_->chain_state->pending_patch_edge;
+            impl_->chain_state->pending_patch_edge = kNoDirectEdge;
             const uint64_t cinsns_done = impl_->chain_state->chained_insns - cinsns_before;
             impl_->stats.blocks_executed += 1ULL + hops_done;
             impl_->cache_stats.chained_hops += hops_done;
@@ -1106,6 +1146,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 impl_->cache_stats.sync_faults++;
                 impl_->dispatch_count++;
                 pc = regs->pc;
+                patch_edge = kNoDirectEdge;
                 continue;
             }
             if (reason == JitExitReason::kStepInP2) {
@@ -1122,6 +1163,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     break;
                 }
                 pc = regs->pc;
+                patch_edge = kNoDirectEdge;
                 continue;
             }
             impl_->stats.instructions_executed += insns + cinsns_done;
@@ -1143,6 +1185,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             impl_->dispatch_count++;
             pc = next;
             regs->pc = pc;
+            patch_edge = returned_patch_edge;
             (void)trace;
         }
 

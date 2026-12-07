@@ -1990,6 +1990,114 @@ void test_p35_stlb_dedup_and_vec_coalesce()
     }
 }
 
+/* P3.5 Patch 2: Direct patchable static-target jump slots (BL/B/fallthrough) + zero-RMW hops.
+ * Exercises cross-page B/BL static edges under MMU=1 and verifies IC IVAU invalidates
+ * patched direct edges cleanly. */
+void test_p35_direct_static_chaining()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_HOT_THRESHOLD");
+    unsetenv("XLT_CHAIN_BUDGET");
+
+    auto enc_bl = [](int32_t insn_offset) -> uint32_t {
+        return 0x94000000u | (static_cast<uint32_t>(insn_offset) & 0x03ffffffu);
+    };
+
+    /* (a) 3-page static B/BL chain benchmark: pgA -> B pgB -> B pgC -> CBNZ pgA. */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t pgA = GuestFixture::kCodeAddr + 0x2000ULL;
+        const uint64_t pgB = GuestFixture::kCodeAddr + 0x3000ULL;
+        const uint64_t pgC = GuestFixture::kCodeAddr + 0x4000ULL;
+
+        /* pgA: add x0, x0, #1; b pgB */
+        f.write_code(pgA, {enc_add_imm(0, 0, 1),
+                           enc_b(static_cast<int32_t>((pgB - (pgA + 4)) / 4))});
+        /* pgB: add x0, x0, #2; b pgC */
+        f.write_code(pgB, {enc_add_imm(0, 0, 2),
+                           enc_b(static_cast<int32_t>((pgC - (pgB + 4)) / 4))});
+        /* pgC: subs x20, x20, #1; cbnz x20, pgA; hlt #0xf000 */
+        f.write_code(pgC, {enc_sub_imm_s(20, 20, 1),
+                           enc_cbnz64(20, static_cast<int32_t>((pgA - (pgC + 4)) / 4)),
+                           kInsnHltSemi});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        c.push_back(enc_movz(0, 0, 0));
+        emit_mov64(c, 20, 100000ULL);
+        const uint64_t b_pc = GuestFixture::kCodeAddr + c.size() * 4ULL;
+        c.push_back(enc_b(static_cast<int32_t>((pgA - b_pc) / 4)));
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        uint64_t wall_ns = 0, comp_ns = 0;
+        CHECK(f.run(&regs, &st, &err, &cs, 0, &wall_ns, &comp_ns) == 0);
+        CHECK(regs.exit_code == 300000ULL);
+        CHECK(cs.chained_hops >= 290000ULL);
+        CHECK(cs.lookups < 6000ULL);
+        const uint64_t exec_ns = wall_ns > comp_ns ? (wall_ns - comp_ns) : 1;
+        const double mips = (100000.0 * 6.0) / (static_cast<double>(exec_ns) / 1e3);
+        std::printf("  direct-B  P3.5-static      exec=%.2fms mips=%.1f lookups=%llu chains=%llu\n",
+                    static_cast<double>(exec_ns) / 1e6, mips,
+                    static_cast<unsigned long long>(cs.lookups),
+                    static_cast<unsigned long long>(cs.chained_hops));
+    }
+
+    /* (b) IC IVAU invalidation safety on a directly-patched static BL edge. */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t callee = GuestFixture::kCodeAddr + 0x2000ULL;
+        const uint64_t caller = GuestFixture::kCodeAddr + 0x3000ULL;
+        /* Initial callee: add x0, x0, #1; ret */
+        f.write_code(callee, {enc_add_imm(0, 0, 1), kInsnRet});
+        /* Caller on separate page: stp x29,x30,[sp,#-16]!; bl callee; ldp x29,x30,[sp],#16; ret */
+        f.write_code(caller, {0xa9bf7bfdu,
+                              enc_bl(static_cast<int32_t>((callee - (caller + 4)) / 4)),
+                              0xa8c17bfdu, kInsnRet});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        c.push_back(enc_movz(0, 0, 0));
+        emit_mov64(c, 19, caller);
+        /* Warm up static BL direct edge 40 times (+1 each = 40). */
+        emit_mov64(c, 20, 40ULL);
+        const size_t l1 = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(enc_cbnz64(20, static_cast<int32_t>(l1) - static_cast<int32_t>(c.size())));
+        /* Patch callee first insn to `add x0, x0, #10` + IC IVAU + ISB. */
+        emit_mov64(c, 21, callee);
+        emit_mov64(c, 22, enc_add_imm(0, 0, 10));
+        c.push_back(enc_str_uoff32(22, 21, 0));
+        c.push_back(0xd50b7520u | 21u); /* ic ivau, x21 */
+        c.push_back(kInsnIsb);
+        /* Call 40 more times (+10 each = 400 -> total 440). */
+        emit_mov64(c, 20, 40ULL);
+        const size_t l2 = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(enc_cbnz64(20, static_cast<int32_t>(l2) - static_cast<int32_t>(c.size())));
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, &cs, 200000) == 0);
+        CHECK(regs.exit_code == 440ULL);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2011,6 +2119,7 @@ int main()
     test_direct_block_chaining_and_invalidation();
     test_tier0_cold_filter_and_boot_storm();
     test_p35_stlb_dedup_and_vec_coalesce();
+    test_p35_direct_static_chaining();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);
