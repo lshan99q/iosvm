@@ -32,7 +32,13 @@
 > [M2/P2.5: home-screen bring-up](#m2p25-home-screen-bring-up-p250-in-progress),
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and
 > [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). The EL0/EL1
-> interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
+> interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. **P3's execution fast
+> path is in**: merged `822fb55` adds the JIT-MMU safety net, the keyed code cache and the inline
+> SoftTLB; the measured 7G run on `b93cf17` reaches `pmap_startup` in 121.2 s with the default JIT
+> (wall 161.645 s, 4.625 MIPS) — 10.90× faster than the P2 baseline, still 10.19× slower than
+> TCG — and then hits the known `vm_kern.c:1259` panic (t238). See
+> [P3: the JIT-MMU, code cache and SoftTLB fast path](#p3-the-jit-mmu-code-cache-and-softtlb-fast-path).
+> The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
@@ -1007,6 +1013,78 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 `xlt/qemu/build-xlt.sh` lists the C++ sources explicitly and has not picked up the new
 `exclusive.cpp`; the check was done by adding it by hand (the script itself is a separate fix).
 
+## P3: the JIT-MMU, code cache and SoftTLB fast path
+
+The P3 engine generation in [the roadmap](#roadmap-from-m1-to-the-accelerator) is tiering, cache
+and AOT. Its execution half is in the branch: the merged `822fb55` (`feat(xlt): add the P3
+JIT-MMU, code cache and SoftTLB fast path`, 10 files +3120/−145) adds the JIT-MMU safety net, a
+keyed code cache and an inline SoftTLB, and `26c42c3`, `a3c0430`, `b7b2db9` and `b93cf17`
+stabilize the default JIT after the first 7G measurement exposed an `IC IVAU` invalidation storm.
+This is a speed and correctness layer, not a new guest model: `XLT_JIT_MMU=0` restores the P2
+interpreter and remains the byte-parity reference.
+
+**P3.1 — the JIT-MMU safety net.** Every fault or unmodelled exit is carried through a unified
+`PendingFault` and a `kStepInP2` single-step fallback that hands the *full* `CpuRegs` (x0–x30, SP,
+NZCV, PC) to `P2Engine::take_exception()`; `AT`, `ERET`, `WFI`, `WFE` and unlisted instructions
+hand off instead of trapping the host. The same commit implements `DC ZVA`, bounds the intra-page
+backward-edge IRQ budget at 16,384 dispatches and decouples `gic_active` from forcing P2
+([`reports/xlt-p3.1-jit-mmu-net.md`](../reports/xlt-p3.1-jit-mmu-net.md)).
+
+**P3.2 — the keyed code cache.** Regions are split at 4 KiB guest page boundaries, so no
+translation spans two mappings. The cache is two-level and keyed on `(va, pa, mmu_mode,
+code_epoch)`; every epoch owns an LLVM ORC `ResourceTracker`, so invalidation reclaims modules
+instead of leaking them. The walker reports `AF==0` as an Access Flag Fault (`0x08 + level`).
+`XLT_JIT_MMU=1` is the default and `XLT_JIT_MMU=0` pins execution to P2
+([`reports/xlt-p3.2-code-cache.md`](../reports/xlt-p3.2-code-cache.md)).
+
+**P3.3 — the inline SoftTLB and tiering.** Three 2,048-entry tables (read/write/fetch, 8 MiB of
+virtual address space per table, 192 KiB resident) are selected by `mmu_mode-1`; each entry is
+`{tag_r, tag_w, addend, gen}`. `emitLoad`/`emitStore` inline the lookup, fold cross-page accesses
+into a forced miss without a branch, and fold `xlt_excl_active == 0` into the store fast path;
+MMIO, the GIC and pflash are never cached. `TLBI`/`SCTLR`/`TTBR`/`TCR`/`MAIR` invalidation is an
+O(1) `tlb_epoch++`, with no memset. The exclusive monitor is PA-keyed for both JIT and P2.
+Compilation is tiered: a cold block gets `FastISel` plus `Promote`/`EarlyCSE`/`DCE`/`SimplifyCFG`
+and is promoted to a full `O2` `LLJIT` after 64 entries (`XLT_TIER`, `XLT_HOT_THRESHOLD`;
+`XLT_SOFTTLB=0` is the slow-path control)
+([`reports/xlt-p3.3-softtlb.md`](../reports/xlt-p3.3-softtlb.md)).
+
+Measured on the same host: compiling `mmu16k`'s 32 blocks falls from 2,176.4 ms to 232.2 ms
+(**9.37×**, 7.26 ms per block); the 64 KiB MMU benchmark runs at **308–334 MIPS** with a
+**99.997 %** SoftTLB hit rate; the 4 MiB thrash benchmark cuts page-table walks from **102,425 to
+1,026** (**99.8×**, 163–183 MIPS); and `bench.a64.elf` stays at 4.01–4.09 s (100.00 % cache hit,
+17 tiers), so the MMU-off path does not regress. Byte parity is unchanged: `make -C xlt test`
+29/29 in both modes (`jit_mmu_test` 124/124), `mmu16k` (470 B, `3e5b9b54…`) and `atpar` (832 B,
+`5fe2f402…`) identical across six execution paths, `p2/run.sh` 5/5 in both modes and P1 PASS — the
+merge record is [`reports/xlt-p3-merge.md`](../reports/xlt-p3-merge.md).
+
+The first combined 7G run on `822fb55` collapsed to 2.2 kIPS. EDK2's
+`InvalidateInstructionCacheRange` executes `ic ivau` per cache line, and each one was treated as a
+global `code_epoch++`, wiping the code cache and forcing LLVM to recompile the invalidation loop;
+`a3c0430` scopes `IC IVAU` invalidation to the compiled page, `b7b2db9` gives the hot tier a
+lightweight pass pipeline, `26c42c3` fixes the lane-1 `fmov` and `b93cf17` rearms the timer line
+before an update (a lost-IRQ race). The diagnosis is
+[`reports/xlt-p3.3-jit-regression.md`](../reports/xlt-p3.3-jit-regression.md); the blocked first
+attempt is [`reports/xlt-p3.3-7g.md`](../reports/xlt-p3.3-7g.md).
+
+**The measured 7G run** (clean `b93cf17` snapshot, default JIT, one vCPU, 7G, `bench.sh`): wall
+**161.645 s**, serial 10,085 B sha256 `e3cc8826…`, guest time 134.945 s for 624,005,014
+instructions (**4.625 MIPS**). The timeline: XNULOADER at 101.4 s, `jumping` at 104.2 s,
+`Darwin Kernel Version 22.5.0` at 117.0 s and `pmap_startup` at 121.2 s. `XLTCACHE` at 130.4 s
+records 25.46M lookups, L1 99.93 %, L2 5,423, misses 11,539, recompiles 168, promotes 2,157,
+epoch flushes 3, reclaimed 11,299; SoftTLB 147.9M/1.61M (98.92 %); PTW 187,684; `p2_steps` 9,692
+(0.0016 %); `sync_faults` 0. Against the P2 baseline (t218, 1,762.8 s) that is **10.90×** wall and
+**9.76×** instruction rate, and page-table walks fall from 48.3M to 187,684 (**~257×**). Against
+TCG's 15.86 s it is still **10.19× slower** (was ~150×); the inline fast path (P3.4) is the next
+target. The record is [`reports/xlt-p3.3-7g-rerun.md`](../reports/xlt-p3.3-7g-rerun.md).
+
+The P3 gate criterion — the default JIT reaches at least `pmap_startup` with no engine trap — is
+met. The full ladder is still blocked by the known guest panic at `vm_kern.c:1259` after
+`pmap_startup` (t238), so no home-screen claim follows. Known limits: `TLBI VAE1` still
+invalidates the whole table (P3.4 will add per-VA slots), fetch still uses the 512-entry
+`p2.tlb`, a single-entry loop stays cold until `XLT_HOT_THRESHOLD=64`, and epoch-based ORC
+reclamation is coarse. The run is also recorded in
+[`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md).
+
 ## Limitations
 
 - **Coverage is a moving line.** Every instruction the benchmark and tests execute is lifted;
@@ -1016,8 +1094,9 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
   and the benchmark's memory accesses are within it.
 - **One host thread.** There is no concurrent translation and no parallel execution; `SMP` is not
   modelled.
-- **The JIT is not a product.** There is no recompilation policy, no hotness tracking and no
-  adaptive tier — one region is lifted once at `-O2`.
+- **The JIT has a cache now, not a product.** The P3 code cache and SoftTLB are keyed and
+  tiered (cold `FastISel`, hot `O2` above 64 entries), but there is still no on-disk cache, no
+  background compilation and no adaptive policy beyond that threshold.
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
@@ -1033,8 +1112,9 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
   are present), and a `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after
   one iteration at `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation
   (t165)** — not an open bug until that task confirms its scope. The distro build still stops at
-  its banner after 60 s (78 B). Measured kernel milestones are 89–138× slower than TCG; that is
-  P3 work, not a gate. P2.5's home-screen parity and performance comparison are planned in
+  its banner after 60 s (78 B). After the P3 fast path the measured 7G run is 10.19× slower than
+  TCG (161.6 s vs 15.86 s) and still stops at the known `vm_kern.c:1259` panic before any
+  home-screen marker; closing that gap is P3.4/P4 work, not a gate. P2.5's home-screen parity and performance comparison are planned in
   [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md); the evidence list is in
   [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) and the section is
   [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met).
@@ -1091,6 +1171,7 @@ risks — is [`xlt/qemu/INTEGRATION.md`](../xlt/qemu/INTEGRATION.md).
 | [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) | where the firmware/payload bring-up stands and why |
 | [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md) | P2.5 plan: home-screen parity, acceptance, `bench.sh` contract, milestones and risks |
 | [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md) | P2.5.0 bring-up state: devices, stop ladder, bench baseline, open items |
+| [`reports/xlt-p3-merge.md`](../reports/xlt-p3-merge.md) | the P3 merge and verification record; the measured 7G rerun is [`reports/xlt-p3.3-7g-rerun.md`](../reports/xlt-p3.3-7g-rerun.md) |
 | [`xlt/qemu/p2/bench.sh`](../xlt/qemu/p2/bench.sh) | the P2.5 single-run measurement harness: timeline, screenshot rule, fps |
 | [`xlt/qemu/build-qemu.sh`](../xlt/qemu/build-qemu.sh), [`xlt/qemu/build-xlt.sh`](../xlt/qemu/build-xlt.sh), [`xlt/qemu/patches/`](../xlt/qemu/patches/) | pristine-tree build, patched-tree build, the two patches |
 | `xlt/src/libxlt.h`, `xlt/src/libxlt_c.h` | the host-neutral engine facade and the C ABI QEMU links against |
