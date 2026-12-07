@@ -878,6 +878,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *v = is_reg(1) ? read(1) : c64(r, 0);
         Function *f = declFn(r, "xlt_sysreg_write", b.getVoidTy(), {i32T(r), i64T(r)});
         b.CreateCall(f, {c32(r, (uint32_t)sr), v});
+        /* MSR NZCV bypasses the SSA flag cache: reload the architectural word into the
+         * region's flag slot and force the next consumer to re-derive N/Z/C/V. Without
+         * this the cached flags (and the epilogue's flag store) stay stale. */
+        if (sr == 0xda10) {
+            storeNZ(r, b.CreateAlignedLoad(i32T(r),
+                                           cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)),
+                                           Align(4)));
+            r.fl.valid = false;
+        }
         /* SP_EL0/SP_EL1 writes may change the active bank; reload CpuRegs.sp before the
          * region epilogue can store a stale cached value. */
         if (sr == 0xc208 || sr == 0xe208) {
