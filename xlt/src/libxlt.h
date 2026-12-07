@@ -105,6 +105,7 @@ struct CodeCacheStats {
     uint64_t softtlb_fills = 0;
     uint64_t softtlb_flushes = 0;
     uint64_t ptw_walks = 0;
+    uint64_t chained_hops = 0;
 };
 
 /* A host-neutral translation engine over one flat guest RAM window. */

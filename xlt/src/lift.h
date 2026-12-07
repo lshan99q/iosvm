@@ -40,6 +40,7 @@ struct TranslateOptions {
     uint64_t *tlb_epoch_ptr = nullptr; /* &JitTlbState::tlb_epoch */
     uint64_t *tlb_hits_ptr = nullptr;  /* optional &JitTlbState::tlb_hits (XLT_CACHE_STATS=1) */
     uint64_t *page_splits = nullptr; /* optional counter of 4 KiB boundary splits in this region */
+    void *chain_state = nullptr;     /* optional JitChainState* for hot-tier musttail chaining */
 };
 
 /* Translate the region starting at entry_pc. On success returns a module containing the

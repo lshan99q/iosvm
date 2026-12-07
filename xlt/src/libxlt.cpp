@@ -333,6 +333,7 @@ struct LibXlt::Impl {
     HostOps host;
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
+    std::unique_ptr<JitChainState> chain_state;
     std::unique_ptr<P2Engine> p2;
     Stats stats;
     CodeCacheStats cache_stats;
@@ -411,6 +412,17 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         impl_->soft_tlb->tlb_flushes = 0;
         impl_->soft_tlb->ptw_walks = 0;
     }
+    if (impl_->chain_state == nullptr) {
+        impl_->chain_state = std::make_unique<JitChainState>();
+        impl_->chain_state->active_epoch_mode = 1;
+    } else {
+        impl_->chain_state->active_epoch_mode++;
+        if (impl_->chain_state->active_epoch_mode == 0)
+            impl_->chain_state->active_epoch_mode = 1;
+        impl_->chain_state->budget = 0;
+        impl_->chain_state->chained_hops = 0;
+        impl_->chain_state->chained_insns = 0;
+    }
     impl_->p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
 
     uint64_t pc = regs->pc;
@@ -458,12 +470,14 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         const uint64_t live = impl_->jit != nullptr ? impl_->jit->live_modules() : cs.live_modules;
         const uint64_t reclaimed =
             impl_->jit != nullptr ? impl_->jit->reclaimed_modules() : cs.modules_reclaimed;
+        const uint64_t chains =
+            impl_->chain_state != nullptr ? impl_->chain_state->chained_hops : cs.chained_hops;
         std::fprintf(
             stats_fp,
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
             "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
-            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu\n",
+            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
             static_cast<unsigned long long>(cs.l1_hits),
@@ -482,7 +496,8 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             static_cast<unsigned long long>(stlb_flushes),
             static_cast<unsigned long long>(ptw),
             static_cast<unsigned long long>(cs.p2_steps),
-            static_cast<unsigned long long>(cs.sync_faults));
+            static_cast<unsigned long long>(cs.sync_faults),
+            static_cast<unsigned long long>(chains));
         std::fflush(stats_fp);
     };
 
@@ -513,6 +528,14 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
         const uint32_t hot_threshold =
             hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 64u;
+        const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
+        const uint64_t raw_chain_budget =
+            chain_env != nullptr ? std::strtoull(chain_env, nullptr, 0) : 64ULL;
+        const bool chain_enabled =
+            raw_chain_budget > 0 && !has_stop_pc &&
+            after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
+            !sampling_enabled;
+        const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
         const bool count_tlb_hits = cache_stats_en;
 
         struct BlockKey {
@@ -558,6 +581,10 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
         uint64_t orphan_evictions = 0;
         uint64_t reclaimed_epoch = impl_->p2->code_epoch();
+        uint64_t chain_gen = impl_->chain_state->active_epoch_mode;
+        uint64_t chain_last_cepoch = reclaimed_epoch;
+        uint64_t chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+        uint8_t chain_last_mode = impl_->p2->mmu_mode();
         unsigned fault_streak = 0;
 
         auto make_opts = [&](bool mmu_now, uint64_t pa, uint64_t cepoch, uint8_t mode,
@@ -573,6 +600,9 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 opts.tlb_table = &impl_->soft_tlb->tables[mode - 1][0];
                 opts.tlb_epoch_ptr = &impl_->soft_tlb->tlb_epoch;
                 opts.tlb_hits_ptr = count_tlb_hits ? &impl_->soft_tlb->tlb_hits : nullptr;
+            }
+            if (chain_enabled && tier >= 2) {
+                opts.chain_state = impl_->chain_state.get();
             }
             opts.page_splits = &impl_->cache_stats.page_splits;
             return opts;
@@ -628,7 +658,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 pc = regs->pc;
                 continue;
             }
-            if (impl_->p2->poll_irq((impl_->dispatch_count & 63ULL) == 0)) {
+            if (impl_->p2->poll_irq((impl_->dispatch_count & 15ULL) == 0)) {
                 pc = regs->pc;
                 continue;
             }
@@ -680,7 +710,9 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 fault_streak = 0;
             }
 
+            bool had_page_invalidation = false;
             if (impl_->p2->has_pending_invalid_pages()) {
+                had_page_invalidation = true;
                 invalid_pages.clear();
                 impl_->p2->take_pending_invalid_pages(&invalid_pages);
                 static constexpr uint64_t kNoInvalidPage = ~0ULL;
@@ -718,6 +750,17 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             reclaim_stale_epochs(cepoch);
 
             const uint8_t mode = impl_->p2->mmu_mode();
+            const uint64_t tlb_ep = impl_->soft_tlb->tlb_epoch;
+            if (had_page_invalidation || cepoch != chain_last_cepoch ||
+                tlb_ep != chain_last_tlb_epoch || mode != chain_last_mode) {
+                chain_gen++;
+                if (chain_gen == 0)
+                    chain_gen = 1;
+                impl_->chain_state->active_epoch_mode = chain_gen;
+                chain_last_cepoch = cepoch;
+                chain_last_tlb_epoch = tlb_ep;
+                chain_last_mode = mode;
+            }
             const BlockKey key{pc, pa, cepoch, mode};
             const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
             L1Slot &slot = l1[slot_idx];
@@ -833,6 +876,15 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     impl_->cache_stats.live_modules = impl_->jit->live_modules();
                 }
             }
+            if (chain_enabled && slot.tier >= 2) {
+                JitChainEntry &ce = impl_->chain_state->slots[slot_idx];
+                if (ce.key_va != pc || ce.key_epoch != chain_gen || ce.fn != fn) {
+                    ce.key_va = pc;
+                    ce.key_epoch = chain_gen;
+                    ce.fn = fn;
+                    ce.insns = insns;
+                }
+            }
             if (log_dispatch) {
                 if (had_evict) {
                     std::fprintf(
@@ -865,7 +917,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             }
             if (sampling_enabled)
                 sampling_jit(pc, insns);
-            if (stats_interval_ns != 0 && (was_miss || (impl_->dispatch_count & 255ULL) == 0)) {
+            if (stats_interval_ns != 0 && (was_miss || (impl_->dispatch_count & 63ULL) == 0)) {
                 const uint64_t now = now_ns();
                 if (now - last_stats_ns >= stats_interval_ns) {
                     emit_cache_stats_line(pc, now);
@@ -873,11 +925,29 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 }
             }
 
+            if (chain_enabled) {
+                uint64_t b = chain_budget;
+                if (max_instructions != 0) {
+                    const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                             ? (max_instructions - impl_->stats.instructions_executed)
+                                             : 0ULL;
+                    b = rem < 1024ULL ? 0ULL : std::min<uint64_t>(b, rem / 256ULL);
+                }
+                impl_->chain_state->budget = b;
+            } else {
+                impl_->chain_state->budget = 0;
+            }
+            const uint64_t hops_before = impl_->chain_state->chained_hops;
+            const uint64_t cinsns_before = impl_->chain_state->chained_insns;
             impl_->p2->clear_exit_reason();
             const uint64_t next = fn(regs);
-            impl_->stats.blocks_executed++;
+            const uint64_t hops_done = impl_->chain_state->chained_hops - hops_before;
+            const uint64_t cinsns_done = impl_->chain_state->chained_insns - cinsns_before;
+            impl_->stats.blocks_executed += 1ULL + hops_done;
+            impl_->cache_stats.chained_hops += hops_done;
             const JitExitReason reason = impl_->p2->exit_reason();
             if (reason == JitExitReason::kSyncFault) {
+                impl_->stats.instructions_executed += cinsns_done;
                 impl_->p2->commit_pending_fault();
                 impl_->cache_stats.sync_faults++;
                 impl_->dispatch_count++;
@@ -885,6 +955,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 continue;
             }
             if (reason == JitExitReason::kStepInP2) {
+                impl_->stats.instructions_executed += cinsns_done;
                 impl_->p2->clear_exit_reason();
                 regs->pc = next;
                 if (impl_->p2->step_one(error) != 0) {
@@ -899,7 +970,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 pc = regs->pc;
                 continue;
             }
-            impl_->stats.instructions_executed += insns;
+            impl_->stats.instructions_executed += insns + cinsns_done;
             if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {
                 if (error != nullptr) {
                     *error = "instruction limit exceeded at " + hex_value(pc);

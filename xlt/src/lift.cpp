@@ -77,6 +77,7 @@ struct Region {
     void *tlb_table_addr = nullptr;
     uint64_t *tlb_epoch_addr = nullptr;
     uint64_t *tlb_hits_addr = nullptr;
+    void *chain_state_addr = nullptr;
     Value *cpu_arg = nullptr;
     Value *ram_base = nullptr;
     Value *tlb_base = nullptr;
@@ -95,7 +96,12 @@ struct Region {
     BasicBlock *exit_bb = nullptr;
     MDNode *likely_md = nullptr;
     MDNode *unlikely_md = nullptr;
-    std::vector<std::pair<Value *, BasicBlock *>> exits;
+    struct ExitEdge {
+        Value *next_pc = nullptr;
+        BasicBlock *from_bb = nullptr;
+        bool chainable = false;
+    };
+    std::vector<ExitEdge> exits;
 
     std::map<uint64_t, BasicBlock *> bbs;
     std::set<uint64_t> done;
@@ -682,7 +688,7 @@ Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> par
     return f;
 }
 
-void emitExit(Region &r, Value *next_pc);
+void emitExit(Region &r, Value *next_pc, bool chainable = false);
 
 /* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
  * Returns (hit_i1, entry_ptr). */
@@ -1092,9 +1098,9 @@ BasicBlock *ensureBB(Region &r, uint64_t pc)
     return bb;
 }
 
-void emitExit(Region &r, Value *next_pc)
+void emitExit(Region &r, Value *next_pc, bool chainable)
 {
-    r.exits.push_back({next_pc, r.B.GetInsertBlock()});
+    r.exits.push_back({next_pc, r.B.GetInsertBlock(), chainable});
     r.B.CreateBr(r.exit_bb);
 }
 
@@ -1123,7 +1129,7 @@ BasicBlock *branchTarget(Region &r, uint64_t target, uint64_t cur_pc)
         BasicBlock *saved = r.B.GetInsertBlock();
         BasicBlock *tramp = BasicBlock::Create(r.C, "br.exit", r.F);
         r.B.SetInsertPoint(tramp);
-        emitExit(r, c64(r, target));
+        emitExit(r, c64(r, target), true);
         r.B.SetInsertPoint(saved);
         return tramp;
     }
@@ -1322,19 +1328,19 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
     case Opcode::kBl:
         setReg(r, 30, c64(r, pc + 4));
-        emitExit(r, c64(r, insn.target));
+        emitExit(r, c64(r, insn.target), true);
         return true;
     case Opcode::kBr:
-        emitExit(r, is_reg(0) ? read(0) : getReg(r, 30));
+        emitExit(r, is_reg(0) ? read(0) : getReg(r, 30), true);
         return true;
     case Opcode::kBlr: {
         Value *target = is_reg(0) ? read(0) : getReg(r, 30);
         setReg(r, 30, c64(r, pc + 4));
-        emitExit(r, target);
+        emitExit(r, target, true);
         return true;
     }
     case Opcode::kRet:
-        emitExit(r, is_reg(0) ? read(0) : getReg(r, 30));
+        emitExit(r, is_reg(0) ? read(0) : getReg(r, 30), true);
         return true;
     case Opcode::kCbz:
     case Opcode::kCbnz: {
@@ -3278,8 +3284,19 @@ void finalizeRegion(Region &r)
     }
     r.B.SetInsertPoint(r.exit_bb);
     PHINode *phi = r.B.CreatePHI(i64T(r), (unsigned)r.exits.size(), "ret");
-    for (auto &e : r.exits)
-        phi->addIncoming(e.first, e.second);
+    bool any_chainable = false;
+    bool all_chainable = true;
+    for (auto &e : r.exits) {
+        phi->addIncoming(e.next_pc, e.from_bb);
+        any_chainable = any_chainable || e.chainable;
+        all_chainable = all_chainable && e.chainable;
+    }
+    PHINode *can_chain_phi = nullptr;
+    if (r.chain_state_addr != nullptr && any_chainable && !all_chainable) {
+        can_chain_phi = r.B.CreatePHI(r.B.getInt1Ty(), (unsigned)r.exits.size(), "chain.ok");
+        for (auto &e : r.exits)
+            can_chain_phi->addIncoming(r.B.getInt1(e.chainable), e.from_bb);
+    }
     for (int i : r.written) {
         if (r.a_x[i] == nullptr)
             continue;
@@ -3303,6 +3320,59 @@ void finalizeRegion(Region &r)
         Value *v = r.B.CreateAlignedLoad(i32T(r), r.a_nz, Align(4));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)), Align(4));
     }
+    if (r.chain_state_addr == nullptr || !any_chainable) {
+        r.B.CreateRet(phi);
+        return;
+    }
+
+    /* P3.4 direct tail-call block chaining: probe JitChainState::slots[] and jump
+     * directly into the next hot block via `musttail` without returning to C++. */
+    Value *cs = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.chain_state_addr), ptrT(r));
+    Value *budget_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, budget)));
+    Value *budget = r.B.CreateAlignedLoad(i64T(r), budget_p, Align(8));
+    Value *try_chain = r.B.CreateICmpNE(budget, c64(r, 0));
+    if (can_chain_phi != nullptr)
+        try_chain = r.B.CreateAnd(can_chain_phi, try_chain);
+
+    BasicBlock *probe_bb = BasicBlock::Create(r.C, "chain.probe", r.F);
+    BasicBlock *hit_bb = BasicBlock::Create(r.C, "chain.hit", r.F);
+    BasicBlock *ret_bb = BasicBlock::Create(r.C, "chain.ret", r.F);
+    createWeightedBr(r, try_chain, probe_bb, ret_bb, true);
+
+    r.B.SetInsertPoint(probe_bb);
+    Value *idx = r.B.CreateAnd(
+        r.B.CreateXor(r.B.CreateLShr(phi, c64(r, 2)), r.B.CreateLShr(phi, c64(r, 16))),
+        c64(r, kChainMask));
+    Value *slots_base = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, slots)));
+    Value *ent = r.B.CreateGEP(i8T(r), slots_base, r.B.CreateShl(idx, c64(r, 5)));
+    Value *key_va = r.B.CreateAlignedLoad(i64T(r), ent, Align(8));
+    Value *key_ep = r.B.CreateAlignedLoad(
+        i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, key_epoch))), Align(8));
+    Value *active_ep = r.B.CreateAlignedLoad(
+        i64T(r), r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, active_epoch_mode))),
+        Align(8));
+    Value *mismatch = r.B.CreateOr(r.B.CreateXor(key_va, phi), r.B.CreateXor(key_ep, active_ep));
+    createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, ret_bb, true);
+
+    r.B.SetInsertPoint(hit_bb);
+    r.B.CreateAlignedStore(r.B.CreateSub(budget, c64(r, 1)), budget_p, Align(8));
+    Value *hops_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chained_hops)));
+    r.B.CreateAlignedStore(r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), hops_p, Align(8)), c64(r, 1)),
+                           hops_p, Align(8));
+    Value *tgt_insns = r.B.CreateAlignedLoad(
+        i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, insns))), Align(8));
+    Value *cinsns_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chained_insns)));
+    r.B.CreateAlignedStore(
+        r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), cinsns_p, Align(8)), tgt_insns), cinsns_p,
+        Align(8));
+    Value *fn_ptr = r.B.CreateAlignedLoad(
+        ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, fn))), Align(8));
+    FunctionType *block_ft = FunctionType::get(i64T(r), {ptrT(r)}, false);
+    CallInst *tc = r.B.CreateCall(block_ft, fn_ptr, {r.cpu_arg});
+    tc->setTailCallKind(CallInst::TCK_MustTail);
+    r.B.CreateRet(tc);
+
+    r.B.SetInsertPoint(ret_bb);
     r.B.CreateRet(phi);
 }
 
@@ -3359,6 +3429,7 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.tlb_table_addr = opts.tlb_table;
     r.tlb_epoch_addr = opts.tlb_epoch_ptr;
     r.tlb_hits_addr = opts.tlb_hits_ptr;
+    r.chain_state_addr = opts.chain_state;
     r.page_base = entry_pc & ~0xfffULL;
     r.page_end = r.page_base + 0x1000ULL;
     r.pa_page = opts.pa_page & ~0xfffULL;
@@ -3429,13 +3500,13 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
             if (!ended && r.mmu_on && p >= r.page_end) {
                 if (r.page_splits != nullptr)
                     (*r.page_splits)++;
-                emitExit(r, c64(r, p));
+                emitExit(r, c64(r, p), true);
                 ended = true;
             }
             // Bound straight-line runs; huge single blocks make LLVM's scheduler and
             // register allocator superlinear, so re-enter through the dispatcher.
             if (!ended && p - pc > 256 * 4) {
-                emitExit(r, c64(r, p));
+                emitExit(r, c64(r, p), true);
                 ended = true;
             }
         }

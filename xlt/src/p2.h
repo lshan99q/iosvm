@@ -54,6 +54,35 @@ struct JitTlbState {
     uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
 };
 
+/* P3.4 direct block-chaining tail-call table.
+ * Hot translated blocks probe slots[((next_pc >> 2) ^ (next_pc >> 16)) & kChainMask] and
+ * match (key_va == next_pc && key_epoch == active_epoch_mode) before executing a `musttail`
+ * indirect jump directly into the target block without returning to the C++ dispatcher.
+ * Any epoch, TLB, IC, or privilege/mode change increments active_epoch_mode for O(1) flush. */
+constexpr uint32_t kChainBits = 14;
+constexpr uint32_t kChainEntries = 1u << kChainBits;
+constexpr uint64_t kChainMask = kChainEntries - 1;
+constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
+
+struct alignas(32) JitChainEntry {
+    uint64_t key_va = kChainInvalidVa;
+    uint64_t key_epoch = 0;
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+};
+static_assert(sizeof(JitChainEntry) == 32, "JitChainEntry must be 32 bytes for shift-indexed GEP");
+static_assert(std::is_standard_layout<JitChainEntry>::value, "JIT computes offsets on JitChainEntry");
+
+struct alignas(64) JitChainState {
+    uint64_t active_epoch_mode = 0;
+    uint64_t budget = 0;
+    uint64_t chained_hops = 0;
+    uint64_t chained_insns = 0;
+    uint64_t pad[4] = {};
+    JitChainEntry slots[kChainEntries];
+};
+static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
+
 class P2Engine
 {
   public:

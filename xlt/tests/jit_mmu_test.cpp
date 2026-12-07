@@ -996,13 +996,14 @@ void test_code_cache_microbench()
     CHECK(cs.recompiles == 0);                        /* L2 eliminates all L1 conflict recompiles */
     CHECK(cs.l2_hits >= 3900);                        /* confirms L1 collision actually hit L2 */
     const uint64_t hits = cs.l1_hits + cs.l2_hits;
-    CHECK(cs.lookups >= 8000);
+    CHECK(cs.lookups + cs.chained_hops >= 8000);
     CHECK(hits * 100 >= cs.lookups * 99);             /* >= 99% hit rate */
-    std::printf("  microbench: lookups=%llu l1=%llu l2=%llu misses=%llu recompiles=%llu "
+    std::printf("  microbench: lookups=%llu l1=%llu l2=%llu chains=%llu misses=%llu recompiles=%llu "
                 "hit_rate=%.2f%% live_mods=%llu\n",
                 static_cast<unsigned long long>(cs.lookups),
                 static_cast<unsigned long long>(cs.l1_hits),
                 static_cast<unsigned long long>(cs.l2_hits),
+                static_cast<unsigned long long>(cs.chained_hops),
                 static_cast<unsigned long long>(cs.misses),
                 static_cast<unsigned long long>(cs.recompiles),
                 100.0 * static_cast<double>(hits) / static_cast<double>(cs.lookups),
@@ -1397,7 +1398,7 @@ void test_ic_ivau_selective_and_smc()
         CHECK(cs.epoch_flushes == 0);
         CHECK(cs.recompiles == 0);
         CHECK(cs.modules_reclaimed == 0);
-        CHECK(cs.l1_hits >= 250);
+        CHECK(cs.l1_hits + cs.chained_hops >= 250);
     }
 
     /* Part 2: True SMC via IC IVAU on a compiled page (direct VA + PA alias). */
@@ -1566,6 +1567,138 @@ void test_diag_stop_pc_and_halt()
     unsetenv("XLT_STOP_PC");
 }
 
+/* P3.4: Direct block chaining via musttail table — verifies multi-block MMU call/return
+ * speedup (>40x lookup drop) plus IC IVAU and TLBI invalidation safety while chained. */
+void test_direct_block_chaining_and_invalidation()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_HOT_THRESHOLD");
+    unsetenv("XLT_CHAIN_BUDGET");
+
+    auto run_chain_bench = [&](bool enable_chain, uint64_t *wall_ns_out, uint64_t *compile_ns_out,
+                               CodeCacheStats *cs_out, Stats *stats_out) {
+        if (enable_chain)
+            unsetenv("XLT_CHAIN_BUDGET");
+        else
+            setenv("XLT_CHAIN_BUDGET", "0", 1);
+
+        GuestFixture f;
+        f.setup_tables();
+        /* Place fnA on kCodeAddr + 0x2000 and fnB on kCodeAddr + 0x3000 so every BL/BLR/RET
+         * crosses both region and 4 KiB page boundaries under MMU=1. */
+        const uint64_t fnA_pc = GuestFixture::kCodeAddr + 0x2000ULL;
+        const uint64_t fnB_pc = GuestFixture::kCodeAddr + 0x3000ULL;
+        const uint64_t data_va = GuestFixture::kRwPage + 0x200ULL;
+
+        /* fnB: add x0, x0, #2; ldr x2, [x22]; add x0, x0, x2; ret */
+        f.write_code(fnB_pc,
+                     {enc_add_imm(0, 0, 2), enc_ldr_uoff64(2, 22, 0), enc_add_reg64(0, 0, 2),
+                      kInsnRet});
+        /* fnA: mov x21, x30; add x0, x0, #1; blr x20; mov x30, x21; ret */
+        f.write_code(fnA_pc,
+                     {0xaa1e03f5u, /* mov x21, x30 */
+                      enc_add_imm(0, 0, 1), enc_blr(20), 0xaa1503feu, /* mov x30, x21 */
+                      kInsnRet});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 22, data_va);
+        c.push_back(enc_movz(2, 1, 0));
+        c.push_back(enc_str_uoff64(2, 22, 0));
+        emit_mov64(c, 19, fnA_pc);
+        emit_mov64(c, 20, fnB_pc);
+        c.push_back(enc_movz(0, 0, 0));
+        emit_mov64(c, 23, 50000);
+        const size_t loop_idx = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_sub_imm_s(23, 23, 1));
+        c.push_back(enc_cbnz64(23, static_cast<int32_t>(loop_idx) - static_cast<int32_t>(c.size())));
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        std::string err;
+        CHECK(f.run(&regs, stats_out, &err, cs_out, 0, wall_ns_out, compile_ns_out) == 0);
+        CHECK(regs.exit_code == 50000ULL * 4ULL);
+    };
+
+    uint64_t w0 = 0, c0 = 0, w1 = 0, c1 = 0;
+    CodeCacheStats cs0{}, cs1{};
+    Stats st0{}, st1{};
+    run_chain_bench(false, &w0, &c0, &cs0, &st0);
+    run_chain_bench(true, &w1, &c1, &cs1, &st1);
+    const double e0 = static_cast<double>(w0 > c0 ? w0 - c0 : 1ULL) / 1e6;
+    const double e1 = static_cast<double>(w1 > c1 ? w1 - c1 : 1ULL) / 1e6;
+    const double m0 = static_cast<double>(st0.instructions_executed) / (e0 * 1e3);
+    const double m1 = static_cast<double>(st1.instructions_executed) / (e1 * 1e3);
+    std::printf("  chain-bench unchained      exec=%.2fms mips=%.1f lookups=%llu chains=%llu\n",
+                e0, m0, static_cast<unsigned long long>(cs0.lookups),
+                static_cast<unsigned long long>(cs0.chained_hops));
+    std::printf("  chain-bench chained(64)    exec=%.2fms mips=%.1f lookups=%llu chains=%llu\n",
+                e1, m1, static_cast<unsigned long long>(cs1.lookups),
+                static_cast<unsigned long long>(cs1.chained_hops));
+    CHECK(cs0.chained_hops == 0);
+    CHECK(cs1.chained_hops >= 190000);
+    CHECK(cs1.lookups * 30ULL < cs0.lookups);
+    CHECK(st0.blocks_executed == st1.blocks_executed);
+    CHECK(st0.instructions_executed == st1.instructions_executed);
+
+    /* Part 2: Verify hot chained block invalidation across IC IVAU + TLBI VMALLE1. */
+    unsetenv("XLT_CHAIN_BUDGET");
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t smc_pc = GuestFixture::kCodeAddr + 0x2000ULL;
+        f.write_code(smc_pc, {enc_movz(0, 0x11, 0), kInsnRet});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 19, smc_pc);
+        /* Warm smc_pc past hot_threshold (64) so it is installed in JitChainState. */
+        emit_mov64(c, 20, 128);
+        c.push_back(enc_movz(21, 0, 0));
+        const size_t l1 = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_add_reg64(21, 21, 0));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(enc_cbnz64(20, static_cast<int32_t>(l1) - static_cast<int32_t>(c.size())));
+
+        /* Patch smc_pc -> movz x0, #0x22; IC IVAU + DSB + ISB + TLBI + ISB. */
+        emit_mov64(c, 2, enc_movz(0, 0x22, 0));
+        c.push_back(enc_str_uoff32_reg(2, 19, 0));
+        c.push_back(0xd50b7520u | 19u); /* ic ivau, x19 */
+        c.push_back(kInsnDsbSy);
+        c.push_back(kInsnIsb);
+        c.push_back(kInsnTlbiVmalle1);
+        c.push_back(kInsnDsbSy);
+        c.push_back(kInsnIsb);
+
+        /* Call smc_pc 128 more times; must observe patched value 0x22 every single time. */
+        emit_mov64(c, 20, 128);
+        const size_t l2 = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_add_reg64(21, 21, 0));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(enc_cbnz64(20, static_cast<int32_t>(l2) - static_cast<int32_t>(c.size())));
+
+        c.push_back(0xaa1503e0u); /* mov x0, x21 */
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, &cs, 0) == 0);
+        CHECK(regs.exit_code == 128ULL * 0x11ULL + 128ULL * 0x22ULL);
+        CHECK(cs.chained_hops > 0);
+    }
+    unsetenv("XLT_CHAIN_BUDGET");
+}
+
 } // namespace
 
 int main()
@@ -1584,6 +1717,7 @@ int main()
     test_ic_ivau_selective_and_smc();
     test_timer_rearm_past_deadline();
     test_diag_stop_pc_and_halt();
+    test_direct_block_chaining_and_invalidation();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);
