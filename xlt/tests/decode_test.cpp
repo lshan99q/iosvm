@@ -848,6 +848,33 @@ void test_fp_scalar()
 }
 
 
+
+void test_vector_mla()
+{
+    /* mla/mls (vector, three same): vec_op 1/2, element size in access_width,
+     * lane count in access_count; Q=0 forms keep 8 lanes. */
+    Insn mla8 = at(0x0e219402u); // mla v2.8b, v0.8b, v1.8b
+    CHECK(mla8.opcode == Opcode::kVecMul && mla8.vec_op == 1);
+    CHECK(mla8.access_width == 1 && mla8.access_count == 8);
+    Insn mla16 = at(0x4e219402u); // mla v2.16b, v0.16b, v1.16b
+    CHECK(mla16.opcode == Opcode::kVecMul && mla16.vec_op == 1);
+    CHECK(mla16.access_width == 1 && mla16.access_count == 16);
+    Insn mla4h = at(0x0e619402u); // mla v2.4h, v0.4h, v1.4h
+    CHECK(mla4h.opcode == Opcode::kVecMul && mla4h.vec_op == 1);
+    CHECK(mla4h.access_width == 2 && mla4h.access_count == 4);
+    Insn mla8h = at(0x4e619402u); // mla v2.8h, v0.8h, v1.8h
+    CHECK(mla8h.opcode == Opcode::kVecMul && mla8h.vec_op == 1);
+    CHECK(mla8h.access_width == 2 && mla8h.access_count == 8);
+    Insn mls4s = at(0x6ea09402u); // mls v2.4s, v0.4s, v1.4s
+    CHECK(mls4s.opcode == Opcode::kVecMul && mls4s.vec_op == 2);
+    CHECK(mls4s.access_width == 4 && mls4s.access_count == 4);
+    Insn mls2s = at(0x2ea09402u); // mls v2.2s, v0.2s, v1.2s
+    CHECK(mls2s.opcode == Opcode::kVecMul && mls2s.vec_op == 2);
+    CHECK(mls2s.access_width == 4 && mls2s.access_count == 2);
+    Insn mul = at(0x4e219c02u); // mul v2.16b, v0.16b, v1.16b (vec_op stays 0)
+    CHECK(mul.opcode == Opcode::kVecMul && mul.vec_op == 0);
+}
+
 void test_vector_batch3()
 {
     /* tbl/tbx: Vd, 1-4 table registers, Vm index. */
@@ -1525,6 +1552,7 @@ int main()
     test_vector_batch();
     test_fp_scalar();
     test_vector_batch3();
+    test_vector_mla();
     test_vector_literal();
     test_lse();
     test_casp();

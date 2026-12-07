@@ -537,6 +537,8 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SBC:
         return Opcode::kSbc;
     case ARM64_INS_MUL:
+    case ARM64_INS_MLA:
+    case ARM64_INS_MLS:
         return Opcode::kMul;
     case ARM64_INS_UMADDL:
     case ARM64_INS_SMADDL:
@@ -2254,6 +2256,8 @@ Insn decode(uint64_t pc, uint32_t word)
         if (v0 && eb != 0 && lanes != 0) {
             if (out.opcode == Opcode::kMul && out.operand_count == 3 && v1 && v2) {
                 out.opcode = Opcode::kVecMul;
+                /* vec_op: 0 MUL, 1 MLA (accumulate), 2 MLS (accumulate subtract). */
+                out.vec_op = ci->id == ARM64_INS_MLA ? 1u : ci->id == ARM64_INS_MLS ? 2u : 0u;
                 out.access_width = static_cast<uint8_t>(eb);
                 out.access_count = lanes;
                 return out;

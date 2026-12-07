@@ -1957,7 +1957,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
             op(2).kind != OperandKind::kVec)
             return false;
-        const unsigned eb = vec_elem_size(op(0).vas), lanes = 16 / eb;
+        const unsigned eb = vec_elem_size(op(0).vas), lanes = insn.access_count;
         Function *f = declFn(r, "xlt_vec_mul", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
