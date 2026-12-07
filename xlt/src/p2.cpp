@@ -1562,13 +1562,13 @@ struct P2Engine::Impl {
             *value = spsr;
             return true;
         case 0xc208:
-            *value = sp_el0;
+            *value = uses_sp_elx() ? sp_el0 : regs->sp;
             return true;
         case 0xde82:
             *value = tpidr_el0;
             return true;
         case 0xe208:
-            *value = sp_el1;
+            *value = uses_sp_elx() ? regs->sp : sp_el1;
             return true;
         case 0xc212:
             *value = static_cast<uint64_t>(current_el()) << 2;

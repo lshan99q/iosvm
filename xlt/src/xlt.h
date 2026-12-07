@@ -60,7 +60,8 @@ enum : uint32_t {
  * Returns the guest PC at which execution continues — the dispatcher looks the block up there.
  * A block whose last instruction has no successor (or asks to stop) sets CpuRegs::halted and the
  * dispatcher stops instead of following the returned PC. */
-using BlockFn = uint64_t (*)(CpuRegs *regs);
+using BlockFn = uint64_t (*)(CpuRegs *regs, uint64_t sp, uint64_t x0, uint64_t x1, uint64_t x2,
+                             uint64_t x3);
 
 /* How one run is started. Zero uses the default: the ELF's entry point and an 8 MiB stack. */
 struct RunOptions {

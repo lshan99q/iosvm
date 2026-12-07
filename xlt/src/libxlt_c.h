@@ -45,7 +45,8 @@ typedef struct xlt_host_ops {
     void (*fatal)(void *opaque, const char *message, int exit_code);
 } xlt_host_ops;
 
-typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs);
+typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,
+                                 uint64_t x2, uint64_t x3);
 
 /* creates an engine but does not initialise the JIT; call xlt_engine_init next. */
 xlt_engine *xlt_engine_create(const xlt_host_ops *ops);

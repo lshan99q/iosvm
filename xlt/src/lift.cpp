@@ -51,12 +51,24 @@ namespace xlt
 namespace
 {
 
+enum class LazyFlagKind : uint8_t {
+    kNone = 0,
+    kSub,   /* op_a - op_b (op_res optional) */
+    kAdd,   /* op_a + op_b (op_res optional) */
+    kLogic, /* op_res (C=0, V=0) */
+};
+
 struct Flags {
     Value *n = nullptr;
     Value *z = nullptr;
     Value *c = nullptr;
     Value *v = nullptr;
     bool valid = false;
+    bool dirty = false;
+    LazyFlagKind lazy = LazyFlagKind::kNone;
+    Value *op_a = nullptr;
+    Value *op_b = nullptr;
+    Value *op_res = nullptr;
 };
 
 struct Region {
@@ -79,6 +91,8 @@ struct Region {
     uint64_t *tlb_hits_addr = nullptr;
     void *chain_state_addr = nullptr;
     Value *cpu_arg = nullptr;
+    Value *sp_arg = nullptr;
+    Value *x_arg[4] = {};
     Value *ram_base = nullptr;
     Value *tlb_base = nullptr;
     Value *tlb_epoch = nullptr;
@@ -179,9 +193,13 @@ AllocaInst *ensureX(Region &r, int i)
         return r.a_x[i];
     IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
     AllocaInst *a = eb.CreateAlloca(i64T(r), nullptr, "a" + std::to_string(i));
-    Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg,
-                              c64(r, (unsigned)offsetof(CpuRegs, x) + (unsigned)i * 8));
-    eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep, Align(8)), a, Align(8));
+    if (i < 4 && r.x_arg[i] != nullptr) {
+        eb.CreateAlignedStore(r.x_arg[i], a, Align(8));
+    } else {
+        Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg,
+                                  c64(r, (unsigned)offsetof(CpuRegs, x) + (unsigned)i * 8));
+        eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep, Align(8)), a, Align(8));
+    }
     r.a_x[i] = a;
     return a;
 }
@@ -206,8 +224,12 @@ AllocaInst *ensureSP(Region &r)
         return r.a_sp;
     IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
     r.a_sp = eb.CreateAlloca(i64T(r), nullptr, "asp");
-    Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg, c64(r, (unsigned)offsetof(CpuRegs, sp)));
-    eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep, Align(8)), r.a_sp, Align(8));
+    if (r.sp_arg != nullptr) {
+        eb.CreateAlignedStore(r.sp_arg, r.a_sp, Align(8));
+    } else {
+        Value *gep = eb.CreateGEP(i8T(r), r.cpu_arg, c64(r, (unsigned)offsetof(CpuRegs, sp)));
+        eb.CreateAlignedStore(eb.CreateAlignedLoad(i64T(r), gep, Align(8)), r.a_sp, Align(8));
+    }
     return r.a_sp;
 }
 
@@ -384,8 +406,6 @@ void writeRegRef(Region &r, RegRef reg, Value *v)
     if (reg.width == 32)
         v = zext32(r, trunc32(r, v));
     if (reg.is_sp()) {
-        Function *sf = declFn(r, "xlt_sp_write", r.B.getVoidTy(), {i64T(r)});
-        r.B.CreateCall(sf, {v});
         setSPV(r, v);
         return;
     }
@@ -419,16 +439,94 @@ void writeFp(Region &r, const Operand &operand, Value *value)
 }
 
 // flags ---------------------------------------------------------------------
+std::tuple<Value *, Value *, Value *, Value *> addSubFlags(Region &r, Value *a, Value *b, bool w,
+                                                           bool sub, Value *precomp_res = nullptr)
+{
+    unsigned bits = w ? 32 : 64;
+    Type *ty = intT(r, bits);
+    Value *zero = ConstantInt::get(ty, 0);
+    Value *at = (w && a->getType() != ty) ? trunc32(r, a) : a;
+    Value *bt = (w && b->getType() != ty) ? trunc32(r, b) : b;
+    Value *res = precomp_res;
+    if (res == nullptr) {
+        res = sub ? r.B.CreateSub(at, bt) : r.B.CreateAdd(at, bt);
+    } else if (res->getType() != ty) {
+        res = w ? trunc32(r, res) : res;
+    }
+    Value *n = r.B.CreateICmpSLT(res, zero);
+    Value *z = r.B.CreateICmpEQ(res, zero);
+    Value *carry = sub ? r.B.CreateICmpUGE(at, bt) : r.B.CreateICmpULT(res, at);
+    Value *ovf_bits = sub ? r.B.CreateAnd(r.B.CreateXor(at, bt), r.B.CreateXor(at, res))
+                          : r.B.CreateAnd(r.B.CreateXor(at, res), r.B.CreateXor(bt, res));
+    Value *v = r.B.CreateICmpSLT(ovf_bits, zero);
+    return {n, z, carry, v};
+}
+
+std::tuple<Value *, Value *, Value *, Value *> computeLazyFlags(Region &r, const Flags &fl)
+{
+    if (fl.lazy == LazyFlagKind::kSub || fl.lazy == LazyFlagKind::kAdd) {
+        bool w = fl.op_a->getType()->isIntegerTy(32);
+        return addSubFlags(r, fl.op_a, fl.op_b, w, fl.lazy == LazyFlagKind::kSub, fl.op_res);
+    }
+    /* LazyFlagKind::kLogic */
+    Value *zero = ConstantInt::get(fl.op_res->getType(), 0);
+    Value *n = r.B.CreateICmpSLT(fl.op_res, zero);
+    Value *z = r.B.CreateICmpEQ(fl.op_res, zero);
+    return {n, z, r.B.getFalse(), r.B.getFalse()};
+}
+
+Value *packNZCV(Region &r, Value *n, Value *z, Value *c, Value *v)
+{
+    return r.B.CreateOr(r.B.CreateOr(r.B.CreateShl(r.B.CreateZExt(n, i32T(r)), c32(r, 31)),
+                                     r.B.CreateShl(r.B.CreateZExt(z, i32T(r)), c32(r, 30))),
+                        r.B.CreateOr(r.B.CreateShl(r.B.CreateZExt(c, i32T(r)), c32(r, 29)),
+                                     r.B.CreateShl(r.B.CreateZExt(v, i32T(r)), c32(r, 28))));
+}
+
 void ensureFlags(Region &r)
 {
     if (r.fl.valid)
         return;
+    if (r.fl.lazy != LazyFlagKind::kNone) {
+        auto [n, z, c, v] = computeLazyFlags(r, r.fl);
+        r.fl.n = n;
+        r.fl.z = z;
+        r.fl.c = c;
+        r.fl.v = v;
+        r.fl.valid = true;
+        return;
+    }
     Value *p = loadNZ(r);
     r.fl.n = r.B.CreateTrunc(r.B.CreateLShr(p, c32(r, 31)), r.B.getInt1Ty());
     r.fl.z = r.B.CreateTrunc(r.B.CreateLShr(p, c32(r, 30)), r.B.getInt1Ty());
     r.fl.c = r.B.CreateTrunc(r.B.CreateLShr(p, c32(r, 29)), r.B.getInt1Ty());
     r.fl.v = r.B.CreateTrunc(r.B.CreateLShr(p, c32(r, 28)), r.B.getInt1Ty());
     r.fl.valid = true;
+}
+
+void flushFlags(Region &r)
+{
+    if (!r.fl.dirty)
+        return;
+    ensureFlags(r);
+    storeNZ(r, packNZCV(r, r.fl.n, r.fl.z, r.fl.c, r.fl.v));
+    r.fl.dirty = false;
+}
+
+/* Non-destructive flag flush for cold exit paths (e.g. faultbb) that branch to exit_bb
+ * while the main BB continues into donebb with lazy flags still active. */
+void flushFlagsForExit(Region &r)
+{
+    if (!r.fl.dirty)
+        return;
+    Value *n = r.fl.n;
+    Value *z = r.fl.z;
+    Value *c = r.fl.c;
+    Value *v = r.fl.v;
+    if (!r.fl.valid) {
+        std::tie(n, z, c, v) = computeLazyFlags(r, r.fl);
+    }
+    storeNZ(r, packNZCV(r, n, z, c, v));
 }
 
 void setFlags(Region &r, Value *n, Value *z, Value *c, Value *v)
@@ -438,16 +536,126 @@ void setFlags(Region &r, Value *n, Value *z, Value *c, Value *v)
     r.fl.c = c;
     r.fl.v = v;
     r.fl.valid = true;
+    r.fl.dirty = true;
+    r.fl.lazy = LazyFlagKind::kNone;
+    r.fl.op_a = nullptr;
+    r.fl.op_b = nullptr;
+    r.fl.op_res = nullptr;
     r.any_flag_write = true;
-    Value *p = r.B.CreateOr(r.B.CreateOr(r.B.CreateShl(r.B.CreateZExt(n, i32T(r)), c32(r, 31)),
-                                         r.B.CreateShl(r.B.CreateZExt(z, i32T(r)), c32(r, 30))),
-                            r.B.CreateOr(r.B.CreateShl(r.B.CreateZExt(c, i32T(r)), c32(r, 29)),
-                                         r.B.CreateShl(r.B.CreateZExt(v, i32T(r)), c32(r, 28))));
-    storeNZ(r, p);
+}
+
+void setLazyFlags(Region &r, LazyFlagKind kind, Value *op_a, Value *op_b, Value *op_res)
+{
+    r.fl.n = nullptr;
+    r.fl.z = nullptr;
+    r.fl.c = nullptr;
+    r.fl.v = nullptr;
+    r.fl.valid = false;
+    r.fl.dirty = true;
+    r.fl.lazy = kind;
+    r.fl.op_a = op_a;
+    r.fl.op_b = op_b;
+    r.fl.op_res = op_res;
+    r.any_flag_write = true;
 }
 
 Value *evalCond(Region &r, Cond cond)
 {
+    if (r.fl.lazy == LazyFlagKind::kSub) {
+        Value *a = r.fl.op_a;
+        Value *b = r.fl.op_b;
+        Value *zero = ConstantInt::get(a->getType(), 0);
+        switch (cond) {
+        case Cond::kEq:
+            return r.fl.op_res != nullptr ? r.B.CreateICmpEQ(r.fl.op_res, zero)
+                                          : r.B.CreateICmpEQ(a, b);
+        case Cond::kNe:
+            return r.fl.op_res != nullptr ? r.B.CreateICmpNE(r.fl.op_res, zero)
+                                          : r.B.CreateICmpNE(a, b);
+        case Cond::kHs:
+            return r.B.CreateICmpUGE(a, b);
+        case Cond::kLo:
+            return r.B.CreateICmpULT(a, b);
+        case Cond::kMi:
+            return r.B.CreateICmpSLT(r.fl.op_res != nullptr ? r.fl.op_res : r.B.CreateSub(a, b),
+                                     zero);
+        case Cond::kPl:
+            return r.B.CreateICmpSGE(r.fl.op_res != nullptr ? r.fl.op_res : r.B.CreateSub(a, b),
+                                     zero);
+        case Cond::kHi:
+            return r.B.CreateICmpUGT(a, b);
+        case Cond::kLs:
+            return r.B.CreateICmpULE(a, b);
+        case Cond::kGe:
+            return r.B.CreateICmpSGE(a, b);
+        case Cond::kLt:
+            return r.B.CreateICmpSLT(a, b);
+        case Cond::kGt:
+            return r.B.CreateICmpSGT(a, b);
+        case Cond::kLe:
+            return r.B.CreateICmpSLE(a, b);
+        case Cond::kAl:
+        case Cond::kNv:
+            return r.B.getTrue();
+        default:
+            break; /* kVs/kVc fall through to ensureFlags */
+        }
+    } else if (r.fl.lazy == LazyFlagKind::kLogic) {
+        Value *res = r.fl.op_res;
+        Value *zero = ConstantInt::get(res->getType(), 0);
+        switch (cond) {
+        case Cond::kEq:
+            return r.B.CreateICmpEQ(res, zero);
+        case Cond::kNe:
+            return r.B.CreateICmpNE(res, zero);
+        case Cond::kHs:
+        case Cond::kVs:
+        case Cond::kHi:
+            return r.B.getFalse();
+        case Cond::kLo:
+        case Cond::kVc:
+        case Cond::kLs:
+        case Cond::kAl:
+        case Cond::kNv:
+            return r.B.getTrue();
+        case Cond::kMi:
+        case Cond::kLt:
+            return r.B.CreateICmpSLT(res, zero);
+        case Cond::kPl:
+        case Cond::kGe:
+            return r.B.CreateICmpSGE(res, zero);
+        case Cond::kGt:
+            return r.B.CreateICmpSGT(res, zero);
+        case Cond::kLe:
+            return r.B.CreateICmpSLE(res, zero);
+        default:
+            return r.B.getTrue();
+        }
+    } else if (r.fl.lazy == LazyFlagKind::kAdd) {
+        Value *a = r.fl.op_a;
+        Value *b = r.fl.op_b;
+        Value *res = r.fl.op_res != nullptr ? r.fl.op_res : r.B.CreateAdd(a, b);
+        Value *zero = ConstantInt::get(a->getType(), 0);
+        switch (cond) {
+        case Cond::kEq:
+            return r.B.CreateICmpEQ(res, zero);
+        case Cond::kNe:
+            return r.B.CreateICmpNE(res, zero);
+        case Cond::kHs:
+            return r.B.CreateICmpULT(res, a);
+        case Cond::kLo:
+            return r.B.CreateICmpUGE(res, a);
+        case Cond::kMi:
+            return r.B.CreateICmpSLT(res, zero);
+        case Cond::kPl:
+            return r.B.CreateICmpSGE(res, zero);
+        case Cond::kAl:
+        case Cond::kNv:
+            return r.B.getTrue();
+        default:
+            break;
+        }
+    }
     ensureFlags(r);
     Value *n = r.fl.n;
     Value *z = r.fl.z;
@@ -488,37 +696,6 @@ Value *evalCond(Region &r, Cond cond)
     }
 }
 
-std::tuple<Value *, Value *, Value *, Value *> addSubFlags(Region &r, Value *a, Value *b, bool w,
-                                                           bool sub)
-{
-    unsigned bits = w ? 32 : 64;
-    Type *ty = intT(r, bits);
-    Type *wy = intT(r, 128);
-    Value *at = w ? trunc32(r, a) : a;
-    Value *bt = w ? trunc32(r, b) : b;
-    Value *aw = r.B.CreateSExt(at, wy);
-    Value *bw = r.B.CreateSExt(bt, wy);
-    Value *s = sub ? r.B.CreateSub(aw, bw) : r.B.CreateAdd(aw, bw);
-    Value *res = r.B.CreateTrunc(s, ty);
-    Value *n =
-        r.B.CreateTrunc(r.B.CreateLShr(res, ConstantInt::get(ty, bits - 1)), r.B.getInt1Ty());
-    Value *z = r.B.CreateICmpEQ(res, ConstantInt::get(ty, 0));
-    Value *ua = r.B.CreateZExt(at, wy);
-    Value *ub = r.B.CreateZExt(bt, wy);
-    Value *carry;
-    if (sub) {
-        carry = r.B.CreateICmpUGE(ua, ub);
-    } else {
-        Value *u = r.B.CreateAdd(ua, ub);
-        carry = r.B.CreateTrunc(r.B.CreateLShr(u, ConstantInt::get(wy, bits)), r.B.getInt1Ty());
-    }
-    int64_t maxv = bits == 64 ? INT64_MAX : (int64_t)((1ull << (bits - 1)) - 1);
-    int64_t minv = bits == 64 ? INT64_MIN : -(int64_t)(1ull << (bits - 1));
-    Value *vhi = r.B.CreateICmpSGT(s, ConstantInt::getSigned(wy, maxv));
-    Value *vlo = r.B.CreateICmpSLT(s, ConstantInt::getSigned(wy, minv));
-    return {n, z, carry, r.B.CreateOr(vhi, vlo)};
-}
-
 Value *carryIn(Region &r, Type *ty)
 {
     ensureFlags(r);
@@ -530,24 +707,20 @@ std::tuple<Value *, Value *, Value *, Value *, Value *> adcFlags(Region &r, Valu
 {
     unsigned bits = w ? 32 : 64;
     Type *ty = intT(r, bits);
-    Type *wy = intT(r, 128);
-    Value *at = w ? trunc32(r, a) : a;
-    Value *bt = w ? trunc32(r, b) : b;
+    Value *zero = ConstantInt::get(ty, 0);
+    Value *at = (w && a->getType() != ty) ? trunc32(r, a) : a;
+    Value *bt = (w && b->getType() != ty) ? trunc32(r, b) : b;
     Value *ci = carryIn(r, ty);
-    Value *res = r.B.CreateTrunc(r.B.CreateAdd(r.B.CreateAdd(at, bt), ci), ty);
-    Value *s = r.B.CreateAdd(r.B.CreateAdd(r.B.CreateSExt(at, wy), r.B.CreateSExt(bt, wy)),
-                             r.B.CreateZExt(ci, wy));
-    Value *u = r.B.CreateAdd(r.B.CreateAdd(r.B.CreateZExt(at, wy), r.B.CreateZExt(bt, wy)),
-                             r.B.CreateZExt(ci, wy));
-    Value *carry = r.B.CreateTrunc(r.B.CreateLShr(u, ConstantInt::get(wy, bits)), r.B.getInt1Ty());
-    Value *n =
-        r.B.CreateTrunc(r.B.CreateLShr(res, ConstantInt::get(ty, bits - 1)), r.B.getInt1Ty());
-    Value *z = r.B.CreateICmpEQ(res, ConstantInt::get(ty, 0));
-    int64_t maxv = bits == 64 ? INT64_MAX : (int64_t)((1ull << (bits - 1)) - 1);
-    int64_t minv = bits == 64 ? INT64_MIN : -(int64_t)(1ull << (bits - 1));
-    Value *vhi = r.B.CreateICmpSGT(s, ConstantInt::getSigned(wy, maxv));
-    Value *vlo = r.B.CreateICmpSLT(s, ConstantInt::getSigned(wy, minv));
-    return {res, n, z, carry, r.B.CreateOr(vhi, vlo)};
+    Value *sum1 = r.B.CreateAdd(at, bt);
+    Value *c1 = r.B.CreateICmpULT(sum1, at);
+    Value *res = r.B.CreateAdd(sum1, ci);
+    Value *c2 = r.B.CreateICmpULT(res, sum1);
+    Value *carry = r.B.CreateOr(c1, c2);
+    Value *n = r.B.CreateICmpSLT(res, zero);
+    Value *z = r.B.CreateICmpEQ(res, zero);
+    Value *ovf = r.B.CreateAnd(r.B.CreateXor(at, res), r.B.CreateXor(bt, res));
+    Value *v = r.B.CreateICmpSLT(ovf, zero);
+    return {res, n, z, carry, v};
 }
 
 std::tuple<Value *, Value *, Value *, Value *, Value *> sbcFlags(Region &r, Value *a, Value *b,
@@ -555,26 +728,21 @@ std::tuple<Value *, Value *, Value *, Value *, Value *> sbcFlags(Region &r, Valu
 {
     unsigned bits = w ? 32 : 64;
     Type *ty = intT(r, bits);
-    Type *wy = intT(r, 128);
-    Value *at = w ? trunc32(r, a) : a;
-    Value *bt = w ? trunc32(r, b) : b;
+    Value *zero = ConstantInt::get(ty, 0);
+    Value *at = (w && a->getType() != ty) ? trunc32(r, a) : a;
+    Value *bt = (w && b->getType() != ty) ? trunc32(r, b) : b;
     Value *ci = carryIn(r, ty);
-    Value *nb = r.B.CreateXor(bt, ConstantInt::get(ty, w ? 0xffffffffull : ~0ull, true));
-    Value *res = r.B.CreateTrunc(r.B.CreateAdd(r.B.CreateAdd(at, nb), ci), ty);
-    Value *ss = r.B.CreateSub(r.B.CreateSub(r.B.CreateSExt(at, wy), r.B.CreateSExt(bt, wy)),
-                              ConstantInt::get(wy, 1));
-    ss = r.B.CreateAdd(ss, r.B.CreateZExt(ci, wy));
-    Value *u = r.B.CreateAdd(r.B.CreateAdd(r.B.CreateZExt(at, wy), r.B.CreateZExt(nb, wy)),
-                             r.B.CreateZExt(ci, wy));
-    Value *carry = r.B.CreateTrunc(r.B.CreateLShr(u, ConstantInt::get(wy, bits)), r.B.getInt1Ty());
-    Value *n =
-        r.B.CreateTrunc(r.B.CreateLShr(res, ConstantInt::get(ty, bits - 1)), r.B.getInt1Ty());
-    Value *z = r.B.CreateICmpEQ(res, ConstantInt::get(ty, 0));
-    int64_t maxv = bits == 64 ? INT64_MAX : (int64_t)((1ull << (bits - 1)) - 1);
-    int64_t minv = bits == 64 ? INT64_MIN : -(int64_t)(1ull << (bits - 1));
-    Value *vhi = r.B.CreateICmpSGT(ss, ConstantInt::getSigned(wy, maxv));
-    Value *vlo = r.B.CreateICmpSLT(ss, ConstantInt::getSigned(wy, minv));
-    return {res, n, z, carry, r.B.CreateOr(vhi, vlo)};
+    Value *nb = r.B.CreateNot(bt);
+    Value *sum1 = r.B.CreateAdd(at, nb);
+    Value *c1 = r.B.CreateICmpULT(sum1, at);
+    Value *res = r.B.CreateAdd(sum1, ci);
+    Value *c2 = r.B.CreateICmpULT(res, sum1);
+    Value *carry = r.B.CreateOr(c1, c2);
+    Value *n = r.B.CreateICmpSLT(res, zero);
+    Value *z = r.B.CreateICmpEQ(res, zero);
+    Value *ovf = r.B.CreateAnd(r.B.CreateXor(at, res), r.B.CreateXor(nb, res));
+    Value *v = r.B.CreateICmpSLT(ovf, zero);
+    return {res, n, z, carry, v};
 }
 
 // operand helpers -----------------------------------------------------------
@@ -1251,6 +1419,7 @@ BasicBlock *ensureBB(Region &r, uint64_t pc)
 
 void emitExit(Region &r, Value *next_pc, bool chainable)
 {
+    flushFlagsForExit(r);
     r.exits.push_back({next_pc, r.B.GetInsertBlock(), chainable});
     r.B.CreateBr(r.exit_bb);
 }
@@ -1408,11 +1577,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                     Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
                     Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
                     Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(line, addend), ptrT(r));
-                    Type *i128t = IntegerType::get(r.C, 128);
-                    Value *z128 = ConstantInt::get(i128t, 0);
-                    for (unsigned off = 0; off < 64; off += 16) {
+                    Value *z64 = c64(r, 0);
+                    for (unsigned off = 0; off < 64; off += 8) {
                         Value *p = off == 0 ? hp : r.B.CreateGEP(i8T(r), hp, c64(r, off));
-                        r.B.CreateAlignedStore(z128, p, Align(1));
+                        r.B.CreateAlignedStore(z64, p, Align(1));
                     }
                     r.B.CreateBr(donebb);
 
@@ -1469,10 +1637,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
 
     // --- branches -----------------------------------------------------------
     case Opcode::kB:
+        flushFlags(r);
         b.CreateBr(branchTarget(r, insn.target, pc));
         return true;
     case Opcode::kBCond: {
         Value *cond = evalCond(r, insn.cond);
+        flushFlags(r);
         BasicBlock *tt = branchTarget(r, insn.target, pc);
         BasicBlock *ft = branchTarget(r, pc + 4, pc);
         b.CreateCondBr(cond, tt, ft);
@@ -1503,6 +1673,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *cond = b.CreateICmpEQ(v, w ? (Value *)c32(r, 0) : (Value *)c64(r, 0));
         if (insn.opcode == Opcode::kCbnz)
             cond = b.CreateXor(cond, b.getTrue());
+        flushFlags(r);
         b.CreateCondBr(cond, branchTarget(r, insn.target, pc), branchTarget(r, pc + 4, pc));
         return true;
     }
@@ -1516,10 +1687,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *bitv = b.CreateTrunc(
             b.CreateLShr(v, w ? (Value *)c32(r, bit) : (Value *)c64(r, bit)), b.getInt1Ty());
         Value *cond = insn.opcode == Opcode::kTbz ? b.CreateXor(bitv, b.getTrue()) : bitv;
+        flushFlags(r);
         b.CreateCondBr(cond, branchTarget(r, insn.target, pc), branchTarget(r, pc + 4, pc));
         return true;
     }
     case Opcode::kHlt: {
+        flushFlags(r);
         for (int i = 0; i < 31; i++)
             b.CreateAlignedStore(getReg(r, i), cpuField(r, (unsigned)offsetof(CpuRegs, x) + i * 8),
                                  Align(8));
@@ -1600,7 +1773,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             storeNZ(r, b.CreateAlignedLoad(i32T(r),
                                            cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)),
                                            Align(4)));
-            r.fl.valid = false;
+            r.fl = Flags();
         }
         /* SP_EL0/SP_EL1 writes may change the active bank; reload CpuRegs.sp before the
          * region epilogue can store a stale cached value. */
@@ -1676,8 +1849,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         bool w = op(0).reg.width == 32;
         Value *a = read(0);
         Value *bv = opValue(r, op(1), w);
-        auto fl = addSubFlags(r, a, bv, w, insn.opcode == Opcode::kCmp);
-        setFlags(r, std::get<0>(fl), std::get<1>(fl), std::get<2>(fl), std::get<3>(fl));
+        if (w) {
+            a = trunc32(r, a);
+            bv = trunc32(r, bv);
+        }
+        setLazyFlags(r, insn.opcode == Opcode::kCmp ? LazyFlagKind::kSub : LazyFlagKind::kAdd, a,
+                     bv, nullptr);
         return false;
     }
     case Opcode::kAdd:
@@ -1692,8 +1869,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         bool sub = insn.opcode == Opcode::kSub;
         Value *res = sub ? b.CreateSub(a, bv) : b.CreateAdd(a, bv);
         if (insn.sets_flags) {
-            auto fl = addSubFlags(r, a, bv, w, sub);
-            setFlags(r, std::get<0>(fl), std::get<1>(fl), std::get<2>(fl), std::get<3>(fl));
+            setLazyFlags(r, sub ? LazyFlagKind::kSub : LazyFlagKind::kAdd, a, bv, res);
         }
         write(0, res);
         return false;
@@ -1703,11 +1879,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *a = opValue(r, op(1), w);
         if (w)
             a = trunc32(r, a);
+        Value *res = b.CreateNeg(a);
         if (insn.sets_flags) {
-            auto fl = addSubFlags(r, w ? (Value *)c32(r, 0) : (Value *)c64(r, 0), a, w, true);
-            setFlags(r, std::get<0>(fl), std::get<1>(fl), std::get<2>(fl), std::get<3>(fl));
+            setLazyFlags(r, LazyFlagKind::kSub, w ? (Value *)c32(r, 0) : (Value *)c64(r, 0), a,
+                         res);
         }
-        write(0, b.CreateNeg(a));
+        write(0, res);
         return false;
     }
 
@@ -1744,10 +1921,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             break;
         }
         if (insn.sets_flags) {
-            Value *nf = b.CreateTrunc(
-                b.CreateLShr(res, w ? (Value *)c32(r, 31) : (Value *)c64(r, 63)), b.getInt1Ty());
-            Value *zf = b.CreateICmpEQ(res, w ? (Value *)c32(r, 0) : (Value *)c64(r, 0));
-            setFlags(r, nf, zf, b.getFalse(), b.getFalse());
+            setLazyFlags(r, LazyFlagKind::kLogic, nullptr, nullptr, res);
         }
         write(0, res);
         return false;
@@ -1769,10 +1943,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             bv = trunc32(r, bv);
         }
         Value *res = b.CreateAnd(a, bv);
-        Value *nf = b.CreateTrunc(b.CreateLShr(res, w ? (Value *)c32(r, 31) : (Value *)c64(r, 63)),
-                                  b.getInt1Ty());
-        Value *zf = b.CreateICmpEQ(res, w ? (Value *)c32(r, 0) : (Value *)c64(r, 0));
-        setFlags(r, nf, zf, b.getFalse(), b.getFalse());
+        setLazyFlags(r, LazyFlagKind::kLogic, nullptr, nullptr, res);
         return false;
     }
 
@@ -3526,7 +3697,7 @@ void finalizeRegion(Region &r)
         }
     }
     for (int i : r.written) {
-        if (r.a_x[i] == nullptr)
+        if (i < 4 || r.a_x[i] == nullptr)
             continue;
         Value *v = r.B.CreateAlignedLoad(i64T(r), r.a_x[i], Align(8));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, x) + i * 8), Align(8));
@@ -3540,15 +3711,30 @@ void finalizeRegion(Region &r)
         r.B.CreateAlignedStore(r.B.CreateAlignedLoad(i64T(r), r.a_vhi[i], Align(8)),
                                cpuField(r, off + 8), Align(8));
     }
-    if (r.sp_written && r.a_sp != nullptr) {
-        Value *v = r.B.CreateAlignedLoad(i64T(r), r.a_sp, Align(8));
-        r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
-    }
     if (r.any_flag_write && r.a_nz != nullptr) {
         Value *v = r.B.CreateAlignedLoad(i32T(r), r.a_nz, Align(4));
         r.B.CreateAlignedStore(v, cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)), Align(4));
     }
+    /* Hot registers (sp, x0..x3) travel in x86-64 argument registers across musttail
+     * chained hops and are only spilled to CpuRegs when returning to the C++ dispatcher. */
+    Value *cur_sp =
+        (r.sp_written && r.a_sp != nullptr) ? r.B.CreateAlignedLoad(i64T(r), r.a_sp, Align(8))
+                                            : r.sp_arg;
+    Value *cur_x[4];
+    for (int i = 0; i < 4; i++) {
+        cur_x[i] = (r.written.count(i) && r.a_x[i] != nullptr)
+                       ? r.B.CreateAlignedLoad(i64T(r), r.a_x[i], Align(8))
+                       : r.x_arg[i];
+    }
+    auto emitFlushHotRegs = [&]() {
+        r.B.CreateAlignedStore(cur_sp, cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
+        for (int i = 0; i < 4; i++) {
+            r.B.CreateAlignedStore(
+                cur_x[i], cpuField(r, (unsigned)offsetof(CpuRegs, x) + (unsigned)i * 8), Align(8));
+        }
+    };
     if (r.chain_state_addr == nullptr || !any_chainable) {
+        emitFlushHotRegs();
         r.B.CreateRet(phi);
         return;
     }
@@ -3619,12 +3805,15 @@ void finalizeRegion(Region &r)
         Align(8));
     Value *fn_ptr =
         r.B.CreateAlignedLoad(ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, fn_off)), Align(8));
-    FunctionType *block_ft = FunctionType::get(i64T(r), {ptrT(r)}, false);
-    CallInst *tc = r.B.CreateCall(block_ft, fn_ptr, {r.cpu_arg});
+    FunctionType *block_ft = FunctionType::get(
+        i64T(r), {ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r)}, false);
+    CallInst *tc = r.B.CreateCall(
+        block_ft, fn_ptr, {r.cpu_arg, cur_sp, cur_x[0], cur_x[1], cur_x[2], cur_x[3]});
     tc->setTailCallKind(CallInst::TCK_MustTail);
     r.B.CreateRet(tc);
 
     r.B.SetInsertPoint(miss_bb);
+    emitFlushHotRegs();
     if (use_direct_edge) {
         Value *pend_p =
             r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, pending_patch_edge)));
@@ -3637,6 +3826,7 @@ void finalizeRegion(Region &r)
     r.B.CreateRet(phi);
 
     r.B.SetInsertPoint(ret_bb);
+    emitFlushHotRegs();
     r.B.CreateRet(phi);
 }
 
@@ -3677,11 +3867,17 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                                                const TranslateOptions &opts)
 {
     auto module = std::make_unique<Module>("r" + std::to_string(entry_pc), context);
-    FunctionType *ft =
-        FunctionType::get(Type::getInt64Ty(context), {PointerType::getUnqual(context)}, false);
+    Type *i64 = Type::getInt64Ty(context);
+    FunctionType *ft = FunctionType::get(
+        i64, {PointerType::getUnqual(context), i64, i64, i64, i64, i64}, false);
     Function *fn = Function::Create(ft, Function::ExternalLinkage, "g" + std::to_string(entry_pc),
                                     module.get());
     fn->getArg(0)->setName("cpu");
+    fn->getArg(1)->setName("sp");
+    fn->getArg(2)->setName("x0");
+    fn->getArg(3)->setName("x1");
+    fn->getArg(4)->setName("x2");
+    fn->getArg(5)->setName("x3");
 
     Region r(context, module.get(), fn);
     r.ram = ram;
@@ -3698,6 +3894,9 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.page_end = r.page_base + 0x1000ULL;
     r.pa_page = opts.pa_page & ~0xfffULL;
     r.cpu_arg = fn->getArg(0);
+    r.sp_arg = fn->getArg(1);
+    for (int i = 0; i < 4; i++)
+        r.x_arg[i] = fn->getArg(2 + i);
     uint64_t count = 0;
     r.instruction_count = &count;
     r.page_splits = opts.page_splits;
@@ -3731,6 +3930,7 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
         bool ended = false;
         while (!ended) {
             if (p != pc && r.bbs.count(p)) {
+                flushFlags(r);
                 r.B.CreateBr(r.bbs[p]);
                 break;
             }

@@ -120,7 +120,7 @@ void test_exclusive_jit()
     regs.x[19] = 0x8888;
     regs.x[20] = 0x9999;
     regs.x[22] = 0xaaaabbbb;
-    fn(&regs);
+    fn(&regs, regs.sp, regs.x[0], regs.x[1], regs.x[2], regs.x[3]);
 
     CHECK(regs.x[1] == 0x1000);
     CHECK(regs.x[2] == 0);

@@ -2098,6 +2098,87 @@ void test_p35_direct_static_chaining()
     }
 }
 
+/* P3.5 Patch 3: Native 64-bit lazy flags + 6-register musttail passing + inline SP writes.
+ * Verifies:
+ *  (a) Hot regs (sp, x0..x3) passed across chained pages remain exact even when an
+ *      intermediate block does not touch x1..x3 and then returns to C++.
+ *  (b) Lazy CMP/SUBS/TST + fault preserves exact SPSR_EL1.NZCV on Data Abort.
+ *  (c) Inline SP update (without xlt_sp_write) is visible to MRS SP_EL1. */
+void test_p35_lazy_flags_and_reg_passing()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_HOT_THRESHOLD");
+    unsetenv("XLT_CHAIN_BUDGET");
+
+    /* (a) + (c): Chain pgA (writes x0..x3, sp) -> pgB (only modifies x0, does NOT touch x1..x3/sp)
+     * -> exits via HLT; also reads MRS SP_EL1 after sub sp, sp, #32. */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t pgB = GuestFixture::kCodeAddr + 0x2000ULL;
+        /* pgB: add x0, x0, #1; mrs x5, sp_el1; hlt #0xf000 (does NOT write x1..x3 or sp!) */
+        f.write_code(pgB, {enc_add_imm(0, 0, 1), enc_mrs(1, 4, 4, 1, 0, 5), kInsnHltSemi});
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        c.push_back(0xd10083ffu); /* sub sp, sp, #32 */
+        c.push_back(enc_movz(0, 10, 0));
+        c.push_back(enc_movz(1, 22, 0));
+        c.push_back(enc_movz(2, 33, 0));
+        c.push_back(enc_movz(3, 44, 0));
+        const uint64_t b_pc = GuestFixture::kCodeAddr + c.size() * 4ULL;
+        c.push_back(enc_b(static_cast<int32_t>((pgB - b_pc) / 4)));
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, &cs, 100000) == 0);
+        CHECK(regs.exit_code == 11ULL);
+        CHECK(regs.x[1] == 22ULL);
+        CHECK(regs.x[2] == 33ULL);
+        CHECK(regs.x[3] == 44ULL);
+        CHECK(regs.sp == GuestFixture::kStackTop - 32ULL);
+        CHECK(regs.x[5] == GuestFixture::kStackTop - 32ULL);
+    }
+
+    /* (b): Lazy SUBS followed immediately by a faulting LDR on unmapped page must flush exact
+     * architectural NZCV (N=1, Z=0, C=0, V=0 -> 0x80000000) into SPSR_EL1 before Data Abort. */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        std::vector<uint32_t> sync;
+        sync.push_back(enc_mrs(1, 0, 4, 0, 0, 10)); /* mrs x10, spsr_el1 */
+        sync.push_back(enc_movz(0, 0x55, 0));
+        sync.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kVbarAddr + 0x200ULL, sync);
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        c.push_back(enc_movz(1, 1, 0));
+        c.push_back(enc_movz(2, 2, 0));
+        emit_mov64(c, 19, GuestFixture::kUnmappedPage);
+        c.push_back(0xeb02003fu);               /* cmp x1, x2 (1 - 2 = -1 -> N=1,Z=0,C=0,V=0) */
+        c.push_back(enc_ldr_uoff64(3, 19, 0));  /* Data Abort while lazy flags are dirty! */
+        c.push_back(enc_movz(0, 0xbad, 0));
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, &cs, 100000) == 0);
+        CHECK(regs.exit_code == 0x55ULL);
+        CHECK((regs.x[10] & 0xf0000000ULL) == 0x80000000ULL);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2120,6 +2201,7 @@ int main()
     test_tier0_cold_filter_and_boot_storm();
     test_p35_stlb_dedup_and_vec_coalesce();
     test_p35_direct_static_chaining();
+    test_p35_lazy_flags_and_reg_passing();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);
