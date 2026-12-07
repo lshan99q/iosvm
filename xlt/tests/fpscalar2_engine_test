@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# t217: fmov vD.d[1],xN lane insert, scalar fmov dN,xN, and the AdvSIMD scalar
+# integer add/sub forms (plus fmul/fdiv/fmax/fmin, fadd s) must match the TCG
+# oracle byte for byte on both the JIT and P2.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+elf="$repo/xlt/build/fixtures/p2/fpscalar2.elf"
+"$here/fixtures/p2/fpscalar2/build.sh" "$elf" >/dev/null
+expected="$here/fixtures/p2/fpscalar2/expected.txt"
+out="$("$repo/xlt/build/xlt" run "$elf" 2>/dev/null)"
+if [ "$out" != "$(cat "$expected")" ]; then
+    echo "fpscalar2_engine_test: JIT output differs from expected" >&2
+    diff <(printf '%s\n' "$out") "$expected" >&2 || true
+    exit 1
+fi
+out="$(XLT_P2_AFTER_PC=0x40080000 "$repo/xlt/build/xlt" run "$elf" 2>/dev/null)"
+if [ "$out" != "$(cat "$expected")" ]; then
+    echo "fpscalar2_engine_test: P2 output differs from expected" >&2
+    diff <(printf '%s\n' "$out") "$expected" >&2 || true
+    exit 1
+fi
+echo "scalar FP/lane fmov and SIMD scalar add/sub (JIT and P2) passed"

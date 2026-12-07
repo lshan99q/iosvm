@@ -2272,10 +2272,21 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_arith", r.B.getVoidTy(),
                               {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        /* AdvSIMD scalar add/sub (vas 0, one element) zero the upper bits of
+         * the destination: feed a zeroed upper half and mask A to the element
+         * size so the helper's full-vector lane loop leaves the rest zero. */
+        const bool scalar = op(0).vas == 0 && insn.access_count == 1;
+        Value *alo = getVlo(r, op(1).vec), *blo = getVlo(r, op(2).vec);
+        Value *ahi = scalar ? c64(r, 0) : getVhi(r, op(1).vec);
+        Value *bhi = scalar ? c64(r, 0) : getVhi(r, op(2).vec);
+        if (scalar && insn.access_width == 4) {
+            alo = r.B.CreateAnd(alo, c64(r, 0xffffffffull));
+            blo = r.B.CreateAnd(blo, c64(r, 0xffffffffull));
+        }
         r.B.CreateCall(f, {c32(r, insn.opcode == Opcode::kVecAdd ? 0 : 1), dlo, dhi,
-                           getVlo(r, op(1).vec), getVhi(r, op(1).vec), getVlo(r, op(2).vec),
-                           getVhi(r, op(2).vec), c32(r, insn.access_width)});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+                           alo, ahi, blo, bhi, c32(r, insn.access_width)});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               scalar ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
     case Opcode::kVecNeg:

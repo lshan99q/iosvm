@@ -3203,9 +3203,23 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecSub: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
+        /* AdvSIMD scalar add/sub (vas 0, one element) zero the upper bits of
+         * the destination; the scale comes from access_width, not vas. */
+        const bool scalar = op(insn, 0).vas == 0 && insn.access_count == 1;
+        const unsigned eb = scalar ? insn.access_width : vec_elem_size(op(insn, 0).vas);
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
-        xlt_vec_arith(insn.opcode == Opcode::kVecAdd ? 0 : 1, &d.lo, &d.hi, a.lo, a.hi,
-                      b.lo, b.hi, insn.access_width);
+        uint64_t alo = a.lo, blo = b.lo, ahi = a.hi, bhi = b.hi;
+        if (scalar) {
+            ahi = bhi = 0;
+            if (eb == 4) {
+                alo &= 0xffffffffull;
+                blo &= 0xffffffffull;
+            }
+        }
+        xlt_vec_arith(insn.opcode == Opcode::kVecAdd ? 0 : 1, &d.lo, &d.hi, alo, ahi,
+                      blo, bhi, eb);
+        if (scalar)
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }

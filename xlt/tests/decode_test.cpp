@@ -1103,6 +1103,41 @@ void test_lse()
     CHECK(at(0xb8bfc082u).opcode != Opcode::kLseCas);
 }
 
+void test_fp_scalar2()
+{
+    /* t217: fmov vD.d[1], xN (0x9eaf0000) is a lane insert, not a full 128-bit
+     * move: it becomes kIns with a 64-bit element at index 1. */
+    Insn lane = at(0x9eaf0000u);
+    CHECK(lane.opcode == Opcode::kIns);
+    CHECK(lane.operand_count == 2);
+    CHECK(lane.operands[0].kind == OperandKind::kVec && lane.operands[0].vec == 0);
+    CHECK(lane.operands[0].vec_width == 8 && lane.operands[0].vec_index == 1);
+    CHECK(lane.operands[1].kind == OperandKind::kReg);
+    CHECK(lane.access_width == 8 && lane.access_count == 1);
+    Insn lane5 = at(0x9eaf00a3u); // fmov v3.d[1], x5
+    CHECK(lane5.opcode == Opcode::kIns && lane5.operands[0].vec == 3 &&
+          lane5.operands[0].vec_index == 1 && (int)lane5.operands[1].reg.gpr == 5);
+
+    /* Scalar fmov dN, xN keeps the full scalar move semantics. */
+    Insn scalar = at(0x9e670000u);
+    CHECK(scalar.opcode == Opcode::kFmov);
+    CHECK(scalar.operands[0].vec_width == 8);
+
+    /* AdvSIMD scalar integer add/sub (0x5ee2/0x7ee2 class) are integer, not
+     * FP: kVecAdd/kVecSub with a 64-bit single element. */
+    Insn add = at(0x5ee28400u); // add d0, d0, d2
+    CHECK(add.opcode == Opcode::kVecAdd);
+    CHECK(add.operands[0].vec_width == 8 && add.operands[2].vec == 2);
+    CHECK(add.access_width == 8 && add.access_count == 1);
+    Insn sub = at(0x7ee28400u); // sub d0, d0, d2
+    CHECK(sub.opcode == Opcode::kVecSub);
+    CHECK(sub.access_width == 8 && sub.access_count == 1);
+    Insn add3 = at(0x5ee38441u); // add d1, d2, d3
+    CHECK(add3.opcode == Opcode::kVecAdd);
+    CHECK(add3.operands[0].vec == 1 && add3.operands[1].vec == 2 &&
+          add3.operands[2].vec == 3);
+}
+
 void test_vector_literal()
 {
     /* ldr <s|d|q>n, <label>: SIMD&FP PC-relative literal load. The target is
@@ -1553,6 +1588,7 @@ int main()
     test_fp_scalar();
     test_vector_batch3();
     test_vector_mla();
+    test_fp_scalar2();
     test_vector_literal();
     test_lse();
     test_casp();

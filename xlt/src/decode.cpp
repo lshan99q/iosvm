@@ -1944,6 +1944,26 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
 
+    /* `add/sub d0,d0,d2` (also the S forms) are the AdvSIMD *scalar* integer
+     * add/subtract encodings (ADR 0x5EE2/0x5EA2 class, GNU prints them as
+     * scalar add/sub).  capstone 4.0.2 reports integer ADD/SUB with three
+     * VAS-less vector operands; route them back to the integer vector path as
+     * a one-element scalar operation.  TCG oracle (fpscalar2) confirms integer
+     * (modular) semantics with the upper bits zeroed, not FP arithmetic. */
+    if ((out.opcode == Opcode::kAdd || out.opcode == Opcode::kSub) && out.operand_count == 3 &&
+        out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec &&
+        out.operands[2].kind == OperandKind::kVec && out.operands[0].vas == 0 &&
+        out.operands[1].vas == 0 && out.operands[2].vas == 0 &&
+        (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8) &&
+        out.operands[1].vec_width == out.operands[0].vec_width &&
+        out.operands[2].vec_width == out.operands[0].vec_width) {
+        out.opcode = out.opcode == Opcode::kAdd ? Opcode::kVecAdd : Opcode::kVecSub;
+        out.mnemonic = opcode_name(out.opcode);
+        out.access_width = out.operands[0].vec_width;
+        out.access_count = 1;
+        return out;
+    }
+
     /* Convert scalar opcode forms to their vector semantics when the operands are SIMD. */
     {
         const bool v0 = out.operand_count > 0 && out.operands[0].kind == OperandKind::kVec;
@@ -2414,6 +2434,18 @@ Insn decode(uint64_t pc, uint32_t word)
         const Operand &c = out.operands[1];
         const bool a_vec = a.kind == OperandKind::kVec;
         const bool c_vec = c.kind == OperandKind::kVec;
+        /* fmov vD.d[1], xN writes only the top half of the D register; the
+         * encoding is exactly the GPR->lane insert (capstone reports a
+         * 128-bit VAS here because it names the full register). */
+        if (a_vec && a.vec_width == 16 && c.kind == OperandKind::kReg && c.reg.width == 64) {
+            out.opcode = Opcode::kIns;
+            out.mnemonic = opcode_name(out.opcode);
+            out.operands[0].vec_width = 8;
+            out.operands[0].vec_index = 1;
+            out.access_width = 8;
+            out.access_count = 1;
+            return out;
+        }
         if (a_vec && (a.vec_width != 4 && a.vec_width != 8)) {
             out.unsupported = true;
             return out;
