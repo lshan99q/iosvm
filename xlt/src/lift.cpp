@@ -2141,12 +2141,24 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             bv = trunc32(r, bv);
         }
         Value *zero = w ? (Value *)c32(r, 0) : (Value *)c64(r, 0);
-        Value *div = insn.opcode == Opcode::kUdiv ? b.CreateUDiv(a, bv) : b.CreateSDiv(a, bv);
-        Value *res = b.CreateSelect(b.CreateICmpEQ(bv, zero), zero, div);
+        Value *one = w ? (Value *)c32(r, 1) : (Value *)c64(r, 1);
+        /* AArch64 defines division by zero as 0 (and SDIV overflow as the
+         * dividend), but a host `div` traps, and the IR udiv/sdiv itself is UB
+         * for a zero divisor, so the divisor fed to the instruction has to be
+         * neutralized instead of only selecting a result afterwards. */
+        Value *iszero = b.CreateICmpEQ(bv, zero);
+        Value *ovf = nullptr;
         if (insn.opcode == Opcode::kSdiv) {
             Value *minv = w ? (Value *)c32(r, 0x80000000u) : (Value *)c64(r, 0x8000000000000000ull);
             Value *neg1 = w ? (Value *)c32(r, 0xffffffffu) : (Value *)c64(r, 0xffffffffffffffffull);
-            Value *ovf = b.CreateAnd(b.CreateICmpEQ(a, minv), b.CreateICmpEQ(bv, neg1));
+            ovf = b.CreateAnd(b.CreateICmpEQ(a, minv), b.CreateICmpEQ(bv, neg1));
+        }
+        Value *guarded = ovf != nullptr ? b.CreateOr(iszero, ovf) : iszero;
+        Value *safe_bv = b.CreateSelect(guarded, one, bv);
+        Value *div = insn.opcode == Opcode::kUdiv ? b.CreateUDiv(a, safe_bv) : b.CreateSDiv(a, safe_bv);
+        Value *res = b.CreateSelect(iszero, zero, div);
+        if (ovf != nullptr) {
+            Value *minv = w ? (Value *)c32(r, 0x80000000u) : (Value *)c64(r, 0x8000000000000000ull);
             res = b.CreateSelect(ovf, minv, res);
         }
         write(0, res);

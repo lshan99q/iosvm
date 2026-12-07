@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# UDIV/SDIV semantics: divide by zero must yield 0 (no host trap), SDIV
+# INT_MIN / -1 must yield INT_MIN, and W-form divides the low 32 bits and
+# writes the quotient zero-extended.  The JIT used to feed the real divisor to
+# a bare host div (SIGFPE at launchd), and P2 used 64-bit math for W-form.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+elf="$root/build/fixtures/p2/divzero.elf"
+"$here/fixtures/p2/divzero/build.sh" "$elf" >/dev/null
+expected="$(sha256sum "$here/fixtures/p2/divzero/expected.txt" | cut -d' ' -f1)"
+jit="$("$root/build/xlt" run "$elf" 2>/dev/null)"
+p2="$(XLT_P2_AFTER_PC=0x40080000 "$root/build/xlt" run "$elf" 2>/dev/null)"
+jitsha="$(printf '%s\n' "$jit" | sha256sum | cut -d' ' -f1)"
+p2sha="$(printf '%s\n' "$p2" | sha256sum | cut -d' ' -f1)"
+if [ "$jitsha" != "$expected" ] || [ "$p2sha" != "$expected" ]; then
+    echo "divzero engine mismatch: jit=$jitsha p2=$p2sha expected=$expected" >&2
+    exit 1
+fi
+echo "UDIV/SDIV zero-divisor and overflow semantics (JIT and P2) passed"

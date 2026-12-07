@@ -3047,19 +3047,26 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
     case Opcode::kSdiv:
     case Opcode::kUdiv: {
-        const uint64_t a = read(1);
-        const uint64_t b = read(2);
+        /* W-form divides the low 32 bits and writes the quotient zero-extended,
+         * X-form uses all 64; masking keeps the high halves of the source
+         * registers from changing the result. */
+        const unsigned bits = w ? 32u : 64u;
+        const uint64_t mask = mask_width(bits);
+        const uint64_t a = read(1) & mask;
+        const uint64_t b = read(2) & mask;
         uint64_t result = 0;
         if (b != 0) {
             if (insn.opcode == Opcode::kUdiv) {
                 result = a / b;
             } else {
-                const int64_t sa = static_cast<int64_t>(a);
-                const int64_t sb = static_cast<int64_t>(b);
-                if (sa == std::numeric_limits<int64_t>::min() && sb == -1)
+                const int64_t sa = static_cast<int64_t>(sext(a, bits));
+                const int64_t sb = static_cast<int64_t>(sext(b, bits));
+                const int64_t minv = bits == 32 ? std::numeric_limits<int32_t>::min()
+                                                : std::numeric_limits<int64_t>::min();
+                if (sa == minv && sb == -1)
                     result = a;
                 else
-                    result = static_cast<uint64_t>(sa / sb);
+                    result = static_cast<uint64_t>(sa / sb) & mask;
             }
         }
         write(0, result);
