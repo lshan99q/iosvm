@@ -117,6 +117,15 @@ struct Region {
     bool spvalid = false;
     Flags fl;
 
+    struct StlbBbCacheEntry {
+        Value *base_key = nullptr;
+        Value *va_page = nullptr;
+        Value *addend = nullptr;
+        bool writable = false;
+    };
+    StlbBbCacheEntry stlb_cache[4];
+    unsigned stlb_cache_next = 0;
+
     std::set<int> written;
     bool sp_written = false;
     bool any_flag_write = false;
@@ -690,10 +699,59 @@ Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> par
 
 void emitExit(Region &r, Value *next_pc, bool chainable = false);
 
+void clearStlbCache(Region &r)
+{
+    for (auto &e : r.stlb_cache)
+        e = Region::StlbBbCacheEntry{};
+    r.stlb_cache_next = 0;
+}
+
+Region::StlbBbCacheEntry *findStlbCache(Region &r, Value *base_key, bool need_write)
+{
+    if (base_key == nullptr)
+        return nullptr;
+    for (auto &e : r.stlb_cache) {
+        if (e.base_key == base_key && (!need_write || e.writable))
+            return &e;
+    }
+    return nullptr;
+}
+
+void putStlbCache(Region &r, Value *base_key, Value *va_page, Value *addend, bool writable)
+{
+    if (base_key == nullptr)
+        return;
+    for (auto &e : r.stlb_cache) {
+        if (e.base_key == base_key) {
+            e.va_page = va_page;
+            e.addend = addend;
+            e.writable = writable;
+            return;
+        }
+    }
+    Region::StlbBbCacheEntry &slot = r.stlb_cache[r.stlb_cache_next++ & 3u];
+    slot.base_key = base_key;
+    slot.va_page = va_page;
+    slot.addend = addend;
+    slot.writable = writable;
+}
+
+Value *buildCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va_page = nullptr)
+{
+    Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
+    if (out_va_page != nullptr)
+        *out_va_page = va_page;
+    if (span_bytes <= 1)
+        return va_page;
+    Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
+    Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, span_bytes - 1)), c64(r, 12));
+    return r.B.CreateOr(va_page, cross);
+}
+
 /* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
- * Returns (hit_i1, entry_ptr). */
-std::pair<Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned span_bytes,
-                                             bool is_write, bool notify_exclusive)
+ * Returns (hit_i1, entry_ptr, va_page). */
+std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned span_bytes,
+                                                       bool is_write, bool notify_exclusive)
 {
     Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
     Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
@@ -702,13 +760,8 @@ std::pair<Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned sp
     Value *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
     Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
     Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
-    Value *va_page = r.B.CreateAnd(addr, c64(r, ~0xfffULL));
-    Value *cmp_tag = va_page;
-    if (span_bytes > 1) {
-        Value *off = r.B.CreateAnd(addr, c64(r, 0xfffULL));
-        Value *cross = r.B.CreateLShr(r.B.CreateAdd(off, c64(r, span_bytes - 1)), c64(r, 12));
-        cmp_tag = r.B.CreateOr(va_page, cross);
-    }
+    Value *va_page = nullptr;
+    Value *cmp_tag = buildCmpTag(r, addr, span_bytes, &va_page);
     Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
     if (is_write && notify_exclusive) {
         GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
@@ -718,17 +771,26 @@ std::pair<Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned sp
         Value *armed = r.B.CreateZExt(r.B.CreateAlignedLoad(i32T(r), active, Align(4)), i64T(r));
         diff = r.B.CreateOr(diff, armed);
     }
-    return {r.B.CreateICmpEQ(diff, c64(r, 0)), ent};
+    return {r.B.CreateICmpEQ(diff, c64(r, 0)), ent, va_page};
 }
 
-Value *emitLoad(Region &r, Value *addr, unsigned size)
+Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr)
 {
     if (r.mmu_on) {
         AllocaInst *slow_slot = ensureSlowVal(r);
         if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
-            /* P3.4 compact Inline SoftTLB fast path: 4 BBs (fast/slow/fault/merge),
-             * single branchless compare, !prof weights so fast path stays straight-line. */
-            auto [hit, ent] = emitSoftTlbProbe(r, addr, size, false, false);
+            Region::StlbBbCacheEntry *cached = findStlbCache(r, base_key, false);
+            Value *hit = nullptr;
+            Value *ent = nullptr;
+            Value *va_page = nullptr;
+            if (cached != nullptr) {
+                /* P3.5 intra-BB SoftTLB probe dedup: verify same 4 KiB page + no cross-page
+                 * and reuse the already-validated host addend without touching JitTlbEntry. */
+                Value *cmp_tag = buildCmpTag(r, addr, size);
+                hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+            } else {
+                std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size, false, false);
+            }
             BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
             BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
             BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
@@ -740,8 +802,13 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
                 Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
                 r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 1)), r.tlb_hits_ptr, Align(8));
             }
-            Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
-            Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+            Value *addend = nullptr;
+            if (cached != nullptr) {
+                addend = cached->addend;
+            } else {
+                Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+                addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+            }
             Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
             Value *fast_val = r.B.CreateAlignedLoad(intT(r, size * 8), hp, Align(1));
             r.B.CreateBr(mergebb);
@@ -762,6 +829,15 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
             PHINode *phi = r.B.CreatePHI(intT(r, size * 8), 2);
             phi->addIncoming(fast_val, fastbb);
             phi->addIncoming(slow_val, slowbb);
+            if (cached == nullptr && base_key != nullptr) {
+                PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
+                c_page->addIncoming(va_page, fastbb);
+                c_page->addIncoming(c64(r, kSoftTlbInvalid), slowbb);
+                PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
+                c_add->addIncoming(addend, fastbb);
+                c_add->addIncoming(c64(r, 0), slowbb);
+                putStlbCache(r, base_key, c_page, c_add, false);
+            }
             return phi;
         }
         Function *slow = declFn(r, "xlt_mmu_slow_ld", i32T(r),
@@ -800,11 +876,23 @@ Value *emitLoad(Region &r, Value *addr, unsigned size)
     return phi;
 }
 
-void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_exclusive = true)
+void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_exclusive = true,
+               Value *base_key = nullptr)
 {
     if (r.mmu_on) {
         if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
-            auto [hit, ent] = emitSoftTlbProbe(r, addr, size, true, notify_exclusive);
+            Region::StlbBbCacheEntry *cached =
+                notify_exclusive ? findStlbCache(r, base_key, true) : nullptr;
+            Value *hit = nullptr;
+            Value *ent = nullptr;
+            Value *va_page = nullptr;
+            if (cached != nullptr) {
+                Value *cmp_tag = buildCmpTag(r, addr, size);
+                hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+            } else {
+                std::tie(hit, ent, va_page) =
+                    emitSoftTlbProbe(r, addr, size, true, notify_exclusive);
+            }
             BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
             BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
             BasicBlock *faultbb = BasicBlock::Create(r.C, "m.fault", r.F);
@@ -816,8 +904,13 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
                 Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
                 r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 1)), r.tlb_hits_ptr, Align(8));
             }
-            Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
-            Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+            Value *addend = nullptr;
+            if (cached != nullptr) {
+                addend = cached->addend;
+            } else {
+                Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+                addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+            }
             Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
             Value *v = size == 8 ? val : r.B.CreateTrunc(val, intT(r, size * 8));
             r.B.CreateAlignedStore(v, hp, Align(1));
@@ -833,6 +926,15 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             emitExit(r, c64(r, r.cur_insn_pc));
 
             r.B.SetInsertPoint(donebb);
+            if (cached == nullptr && base_key != nullptr && notify_exclusive) {
+                PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
+                c_page->addIncoming(va_page, fastbb);
+                c_page->addIncoming(c64(r, kSoftTlbInvalid), slowbb);
+                PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
+                c_add->addIncoming(addend, fastbb);
+                c_add->addIncoming(c64(r, 0), slowbb);
+                putStlbCache(r, base_key, c_page, c_add, true);
+            }
             return;
         }
         (void)notify_exclusive;
@@ -882,13 +984,23 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
     r.B.SetInsertPoint(donebb);
 }
 
-/* Coalesced single-SoftTLB-probe paired load (LDP/LDPSW) for 50% fewer probes & BBs. */
-std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size)
+/* Coalesced single-SoftTLB-probe paired load (LDP/LDPSW/LDR Q) with intra-BB probe dedup. */
+std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size,
+                                         Value *base_key = nullptr)
 {
     if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
         AllocaInst *s0 = ensureSlowVal(r);
         AllocaInst *s1 = ensureSlowVal2(r);
-        auto [hit, ent] = emitSoftTlbProbe(r, addr, size * 2, false, false);
+        Region::StlbBbCacheEntry *cached = findStlbCache(r, base_key, false);
+        Value *hit = nullptr;
+        Value *ent = nullptr;
+        Value *va_page = nullptr;
+        if (cached != nullptr) {
+            Value *cmp_tag = buildCmpTag(r, addr, size * 2);
+            hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+        } else {
+            std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size * 2, false, false);
+        }
         BasicBlock *fastbb = BasicBlock::Create(r.C, "tlbp.fast", r.F);
         BasicBlock *slowbb = BasicBlock::Create(r.C, "tlbp.slow", r.F);
         BasicBlock *slow2bb = BasicBlock::Create(r.C, "tlbp.slow2", r.F);
@@ -901,8 +1013,13 @@ std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size)
             Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
             r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 2)), r.tlb_hits_ptr, Align(8));
         }
-        Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
-        Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+        Value *addend = nullptr;
+        if (cached != nullptr) {
+            addend = cached->addend;
+        } else {
+            Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+            addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+        }
         Value *hp0 = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
         Value *hp1 = r.B.CreateGEP(i8T(r), hp0, c64(r, size));
         Type *ty = intT(r, size * 8);
@@ -935,6 +1052,15 @@ std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size)
         PHINode *p1 = r.B.CreatePHI(ty, 2);
         p1->addIncoming(fv1, fastbb);
         p1->addIncoming(sv1, slow2bb);
+        if (cached == nullptr && base_key != nullptr) {
+            PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
+            c_page->addIncoming(va_page, fastbb);
+            c_page->addIncoming(c64(r, kSoftTlbInvalid), slow2bb);
+            PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
+            c_add->addIncoming(addend, fastbb);
+            c_add->addIncoming(c64(r, 0), slow2bb);
+            putStlbCache(r, base_key, c_page, c_add, false);
+        }
         return {p0, p1};
     }
     Value *v0 = emitLoad(r, addr, size);
@@ -942,11 +1068,21 @@ std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size)
     return {v0, v1};
 }
 
-/* Coalesced single-SoftTLB-probe paired store (STP) for 50% fewer probes & BBs. */
-void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size)
+/* Coalesced single-SoftTLB-probe paired store (STP/STR Q) with intra-BB probe dedup. */
+void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
+                   Value *base_key = nullptr)
 {
     if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
-        auto [hit, ent] = emitSoftTlbProbe(r, addr, size * 2, true, true);
+        Region::StlbBbCacheEntry *cached = findStlbCache(r, base_key, true);
+        Value *hit = nullptr;
+        Value *ent = nullptr;
+        Value *va_page = nullptr;
+        if (cached != nullptr) {
+            Value *cmp_tag = buildCmpTag(r, addr, size * 2);
+            hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+        } else {
+            std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size * 2, true, true);
+        }
         BasicBlock *fastbb = BasicBlock::Create(r.C, "tlbp.fast", r.F);
         BasicBlock *slowbb = BasicBlock::Create(r.C, "tlbp.slow", r.F);
         BasicBlock *slow2bb = BasicBlock::Create(r.C, "tlbp.slow2", r.F);
@@ -959,8 +1095,13 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size)
             Value *hc = r.B.CreateAlignedLoad(i64T(r), r.tlb_hits_ptr, Align(8));
             r.B.CreateAlignedStore(r.B.CreateAdd(hc, c64(r, 2)), r.tlb_hits_ptr, Align(8));
         }
-        Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
-        Value *addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+        Value *addend = nullptr;
+        if (cached != nullptr) {
+            addend = cached->addend;
+        } else {
+            Value *add_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, addend)));
+            addend = r.B.CreateAlignedLoad(i64T(r), add_p, Align(8));
+        }
         Value *hp0 = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
         Value *hp1 = r.B.CreateGEP(i8T(r), hp0, c64(r, size));
         Type *ty = intT(r, size * 8);
@@ -983,6 +1124,15 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size)
         emitExit(r, c64(r, r.cur_insn_pc));
 
         r.B.SetInsertPoint(donebb);
+        if (cached == nullptr && base_key != nullptr) {
+            PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
+            c_page->addIncoming(va_page, fastbb);
+            c_page->addIncoming(c64(r, kSoftTlbInvalid), slow2bb);
+            PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
+            c_add->addIncoming(addend, fastbb);
+            c_add->addIncoming(c64(r, 0), slow2bb);
+            putStlbCache(r, base_key, c_page, c_add, true);
+        }
         return;
     }
     emitStore(r, addr, v0, size);
@@ -991,6 +1141,7 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size)
 
 void emitExclusiveReserve(Region &r, Value *addr, unsigned size)
 {
+    clearStlbCache(r);
     if (r.mmu_on) {
         Function *f = declFn(r, "xlt_mmu_excl_reserve", r.B.getVoidTy(), {i64T(r), i32T(r)});
         r.B.CreateCall(f, {addr, c32(r, size)});
@@ -1241,7 +1392,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
                     /* 64-byte aligned DC ZVA never crosses a 4 KiB page: single SoftTLB probe
                      * + 4x128-bit zero stores instead of 8 separate probes (32 -> 4 BBs). */
-                    auto [hit, ent] = emitSoftTlbProbe(r, line, 1, true, true);
+                    auto [hit, ent, zva_pg] = emitSoftTlbProbe(r, line, 1, true, true);
+                    (void)zva_pg;
                     BasicBlock *fastbb = BasicBlock::Create(r.C, "zva.fast", r.F);
                     BasicBlock *slowbb = BasicBlock::Create(r.C, "zva.slow", r.F);
                     BasicBlock *donebb = BasicBlock::Create(r.C, "zva.done", r.F);
@@ -1440,6 +1592,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         }
         Function *f = declFn(r, "xlt_sysreg_write", b.getVoidTy(), {i32T(r), i64T(r)});
         b.CreateCall(f, {c32(r, (uint32_t)sr), v});
+        clearStlbCache(r);
         /* MSR NZCV bypasses the SSA flag cache: reload the architectural word into the
          * region's flag slot and force the next consumer to re-derive N/Z/C/V. Without
          * this the cached flags (and the epilogue's flag store) stay stale. */
@@ -3034,8 +3187,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *lo0 = nullptr;
         Value *hi0 = c64(r, 0);
         if (width == 16) {
-            lo0 = emitLoad(r, addr, 8);
-            hi0 = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8);
+            std::tie(lo0, hi0) = emitLoadPair(r, addr, 8);
         } else {
             lo0 = emitLoad(r, addr, width);
             if (width < 8)
@@ -3055,36 +3207,48 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *addr = vectorAddress(r, insn, &wb, &base);
         if (addr == nullptr)
             return false;
+        const bool pre_wb = wb.valid() && insn.writeback && insn.writeback_disp != 0 &&
+                            addr != base;
+        Value *cache_key = pre_wb ? addr : base;
         const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
         const int v0 = op(0).vec;
         Value *lo0 = nullptr;
         Value *hi0 = c64(r, 0);
-        if (width == 16) {
-            lo0 = emitLoad(r, addr, 8);
-            hi0 = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8);
-        } else {
-            lo0 = emitLoad(r, addr, width);
-            if (width < 8)
-                lo0 = b.CreateZExt(lo0, i64T(r));
-        }
-        setVec(r, v0, lo0, hi0);
-        if (pair) {
-            const int v1 = op(1).vec;
-            Value *addr2 = b.CreateAdd(addr, c64(r, width));
-            Value *lo1 = nullptr;
-            Value *hi1 = c64(r, 0);
-            if (width == 16) {
-                lo1 = emitLoad(r, addr2, 8);
-                hi1 = emitLoad(r, b.CreateAdd(addr2, c64(r, 8)), 8);
-            } else {
-                lo1 = emitLoad(r, addr2, width);
-                if (width < 8)
-                    lo1 = b.CreateZExt(lo1, i64T(r));
+        if (pair && (width == 4 || width == 8)) {
+            Value *v0w = nullptr, *v1w = nullptr;
+            std::tie(v0w, v1w) = emitLoadPair(r, addr, width, cache_key);
+            if (width < 8) {
+                v0w = b.CreateZExt(v0w, i64T(r));
+                v1w = b.CreateZExt(v1w, i64T(r));
             }
-            setVec(r, v1, lo1, hi1);
+            setVec(r, v0, v0w, c64(r, 0));
+            setVec(r, op(1).vec, v1w, c64(r, 0));
+        } else {
+            if (width == 16) {
+                std::tie(lo0, hi0) = emitLoadPair(r, addr, 8, cache_key);
+            } else {
+                lo0 = emitLoad(r, addr, width, cache_key);
+                if (width < 8)
+                    lo0 = b.CreateZExt(lo0, i64T(r));
+            }
+            setVec(r, v0, lo0, hi0);
+            if (pair) {
+                const int v1 = op(1).vec;
+                Value *addr2 = b.CreateAdd(addr, c64(r, width));
+                Value *lo1 = nullptr;
+                Value *hi1 = c64(r, 0);
+                if (width == 16) {
+                    std::tie(lo1, hi1) = emitLoadPair(r, addr2, 8, cache_key);
+                } else {
+                    lo1 = emitLoad(r, addr2, width, cache_key);
+                    if (width < 8)
+                        lo1 = b.CreateZExt(lo1, i64T(r));
+                }
+                setVec(r, v1, lo1, hi1);
+            }
         }
         if (wb.valid() && insn.writeback) {
-            Value *nv = b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
+            Value *nv = pre_wb ? addr : b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
             writeRegRef(r, wb, nv);
         }
         return false;
@@ -3100,26 +3264,31 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *addr = vectorAddress(r, insn, &wb, &base);
         if (addr == nullptr)
             return false;
+        const bool pre_wb = wb.valid() && insn.writeback && insn.writeback_disp != 0 &&
+                            addr != base;
+        Value *cache_key = pre_wb ? addr : base;
         const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
         const int v0 = op(0).vec;
-        if (width == 16) {
-            emitStore(r, addr, getVlo(r, v0), 8);
-            emitStore(r, b.CreateAdd(addr, c64(r, 8)), getVhi(r, v0), 8);
+        if (pair && (width == 4 || width == 8)) {
+            emitStorePair(r, addr, getVlo(r, v0), getVlo(r, op(1).vec), width, cache_key);
         } else {
-            emitStore(r, addr, getVlo(r, v0), width);
-        }
-        if (pair) {
-            const int v1 = op(1).vec;
-            Value *addr2 = b.CreateAdd(addr, c64(r, width));
             if (width == 16) {
-                emitStore(r, addr2, getVlo(r, v1), 8);
-                emitStore(r, b.CreateAdd(addr2, c64(r, 8)), getVhi(r, v1), 8);
+                emitStorePair(r, addr, getVlo(r, v0), getVhi(r, v0), 8, cache_key);
             } else {
-                emitStore(r, addr2, getVlo(r, v1), width);
+                emitStore(r, addr, getVlo(r, v0), width, true, cache_key);
+            }
+            if (pair) {
+                const int v1 = op(1).vec;
+                Value *addr2 = b.CreateAdd(addr, c64(r, width));
+                if (width == 16) {
+                    emitStorePair(r, addr2, getVlo(r, v1), getVhi(r, v1), 8, cache_key);
+                } else {
+                    emitStore(r, addr2, getVlo(r, v1), width, true, cache_key);
+                }
             }
         }
         if (wb.valid() && insn.writeback) {
-            Value *nv = b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
+            Value *nv = pre_wb ? addr : b.CreateAdd(base, c64(r, (uint64_t)insn.writeback_disp));
             writeRegRef(r, wb, nv);
         }
         return false;
@@ -3185,6 +3354,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
 
         Value *addr = nullptr;
         Value *base_val = nullptr;
+        Value *cache_key = nullptr;
+        bool pre_wb = false;
         RegRef wb_reg;
         if (mi < 0) {
             int li = -1;
@@ -3214,24 +3385,28 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 addr = b.CreateAdd(addr, c64(r, (uint64_t)(int64_t)mo.disp));
             if (insn.writeback && mo.base.valid()) {
                 wb_reg = mo.base;
+                pre_wb = !mo.index.valid() && mo.disp == insn.writeback_disp && mo.disp != 0;
+            }
+            if (!mo.index.valid()) {
+                cache_key = pre_wb ? addr : base_val;
             }
         }
 
         if (!pair) {
             if (load) {
-                Value *v = emitLoad(r, addr, size);
+                Value *v = emitLoad(r, addr, size, cache_key);
                 if (sext)
                     v = b.CreateSExt(v, i64T(r));
                 else if (size < 8)
                     v = b.CreateZExt(v, i64T(r));
                 write(0, v);
             } else {
-                emitStore(r, addr, read(0), size);
+                emitStore(r, addr, read(0), size, true, cache_key);
             }
         } else {
             bool w = is_reg(0) && op(0).reg.width == 32;
             if (load) {
-                auto [v0, v1] = emitLoadPair(r, addr, size);
+                auto [v0, v1] = emitLoadPair(r, addr, size, cache_key);
                 if (sext) {
                     v0 = b.CreateSExt(v0, i64T(r));
                     v1 = b.CreateSExt(v1, i64T(r));
@@ -3242,13 +3417,14 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 write(0, v0);
                 write(1, v1);
             } else {
-                emitStorePair(r, addr, read(0), read(1), size);
+                emitStorePair(r, addr, read(0), read(1), size, cache_key);
             }
             (void)w;
         }
 
         if (wb_reg.valid() && insn.writeback) {
-            Value *nv = b.CreateAdd(base_val, c64(r, (uint64_t)insn.writeback_disp));
+            Value *nv =
+                pre_wb ? addr : b.CreateAdd(base_val, c64(r, (uint64_t)insn.writeback_disp));
             writeRegRef(r, wb_reg, nv);
         }
         return false;
@@ -3475,6 +3651,7 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
         }
         r.spvalid = false;
         r.fl = Flags();
+        clearStlbCache(r);
         uint64_t p = pc;
         bool ended = false;
         while (!ended) {

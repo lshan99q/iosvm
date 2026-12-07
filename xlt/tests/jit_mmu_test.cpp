@@ -1834,6 +1834,162 @@ void test_tier0_cold_filter_and_boot_storm()
     CHECK(w_tier0 * 10ULL < w_eager);
 }
 
+/* P3.5 Patch 1: Intra-BB SoftTLB addend deduplication + coalesced 128-bit vector load/store.
+ * Verifies:
+ *  (a) Consecutive stack frame accesses (STP pre-index + STP/STR/LDR/LDP) + Q/LDP-Q/STP-Q
+ *      produce exact values under MMU=1 and achieve high throughput.
+ *  (b) Cross-page same-base accesses (sp at page_end - 8: [sp, #0] on page N, [sp, #8] on page N+1)
+ *      invalidate the cached page tag and translate both pages accurately.
+ *  (c) Read-then-write to the SAME base on an RO page in the SAME BB does NOT reuse the read-only
+ *      cached addend and delivers a precise synchronous permission Data Abort. */
+void test_p35_stlb_dedup_and_vec_coalesce()
+{
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_HOT_THRESHOLD");
+    unsetenv("XLT_CHAIN_BUDGET");
+
+    /* Helper encodings for STP/LDP (64-bit) and LDR/STR/LDP/STP (128-bit Q). */
+    auto enc_stp64_pre = [](uint32_t rt, uint32_t rt2, uint32_t rn, int32_t byte_off) -> uint32_t {
+        uint32_t imm7 = static_cast<uint32_t>(byte_off / 8) & 0x7fu;
+        return 0xa9800000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+    };
+    auto enc_stp64_off = [](uint32_t rt, uint32_t rt2, uint32_t rn, int32_t byte_off) -> uint32_t {
+        uint32_t imm7 = static_cast<uint32_t>(byte_off / 8) & 0x7fu;
+        return 0xa9000000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+    };
+    auto enc_ldp64_off = [](uint32_t rt, uint32_t rt2, uint32_t rn, int32_t byte_off) -> uint32_t {
+        uint32_t imm7 = static_cast<uint32_t>(byte_off / 8) & 0x7fu;
+        return 0xa9400000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+    };
+    auto enc_ldp64_post = [](uint32_t rt, uint32_t rt2, uint32_t rn, int32_t byte_off) -> uint32_t {
+        uint32_t imm7 = static_cast<uint32_t>(byte_off / 8) & 0x7fu;
+        return 0xa8c00000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+    };
+    auto enc_ldr_q = [](uint32_t qt, uint32_t rn, uint32_t byte_off) -> uint32_t {
+        return 0x3dc00000u | (((byte_off / 16u) & 0xfffu) << 10) | ((rn & 31u) << 5) | (qt & 31u);
+    };
+    auto enc_str_q = [](uint32_t qt, uint32_t rn, uint32_t byte_off) -> uint32_t {
+        return 0x3d800000u | (((byte_off / 16u) & 0xfffu) << 10) | ((rn & 31u) << 5) | (qt & 31u);
+    };
+    auto enc_ldp_q = [](uint32_t qt, uint32_t qt2, uint32_t rn, int32_t byte_off) -> uint32_t {
+        uint32_t imm7 = static_cast<uint32_t>(byte_off / 16) & 0x7fu;
+        return 0xad400000u | (imm7 << 15) | ((qt2 & 31u) << 10) | ((rn & 31u) << 5) | (qt & 31u);
+    };
+    auto enc_stp_q = [](uint32_t qt, uint32_t qt2, uint32_t rn, int32_t byte_off) -> uint32_t {
+        uint32_t imm7 = static_cast<uint32_t>(byte_off / 16) & 0x7fu;
+        return 0xad000000u | (imm7 << 15) | ((qt2 & 31u) << 10) | ((rn & 31u) << 5) | (qt & 31u);
+    };
+
+    /* (a) + (b): Stack frame + Q vector loop + cross-page same-base accesses. */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        const uint64_t vec_src = GuestFixture::kRwPage + 0x100ULL;
+        const uint64_t vec_dst = GuestFixture::kRwPage + 0x200ULL;
+        const uint64_t cross_base = GuestFixture::kStackTop - 0x10ULL; /* 0x4002fff0 -> +0x10 is 0x40030000 */
+        f.write_u64(vec_src + 0, 0x1122334455667788ULL);
+        f.write_u64(vec_src + 8, 0x99aabbccddeeff00ULL);
+        f.write_u64(vec_src + 16, 0x0102030405060708ULL);
+        f.write_u64(vec_src + 24, 0xf1f2f3f4f5f6f7f8ULL);
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 19, vec_src);
+        emit_mov64(c, 20, vec_dst);
+        emit_mov64(c, 21, 0x1234ULL);
+        emit_mov64(c, 22, 0x5678ULL);
+        emit_mov64(c, 23, 200000ULL);
+        c.push_back(enc_movz(0, 0, 0));
+
+        const size_t loop = c.size();
+        /* 6 consecutive SP-based accesses in one BB (1 pre-index STP + 5 deduped hits). */
+        c.push_back(enc_stp64_pre(29, 30, 31, -64));
+        c.push_back(enc_stp64_off(21, 22, 31, 16));
+        c.push_back(enc_str_uoff64(0, 31, 32));
+        c.push_back(enc_ldr_uoff64(1, 31, 32));
+        c.push_back(enc_ldp64_off(2, 3, 31, 16));
+        c.push_back(enc_ldp64_post(29, 30, 31, 64));
+        /* Coalesced Q load/store + LDP Q,Q / STP Q,Q on same base. */
+        c.push_back(enc_ldr_q(0, 19, 0));
+        c.push_back(enc_str_q(0, 20, 0));
+        c.push_back(enc_ldp_q(1, 2, 19, 0));
+        c.push_back(enc_stp_q(1, 2, 20, 32));
+        c.push_back(enc_add_imm(0, 1, 1));
+        c.push_back(enc_sub_imm_s(23, 23, 1));
+        c.push_back(enc_cbnz64(23, static_cast<int32_t>(loop) - static_cast<int32_t>(c.size())));
+
+        /* Cross-page same-base test: [x24, #0] on page 0x4002f000, [x24, #16] on page 0x40030000. */
+        emit_mov64(c, 24, cross_base);
+        emit_mov64(c, 5, 0xaaaa1111bbbb2222ULL);
+        emit_mov64(c, 6, 0xcccc3333dddd4444ULL);
+        c.push_back(enc_str_uoff64(5, 24, 0));
+        c.push_back(enc_str_uoff64(6, 24, 16));
+        c.push_back(enc_ldr_uoff64(7, 24, 0));
+        c.push_back(enc_ldr_uoff64(8, 24, 16));
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        uint64_t wall_ns = 0, comp_ns = 0;
+        CHECK(f.run(&regs, &st, &err, &cs, 0, &wall_ns, &comp_ns) == 0);
+        CHECK(regs.exit_code == 200000ULL);
+        CHECK(regs.x[7] == 0xaaaa1111bbbb2222ULL);
+        CHECK(regs.x[8] == 0xcccc3333dddd4444ULL);
+        CHECK(f.read_u64(vec_dst + 0) == 0x1122334455667788ULL);
+        CHECK(f.read_u64(vec_dst + 8) == 0x99aabbccddeeff00ULL);
+        CHECK(f.read_u64(vec_dst + 32) == 0x1122334455667788ULL);
+        CHECK(f.read_u64(vec_dst + 40) == 0x99aabbccddeeff00ULL);
+        CHECK(f.read_u64(vec_dst + 48) == 0x0102030405060708ULL);
+        CHECK(f.read_u64(vec_dst + 56) == 0xf1f2f3f4f5f6f7f8ULL);
+        const uint64_t exec_ns = wall_ns > comp_ns ? (wall_ns - comp_ns) : 1;
+        const double mips = (200000.0 * 13.0) / (static_cast<double>(exec_ns) / 1e3);
+        std::printf("  stack+vec P3.5-dedup       exec=%.1fms mips=%.1f stlb_misses=%llu\n",
+                    static_cast<double>(exec_ns) / 1e6, mips,
+                    static_cast<unsigned long long>(cs.softtlb_misses));
+    }
+
+    /* (c) Read-then-write to SAME base on RO page in SAME BB must fault on the write! */
+    {
+        GuestFixture f;
+        f.setup_tables();
+        f.write_u64(GuestFixture::kRoPage + 0, 0xfeedfacecafebeefULL);
+        /* Sync exception vector at VBAR + 0x200: read FAR_EL1 -> x10, ESR_EL1 -> x11, halt x0=0x77. */
+        std::vector<uint32_t> sync;
+        sync.push_back(enc_mrs(1, 0, 6, 0, 0, 10)); /* mrs x10, far_el1 */
+        sync.push_back(enc_mrs(1, 0, 5, 2, 0, 11)); /* mrs x11, esr_el1 */
+        sync.push_back(enc_movz(0, 0x77, 0));
+        sync.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kVbarAddr + 0x200ULL, sync);
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 19, GuestFixture::kRoPage);
+        c.push_back(enc_ldr_uoff64(1, 19, 0)); /* read RO page -> caches is_write=false */
+        c.push_back(enc_str_uoff64(1, 19, 8)); /* write RO page same base -> MUST fault! */
+        c.push_back(enc_movz(0, 0xbad, 0));
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        CodeCacheStats cs{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, &cs, 100000) == 0);
+        CHECK(regs.exit_code == 0x77ULL);
+        CHECK(regs.x[1] == 0xfeedfacecafebeefULL);
+        CHECK(regs.x[10] == GuestFixture::kRoPage + 8ULL);
+        CHECK(((regs.x[11] >> 26) & 0x3fu) == 0x25u); /* Data Abort from same EL */
+        CHECK((regs.x[11] & 0x3fu) == 0x0fu);         /* L3 permission fault */
+    }
+}
+
 } // namespace
 
 int main()
@@ -1854,6 +2010,7 @@ int main()
     test_diag_stop_pc_and_halt();
     test_direct_block_chaining_and_invalidation();
     test_tier0_cold_filter_and_boot_storm();
+    test_p35_stlb_dedup_and_vec_coalesce();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);

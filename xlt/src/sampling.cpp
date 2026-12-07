@@ -12,8 +12,10 @@
 #include <dlfcn.h>
 #include <signal.h>
 #include <string>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <ucontext.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -66,6 +68,10 @@ constexpr size_t kProfCap = 262144;
 std::array<uintptr_t, kProfCap> g_prof_pcs{};
 std::atomic<uint64_t> g_prof_total{0};
 bool g_host_prof_active = false;
+#if defined(__linux__)
+timer_t g_prof_timer{};
+bool g_prof_timer_created = false;
+#endif
 
 void host_prof_handler(int, siginfo_t *, void *uctx)
 {
@@ -92,8 +98,18 @@ void host_prof_dump()
     if (!g_host_prof_active)
         return;
     g_host_prof_active = false;
-    itimerval stop{};
-    setitimer(ITIMER_PROF, &stop, nullptr);
+#if defined(__linux__)
+    if (g_prof_timer_created) {
+        itimerspec stop{};
+        timer_settime(g_prof_timer, 0, &stop, nullptr);
+        timer_delete(g_prof_timer);
+        g_prof_timer_created = false;
+    } else
+#endif
+    {
+        itimerval stop{};
+        setitimer(ITIMER_PROF, &stop, nullptr);
+    }
     const uint64_t total = g_prof_total.load(std::memory_order_relaxed);
     const size_t n = static_cast<size_t>(std::min<uint64_t>(total, kProfCap));
     if (n == 0) {
@@ -254,11 +270,40 @@ void sampling_init()
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGPROF, &sa, nullptr) == 0) {
-            itimerval it{};
-            it.it_interval.tv_sec = 0;
-            it.it_interval.tv_usec = 1000; /* 1000 Hz */
-            it.it_value = it.it_interval;
-            setitimer(ITIMER_PROF, &it, nullptr);
+            /* QEMU's qemu_thread_create() masks all signals on worker threads; unblock SIGPROF
+             * on the engine/vCPU thread so per-thread profiling signals are delivered here. */
+            sigset_t unblock;
+            sigemptyset(&unblock);
+            sigaddset(&unblock, SIGPROF);
+            pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+            bool armed = false;
+#if defined(__linux__) && defined(SIGEV_THREAD_ID) && defined(SYS_gettid)
+            /* Target the calling engine/vCPU thread directly so QEMU accel profiles
+             * xlt-guest rather than QEMU's main-loop ppoll thread. */
+            sigevent sev{};
+            sev.sigev_notify = SIGEV_THREAD_ID;
+            sev.sigev_signo = SIGPROF;
+            sev._sigev_un._tid = static_cast<pid_t>(syscall(SYS_gettid));
+            if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &g_prof_timer) == 0) {
+                itimerspec its{};
+                its.it_interval.tv_sec = 0;
+                its.it_interval.tv_nsec = 1000000L; /* 1000 Hz */
+                its.it_value = its.it_interval;
+                if (timer_settime(g_prof_timer, 0, &its, nullptr) == 0) {
+                    g_prof_timer_created = true;
+                    armed = true;
+                } else {
+                    timer_delete(g_prof_timer);
+                }
+            }
+#endif
+            if (!armed) {
+                itimerval it{};
+                it.it_interval.tv_sec = 0;
+                it.it_interval.tv_usec = 1000; /* 1000 Hz */
+                it.it_value = it.it_interval;
+                setitimer(ITIMER_PROF, &it, nullptr);
+            }
             std::atexit(host_prof_dump);
         } else {
             g_host_prof_active = false;
