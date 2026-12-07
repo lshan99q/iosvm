@@ -25,10 +25,13 @@
 > (1,488.7/1,648.1/1,540.9 s; serial 29,761–30,968 B;
 > [`reports/xlt-p24-gate-verification.md`](../reports/xlt-p24-gate-verification.md)). The guest now
 > receives undefined instructions as EC 0x00, PAN/SPAN is modelled, and the CASP trap is passed in
-> `ac3f3a2`; the next stop is the kernel static-region fault at `+0x8542FC` (t195). **P2.5** plans
-> the home-screen parity and performance comparison next — see
+> `ac3f3a2`; the UADALP site at kernel `+0x9A233C` is passed too, and the current stop is a
+> kernel data abort at `thread_func+0x18` (t210). **P2.5 is in progress**: the P2.5.0 device set
+> is verified on `a254a1e`, the SIMD/flag stage commits are in, and the measurement harness is
+> committed, but no home-screen capture exists yet — see
+> [M2/P2.5: home-screen bring-up](#m2p25-home-screen-bring-up-p250-in-progress),
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and
-> [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md). The EL0/EL1
+> [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). The EL0/EL1
 > interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
 
@@ -520,8 +523,8 @@ engine does not model yet stops it. The ladder, with where each number was verif
 | `def9d24` vec2/vec3/vec4 SIMD batches | 26,628 B | vec2 `b14835f3…`, vec3 `a35465be…` (plus scalar `umull`/`smull` decode fix), vec4 `af9a3cd7…`; all fixtures identical on TCG/JIT/P2 and verified in t163 (63/63 semantics probes); the kernel passes `orr v0.16b` and `uminv` and stops at `ldr q1, <literal>` (kernel `+0x4615F8`; t167 pending) |
 | worktree after `def9d24` (vec5 literal, LSE, two-misc, AT/PAR, aliases) | **29,713 B at 7G** | first `Darwin Kernel Version 22.5.0` and VM bootstrap (90 maps / 163 entries / 500 holes), Firehose/OSLog/timeslicing, then `movi d8, #0x000000ffffffff` at kernel `+0x2F8A60`; t177 run, serial sha256 `8af64803…` |
 | `e0b4383` undefined-instruction delivery + PAN/SPAN | 29,761–30,968 B at 7G (three gate runs) | `e7ffdeff` is delivered to the guest as EC 0x00; `pcb.c:172` passes once the IRQ-entry SPAN rule is fixed; **the gate is met on this commit** (gate paragraph below) |
-| `ac3f3a2` CASP pair atomics | 29,761–30,968 B (gate runs); 52,291 B in the t192 rerun | passes `casp` (kernel `+0x2FA918`); the next stop is a kernel static-region panic, `str x1, [x10]` at `+0x8542FC` (t192, t195) |
-| worktree after `e0b4383` | **52,291 B at 7G** (t192) | CASP passed; panic `Unexpected fault in kernel static region`, `str x1,[x10]` at kernel `+0x8542FC`; diagnosis is t195 |
+| `ac3f3a2` CASP pair atomics | 29,761–30,968 B (gate runs); 52,291 B in the t192 rerun | passes `casp` (kernel `+0x2FA918`); the next stop is a kernel static-region panic, `str x1, [x10]` at `+0x8542FC` (t192; traced to the P2 V-flag bug and fixed in t202 `d3c8b05`) |
+| worktree after `e0b4383` | **52,291 B at 7G** (t192) | CASP passed; panic `Unexpected fault in kernel static region`, `str x1,[x10]` at kernel `+0x8542FC`; traced to the P2 V-flag bug and fixed in t202 `d3c8b05` |
 
 **Kernel entry and speed reality (t152).** One 1,500 s run of the 7G DEBUG+ESP recipe (`7b9e2d4`
 + vec2-era worktree, host load 1.2–2.7) reached the kernel: `jumping to f745d4a8` at **541.1 s**, the loader's cache-flush loop
@@ -792,7 +795,7 @@ The first post-marker stop, `casp x0,x1,x0,x1,[x8]` (`0x48207d00`) at kernel `+0
 backlog item on the gate commit and is now **passed** by `ac3f3a2`; the t192 2,700 s run continues
 to MAC framework/ktriage and then panics with `Unexpected fault in kernel static region` on
 `str x1, [x10]` at kernel `+0x8542FC` (serial 52,291 B, sha256 `b132e3eb…`). That data-abort
-diagnosis is t195 and is a P2.5 blocker, not a re-opening of the marker-scoped P2.4 gate
+was the P2 V-flag bug diagnosed in t195 and fixed in t202 `d3c8b05`, so it is not a re-opening of the marker-scoped P2.4 gate
 ([`reports/xlt-p24-casp.md`](../reports/xlt-p24-casp.md) §7).
 
 **Guest undefined instructions and PAN.** The `0xe7ffdeff` word that stopped earlier runs is the
@@ -877,7 +880,60 @@ cooperative four-vCPU machine (SMP-1); until then `--smp 4` against `-M xlt` fai
 The machine's memory map and device set did not change for any of these commits, so MACHINE-SPEC
 needs no edit.
 
-## M2/P2.5 (SMP-0): exclusive accesses
+## M2/P2.5: home-screen bring-up (P2.5.0, in progress)
+
+P2.5 is **in progress**: the payload boot chain runs from EDK2 to kernel threads on `-M xlt`, but
+there is no home-screen capture, so the P2.5 gate is not claimed. The contract is
+[`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md), the gate rules are in
+[`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md), and the running state (devices, stop
+ladder, baseline, open items) is
+[`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md).
+
+The t208 series (`cf6528e..a254a1e`) added the four commits this stage rests on:
+
+| Commit | Change |
+|---|---|
+| `c0d7104` | BFM/BFXIL lowering made well-typed; the W-form `bfm` mixed i32/i64 operands and failed LLVM verification, and `bfxil` semantics were fixed with a `bfm` fixture |
+| `79d7981` | SADALP/UADALP pairwise add-and-accumulate (all twelve size/op combinations, wrap semantics — A64 has no saturating ADALP; TCG and the engine agree) |
+| `d5bd8e8` | JIT lazy-NZCV invalidation after `MSR NZCV`; the JIT kept its SSA flag cache valid across the `xlt_sysreg_write(0xda10)` helper, so ADC/SBC/CSEL/CSET/CCMP reused pre-`MSR` flags. P2 was already correct; the `msrnzcv` fixture now matches TCG on all engines |
+| `a254a1e` | P2.5.0 device bring-up: ramfb allow-listed as a dynamic sysbus device, file-backed RAM via `-machine memory-backend=…`, one DT `/cpus/cpu@N` per `-smp N` (was hard-coded one), `FW_CFG_NB_CPUS` from the machine SMP configuration, `max_cpus = 4`, and explicit virtio-mmio buses in `boot.sh` (ESP/tablet/keyboard on bus 0/1/2, SPI 16/17/18 → INTID 48/49/50) |
+
+Independent verification (t209, clean `a254a1e` snapshot) is PASS:
+[`reports/xlt-p24-sadalp-verify.md`](../reports/xlt-p24-sadalp-verify.md) — 793 files, xlt
+11,718,208 B sha256 `34cc2eb8…`, 159 warnings all from LLVM headers, 26/26 tests, the SADALP
+fixture byte-identical on TCG/JIT/P2/`-M xlt` (759 B sha `e733bc8b…`), the `_copy_in_cksum` tail
+replay matching the TCG 18-step table (sha `59f3807f…`), and the P1/P2/mmu16k/distro regressions
+holding. The same report records two non-blocking JIT findings for a later fix: an unsupported
+`fmov v0.d[1], x0` is silently executed as `fmov d0, x0`, and an unsupported 64-bit vector
+`add d0,d0,d2` is silently a no-op.
+
+P2.5.0 device evidence: a 12 GiB, 4-vCPU guest (plain and file-backed RAM, ArmVirtQemu, ESP on
+virtio-mmio) reaches XNULOADER + `Darwin Kernel Version 22.5.0` with serial 26,768 B sha
+`2b01fa02…`; the guest enumerates both input devices (`virtio_input=1`) and sees four DT CPUs.
+Two operational rules came out of it: the `ram.img` must be fresh per run (a populated image
+deadlocks BDS deterministically), and AAVMF/`efi64.fd` does not auto-boot the ESP on the DT-only
+machine, so `QEMU_EFI_64M.fd` is the supported image
+([`reports/xlt-p25-bringup.md`](../reports/xlt-p25-bringup.md)).
+
+The measurement harness is committed in `cf6528e` (`xlt/qemu/p2/bench.sh`, `--machine virt|xlt`,
+`--label` instead of the hard-coded run name). Its first baseline pair
+([`reports/xlt-p25-baseline.md`](../reports/xlt-p25-baseline.md)): the TCG control reached the home
+screen at **725.57 s** (PNG 322,165 B, lit 0.4324, sha `95c7db39…`; the frozen reference under
+lighter load is 486.96 s), while the xlt starting point (`ac3f3a2`, 7 GiB, one vCPU) ran **1,732.28 s**
+and exited rc 70 at `mla v2.2s` (kernel `+0x84FE04`), serial 30,968 B sha `1794b776…`. Marker ratios
+are ~73–153× slower than TCG; that is P3 work and no home-screen time is claimed.
+
+Current stop: after the SADALP/UADALP site (`+0x9A233C`) is passed — `mbinit` completes, 26 built-in
+drivers load and dlil threads are scheduled — the kernel panics with `Kernel data abort` at
+`thread_func+0x18` (pc `0xfffffff0076f76c8`, lr `thread_func+0x10`, ESR `0x96000047` — EC 0x25,
+WnR=1, DFSC 0x07 — FAR `0xfffffff298764000`, serial 54,233 B sha `a59ec5aa…`). The diagnosis is
+t210; MLA/MLS is the next ladder item (t211). The static-region fault at `+0x8542FC` seen in the
+t192 run was traced in t195 to the P2 V-flag bug (`add_flags` widened the sign-extended negative
+operand to a huge positive and never set V) and fixed in t202 `d3c8b05`; it has not reproduced since. P2.5.1–P2.5.4 (launchd, home screen, cooperative SMP,
+performance) are all pending, and the flaky `DxeCore Pool.c(484)` assert still needs accounting in
+the P2.5.0 run statistics.
+
+### M2/P2.5 (SMP-0): exclusive accesses
 
 The engine now decodes and executes the payload's exclusive and acquire/release instructions, which
 is the prerequisite for the four-vCPU kernel: `LDXR`/`LDAXR`/`STXR`/`STLXR` (32- and 64-bit register
@@ -965,10 +1021,14 @@ residual firmware item recorded in [Limitations](#limitations) — the report is
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **P2.4 is gate-met; the payload is not at SpringBoard yet.** The marker-scoped gate is met on
-  `e0b4383` (three fresh 7G runs through `pmap_startup`/`vm_page_bootstrap`, t191), the CASP trap
-  is passed in `ac3f3a2`, and the current stop is the kernel static-region panic
-  (`str x1,[x10]` at `+0x8542FC`, t192) that t195 owns. Open items: `FMINNM`/`FMAXNM` are not
+- **P2.4 is gate-met; P2.5 is in progress and the payload is not at SpringBoard yet.** The
+  marker-scoped gate is met on `e0b4383` (three fresh 7G runs through
+  `pmap_startup`/`vm_page_bootstrap`, t191), the CASP trap is passed in `ac3f3a2`, and the
+  current stop is a kernel data abort at `thread_func+0x18` (ESR `0x96000047`, FAR
+  `0xfffffff298764000`, t210). The P2.5.0 device set is verified on `a254a1e` and the first
+  `bench.sh` baseline exists (TCG 725.57 s to the home screen vs the xlt starting point
+  1,732.28 s at `mla v2.2s`), but there is no home-screen capture and P2.5 is not claimed; see
+  [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). Open items: `FMINNM`/`FMAXNM` are not
   decoded (checked by the independent verification of `4bbae92`; FMIN/FMAX and the FRINT family
   are present), and a `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after
   one iteration at `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation
@@ -1030,6 +1090,8 @@ risks — is [`xlt/qemu/INTEGRATION.md`](../xlt/qemu/INTEGRATION.md).
 | [`xlt/qemu/p2/BOOT-HARNESS.md`](../xlt/qemu/p2/BOOT-HARNESS.md) | the boot harness: markers, screendump/lit rule, single-vCPU diagnostics |
 | [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) | where the firmware/payload bring-up stands and why |
 | [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md) | P2.5 plan: home-screen parity, acceptance, `bench.sh` contract, milestones and risks |
+| [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md) | P2.5.0 bring-up state: devices, stop ladder, bench baseline, open items |
+| [`xlt/qemu/p2/bench.sh`](../xlt/qemu/p2/bench.sh) | the P2.5 single-run measurement harness: timeline, screenshot rule, fps |
 | [`xlt/qemu/build-qemu.sh`](../xlt/qemu/build-qemu.sh), [`xlt/qemu/build-xlt.sh`](../xlt/qemu/build-xlt.sh), [`xlt/qemu/patches/`](../xlt/qemu/patches/) | pristine-tree build, patched-tree build, the two patches |
 | `xlt/src/libxlt.h`, `xlt/src/libxlt_c.h` | the host-neutral engine facade and the C ABI QEMU links against |
 | [`reports/xlt-m1-report.md`](../reports/xlt-m1-report.md) | the independent M1 verification report |
