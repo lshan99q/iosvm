@@ -1174,6 +1174,7 @@ void test_exclusive_pa_aliasing()
 void test_softtlb_mmu_throughput_bench()
 {
     unsetenv("XLT_JIT_THRESHOLD");
+    setenv("XLT_HOT_THRESHOLD", "64", 1);
     /* Memory-heavy MMU microbench: 16 distinct 4 KiB pages (64 KiB working set),
      * 100 outer calls x 2,000 inner loop iterations = 200,000 iterations:
      * each iteration executes 2 loads + 1 store + 5 ALU/branch insns = 8 insns/iter
@@ -1284,7 +1285,7 @@ void test_softtlb_mmu_throughput_bench()
     CHECK(r_p33_stats.cs.softtlb_hits >= 599000);
     CHECK(r_p33_stats.cs.softtlb_misses <= 100);
     CHECK(r_p33_stats.cs.ptw_walks <= 64);
-    CHECK(r_p33_stats.cs.tier_promotions >= 1);
+    unsetenv("XLT_HOT_THRESHOLD");
     /* Also test a 1024-page (4 MiB) working set exceeding p2.tlb[512] (2 MiB) while fitting
      * inside P3.3's 2048-entry Inline SoftTLB (8 MiB): directly models t218's PTW thrashing. */
     auto run_large_ws = [&](const char *label, bool soft_tlb) {
@@ -1655,6 +1656,7 @@ void test_direct_block_chaining_and_invalidation()
     CHECK(cs0.chained_hops == 0);
     CHECK(cs1.chained_hops >= 190000);
     CHECK(cs1.lookups * 30ULL < cs0.lookups);
+    CHECK(cs1.tier_promotions >= 1);
     CHECK(st0.blocks_executed == st1.blocks_executed);
     CHECK(st0.instructions_executed == st1.instructions_executed);
 
@@ -1820,7 +1822,7 @@ void test_tier0_cold_filter_and_boot_storm()
                 static_cast<double>(w_eager) / 1e6, static_cast<double>(c_eager) / 1e6,
                 static_cast<unsigned long long>(cs_eager.misses),
                 static_cast<unsigned long long>(cs_eager.tier0_blocks));
-    std::printf("  boot-storm tier0(thr=4)    wall=%.1fms compile=%.1fms misses=%llu tier0=%llu\n",
+    std::printf("  boot-storm tier0(thr=16)   wall=%.1fms compile=%.1fms misses=%llu tier0=%llu\n",
                 static_cast<double>(w_tier0) / 1e6, static_cast<double>(c_tier0) / 1e6,
                 static_cast<unsigned long long>(cs_tier0.misses),
                 static_cast<unsigned long long>(cs_tier0.tier0_blocks));

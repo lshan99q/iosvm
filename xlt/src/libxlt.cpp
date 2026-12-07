@@ -610,11 +610,11 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             (tier_env == nullptr || (tier_env[0] != '\0' && std::strcmp(tier_env, "0") != 0));
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
         const uint32_t hot_threshold =
-            hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 64u;
+            hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;
         const char *jit_thr_env = std::getenv("XLT_JIT_THRESHOLD");
         uint32_t jit_threshold =
             jit_thr_env != nullptr ? static_cast<uint32_t>(std::strtoul(jit_thr_env, nullptr, 0))
-                                   : 4u;
+                                   : 16u;
         if (jit_threshold == 0)
             jit_threshold = 1u;
         const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
@@ -691,7 +691,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 opts.tlb_epoch_ptr = &impl_->soft_tlb->tlb_epoch;
                 opts.tlb_hits_ptr = count_tlb_hits ? &impl_->soft_tlb->tlb_hits : nullptr;
             }
-            if (chain_enabled && tier >= 2) {
+            if (chain_enabled) {
                 opts.chain_state = impl_->chain_state.get();
             }
             opts.page_splits = &impl_->cache_stats.page_splits;
@@ -1025,7 +1025,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                     impl_->cache_stats.live_modules = impl_->jit->live_modules();
                 }
             }
-            if (chain_enabled && slot.tier >= 2) {
+            if (chain_enabled) {
                 JitChainEntry &ce = impl_->chain_state->slots[slot_idx];
                 if (ce.key_va != pc || ce.key_epoch != chain_gen || ce.fn != fn) {
                     ce.key_va = pc;
@@ -1073,7 +1073,11 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
             }
 
             if (chain_enabled) {
-                uint64_t b = chain_budget;
+                /* Occasionally step budget by -1 so even-length call/return cycles do not
+                 * phase-lock on a single block while keeping 87.5% BPU alignment. */
+                uint64_t b = (chain_budget > 1 && (impl_->dispatch_count & 7ULL) == 7ULL)
+                                 ? (chain_budget - 1ULL)
+                                 : chain_budget;
                 if (max_instructions != 0) {
                     const uint64_t rem = max_instructions > impl_->stats.instructions_executed
                                              ? (max_instructions - impl_->stats.instructions_executed)

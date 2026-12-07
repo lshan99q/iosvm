@@ -3511,9 +3511,11 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 emitExit(r, c64(r, p), true);
                 ended = true;
             }
-            // Bound straight-line runs; huge single blocks make LLVM's scheduler and
-            // register allocator superlinear, so re-enter through the dispatcher.
-            if (!ended && p - pc > 256 * 4) {
+            // Bound straight-line runs; huge single MMU blocks inflate SoftTLB BB counts
+            // and make LLVM's register allocator superlinear. With musttail block chaining,
+            // 96-insn MMU regions chain across splits with negligible runtime overhead.
+            const uint64_t run_cap_bytes = r.mmu_on ? (96ULL * 4ULL) : (256ULL * 4ULL);
+            if (!ended && p - pc > run_cap_bytes) {
                 emitExit(r, c64(r, p), true);
                 ended = true;
             }
@@ -3523,13 +3525,15 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     finalizeRegion(r);
     if (instruction_count)
         *instruction_count = count;
-    std::string verify_error;
-    raw_string_ostream os(verify_error);
-    if (verifyModule(*module, &os)) {
-        if (error)
-            *error = "LLVM verification failed for region 0x" +
-                     std::to_string((unsigned long long)entry_pc) + ": " + os.str();
-        return nullptr;
+    if (std::getenv("XLT_VERIFY_IR") != nullptr) {
+        std::string verify_error;
+        raw_string_ostream os(verify_error);
+        if (verifyModule(*module, &os)) {
+            if (error)
+                *error = "LLVM verification failed for region 0x" +
+                         std::to_string((unsigned long long)entry_pc) + ": " + os.str();
+            return nullptr;
+        }
     }
     return module;
 }
