@@ -25,6 +25,8 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
@@ -106,7 +108,8 @@ bool Jit::init(std::string *error)
             *error = "target machine: " + toString(jtmb.takeError());
         return false;
     }
-    jtmb->setCodeGenOptLevel(CodeGenOptLevel::Default);
+    jtmb->setCodeGenOptLevel(std::getenv("XLT_OPT") != nullptr ? CodeGenOptLevel::Default
+                                                               : CodeGenOptLevel::Less);
     auto jit = LLJITBuilder().setJITTargetMachineBuilder(std::move(*jtmb)).create();
     if (!jit) {
         if (error)
@@ -269,6 +272,18 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         mpm.run(*module, mam);
     } else if (opts.jit_mmu && opts.opt_tier == 1) {
         ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
+        mpm.run(*module, mam);
+    } else if (opts.jit_mmu) {
+        /* Hot-block tier: targeted scalar JIT pipeline without quadratic module/loop/SLP
+         * passes that explode on Inline SoftTLB diamond CFGs (was ~150 ms/block at O2). */
+        FunctionPassManager fpm;
+        fpm.addPass(PromotePass());
+        fpm.addPass(EarlyCSEPass(false));
+        fpm.addPass(InstCombinePass());
+        fpm.addPass(SimplifyCFGPass());
+        fpm.addPass(ADCEPass());
+        ModulePassManager mpm;
+        mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
         mpm.run(*module, mam);
     } else {
         ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
