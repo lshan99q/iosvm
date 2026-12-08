@@ -35,7 +35,7 @@ task brief are called out explicitly.
 | pflash bank 0 (code) | `0x00000000` | 64 MiB | `-drive if=pflash,readonly=on,file=$AAVMF_CODE.fd`; reset vector and EDK2 code live here |
 | pflash bank 1 (vars) | `0x04000000` | 64 MiB | `-drive if=pflash,format=raw,file=$vars.fd`; UEFI variable store |
 | GIC distributor | `0x08000000` | 64 KiB | engine-owned GICv3 model; DT `arm,gic-v3` first reg entry; mirrors `virt`'s `VIRT_GIC_DIST`. No QEMU `TYPE_ARM_GICV3` device is created. |
-| GIC redistributor | `0x080A0000` | 128 KiB per vCPU | engine-owned; the delivered P2.3 model is single-vCPU (128 KiB), but the HomeScreen baseline boots `-smp 4`, which needs 4 × 128 KiB = 0x80000 (`0x080A0000`–`0x080A7FFF`) — see TODO(vCPU count) below. The `0xF60000` window `virt` reserves has room for 123 frames |
+| GIC redistributor | `0x080A0000` | 128 KiB per vCPU | engine-owned; P2.6 instantiates `smp.cpus` frames (`-smp 4` ⇒ 4 × 128 KiB = 0x80000, `0x080A0000`–`0x080A7FFF`) and the DT `reg` follows the vCPU count. The `0xF60000` window `virt` reserves has room for 123 frames; frames 0..N-1 are modelled, a foreign frame answers only its `GICR_TYPER` so firmware can enumerate them |
 | PL011 UART | `0x09000000` | 4 KiB | serial console, `-serial stdio` |
 | fw_cfg | `0x09020000` | 0x18 | data `+0x00`, selector `+0x08`, DMA `+0x10` (`virt` uses the same layout, hw/arm/virt.c:1283-1302: `fw_cfg_init_mem_wide(base + 8, base, 8, base + 16)`) |
 | virtio-mmio transports | `0x0A000000` | 32 × `0x200` | slot *i* at `0x0A000000 + i*0x200`, same as `virt` (hw/arm/virt.c:1052-1090) |
@@ -49,7 +49,17 @@ the address space, and RAM starts at 1 GiB exactly as on `virt`. Keeping the sam
 the xnuloader's compiled platform table (`gic_dist 0x08000000`, `gic_redist 0x080A0000`,
 `uart 0x09000000`) work unchanged.
 
-### TODO(vCPU count): one vCPU vs the baseline's four
+### vCPU count: resolved in P2.6
+
+`-M xlt` now runs `min(smp.cpus, 4)` guest vCPUs cooperatively on the single `xlt-guest` host
+thread (see [`SMP-PLAN.md`](SMP-PLAN.md) §0 and the P2.6 status block there): 20,000-instruction
+round-robin slices, per-vCPU `CpuRegs`/system registers/GICR frame/timers, one process-wide block
+cache and one process-wide translation cache. `-smp 1` is unchanged byte-for-byte in the P2
+fixture suite; `-smp 4` boots EDK2 to an 800×600 ramfb console.
+
+The analysis below is kept as the decision record.
+
+### (historical) one vCPU vs the baseline's four
 
 P2.3 delivered a single-vCPU engine GIC. The captured HomeScreen baseline (`-smp 4`, guest
 `cpus=4`) reaches the UI that this spec is meant to reproduce, while the single-vCPU probe only
@@ -372,11 +382,11 @@ for the conventions):
 | Function | ID | Answer |
 |---|---|---|
 | `PSCI_VERSION` | `0x84000000` | `0x00010001` (1.1) |
-| `PSCI_FEATURES` | `0x8400000A` | `0` for VERSION/SYSTEM_OFF/SYSTEM_RESET/CPU_ON/AFFINITY_INFO, `-1` otherwise |
+| `PSCI_FEATURES` | `0x8400000A` | `0` for VERSION/SYSTEM_OFF/SYSTEM_RESET/CPU_ON/CPU_OFF/AFFINITY_INFO, `-1` otherwise |
 | `SYSTEM_OFF` | `0x84000008` | machine exit, code 0; never returns |
 | `SYSTEM_RESET` | `0x84000009` | machine reset/exit, code 0; never returns |
-| `CPU_ON` | `0xC4000003` | `-4` (`ALREADY_ON`) for MPIDR 0, `-2` (`INVALID_PARAMS`) otherwise |
-| `AFFINITY_INFO` | `0xC4000004` | `0` (ON) for MPIDR 0 / level 0, `-2` otherwise |
+| `CPU_ON` | `0xC4000003` | `0` and the target vCPU starts at EL1h with `PC = entry`, `X0 = context`; `-4` (`ALREADY_ON`) if it is already on; `-2` (`INVALID_PARAMS`) for an MPIDR ≥ `smp.cpus` |
+| `AFFINITY_INFO` | `0xC4000004` | `0` (ON) for a running vCPU, `1` (OFF) for a parked one, `-2` (`INVALID_PARAMS`) for an MPIDR ≥ `smp.cpus` or level ≠ 0 |
 | `MIGRATE_INFO_TYPE` | `0x84000006` | `2` (no trusted OS); not required by the EDK2 sources cited here — answer it for completeness (hypothesis: firmware that probes migration support expects `2`) |
 
 Both the 32-bit and the 64-bit forms must be accepted: EDK2's reset library sends the 32-bit

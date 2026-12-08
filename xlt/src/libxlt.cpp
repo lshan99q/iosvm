@@ -329,12 +329,75 @@ extern "C" uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size)
 namespace xlt
 {
 
+/* P3.2 keyed block cache, shared by every vCPU and persisted across scheduling slices. */
+struct BlockKey {
+    uint64_t va = std::numeric_limits<uint64_t>::max();
+    uint64_t pa = 0;
+    uint64_t code_epoch = 0;
+    uint8_t mmu_mode = 0xffu;
+    bool operator==(const BlockKey &o) const noexcept
+    {
+        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && mmu_mode == o.mmu_mode;
+    }
+};
+struct BlockKeyHash {
+    size_t operator()(const BlockKey &k) const noexcept
+    {
+        uint64_t h = k.va ^ (k.pa * 0x9e3779b97f4a7c15ULL);
+        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (static_cast<uint64_t>(k.mmu_mode) << 56);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return static_cast<size_t>(h);
+    }
+};
+struct CachedBlock {
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+    uint32_t exec_count = 0;
+    uint8_t tier = 0;
+};
+struct L1Slot {
+    BlockKey key{};
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+    uint32_t exec_count = 0;
+    uint8_t tier = 0;
+};
+
+struct MmuCache {
+    std::vector<L1Slot> l1;
+    std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
+    std::unordered_map<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
+    std::unordered_set<uint64_t> seen_vas;
+    std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
+    uint64_t orphan_evictions = 0;
+    uint64_t reclaimed_epoch = 0;
+    uint64_t chain_gen = 1;
+    uint64_t chain_last_cepoch = 0;
+    uint64_t chain_last_tlb_epoch = 0;
+    uint8_t chain_last_mode = 0;
+    unsigned fault_streak = 0;
+    bool started = false;
+
+    MmuCache() : l1(1u << 14) {}
+};
+
 struct LibXlt::Impl {
     HostOps host;
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
     std::unique_ptr<JitChainState> chain_state;
-    std::unique_ptr<P2Engine> p2;
+    struct Vcpu {
+        CpuRegs *regs = nullptr;
+        std::unique_ptr<P2Engine> p2;
+    };
+    std::vector<std::unique_ptr<Vcpu>> vcpus;
+    P2Engine *p2 = nullptr; /* current vCPU's engine (non-owning) */
+    std::unique_ptr<MmuCache> mmu_cache;
+    bool run_started = false;
+    bool jit_ready = false;
+    uint64_t slice_end = 0;
     Stats stats;
     CodeCacheStats cache_stats;
     uint64_t wall_ns_value = 0;
@@ -506,7 +569,13 @@ bool LibXlt::init(std::string *error)
     if (impl_->jit == nullptr) {
         impl_->jit = std::make_unique<Jit>();
     }
-    return impl_->jit->init(error);
+    if (!impl_->jit_ready) {
+        if (!impl_->jit->init(error)) {
+            return false;
+        }
+        impl_->jit_ready = true;
+    }
+    return true;
 }
 
 BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error)
@@ -515,21 +584,52 @@ BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error
                            instruction_count, error);
 }
 
-int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *stats,
-                std::string *error)
+int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
+                     bool trace, Stats *stats, std::string *error, int *slice_reason)
 {
+    if (impl_->vcpus.empty()) {
+        if (add_vcpu(regs) < 0) {
+            if (error != nullptr) {
+                *error = "xlt: cannot register vCPU";
+            }
+            return -1;
+        }
+        vcpu_index = 0;
+    }
+    if (vcpu_index >= impl_->vcpus.size()) {
+        if (error != nullptr) {
+            *error = "xlt: bad vCPU index";
+        }
+        return -1;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[vcpu_index];
+    regs = vc.regs;
+    /* In slice mode the per-slice budget is enforced by slice_end so a slice can return
+     * kSliceBudget without being reported as an engine error; the per-call hard limit only
+     * applies to the top-level run(). */
+    const uint64_t max_instructions = slice_reason != nullptr ? 0 : budget_instructions;
     if (impl_->jit == nullptr) {
         impl_->jit = std::make_unique<Jit>();
     }
-    if (!impl_->jit->init(error)) {
-        return -1;
+    if (!impl_->jit_ready) {
+        /* Jit::init() rebuilds both LLJIT instances and their ThreadSafeContext, which would
+         * orphan every module already registered in the code cache; in slice mode a vCPU
+         * re-enters run_impl thousands of times, so initialise exactly once. */
+        if (!impl_->jit->init(error)) {
+            return -1;
+        }
+        impl_->jit_ready = true;
     }
     sampling_init();
-    impl_->stats = Stats{};
-    impl_->cache_stats = CodeCacheStats{};
-    impl_->translate_ns_value = 0;
-    impl_->opt_jit_ns_value = 0;
-    impl_->dispatch_count = 0;
+    const bool top_level = !impl_->run_started;
+    if (top_level) {
+        impl_->run_started = true;
+        impl_->stats = Stats{};
+        impl_->cache_stats = CodeCacheStats{};
+        impl_->translate_ns_value = 0;
+        impl_->opt_jit_ns_value = 0;
+        impl_->dispatch_count = 0;
+    }
 
     struct DCacheEntry {
         uint64_t pc;
@@ -547,7 +647,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
 
     if (impl_->soft_tlb == nullptr) {
         impl_->soft_tlb = std::make_unique<JitTlbState>();
-    } else {
+    } else if (top_level) {
         /* Reset counters and bump tlb_epoch so prior run's entries are O(1) invalidated
          * while keeping the JitTlbState address stable for the lifetime of LibXlt. */
         impl_->soft_tlb->tlb_epoch++;
@@ -560,7 +660,7 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
     if (impl_->chain_state == nullptr) {
         impl_->chain_state = std::make_unique<JitChainState>();
         impl_->chain_state->active_epoch_mode = 1;
-    } else {
+    } else if (top_level) {
         impl_->chain_state->active_epoch_mode++;
         if (impl_->chain_state->active_epoch_mode == 0)
             impl_->chain_state->active_epoch_mode = 1;
@@ -569,7 +669,19 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         impl_->chain_state->chained_insns = 0;
         impl_->chain_state->chain_misses = 0;
     }
-    impl_->p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
+    if (vc.p2 == nullptr) {
+        vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
+        vc.p2->set_cpu(static_cast<unsigned>(vcpu_index),
+                       static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_slice_mode(slice_reason != nullptr);
+    }
+    impl_->p2 = vc.p2.get();
+    impl_->p2->make_current();
+    if (slice_reason != nullptr) {
+        impl_->slice_end = budget_instructions == 0
+                               ? std::numeric_limits<uint64_t>::max()
+                               : impl_->stats.instructions_executed + budget_instructions;
+    }
 
     uint64_t pc = regs->pc;
     const uint64_t begin = now_ns();
@@ -680,55 +792,47 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
         const bool count_tlb_hits = cache_stats_en;
 
-        struct BlockKey {
-            uint64_t va = std::numeric_limits<uint64_t>::max();
-            uint64_t pa = 0;
-            uint64_t code_epoch = 0;
-            uint8_t mmu_mode = 0xffu;
-            bool operator==(const BlockKey &o) const noexcept
-            {
-                return va == o.va && pa == o.pa && code_epoch == o.code_epoch &&
-                       mmu_mode == o.mmu_mode;
+        /* The keyed block cache is shared by every vCPU and survives slice boundaries; only
+         * a new top-level run resets the epoch bookkeeping. */
+        if (impl_->mmu_cache == nullptr) {
+            impl_->mmu_cache = std::make_unique<MmuCache>();
+        }
+        MmuCache &mc = *impl_->mmu_cache;
+        if (!mc.started) {
+            mc.started = true;
+            mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.chain_gen = impl_->chain_state->active_epoch_mode;
+            mc.chain_last_cepoch = mc.reclaimed_epoch;
+            mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_mode = impl_->p2->mmu_mode();
+        } else if (top_level) {
+            /* A fresh top-level run invalidates every cached block through the epoch. */
+            mc.tier0_hits.clear();
+            mc.seen_vas.clear();
+            mc.invalid_pages.clear();
+            mc.l2.clear();
+            for (auto &slot : mc.l1) {
+                slot.fn = nullptr;
+                slot.key = BlockKey{};
             }
-        };
-        struct BlockKeyHash {
-            size_t operator()(const BlockKey &k) const noexcept
-            {
-                uint64_t h = k.va ^ (k.pa * 0x9e3779b97f4a7c15ULL);
-                h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^
-                     (static_cast<uint64_t>(k.mmu_mode) << 56);
-                h ^= h >> 30;
-                h *= 0xbf58476d1ce4e5b9ULL;
-                h ^= h >> 27;
-                return static_cast<size_t>(h);
-            }
-        };
-        struct CachedBlock {
-            BlockFn fn = nullptr;
-            uint64_t insns = 0;
-            uint32_t exec_count = 0;
-            uint8_t tier = 0;
-        };
-        struct L1Slot {
-            BlockKey key{};
-            BlockFn fn = nullptr;
-            uint64_t insns = 0;
-            uint32_t exec_count = 0;
-            uint8_t tier = 0;
-        };
-
-        std::vector<L1Slot> l1(1u << 14);
-        std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
-        std::unordered_map<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
-        std::unordered_set<uint64_t> seen_vas;
-        std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
-        uint64_t orphan_evictions = 0;
-        uint64_t reclaimed_epoch = impl_->p2->code_epoch();
-        uint64_t chain_gen = impl_->chain_state->active_epoch_mode;
-        uint64_t chain_last_cepoch = reclaimed_epoch;
-        uint64_t chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
-        uint8_t chain_last_mode = impl_->p2->mmu_mode();
-        unsigned fault_streak = 0;
+            mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.chain_last_cepoch = mc.reclaimed_epoch;
+            mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_mode = impl_->p2->mmu_mode();
+            mc.fault_streak = 0;
+        }
+        auto &l1 = mc.l1;
+        auto &l2 = mc.l2;
+        auto &tier0_hits = mc.tier0_hits;
+        auto &seen_vas = mc.seen_vas;
+        auto &invalid_pages = mc.invalid_pages;
+        auto &orphan_evictions = mc.orphan_evictions;
+        auto &reclaimed_epoch = mc.reclaimed_epoch;
+        auto &chain_gen = mc.chain_gen;
+        auto &chain_last_cepoch = mc.chain_last_cepoch;
+        auto &chain_last_tlb_epoch = mc.chain_last_tlb_epoch;
+        auto &chain_last_mode = mc.chain_last_mode;
+        auto &fault_streak = mc.fault_streak;
 
         auto make_opts = [&](bool mmu_now, uint64_t pa, uint64_t cepoch, uint8_t mode,
                              uint8_t tier) -> TranslateOptions {
@@ -780,6 +884,14 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         JitDirectEdge *patch_edge = nullptr;
         impl_->chain_state->pending_patch_edge = nullptr;
         while (regs->halted == 0) {
+            if (slice_reason != nullptr && impl_->p2->take_off_request()) {
+                *slice_reason = kSliceOff;
+                break;
+            }
+            if (slice_reason != nullptr && impl_->stats.instructions_executed >= impl_->slice_end) {
+                *slice_reason = kSliceBudget;
+                break;
+            }
             if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
                 if (has_stop_pc && pc == stop_pc)
                     impl_->report_lost_pc("stop_pc", pc, 0, regs);
@@ -813,6 +925,11 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
                 pc = regs->pc;
                 patch_edge = nullptr;
                 continue;
+            }
+            if (slice_reason != nullptr && impl_->p2->take_wfi_yield()) {
+                regs->pc = pc;
+                *slice_reason = kSliceWfi;
+                break;
             }
             if (impl_->p2->has_illegal_state()) {
                 regs->pc = pc;
@@ -1282,6 +1399,14 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
     bool prev_mmu = impl_->p2->mmu_on();
     bool legacy_diag_halted = false;
     while (regs->halted == 0) {
+        if (slice_reason != nullptr && impl_->p2->take_off_request()) {
+            *slice_reason = kSliceOff;
+            break;
+        }
+        if (slice_reason != nullptr && impl_->stats.instructions_executed >= impl_->slice_end) {
+            *slice_reason = kSliceBudget;
+            break;
+        }
         if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
             if (has_stop_pc && pc == stop_pc)
                 impl_->report_lost_pc("stop_pc", pc, 0, regs);
@@ -1395,6 +1520,110 @@ int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *sta
         *stats = impl_->stats;
     }
     return 0;
+}
+
+int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *stats,
+                std::string *error)
+{
+    return run_impl(0, regs, max_instructions, trace, stats, error, nullptr);
+}
+
+int LibXlt::add_vcpu(CpuRegs *regs)
+{
+    if (regs == nullptr) {
+        return -1;
+    }
+    auto vc = std::make_unique<Impl::Vcpu>();
+    vc->regs = regs;
+    impl_->vcpus.push_back(std::move(vc));
+    return static_cast<int>(impl_->vcpus.size() - 1);
+}
+
+std::size_t LibXlt::vcpu_count() const
+{
+    return impl_->vcpus.size();
+}
+
+int LibXlt::reset_vcpu(std::size_t index)
+{
+    if (index >= impl_->vcpus.size()) {
+        return -1;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    if (vc.p2 == nullptr) {
+        if (impl_->soft_tlb == nullptr) {
+            impl_->soft_tlb = std::make_unique<JitTlbState>();
+        }
+        vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_slice_mode(true);
+    }
+    vc.p2->reset_for_cpu_on();
+    vc.regs->halted = 0;
+    vc.regs->exit_code = 0;
+    vc.regs->nzcv = 0;
+    return 0;
+}
+
+int LibXlt::stop_vcpu(std::size_t index)
+{
+    if (index >= impl_->vcpus.size()) {
+        return -1;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    if (vc.p2 != nullptr) {
+        vc.p2->request_off();
+    }
+    return 0;
+}
+
+void LibXlt::inject_sgi(std::size_t index, unsigned intid)
+{
+    if (index >= impl_->vcpus.size()) {
+        return;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    if (vc.p2 == nullptr) {
+        if (impl_->soft_tlb == nullptr) {
+            impl_->soft_tlb = std::make_unique<JitTlbState>();
+        }
+        vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->make_current();
+    }
+    vc.p2->inject_sgi(intid);
+}
+
+void LibXlt::set_irq_all(unsigned intid, bool level)
+{
+    for (auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            vc->p2->set_irq(intid, level);
+        }
+    }
+    if (impl_->vcpus.empty()) {
+        p2_set_irq(intid, level);
+    }
+}
+
+int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error)
+{
+    if (impl_->vcpus.size() > 1) {
+        /* Route cross-CPU SGIs into the target vCPU's redistributor. */
+        p2_set_sgi_router(
+            +[](unsigned cpu, unsigned intid, void *opaque) {
+                auto *impl = static_cast<LibXlt::Impl *>(opaque);
+                if (cpu < impl->vcpus.size() && impl->vcpus[cpu]->p2 != nullptr) {
+                    impl->vcpus[cpu]->p2->inject_sgi(intid);
+                }
+            },
+            impl_.get());
+    }
+    if (reason != nullptr) {
+        *reason = kSliceHalted;
+    }
+    CpuRegs *regs = index < impl_->vcpus.size() ? impl_->vcpus[index]->regs : nullptr;
+    return run_impl(index, regs, budget, false, nullptr, error, reason);
 }
 
 const Stats &LibXlt::stats() const

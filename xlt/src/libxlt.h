@@ -113,6 +113,14 @@ struct CodeCacheStats {
     uint64_t disk_cache_writes = 0;
 };
 
+/* Cooperative SMP scheduling: one host thread round-robins N guest CPUs. */
+enum SliceReason : int {
+    kSliceHalted = 0, /* the vCPU halted (or PSCI CPU_OFF parked it) */
+    kSliceBudget = 1, /* the instruction budget for this slice expired */
+    kSliceWfi = 2,    /* WFI/WFE with no pending IRQ: the vCPU is idle */
+    kSliceOff = 3,    /* PSCI CPU_OFF: the vCPU is powered down */
+};
+
 /* A host-neutral translation engine over one flat guest RAM window. */
 class LibXlt
 {
@@ -132,6 +140,21 @@ class LibXlt
      * Returns 0 on success, -1 on an engine error (error is set). */
     int run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *stats, std::string *error);
 
+    /* Cooperative SMP: register a guest CPU; returns its index or -1. The regs pointer must
+     * stay valid for the lifetime of the engine. */
+    int add_vcpu(CpuRegs *regs);
+
+    /* Run one vCPU for at most `budget` instructions. Returns 0 and sets *reason on a normal
+     * slice end (halt/budget/wfi), -1 on an engine error with error set. */
+    int run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error);
+
+    /* Deliver a level-sensitive INTID to every vCPU (each one's GIC filters by routing). */
+    void set_irq_all(unsigned intid, bool level);
+    void inject_sgi(std::size_t index, unsigned intid);
+    int reset_vcpu(std::size_t index);
+    int stop_vcpu(std::size_t index);
+    std::size_t vcpu_count() const;
+
     const Stats &stats() const;
     const CodeCacheStats &cache_stats() const;
     uint64_t wall_ns() const;
@@ -140,6 +163,9 @@ class LibXlt
     uint64_t dispatches() const;
 
   private:
+    int run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t max_instructions, bool trace,
+                 Stats *stats, std::string *error, int *slice_reason);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

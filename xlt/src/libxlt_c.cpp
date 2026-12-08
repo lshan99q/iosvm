@@ -175,10 +175,56 @@ extern "C" int xlt_engine_run(xlt_engine *engine, xlt_cpu_regs *regs, uint64_t m
     return rc;
 }
 
+extern "C" int xlt_engine_add_vcpu(xlt_engine *engine, xlt_cpu_regs *regs)
+{
+    if (engine == nullptr || engine->lib == nullptr || regs == nullptr) {
+        return -1;
+    }
+    return engine->lib->add_vcpu(as_cpp(regs));
+}
+
+extern "C" int xlt_engine_run_vcpu(xlt_engine *engine, unsigned index, uint64_t max_instructions,
+                                   int *reason, char *error, size_t error_size)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        copy_error(error, error_size, "xlt: engine not initialised");
+        return -1;
+    }
+    std::string message;
+    int slice_reason = 0;
+    int rc = engine->lib->run_vcpu(index, max_instructions, &slice_reason, &message);
+    if (rc != 0) {
+        copy_error(error, error_size, message);
+    }
+    if (reason != nullptr) {
+        *reason = slice_reason;
+    }
+    return rc;
+}
+
+extern "C" int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return -1;
+    }
+    return engine->lib->reset_vcpu(index);
+}
+
+extern "C" int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return -1;
+    }
+    return engine->lib->stop_vcpu(index);
+}
+
 extern "C" void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level)
 {
-    (void)engine;
-    (void)xlt::p2_set_irq(intid, level != 0);
+    if (engine != nullptr && engine->lib != nullptr) {
+        engine->lib->set_irq_all(intid, level != 0);
+    } else {
+        xlt::p2_set_irq(intid, level != 0);
+    }
 }
 
 extern "C" void xlt_request_halt(void)

@@ -40,9 +40,27 @@ namespace
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 constexpr uint64_t kPageSize = 4096;
+constexpr uint64_t kGicrBase = 0x080a0000ull;
+constexpr uint64_t kGicrFrame = 0x20000ull;
 constexpr uint32_t kPageMask = 0xfff;
 
 P2Engine *g_engine = nullptr;
+
+/* Cooperative SMP: IC invalidation and the compiled-page index are process-wide because the
+ * translated block cache is shared by every vCPU.  Any CPU's IC IVAU/IALLU must therefore
+ * invalidate blocks that any other CPU may execute. */
+struct P2IcState {
+    uint64_t epoch = 1;
+    uint64_t bloom[64] = {};
+    std::unordered_set<uint64_t> va_pages;
+    std::unordered_set<uint64_t> pa_pages;
+    std::vector<std::pair<uint64_t, uint64_t>> pending;
+};
+P2IcState g_ic;
+
+/* SGI delivery across vCPUs; installed by LibXlt when more than one engine exists. */
+P2SgiRouter g_sgi_router = nullptr;
+void *g_sgi_opaque = nullptr;
 
 const Operand &none_operand()
 {
@@ -296,17 +314,25 @@ struct P2Engine::Impl {
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
-    uint64_t code_epoch = 0;
+    /* Shared with every vCPU: the block cache is process-wide. */
+    uint64_t &code_epoch = g_ic.epoch;
 
     /* P3.3 compiled-page presence index for selective per-page IC IVAU invalidation.
      * Avoids flushing the entire keyed code cache and ORC JIT modules when firmware
      * (e.g. EDK2 InvalidateInstructionCacheRange) runs IC IVAU over freshly loaded
      * buffers or single reused pool pages. */
     static constexpr uint64_t kNoInvalidPage = ~0ULL;
-    uint64_t compiled_page_bloom[64] = {};
-    std::unordered_set<uint64_t> compiled_va_pages;
-    std::unordered_set<uint64_t> compiled_pa_pages;
-    std::vector<std::pair<uint64_t, uint64_t>> pending_invalid_pages;
+    uint64_t (&compiled_page_bloom)[64] = g_ic.bloom;
+    std::unordered_set<uint64_t> &compiled_va_pages = g_ic.va_pages;
+    std::unordered_set<uint64_t> &compiled_pa_pages = g_ic.pa_pages;
+    std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = g_ic.pending;
+
+    /* Cooperative SMP state. */
+    unsigned cpu_index = 0;
+    unsigned cpu_count = 1;
+    bool slice_mode = false;
+    bool wfi_stalled = false;
+    bool off_requested = false;
 
     void register_compiled_page(uint64_t va_page, uint64_t pa_page)
     {
@@ -529,6 +555,15 @@ struct P2Engine::Impl {
         icc_rpr = rpr;
     }
 
+    uint64_t redist_typer(unsigned frame) const
+    {
+        /* Affinity_Value in bits 63:32, Processor_Number valid, Last on the final frame. */
+        uint64_t typer = (static_cast<uint64_t>(frame) << 32) | 0x11ull;
+        if (frame + 1 >= cpu_count)
+            typer |= 1ull << 32;
+        return typer;
+    }
+
     void gic_send_sgi(uint64_t value)
     {
         const unsigned intid = (value >> 24) & 0xf;
@@ -536,8 +571,22 @@ struct P2Engine::Impl {
         const uint16_t target_list = value & 0xffff;
         if (intid >= 16)
             return;
-        if (irm || (target_list & 1u) != 0)
+        if (irm) {
             gicr_ispendr0 |= 1u << intid;
+            for (unsigned cpu = 0; cpu < cpu_count; cpu++) {
+                if (cpu != cpu_index && g_sgi_router != nullptr)
+                    g_sgi_router(cpu, intid, g_sgi_opaque);
+            }
+            return;
+        }
+        for (unsigned cpu = 0; cpu < cpu_count && cpu < 16; cpu++) {
+            if ((target_list & (1u << cpu)) == 0)
+                continue;
+            if (cpu == cpu_index)
+                gicr_ispendr0 |= 1u << intid;
+            else if (g_sgi_router != nullptr)
+                g_sgi_router(cpu, intid, g_sgi_opaque);
+        }
     }
 
     bool gic_read(uint64_t addr, unsigned size, uint64_t *out) const
@@ -550,7 +599,8 @@ struct P2Engine::Impl {
             if (off == 0x0000) {
                 value = gicd_ctlr;
             } else if (off == 0x0004) {
-                value = 0x037a0008u; /* t101 GIC oracle: ITLines=8, CPUNumber=0, DS */
+                /* ITLines=8, CPUNumber=(cpu_count-1)<<5, DS. */
+                value = 0x037a0008u | (static_cast<uint32_t>(cpu_count - 1u) << 5);
             } else if (off == 0x0008) {
                 value = 0x0000043bu;
             } else if (off >= 0x0080 && off < 0x00a0) {
@@ -579,8 +629,17 @@ struct P2Engine::Impl {
             } else {
                 value = 0; /* RAZ/WI reserved offsets inside the 64 KiB frame */
             }
-        } else if (addr >= 0x080a0000ull && addr < 0x080c0000ull) {
-            const uint64_t off = addr - 0x080a0000ull;
+        } else if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * cpu_count) {
+            const uint64_t frame_off = addr - kGicrBase;
+            const unsigned frame = static_cast<unsigned>(frame_off / kGicrFrame);
+            const uint64_t off = frame_off % kGicrFrame;
+            if (frame != cpu_index) {
+                /* Firmware discovers redistributor frames by walking TYPER from the BSP;
+                 * other registers of a foreign frame read as zero here. */
+                value = (off == 0x0008) ? redist_typer(frame) : 0;
+                *out = value;
+                return true;
+            }
             if (off < 0x10000ull) {
                 switch (off) {
                 case 0x0000:
@@ -590,7 +649,7 @@ struct P2Engine::Impl {
                     value = 0x0000043bu;
                     break;
                 case 0x0008:
-                    value = 0x01000011ull; /* TYPER: last redistributor, processor 0 */
+                    value = redist_typer(cpu_index);
                     break;
                 case 0x0010:
                     value = 0;
@@ -680,8 +739,11 @@ struct P2Engine::Impl {
             }
             return true;
         }
-        if (addr >= 0x080a0000ull && addr < 0x080c0000ull) {
-            const uint64_t off = addr - 0x080a0000ull;
+        if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * cpu_count) {
+            const uint64_t frame_off = addr - kGicrBase;
+            if (frame_off / kGicrFrame != cpu_index)
+                return true; /* foreign redistributor frame: RAZ/WI here */
+            const uint64_t off = frame_off % kGicrFrame;
             if (off < 0x10000ull) {
                 switch (off) {
                 case 0x0000:
@@ -2065,6 +2127,12 @@ struct P2Engine::Impl {
                 if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
                     take_irq(irq);
                     at_block_start = true;
+                } else if (slice_mode) {
+                    /* Cooperative SMP: an idle vCPU must hand the host thread back to the
+                     * scheduler instead of sleeping inside its slice. */
+                    wfi_stalled = true;
+                    *executed = count;
+                    return 0;
                 } else {
                     /* WFI/WFE with no pending interrupt is a bounded yield: let the outer
                      * dispatcher run and try the GIC again shortly. */
@@ -2294,6 +2362,8 @@ struct P2Engine::Impl {
             uint32_t irq = 0;
             if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
                 take_irq(irq);
+            } else if (slice_mode) {
+                wfi_stalled = true;
             } else {
                 struct timespec delay = {0, 1000000};
                 nanosleep(&delay, nullptr);
@@ -2451,6 +2521,114 @@ bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool P2Engine::set_irq(unsigned intid, bool level)
 {
     return impl_->set_irq(intid, level);
+}
+
+void P2Engine::make_current()
+{
+    g_engine = this;
+}
+
+void P2Engine::set_cpu(unsigned index, unsigned count)
+{
+    impl_->cpu_index = index;
+    impl_->cpu_count = count == 0 ? 1 : count;
+}
+
+unsigned P2Engine::cpu_index() const
+{
+    return impl_->cpu_index;
+}
+
+unsigned P2Engine::cpu_count() const
+{
+    return impl_->cpu_count;
+}
+
+void P2Engine::set_slice_mode(bool enabled)
+{
+    impl_->slice_mode = enabled;
+}
+
+void P2Engine::request_off()
+{
+    impl_->off_requested = true;
+}
+
+bool P2Engine::take_off_request()
+{
+    if (!impl_->off_requested)
+        return false;
+    impl_->off_requested = false;
+    return true;
+}
+
+bool P2Engine::take_wfi_yield()
+{
+    const bool stalled = impl_->wfi_stalled;
+    impl_->wfi_stalled = false;
+    return stalled;
+}
+
+void P2Engine::inject_sgi(unsigned intid)
+{
+    if (intid < 16)
+        impl_->gicr_ispendr0 |= 1u << intid;
+}
+
+/* PSCI CPU_ON reset state: EL1h with DAIF masked, MMU off, no pending timers or GIC state. */
+void P2Engine::reset_for_cpu_on()
+{
+    Impl &s = *impl_;
+    s.sctlr = 0;
+    s.ttbr0 = 0;
+    s.ttbr1 = 0;
+    s.tcr = 0;
+    s.mair = 0;
+    s.vbar = 0;
+    s.esr = 0;
+    s.far = 0;
+    s.elr = 0;
+    s.spsr = 0;
+    s.sp_el0 = 0;
+    s.sp_el1 = 0;
+    s.tpidr_el0 = 0;
+    s.tpidr_el1 = 0;
+    s.mdscr = 0;
+    s.cpacr_el1 = 0;
+    s.contextidr_el1 = 0;
+    s.fpcr = 0;
+    s.fpsr = 0;
+    s.par_el1 = 0;
+    s.pstate = 0x3c5u;
+    s.has_exception = false;
+    s.in_exception = false;
+    s.wait_yield = false;
+    s.wfi_stalled = false;
+    s.timer_active = false;
+    s.cntp_ctl = 0;
+    s.cntv_ctl = 0;
+    s.cntp_cval = 0;
+    s.cntv_cval = 0;
+    s.icc_rpr = 0xff;
+    s.icc_igrpen1 = 0;
+    s.gicr_igroupr0 = 0;
+    s.gicr_ienabler0 = 0;
+    s.gicr_ispendr0 = 0;
+    s.gicr_iactiver0 = 0;
+    std::memset(s.gic_line, 0, sizeof(s.gic_line));
+    std::memset(s.gic_line_armed, 0, sizeof(s.gic_line_armed));
+    std::memset(s.active, 0, sizeof(s.active));
+    std::memset(s.active_priority, 0, sizeof(s.active_priority));
+    s.off_requested = false;
+    s.epoch++;
+    s.invalidate_tlb();
+    s.pending_invalid_pages.clear();
+    s.exit_reason = JitExitReason::kNormal;
+    s.pending_ec = 0;
+    s.pending_iss = 0;
+    s.pending_elr = 0;
+    s.pending_far = 0;
+    s.pending_set_far = false;
 }
 
 bool P2Engine::mmu_on() const
@@ -2631,6 +2809,12 @@ bool P2Engine::mmu_excl_pa(uint64_t va, uint64_t *pa)
 uint64_t P2Engine::ptw_walks() const
 {
     return impl_->ptw_walk_count;
+}
+
+void p2_set_sgi_router(P2SgiRouter router, void *opaque)
+{
+    g_sgi_router = router;
+    g_sgi_opaque = opaque;
 }
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value)

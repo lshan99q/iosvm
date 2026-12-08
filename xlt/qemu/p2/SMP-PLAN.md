@@ -1,6 +1,9 @@
 # SMP plan: four guest vCPUs on one host thread
 
-Status: P2.5 design contract. Prerequisite: P2.4 must first pass its gate — a fresh `-M xlt` run
+Status: **delivered in P2.6 (t277)** — see §"P2.6 implementation status" below; the rest of this
+document is the design contract it was built from.
+
+Status (design): P2.5 design contract. Prerequisite: P2.4 must first pass its gate — a fresh `-M xlt` run
 reaching `pmap_startup` or the first Darwin serial line with no engine trap, reproduced on ≥2 of 3
 runs under the documented recipe (see [`ACCEPTANCE.md`](ACCEPTANCE.md)); nothing here changes that
 gate. Analysis only — no engine or machine code is changed by this
@@ -11,6 +14,27 @@ interface, timers and PSCI fit together. It builds on
 [`ARM-DETAILS.md`](ARM-DETAILS.md), [`PLAN.md`](PLAN.md) and
 [`BOOT-BASELINE.md`](BOOT-BASELINE.md); the acceptance gate itself is
 [`ACCEPTANCE.md`](ACCEPTANCE.md).
+
+## P2.6 implementation status
+
+Landed against `2ea6fa6` as two ordered pieces: the engine ABI/scheduler in `xlt/src` and the
+machine patch `xlt/qemu/patches/0004-hw-arm-xlt-cooperative-smp.patch`.
+
+| Plan item (§) | Status | Where |
+|---|---|---|
+| per-vCPU `CpuRegs`, `PSTATE`, SP bank, system registers, timers, ICC/GICR frame | done | `xlt/src/p2.cpp` (`Impl::cpu_index`, `cpu_count`, `redist_typer`, `reset_for_cpu_on`), `hw/arm/xltm.c` (`XltCpu cpus[4]`) |
+| shared block cache + shared translation cache + shared IC-invalidation index | done | `P2Engine` no longer owns `code_epoch`/compiled-page sets: one process-wide `g_ic` |
+| cooperative round-robin scheduler with slice budget | done | `LibXlt::run_vcpu` / `run_impl` (`slice_end`), `xltm_guest_run` (20,000 insns/vCPU) |
+| WFI yields instead of sleeping | done | `Impl::run` sets `wfi_stalled` when `slice_mode`, scheduler parks the vCPU |
+| PSCI CPU_ON / CPU_OFF / AFFINITY_INFO per vCPU | done | `xltm_hvc` → `xlt_engine_reset_vcpu` / `xlt_engine_stop_vcpu` |
+| GICR frames per vCPU, GICD_TYPER CPUNumber, SGI target lists | done | `redist_typer`, `gic_send_sgi` + `p2_set_sgi_router`, `gic_read`/`gic_write` frame decode |
+| DT `/cpus/cpu@0..N-1` + `enable-method` + redistributor `reg` | done | `xltm_build_fdt` |
+| TTBR0/TLB per-vCPU sharding | **not** done | translations are still shared through one `JitTlbState`; all vCPUs run the same page tables, and every TLBI bumps the shared `tlb_epoch`, so the sharing is conservative. Per-vCPU `TTBR0` sharding remains future work if the payload ever runs different address spaces per CPU |
+| WFE/SEV event semantics | partial | `WFE` executes as a no-op (pre-existing behaviour); `SEV` is a no-op. A spinning WFE loop still burns its slice |
+| kHotThreshold dithering per vCPU | not done | one promotion counter per block, which is what the shared block cache wants |
+
+Verified: `-smp 4` EDK2 reaches an 800×600 ramfb console (TianoCore splash + shell), `-smp 1` keeps
+the P2 fixture suite byte-identical (259/19/419/316/26 bytes), and `make -C xlt test` passes 32/32.
 
 ## 0. Scope and why one host thread
 

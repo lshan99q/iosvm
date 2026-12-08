@@ -146,6 +146,23 @@ class P2Engine
     bool has_illegal_state() const;
     bool poll_irq(bool check_timer = true);
 
+    /* Cooperative SMP support (single host thread, N guest CPUs).
+     * make_current() rebinds the process-wide trampoline target (g_engine) before a slice
+     * executes; the constructor only claims it when no other engine owns it. */
+    void make_current();
+    void set_cpu(unsigned index, unsigned count);
+    unsigned cpu_index() const;
+    unsigned cpu_count() const;
+    /* Reset architectural state for a CPU brought up through PSCI CPU_ON. */
+    void reset_for_cpu_on();
+    /* Deliver SGI `intid` into this CPU's redistributor pending set. */
+    void inject_sgi(unsigned intid);
+    /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
+    void set_slice_mode(bool enabled);
+    bool take_wfi_yield();
+    void request_off();
+    bool take_off_request();
+
     /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);
     uint64_t ptw_walks() const;
@@ -176,6 +193,10 @@ class P2Engine
 };
 
 /* Process-wide hooks called by libxlt.cpp. The engine is single-threaded in this milestone. */
+/* SGI routing across vCPUs: LibXlt registers a router that injects into the target engine. */
+using P2SgiRouter = void (*)(unsigned cpu, unsigned intid, void *opaque);
+void p2_set_sgi_router(P2SgiRouter router, void *opaque);
+
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate);

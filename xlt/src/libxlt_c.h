@@ -57,6 +57,16 @@ xlt_block_fn xlt_engine_get(xlt_engine *engine, uint64_t pc, char *error, size_t
 int xlt_engine_run(xlt_engine *engine, xlt_cpu_regs *regs, uint64_t max_instructions, char *error,
                    size_t error_size);
 
+/* Cooperative SMP: register an additional vCPU (index 1, 2, ...) and run it for a slice.
+ * reason: 0 = halted, 1 = slice budget expired, 2 = WFI/WFE stall. */
+int xlt_engine_add_vcpu(xlt_engine *engine, xlt_cpu_regs *regs);
+int xlt_engine_run_vcpu(xlt_engine *engine, unsigned index, uint64_t max_instructions, int *reason,
+                        char *error, size_t error_size);
+/* PSCI CPU_ON: reset an AP to a pristine architectural state before its first slice. */
+int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index);
+/* PSCI CPU_OFF: stop the calling vCPU at the next block boundary. */
+int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index);
+
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 void xlt_request_halt(void);
 uint64_t xlt_engine_dispatches(const xlt_engine *engine);
