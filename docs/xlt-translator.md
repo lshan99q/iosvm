@@ -26,10 +26,16 @@
 > [`reports/xlt-p24-gate-verification.md`](../reports/xlt-p24-gate-verification.md)). The guest now
 > receives undefined instructions as EC 0x00, PAN/SPAN is modelled, and the CASP trap is passed in
 > `ac3f3a2`; the UADALP site at kernel `+0x9A233C` is passed too, and the ladder has since cleared
-> `thread_func+0x18` (t238's SBFX/SBFM fix `b0c6486`) and the later UDIV/SP-bank stops. **P2.5 reached userland**: three fresh 7G runs on HEAD `b43eb4c`
-> enter the BSD root and load `launchd.development` with 0 panic / 0 engine trap / 0 SIGFPE
-> (`67505ad` SP-bank, `3599e50` UDIV, `b43eb4c` lost-thread reporting), but the home-screen gate is
-> not claimed yet — `-M xlt` still has no framebuffer path (t252), so no screenshot exists. See
+> `thread_func+0x18` (t238's SBFX/SBFM fix `b0c6486`) and the later UDIV/SP-bank stops. **P2.5
+> reached PID1 exec parity**: on `09e11aa` (stage-1 root-table alignment) three fresh 7G runs
+> climb the same ladder as TCG — `BSD root: md0` → `hakios: exec pid=1 /sbin/launchd` → the
+> TCG-identical `panic(errno 8 @kern_exec.c:7161)` → `Stackshot` → `== END OF LOG ==` — in 115–116 s
+> with serial 34.0–34.6 kB and exactly one `far=0x4000` fault (the unpatched engine livelocks at
+> 27,719 faults, rc 124). **p36 merged (`e2dc314`)**: cold 7G 175 s / serial 34,883 B vs warm 101 s
+> (`opt_jit` 71.5→2.9 s), both ending at the same `exec launchd` + errno-8 panic
+> ([`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md)). The home-screen gate is still not
+> claimed: `-M xlt` has no framebuffer path and the payload handover is not solved yet — verifying it
+> needs the SMP + framebuffer work ([`reports/xlt-p37-verify.md`](../reports/xlt-p37-verify.md), t275). See
 > [M2/P2.5: launchd and home-screen parity](#m2p25-launchd-and-home-screen-parity-p251-reached),
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and
 > [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). The EL0/EL1
@@ -954,6 +960,36 @@ P2.5.2 (home screen) is not attempted; P2.5.1 (launchd) is met. Evidence:
 verification) and [`reports/xlt-p3-sp-bank-desync.md`](../reports/xlt-p3-sp-bank-desync.md) (t254
 root cause and the C1 cross-check).
 
+**PID1 exec parity (t275, `09e11aa`).** The stop after userland was not a missing kernel feature
+but an engine bug: XNU on BCM2837 is built with `__ARM64_PMAP_SUBPAGE_L1__` and 38-bit VA
+(`T0SZ=26`), so the stage-1 root table has 256 entries = **2 KiB** and is only 2 KiB aligned. The
+kernel places it at page offset `0x800` (`TTBR0_EL1=0x1000190563800`, ASID 0x100 → root PA
+`0x190563800`); the walker rounded the TTBR base down to the 4 KiB granule, read the other half of
+the page (`0x190563000`, root[0] = 0), and reported DFSC=5 for every PID1 copyout to user VA
+`0x4000`. `ERET` returned to the same `stp`, so the engine livelocked. `09e11aa` aligns the base to
+the entry count implied by the start level and VA width — the same `indexmask` rule as QEMU's
+`target/arm/ptw.c` (`ptw.c:1747`) — and clears the ASID/high TTBR bits
+([`xlt/src/p2.cpp`](../xlt/src/p2.cpp), `root_table_base()`). The new `translate_root_test`
+(4,026 checks) covers the 2 KiB root at offset `0x800`, a decoy half-page, an ASID-high TTBR0, the
+old 4 KiB case and a 1,000× `mmu_write`→`mmu_read` round trip. On a clean `2ea6fa6` snapshot plus
+the p37 patch, three fresh-RAM 7G runs reach `hakios: exec pid=1 /sbin/launchd` and then the
+TCG-identical `panic(errno 8 @kern_exec.c:7161)` → Stackshot → `== END OF LOG ==` (serial
+34,022–34,572 B, wall 115–116 s), with exactly one `far=0x4000` fault instead of 27,719. Evidence:
+[`reports/xlt-p37-verify.md`](../reports/xlt-p37-verify.md) (t275 clean-snapshot PASS, sha256
+`77f18bd6…`) and
+[`reports/xlt-p25-pte-write-path.md`](../reports/xlt-p25-pte-write-path.md) (root-cause probe).
+What remains for P2.5 is the payload/userland handover to SpringBoard and the framebuffer, which
+needs the SMP and framebuffer work — no home-screen claim is made here.
+
+**p36 merged (`e2dc314`).** The persistent code cache (`e0d63f5`) landed after p37 and was
+re-verified on the merged base (t288). Cold 7G: wall **175 s**, serial 34,883 B, markers loader
+35.8 / `jumping` 37.4 / Darwin 41.0 / `pmap_startup` 42.4 / MAC 70.7 s, `opt_jit` 71.5 s, 318
+disk hits, 10,118 writes, 85 MB cache. Warm 7G (same cache dir): wall **101 s**, `opt_jit`
+**2.94 s**, 9,130 of 9,184 blocks served from disk (99.4 %), markers 14.5 / 14.8 / 16.2 / 17.0 /
+29.4 s. Both runs end at `hakios: exec pid=1 /sbin/launchd` and the expected
+`panic(errno 8 @kern_exec.c:7161)` — no rc70, no engine fatal and no new stop point. Evidence:
+[`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md).
+
 The flaky `DxeCore Pool.c(484)` assert is still a P2.5.0 run-statistics open item; cooperative SMP
 (P2.5.3) and the performance comparison (P2.5.4) remain pending.
 
@@ -1074,6 +1110,15 @@ Measured on the same host: compiling `mmu16k`'s 32 blocks falls from 2,176.4 ms 
 29/29 in both modes (`jit_mmu_test` 124/124), `mmu16k` (470 B, `3e5b9b54…`) and `atpar` (832 B,
 `5fe2f402…`) identical across six execution paths, `p2/run.sh` 5/5 in both modes and P1 PASS — the
 merge record is [`reports/xlt-p3-merge.md`](../reports/xlt-p3-merge.md).
+
+**P3.6 — the persistent code cache (p36).** `e0d63f5` compiles each region into a
+position-independent relocatable ELF object and keeps it in a content-addressed, append-only
+`pack.bin` (`xlt/src/code_cache.{h,cpp}`); each record stores the key (guest bytes + translation
+ABI), instruction count, tier and a CRC32 of the object, and `flock(LOCK_EX)` serializes writers
+across processes. On `e2dc314` a warm 7G boot is **~74 s shorter** than cold (101 s vs 175 s) and
+`opt_jit` falls from **71.5 s to 2.9 s**, with 9,130 of 9,184 blocks (99.4 %) restored from disk —
+the persistent cache removes the compile part of the boot cost
+([`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md)).
 
 The first combined 7G run on `822fb55` collapsed to 2.2 kIPS. EDK2's
 `InvalidateInstructionCacheRange` executes `ic ivau` per cache line, and each one was treated as a
