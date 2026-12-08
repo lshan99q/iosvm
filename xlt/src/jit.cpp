@@ -200,6 +200,8 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_cntvct", &xlt_cntvct);
         add_symbol("xlt_host_read", &xlt_host_read);
         add_symbol("xlt_host_write", &xlt_host_write);
+        add_symbol("xlt_host_probe_read", &xlt_host_probe_read);
+        add_symbol("xlt_flat_faulted", &xlt_flat_faulted);
         add_symbol("xlt_sysreg_read", &xlt_sysreg_read);
         add_symbol("xlt_sysreg_write", &xlt_sysreg_write);
         add_symbol("xlt_pstate_write", &xlt_pstate_write);
@@ -345,7 +347,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 uint64_t a = pg + static_cast<uint64_t>(i) * 4ULL;
                 uint32_t w = 0;
                 if (!mmu_on || !p2_read_phys_u32(a, &w)) {
-                    w = static_cast<uint32_t>(xlt_host_read(a, 4));
+                    w = static_cast<uint32_t>(xlt_host_probe_read(a, 4));
                 }
                 buf[i] = w;
             }

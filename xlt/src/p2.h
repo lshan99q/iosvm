@@ -187,6 +187,11 @@ class P2Engine
     /* Device IRQ input: level-sensitive INTID injection from the machine model. */
     bool set_irq(unsigned intid, bool level);
 
+    /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
+    static bool is_device_window(uint64_t addr, unsigned size);
+    void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
+    bool has_pending_fault() const;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -204,6 +209,12 @@ void p2_sp_write(uint64_t value);
 void p2_fpsr_or(uint32_t value);
 bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value);
 bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value);
+/* True only for the -M xlt device windows; every other address is guest memory or a fault. */
+bool p2_device_window(uint64_t addr, unsigned size);
+/* Record a guest data abort (EC 0x25/0x24, DFSC 6, FAR=addr) for a flat-block access that does
+ * not resolve to RAM or a device. The block must exit so the dispatcher can take the exception. */
+void p2_flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
+bool p2_has_pending_fault();
 bool p2_set_irq(unsigned intid, bool level);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);

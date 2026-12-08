@@ -135,27 +135,59 @@ bool halt_requested()
 
 } // namespace xlt
 
-extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size)
+/* Flat (MMU-off) blocks reach the host only through the machine's device windows. Any other
+ * address is a guest data abort: the translation unit (*pa = va when SCTLR.M is clear) must
+ * never hand an arbitrary address to the host address space. */
+extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc)
 {
     uint64_t p2_value = 0;
     if (xlt::p2_mmio_read(addr, static_cast<unsigned>(size), &p2_value))
         return p2_value;
-    const xlt::HostOps *ops = xlt::host_ops();
-    if (ops == nullptr || ops->read_mem == nullptr) {
-        xlt::host_fatal("xlt: unsupported guest MMIO read at " + xlt::hex_value(addr), 70);
+    if (xlt::p2_device_window(addr, static_cast<unsigned>(size))) {
+        const xlt::HostOps *ops = xlt::host_ops();
+        if (ops == nullptr || ops->read_mem == nullptr) {
+            xlt::host_fatal("xlt: unsupported guest MMIO read at " + xlt::hex_value(addr), 70);
+        }
+        return ops->read_mem(ops->opaque, addr, static_cast<unsigned>(size));
     }
+    xlt::p2_flat_data_abort(addr, static_cast<unsigned>(size), pc, false);
+    return 0;
+}
+
+extern "C" uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc)
+{
+    if (xlt::p2_mmio_write(addr, static_cast<unsigned>(size), value))
+        return 0;
+    if (xlt::p2_device_window(addr, static_cast<unsigned>(size))) {
+        const xlt::HostOps *ops = xlt::host_ops();
+        if (ops == nullptr || ops->write_mem == nullptr) {
+            xlt::host_fatal("xlt: unsupported guest MMIO write at " + xlt::hex_value(addr), 70);
+        }
+        ops->write_mem(ops->opaque, addr, value, static_cast<unsigned>(size));
+        return 0;
+    }
+    xlt::p2_flat_data_abort(addr, static_cast<unsigned>(size), pc, true);
+    return 1;
+}
+
+/* Lift-time instruction fetch for a region outside RAM (pflash, ROM windows). This runs while
+ * a block is being compiled, so it must never record a guest fault: return 0 and let the
+ * decoder reject the region instead. */
+extern "C" uint64_t xlt_host_probe_read(uint64_t addr, uint64_t size)
+{
+    if (!xlt::p2_device_window(addr, static_cast<unsigned>(size)))
+        return 0;
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops == nullptr || ops->read_mem == nullptr)
+        return 0;
     return ops->read_mem(ops->opaque, addr, static_cast<unsigned>(size));
 }
 
-extern "C" void xlt_host_write(uint64_t addr, uint64_t value, uint64_t size)
+/* Generated code checks this right after a host trampoline: a recorded data abort means the
+ * block must hand control back so the dispatcher can raise the guest exception. */
+extern "C" uint32_t xlt_flat_faulted(void)
 {
-    if (xlt::p2_mmio_write(addr, static_cast<unsigned>(size), value))
-        return;
-    const xlt::HostOps *ops = xlt::host_ops();
-    if (ops == nullptr || ops->write_mem == nullptr) {
-        xlt::host_fatal("xlt: unsupported guest MMIO write at " + xlt::hex_value(addr), 70);
-    }
-    ops->write_mem(ops->opaque, addr, value, static_cast<unsigned>(size));
+    return xlt::p2_has_pending_fault() ? 1u : 0u;
 }
 
 extern "C" uint64_t xlt_sysreg_read(uint32_t reg)
@@ -1483,8 +1515,16 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
 
         const BlockFn fn = slot.fn;
         const uint64_t insns = slot.insns;
+        impl_->p2->clear_exit_reason();
         const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
         impl_->lost_pc.note(pc, next);
+        if (impl_->p2->exit_reason() == JitExitReason::kSyncFault) {
+            impl_->p2->commit_pending_fault();
+            impl_->cache_stats.sync_faults++;
+            impl_->dispatch_count++;
+            pc = regs->pc;
+            continue;
+        }
         impl_->stats.blocks_executed++;
         impl_->stats.instructions_executed += insns;
         if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {

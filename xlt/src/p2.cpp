@@ -42,6 +42,23 @@ constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 constexpr uint64_t kPageSize = 4096;
 constexpr uint64_t kGicrBase = 0x080a0000ull;
 constexpr uint64_t kGicrFrame = 0x20000ull;
+
+/* Guest device space: below 4 GiB and outside guest RAM. The -M xlt machine places its
+ * peripherals (GIC, PL011, fw_cfg, pflash, virtio-mmio, RTC) below 4 GiB, and the host MMIO
+ * bridge is the only thing that knows how to service them. Everything above 4 GiB is either
+ * guest RAM or a bogus address: the latter must be a guest data abort, never host MMIO (a
+ * wild high-half VA used to reach the host and abort the whole run). */
+constexpr uint64_t kDevSpaceLimit = 0x100000000ull;
+
+bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
+{
+    return addr >= base && len >= size && addr - base <= len - size;
+}
+
+bool xlt_device_window(uint64_t addr, unsigned size)
+{
+    return window_contains(addr, size, 0, kDevSpaceLimit);
+}
 constexpr uint32_t kPageMask = 0xfff;
 
 P2Engine *g_engine = nullptr;
@@ -314,6 +331,7 @@ struct P2Engine::Impl {
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
+    mutable uint64_t bad_phys_events = 0;
     /* Shared with every vCPU: the block cache is process-wide. */
     uint64_t &code_epoch = g_ic.epoch;
 
@@ -802,6 +820,67 @@ struct P2Engine::Impl {
         return gic_write(addr, size, value);
     }
 
+    void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
+    {
+        note_bad_phys(addr, size, write);
+        const uint32_t ec = current_el() == 0 ? 0x24u : 0x25u;
+        last_fault_write = write;
+        last_fault_fsc = 0x06;
+        record_sync_fault(ec, 0x40u | 0x06u, pc, addr, true);
+    }
+
+    bool has_pending_fault() const
+    {
+        return exit_reason == JitExitReason::kSyncFault;
+    }
+
+    uint64_t ram_base() const
+    {
+        return host != nullptr && host->ram_base != 0 ? host->ram_base : kRamBase;
+    }
+
+    uint64_t ram_size() const
+    {
+        return host != nullptr && host->ram_size != 0 ? host->ram_size : kRamSize;
+    }
+
+    bool ram_window(uint64_t addr, unsigned size) const
+    {
+        return host != nullptr && host->ram != nullptr &&
+               window_contains(addr, size, ram_base(), ram_size());
+    }
+
+    bool is_device_window(uint64_t addr, unsigned size) const
+    {
+        return xlt_device_window(addr, size);
+    }
+
+    /* True when a physical address may be touched at all: guest RAM, the machine's
+     * device windows, or the in-tree GIC model. */
+    bool phys_ok(uint64_t addr, unsigned size) const
+    {
+        if (ram_window(addr, size) || is_device_window(addr, size))
+            return true;
+        /* The GIC model owns the same windows as is_device_window(), so no extra range. */
+        return false;
+    }
+
+    /* Rate-limited diagnostics: a broken PA must be visible without flooding the log. */
+    void note_bad_phys(uint64_t addr, unsigned size, bool write) const
+    {
+        bad_phys_events++;
+        const bool first = bad_phys_events <= 8 || (bad_phys_events & 0xffffu) == 0;
+        if (!first && std::getenv("XLT_PHYS_LOG") == nullptr)
+            return;
+        std::fprintf(stderr,
+                     "xlt: BADPHYS cpu=%u %s addr=%016llx size=%u sp=%016llx elr=%016llx "
+                     "sctlr=%016llx ttbr0=%016llx ttbr1=%016llx events=%llu\n",
+                     cpu_index, write ? "write" : "read", (unsigned long long)addr, size,
+                     (unsigned long long)regs->sp, (unsigned long long)elr,
+                     (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                     (unsigned long long)ttbr1, (unsigned long long)bad_phys_events);
+    }
+
     uint64_t read_phys(uint64_t addr, unsigned size, uint8_t *out) const
     {
         uint64_t gic_value = 0;
@@ -810,40 +889,35 @@ struct P2Engine::Impl {
                 out[i] = static_cast<uint8_t>(gic_value >> (8 * i));
             return size;
         }
-        if (addr >= kRamBase && addr <= kRamBase + kRamSize && size <= kRamBase + kRamSize - addr &&
-            host != nullptr && host->ram != nullptr) {
-            std::memcpy(out, host->ram + (addr - kRamBase), size);
+        if (ram_window(addr, size)) {
+            std::memcpy(out, host->ram + (addr - ram_base()), size);
             return size;
         }
-        if (host == nullptr || host->read_mem == nullptr) {
-            if (host != nullptr && host->fatal != nullptr) {
-                host->fatal(host->opaque, "xlt: physical read outside guest RAM", 70);
-            }
-            return 0;
+        if (host != nullptr && host->read_mem != nullptr && is_device_window(addr, size)) {
+            const uint64_t value = host->read_mem(host->opaque, addr, size);
+            for (unsigned i = 0; i < size; i++)
+                out[i] = static_cast<uint8_t>(value >> (8 * i));
+            return size;
         }
-        const uint64_t value = host->read_mem(host->opaque, addr, size);
-        for (unsigned i = 0; i < size; i++)
-            out[i] = static_cast<uint8_t>(value >> (8 * i));
-        return size;
+        note_bad_phys(addr, size, false);
+        return 0;
     }
 
     void write_phys(uint64_t addr, unsigned size, uint64_t value)
     {
         if (gic_write(addr, size, value))
             return;
-        if (addr >= kRamBase && addr <= kRamBase + kRamSize && size <= kRamBase + kRamSize - addr &&
-            host != nullptr && host->ram != nullptr) {
+        if (ram_window(addr, size)) {
+            const uint64_t off = addr - ram_base();
             for (unsigned i = 0; i < size; i++)
-                host->ram[(addr - kRamBase) + i] = static_cast<uint8_t>(value >> (8 * i));
+                host->ram[off + i] = static_cast<uint8_t>(value >> (8 * i));
             return;
         }
-        if (host == nullptr || host->write_mem == nullptr) {
-            if (host != nullptr && host->fatal != nullptr) {
-                host->fatal(host->opaque, "xlt: physical write outside guest RAM", 70);
-            }
+        if (host != nullptr && host->write_mem != nullptr && is_device_window(addr, size)) {
+            host->write_mem(host->opaque, addr, value, size);
             return;
         }
-        host->write_mem(host->opaque, addr, value, size);
+        note_bad_phys(addr, size, true);
     }
 
     uint64_t read_reg(RegRef reg) const
@@ -1395,6 +1469,14 @@ struct P2Engine::Impl {
                 deliver_fault(false, cur_pc, address, false, fsc);
                 return false;
             }
+            if (!phys_ok(pa, size)) {
+                /* The translation produced a PA that is neither RAM nor a known device.
+                 * This is a guest data abort; it must never reach the host address space. */
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address, true, 0x06);
+                return false;
+            }
             uint8_t bytes[8] = {};
             if (read_phys(pa, size, bytes) != size) {
                 if (error_on_phys_failure())
@@ -1412,6 +1494,12 @@ struct P2Engine::Impl {
                 last_fault_write = false;
                 last_fault_fsc = fsc;
                 deliver_fault(false, cur_pc, address + i, false, fsc);
+                return false;
+            }
+            if (!phys_ok(pa, 1)) {
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address + i, true, 0x06);
                 return false;
             }
             uint8_t byte = 0;
@@ -1433,6 +1521,12 @@ struct P2Engine::Impl {
                 deliver_fault(false, cur_pc, address, true, fsc);
                 return false;
             }
+            if (!phys_ok(pa, size)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address, true, 0x06);
+                return false;
+            }
             if (xlt_excl_active)
                 xlt_excl_invalidate(pa, size);
             write_phys(pa, size, value);
@@ -1445,6 +1539,12 @@ struct P2Engine::Impl {
                 last_fault_write = true;
                 last_fault_fsc = fsc;
                 deliver_fault(false, cur_pc, address + i, true, fsc);
+                return false;
+            }
+            if (!phys_ok(pa, 1)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address + i, true, 0x06);
                 return false;
             }
             if (xlt_excl_active)
@@ -2212,6 +2312,12 @@ struct P2Engine::Impl {
                 record_sync_fault(ec, fsc & 0x3fu, pc, address, true);
                 return false;
             }
+            if (!phys_ok(pa, size)) {
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address, true);
+                return false;
+            }
             soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
             uint8_t bytes[8] = {};
             read_phys(pa, size, bytes);
@@ -2228,6 +2334,14 @@ struct P2Engine::Impl {
                 last_fault_write = false;
                 last_fault_fsc = fsc;
                 record_sync_fault(ec, fsc & 0x3fu, pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            if (!phys_ok(pas[i], 1)) {
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address + i, true);
                 return false;
             }
         }
@@ -2256,6 +2370,12 @@ struct P2Engine::Impl {
                 record_sync_fault(ec, 0x40u | (fsc & 0x3fu), pc, address, true);
                 return false;
             }
+            if (!phys_ok(pa, size)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address, true);
+                return false;
+            }
             soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
             if (xlt_excl_active)
                 xlt_excl_invalidate(pa, size);
@@ -2271,6 +2391,14 @@ struct P2Engine::Impl {
                 last_fault_write = true;
                 last_fault_fsc = fsc;
                 record_sync_fault(ec, 0x40u | (fsc & 0x3fu), pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            if (!phys_ok(pas[i], 1)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address + i, true);
                 return false;
             }
         }
@@ -2521,6 +2649,16 @@ bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool P2Engine::set_irq(unsigned intid, bool level)
 {
     return impl_->set_irq(intid, level);
+}
+
+void P2Engine::flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
+{
+    impl_->flat_data_abort(addr, size, pc, write);
+}
+
+bool P2Engine::has_pending_fault() const
+{
+    return impl_->has_pending_fault();
 }
 
 void P2Engine::make_current()
@@ -2857,6 +2995,27 @@ bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool p2_set_irq(unsigned intid, bool level)
 {
     return g_engine != nullptr && g_engine->set_irq(intid, level);
+}
+
+bool P2Engine::is_device_window(uint64_t addr, unsigned size)
+{
+    return xlt_device_window(addr, size);
+}
+
+bool p2_device_window(uint64_t addr, unsigned size)
+{
+    return xlt_device_window(addr, size);
+}
+
+void p2_flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
+{
+    if (g_engine != nullptr)
+        g_engine->flat_data_abort(addr, size, pc, write);
+}
+
+bool p2_has_pending_fault()
+{
+    return g_engine != nullptr && g_engine->has_pending_fault();
 }
 
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)

@@ -44,7 +44,7 @@
 
 using namespace llvm;
 
-extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size);
+extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
 
 namespace xlt
 {
@@ -1037,14 +1037,24 @@ Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr
     Value *direct = r.B.CreateAlignedLoad(intT(r, size * 8), p, Align(1));
     r.B.CreateBr(mergebb);
     r.B.SetInsertPoint(mmiobb);
-    Function *host = declFn(r, "xlt_host_read", i64T(r), {i64T(r), i64T(r)});
-    Value *mmio = r.B.CreateCall(host, {addr, c64(r, size)});
+    Function *host = declFn(r, "xlt_host_read", i64T(r), {i64T(r), i64T(r), i64T(r)});
+    Value *mmio = r.B.CreateCall(host, {addr, c64(r, size), c64(r, r.cur_insn_pc)});
     mmio = r.B.CreateTrunc(mmio, intT(r, size * 8));
+    /* A host trampoline only services the machine's device windows; anything else records a
+     * guest data abort, and the block must exit so the dispatcher can take the exception. */
+    BasicBlock *fbb = BasicBlock::Create(r.C, "m.fault", r.F);
+    BasicBlock *contbb = BasicBlock::Create(r.C, "m.mmiocont", r.F);
+    Function *faulted = declFn(r, "xlt_flat_faulted", i32T(r), {});
+    Value *fault = r.B.CreateCall(faulted, {});
+    createWeightedBr(r, r.B.CreateICmpNE(fault, c32(r, 0)), fbb, contbb, false);
+    r.B.SetInsertPoint(fbb);
+    emitExit(r, c64(r, r.cur_insn_pc));
+    r.B.SetInsertPoint(contbb);
     r.B.CreateBr(mergebb);
     r.B.SetInsertPoint(mergebb);
     PHINode *phi = r.B.CreatePHI(intT(r, size * 8), 2);
     phi->addIncoming(direct, okbb);
-    phi->addIncoming(mmio, mmiobb);
+    phi->addIncoming(mmio, contbb);
     return phi;
 }
 
@@ -1147,8 +1157,16 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
     r.B.CreateAlignedStore(v, p, Align(1));
     r.B.CreateBr(donebb);
     r.B.SetInsertPoint(mmiobb);
-    Function *host = declFn(r, "xlt_host_write", r.B.getVoidTy(), {i64T(r), i64T(r), i64T(r)});
-    r.B.CreateCall(host, {addr, val, c64(r, size)});
+    Function *host = declFn(r, "xlt_host_write", i64T(r), {i64T(r), i64T(r), i64T(r), i64T(r)});
+    r.B.CreateCall(host, {addr, val, c64(r, size), c64(r, r.cur_insn_pc)});
+    BasicBlock *fbb = BasicBlock::Create(r.C, "m.fault", r.F);
+    BasicBlock *contbb = BasicBlock::Create(r.C, "m.mmiocont", r.F);
+    Function *faulted = declFn(r, "xlt_flat_faulted", i32T(r), {});
+    Value *fault = r.B.CreateCall(faulted, {});
+    createWeightedBr(r, r.B.CreateICmpNE(fault, c32(r, 0)), fbb, contbb, false);
+    r.B.SetInsertPoint(fbb);
+    emitExit(r, c64(r, r.cur_insn_pc));
+    r.B.SetInsertPoint(contbb);
     r.B.CreateBr(donebb);
     r.B.SetInsertPoint(donebb);
 }
@@ -3980,7 +3998,7 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 if (pa >= r.ram_base_addr && pa + 4 <= r.ram_base_addr + r.ram_size_addr) {
                     std::memcpy(&word, ram + (pa - r.ram_base_addr), 4);
                 } else if (!p2_read_phys_u32(pa, &word)) {
-                    word = static_cast<uint32_t>(xlt_host_read(pa, 4));
+                    word = static_cast<uint32_t>(xlt_host_probe_read(pa, 4));
                 }
             } else if (p >= r.ram_base_addr && p + 4 <= r.ram_base_addr + r.ram_size_addr) {
                 std::memcpy(&word, ram + (p - r.ram_base_addr), 4);
@@ -3989,7 +4007,7 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                  * Ask the host for the instruction word instead of rejecting the
                  * region; generated loads/stores already use the same path.
                  */
-                word = static_cast<uint32_t>(xlt_host_read(p, 4));
+                word = static_cast<uint32_t>(xlt_host_probe_read(p, 4));
             }
             Insn insn = decode(p, word);
             ++count;

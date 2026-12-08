@@ -66,8 +66,10 @@ void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_semihost(CpuRegs *regs);
 uint64_t xlt_cntvct();
 void xlt_sp_write(uint64_t value);
-uint64_t xlt_host_read(uint64_t addr, uint64_t size);
-void xlt_host_write(uint64_t addr, uint64_t value, uint64_t size);
+uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
+uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc);
+/* Compile-time instruction-word probe: device windows only, never raises a guest fault. */
+uint64_t xlt_host_probe_read(uint64_t addr, uint64_t size);
 uint64_t xlt_sysreg_read(uint32_t reg);
 void xlt_sysreg_write(uint32_t reg, uint64_t value);
 void xlt_hvc(CpuRegs *regs, uint64_t imm);

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 /*
  * jit_mmu_test.cpp — P3.1 JIT-MMU safety-net unit tests.
  *
@@ -47,7 +46,12 @@ uint64_t dummy_read(void *, uint64_t, unsigned)
 {
     return 0;
 }
-void dummy_write(void *, uint64_t, uint64_t, unsigned) {}
+uint64_t g_host_writes = 0;
+void dummy_write(void *, uint64_t, uint64_t value, unsigned)
+{
+    g_host_writes++;
+    (void)value;
+}
 void test_semihost(void *, CpuRegs *regs)
 {
     regs->halted = 1;
@@ -2334,6 +2338,70 @@ void test_t249_persistent_code_cache()
         setenv("XLT_VERIFY_IR", saved_verify_val.c_str(), 1);
 }
 
+/* F1: a flat (MMU-off) access outside guest RAM and outside the machine's device windows must
+ * raise a guest data abort, not a host MMIO access (which used to abort the whole run). */
+void test_flat_bad_phys_data_abort()
+{
+    setenv("XLT_JIT_MMU", "0", 1);
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_CHAIN_BUDGET");
+
+    GuestFixture f;
+    g_host_writes = 0;
+
+    const uint64_t bad_va = 0xfffffff9b9e27a80ULL;
+    std::vector<uint32_t> c;
+    emit_mov64(c, 20, GuestFixture::kVbarAddr);
+    c.push_back(enc_msr(1, 0, 12, 0, 0, 20)); /* VBAR_EL1 */
+    c.push_back(kInsnIsb);
+    /* 1) RAM store stays inline and must not fault. */
+    emit_mov64(c, 3, GuestFixture::kRwPage + 0x100ULL);
+    emit_mov64(c, 4, 0x1122334455667788ULL);
+    c.push_back(enc_str_uoff64(4, 3, 0));
+    /* 2) A known device window still reaches the host (PL011 data register). */
+    emit_mov64(c, 1, 0x09000000ULL);
+    c.push_back(enc_movz(0, 0x41, 0));
+    c.push_back(enc_str_uoff32_reg(0, 1, 0));
+    /* 3) An untranslated high-half VA must fault with FAR = bad_va, WnR = 1, DFSC = 6. */
+    emit_mov64(c, 2, bad_va);
+    const uint64_t fault_pc = GuestFixture::kCodeAddr + c.size() * 4;
+    c.push_back(enc_str_uoff64(0, 2, 0));
+    c.push_back(enc_movz(0, 0x0, 0));
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    std::vector<uint32_t> h;
+    emit_mov64(h, 24, GuestFixture::kRwPage);
+    h.push_back(enc_mrs(1, 0, 5, 2, 0, 27)); /* ESR_EL1 */
+    h.push_back(enc_str_uoff64(27, 24, 0));
+    h.push_back(enc_mrs(1, 0, 6, 0, 0, 27)); /* FAR_EL1 */
+    h.push_back(enc_str_uoff64(27, 24, 8));
+    h.push_back(enc_mrs(1, 0, 4, 0, 1, 27)); /* ELR_EL1 */
+    h.push_back(enc_str_uoff64(27, 24, 16));
+    h.push_back(enc_ldr_uoff64(25, 24, 0xf00));
+    h.push_back(0x91000739u); /* add x25, x25, #1 */
+    h.push_back(enc_str_uoff64(25, 24, 0xf00));
+    h.push_back(enc_movz(0, 0xbad, 0));
+    h.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kVbarAddr + 0x200ULL, h);
+
+    CpuRegs regs{};
+    Stats st{};
+    CodeCacheStats cs{};
+    std::string err;
+    CHECK(f.run(&regs, &st, &err, &cs, 100000) == 0);
+    CHECK(regs.exit_code == 0xbadULL);
+    CHECK(g_host_writes == 1);                                  /* only the PL011 store */
+    CHECK(f.read_u64(GuestFixture::kRwPage + 0x100) == 0x1122334455667788ULL);
+    const uint64_t esr = f.read_u64(GuestFixture::kRwPage + 0);
+    CHECK(((esr >> 26) & 0x3f) == 0x25);                        /* Data Abort, same EL */
+    CHECK(((esr >> 6) & 1) == 1);                               /* WnR */
+    CHECK((esr & 0x3f) == 0x06);                                /* translation fault, level 2 */
+    CHECK(f.read_u64(GuestFixture::kRwPage + 8) == bad_va);     /* FAR_EL1 */
+    CHECK(f.read_u64(GuestFixture::kRwPage + 16) == fault_pc);  /* ELR_EL1 */
+}
+
 } // namespace
 
 int main()
@@ -2358,6 +2426,7 @@ int main()
     test_p35_direct_static_chaining();
     test_p35_lazy_flags_and_reg_passing();
     test_t249_persistent_code_cache();
+    test_flat_bad_phys_data_abort();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);
