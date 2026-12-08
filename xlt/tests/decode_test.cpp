@@ -1446,6 +1446,47 @@ static void test_adalp()
     CHECK(e.access_count == 4);
 }
 
+static void test_pair_addl()
+{
+    /* uaddlp/saddlp: same shape as adalp, op bit 1 = plain pairwise add long. */
+    Insn a = decode(0x1000, 0x6e202820u); /* uaddlp v0.8h, v1.16b */
+    CHECK(a.opcode == Opcode::kVecAdalp && !a.unsupported);
+    CHECK(a.vec_op == 3);
+    CHECK(a.access_width == 1 && a.access_count == 16);
+    CHECK(std::strcmp(a.mnemonic, "uaddlp") == 0);
+
+    Insn b = decode(0x1000, 0x4e202820u); /* saddlp v0.8h, v1.16b */
+    CHECK(b.opcode == Opcode::kVecAdalp && b.vec_op == 2);
+    CHECK(b.access_width == 1 && b.access_count == 16);
+    CHECK(std::strcmp(b.mnemonic, "saddlp") == 0);
+
+    Insn c = decode(0x1000, 0x6e602820u); /* uaddlp v0.4s, v1.8h */
+    CHECK(c.opcode == Opcode::kVecAdalp && c.vec_op == 3);
+    CHECK(c.access_width == 2 && c.access_count == 8);
+
+    Insn d = decode(0x1000, 0x6ea02820u); /* uaddlp v0.2d, v1.4s */
+    CHECK(d.opcode == Opcode::kVecAdalp && d.vec_op == 3);
+    CHECK(d.access_width == 4 && d.access_count == 4);
+
+    Insn e = decode(0x1000, 0x2e202820u); /* uaddlp v0.4h, v1.8b (Q=0) */
+    CHECK(e.opcode == Opcode::kVecAdalp && e.vec_op == 3);
+    CHECK(e.access_width == 1 && e.access_count == 8);
+
+    Insn f = decode(0x1000, 0x2e602820u); /* uaddlp v0.2s, v1.4h (Q=0) */
+    CHECK(f.opcode == Opcode::kVecAdalp && f.vec_op == 3);
+    CHECK(f.access_width == 2 && f.access_count == 4);
+
+    Insn g = decode(0x1000, 0x2ea02820u); /* uaddlp v0.1d, v1.2s (Q=0) */
+    CHECK(g.opcode == Opcode::kVecAdalp && g.vec_op == 3);
+    CHECK(g.access_width == 4 && g.access_count == 2);
+
+    /* The kernel stop word from the 7G -smp 1 hunt: uaddlp v12.8h, v9.16b. */
+    Insn h = decode(0xffffff00759aeacull, 0x6e20292cu);
+    CHECK(h.opcode == Opcode::kVecAdalp && h.vec_op == 3);
+    CHECK(h.operands[0].vec == 12 && h.operands[1].vec == 9);
+    CHECK(h.access_width == 1 && h.access_count == 16);
+}
+
 static void test_vecmax()
 {
     // smax/umax/smin/umin: 16B, 8B, 8H, 4H, 4S, 2S.
@@ -1647,6 +1688,7 @@ int main()
     test_vecdup();
     test_hint();
     test_adalp();
+    test_pair_addl();
     test_undefined_encoding();
 
     if (g_failures != 0) {

@@ -24,6 +24,7 @@ irq="$repo/xlt/build/fixtures/p2/irq.elf"
 exc_off="$repo/xlt/build/fixtures/p2/exc-off.elf"
 sbfiz="$repo/xlt/build/fixtures/p2/sbfiz.elf"
 satshift="$repo/xlt/build/fixtures/p2/satshift.elf"
+uaddlp="$repo/xlt/build/fixtures/p2/uaddlp.elf"
 [ -f "$mmu" ] || "$repo/xlt/tests/fixtures/p2/mmu/build.sh" >/dev/null
 [ -f "$semihost" ] || "$repo/xlt/tests/fixtures/p2/semihost/build.sh" >/dev/null
 [ -f "$exc" ] || "$repo/xlt/tests/fixtures/p2/exc/build.sh" >/dev/null
@@ -31,6 +32,7 @@ satshift="$repo/xlt/build/fixtures/p2/satshift.elf"
 [ -f "$exc_off" ] || "$repo/xlt/tests/fixtures/p2/exc-off/build.sh" >/dev/null
 [ -f "$sbfiz" ] || "$repo/xlt/tests/fixtures/p2/sbfiz/build.sh" >/dev/null
 [ -f "$satshift" ] || "$repo/xlt/tests/fixtures/p2/satshift/build.sh" >/dev/null
+[ -f "$uaddlp" ] || "$repo/xlt/tests/fixtures/p2/uaddlp/build.sh" >/dev/null
 
 # run_qemu <out> <err> <qemu> <machine> <accel> <elf> [extra...]
 run_qemu() {
@@ -127,5 +129,13 @@ for mode in jit p2; do
         die "p2-satshift ($mode) differs from TCG reference"
     }
 done
+
+# t303 pairwise add long: TCG's semihosting output (stderr) is the reference.
+uaddlp_tcg_out="$tmp/p2-uaddlp.tcg"
+uaddlp_tcg_err="$tmp/p2-uaddlp.tcg.err"
+uaddlp_rc="$(run_qemu "$uaddlp_tcg_out" "$uaddlp_tcg_err" "$tcg" virt tcg "$uaddlp" -semihosting)"
+[ "$uaddlp_rc" -eq 1 ] || die "p2-uaddlp under TCG expected rc=1, got $uaddlp_rc"
+[ ! -s "$uaddlp_tcg_out" ] || die "p2-uaddlp under TCG unexpectedly wrote stdout"
+check_xlt p2-uaddlp "$uaddlp" "$uaddlp_tcg_err"
 
 echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity + pre-MMU SVC funnel)"

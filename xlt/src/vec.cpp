@@ -627,6 +627,14 @@ void xlt_vec_adalp(int op, unsigned seb, unsigned lanes, uint64_t alo, uint64_t 
     V a = get(alo, ahi);
     V d = get(dlo, dhi);
     const unsigned deb = seb * 2;
+    /* op bit 1 selects the plain "pairwise add long" form (saddlp/uaddlp): the
+     * destination is overwritten with the widened pair sums instead of accumulating
+     * into the old value, so lanes not covered by a source pair read as zero. */
+    const bool pair_only = (op & 2u) != 0;
+    if (pair_only) {
+        d.lo = 0;
+        d.hi = 0;
+    }
     /* SADALP/UADALP have no saturating form: the pair sum is sign/zero extended and
      * added to the destination element, and the result is truncated to the element
      * width.  This matches the ARM pseudocode and QEMU's neon_addl_u16/u32 helpers. */
@@ -634,7 +642,7 @@ void xlt_vec_adalp(int op, unsigned seb, unsigned lanes, uint64_t alo, uint64_t 
         const uint64_t e0 = lane(a, 2 * i, seb);
         const uint64_t e1 = lane(a, 2 * i + 1, seb);
         uint64_t acc;
-        if (op) {
+        if (op & 1u) {
             acc = lane(d, i, deb) + e0 + e1;
         } else {
             const int64_t sum = sext(e0, seb) + sext(e1, seb);

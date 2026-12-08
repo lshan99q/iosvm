@@ -501,6 +501,8 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kVecReduce;
     case ARM64_INS_SADALP:
     case ARM64_INS_UADALP:
+    case ARM64_INS_SADDLP:
+    case ARM64_INS_UADDLP:
         return Opcode::kVecAdalp;
     case ARM64_INS_LD1:
     case ARM64_INS_LD1R:
@@ -2007,8 +2009,13 @@ Insn decode(uint64_t pc, uint32_t word)
                 out.unsupported = true;
                 return out;
             }
-            out.mnemonic = ci->id == ARM64_INS_UADALP ? "uadalp" : "sadalp";
-            out.vec_op = ci->id == ARM64_INS_UADALP ? 1 : 0;
+            /* saddlp/uaddlp share the shape but overwrite the destination; op bit 1
+             * tells xlt_vec_adalp not to accumulate. */
+            const bool pair = ci->id == ARM64_INS_SADDLP || ci->id == ARM64_INS_UADDLP;
+            const bool uns = ci->id == ARM64_INS_UADALP || ci->id == ARM64_INS_UADDLP;
+            out.mnemonic = pair ? (uns ? "uaddlp" : "saddlp")
+                                : (uns ? "uadalp" : "sadalp");
+            out.vec_op = static_cast<uint8_t>((uns ? 1 : 0) | (pair ? 2 : 0));
             out.access_width = static_cast<uint8_t>(seb);
             out.access_count = static_cast<uint8_t>(slanes);
             return out;
