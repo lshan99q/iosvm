@@ -10,6 +10,7 @@
 #ifndef XLT_P2_H
 #define XLT_P2_H
 
+#include "exclusive.h"
 #include "libxlt.h"
 
 #include <cstdint>
@@ -160,6 +161,13 @@ class P2Engine
     /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
     void set_slice_mode(bool enabled);
     bool take_wfi_yield();
+    /* Per-vCPU architectural state that must never be shared between slices: the exclusive
+     * monitor (keyed by PA) and the event register used by SEV/WFE. */
+    xlt::ExclusiveMonitor &excl();
+    void set_event();
+    bool consume_event();
+    /* SEV broadcasts to every registered vCPU, like the real event signal. */
+    static void broadcast_event();
     void request_off();
     bool take_off_request();
 

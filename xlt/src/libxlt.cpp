@@ -367,16 +367,22 @@ struct BlockKey {
     uint64_t pa = 0;
     uint64_t code_epoch = 0;
     uint8_t mmu_mode = 0xffu;
+    /* vCPU identity: a block's baked SoftTLB/TLB-epoch references are only meaningful for the
+     * vCPU that compiled it, so blocks are never reused across vCPUs until the engine gains a
+     * per-vCPU TLB base. */
+    uint32_t cpu = 0xffffffffu;
     bool operator==(const BlockKey &o) const noexcept
     {
-        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && mmu_mode == o.mmu_mode;
+        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && mmu_mode == o.mmu_mode &&
+               cpu == o.cpu;
     }
 };
 struct BlockKeyHash {
     size_t operator()(const BlockKey &k) const noexcept
     {
         uint64_t h = k.va ^ (k.pa * 0x9e3779b97f4a7c15ULL);
-        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (static_cast<uint64_t>(k.mmu_mode) << 56);
+        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (static_cast<uint64_t>(k.mmu_mode) << 56) ^
+             (static_cast<uint64_t>(k.cpu) << 48);
         h ^= h >> 30;
         h *= 0xbf58476d1ce4e5b9ULL;
         h ^= h >> 27;
@@ -1072,7 +1078,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 chain_last_mode = mode;
                 patch_edge = nullptr;
             }
-            const BlockKey key{pc, pa, cepoch, mode};
+            const BlockKey key{pc, pa, cepoch, mode,
+                               static_cast<uint32_t>(impl_->p2->cpu_index())};
             const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
             L1Slot &slot = l1[slot_idx];
             impl_->cache_stats.lookups++;
