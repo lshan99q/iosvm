@@ -1041,6 +1041,25 @@ struct P2Engine::Impl {
         return 3;
     }
 
+    /* Alignment of the *root* translation table.  The table only has enough
+     * entries to cover va_bits at the starting level, so it can be smaller
+     * than one granule page and the TTBR base is only aligned to the table
+     * size.  XNU's __ARM64_PMAP_SUBPAGE_L1__ 4K/38-bit geometry has 256 root
+     * entries (2 KiB), which is regularly placed at page offset 0x800; the
+     * hardware (and TCG's ptw.c) masks the TTBR base with the table size,
+     * not with the 4 KiB granule.  Rounding down to 4 KiB picks up the other
+     * half of the page and walks the wrong table. */
+    static uint64_t root_table_base(unsigned va_bits, int first)
+    {
+        const unsigned bits = va_bits - 9u * static_cast<unsigned>(4 - first);
+        /* TTBR only holds a 48-bit base; clear the ASID and other high bits
+         * before rounding down to the table alignment. */
+        const uint64_t base_mask = 0x0000ffffffffffffULL;
+        if (bits >= 48u)
+            return base_mask;
+        return base_mask & ~((1ULL << bits) - 1ULL);
+    }
+
     bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc,
                    int el0_override = -1, WalkExtra *extra = nullptr, bool allow_tlb = true)
     {
@@ -1066,7 +1085,7 @@ struct P2Engine::Impl {
         const unsigned va_bits = va_bits_for(use_ttbr1);
         const int first = start_level(va_bits);
         uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
-        table &= 0x0000fffffffff000ULL;
+        table &= root_table_base(va_bits, first);
         uint32_t fault = 0;
         bool valid = false;
         uint64_t result = 0;
