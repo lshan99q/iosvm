@@ -1418,7 +1418,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         impl_->cache_stats.chain_misses = impl_->chain_state->chain_misses;
         const uint64_t end_ns = now_ns();
         impl_->wall_ns_value = end_ns - begin;
-        if (cache_stats_en || stats_interval_ns != 0 || diag_halted) {
+        /* Sliced vCPU runs end thousands of times per boot; only the top-level run (no slice
+         * reason) and the atexit hook print a final line. */
+        if ((cache_stats_en || stats_interval_ns != 0 || diag_halted) && slice_reason == nullptr) {
             emit_cache_stats_line(pc, end_ns, true);
         }
         close_stats();
@@ -1552,7 +1554,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
     const uint64_t end_ns = now_ns();
     impl_->wall_ns_value = end_ns - begin;
-    if (cache_stats_en || stats_interval_ns != 0 || legacy_diag_halted) {
+    if ((cache_stats_en || stats_interval_ns != 0 || legacy_diag_halted) &&
+        slice_reason == nullptr) {
         emit_cache_stats_line(pc, end_ns, true);
     }
     close_stats();

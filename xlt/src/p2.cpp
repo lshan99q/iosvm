@@ -42,13 +42,28 @@ constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 constexpr uint64_t kPageSize = 4096;
 constexpr uint64_t kGicrBase = 0x080a0000ull;
 constexpr uint64_t kGicrFrame = 0x20000ull;
+/* -M xlt advertises one redistributor frame per vCPU and allows up to 4 vCPUs; model all of
+ * them (frames at or beyond the live CPU count read TYPER, writes are RAZ/WI) so a guest can
+ * never fall through to the host bridge and abort QEMU with exit(70). */
+constexpr uint64_t kGicrFrames = 4;
 
-/* Guest device space: below 4 GiB and outside guest RAM. The -M xlt machine places its
- * peripherals (GIC, PL011, fw_cfg, pflash, virtio-mmio, RTC) below 4 GiB, and the host MMIO
- * bridge is the only thing that knows how to service them. Everything above 4 GiB is either
- * guest RAM or a bogus address: the latter must be a guest data abort, never host MMIO (a
- * wild high-half VA used to reach the host and abort the whole run). */
-constexpr uint64_t kDevSpaceLimit = 0x100000000ull;
+/* Guest device windows serviced by the host MMIO bridge (mirrors the -M xlt memory map in
+ * xlt/qemu/patches/0002-hw-arm-add-xlt-machine.patch and 0004-...-smp.patch). Anything else is
+ * not a physical address the host can service: it must become a guest data abort, never an
+ * address_space_rw() (which aborts QEMU with exit(70) on an unassigned address). The GICR
+ * window is owned by the in-tree GIC model below, not by the host. */
+constexpr uint64_t kDevGicdBase = 0x08000000ull;
+constexpr uint64_t kDevGicdSize = 0x00010000ull;
+constexpr uint64_t kDevUartBase = 0x09000000ull;
+constexpr uint64_t kDevUartSize = 0x1000ull;
+constexpr uint64_t kDevFwCfgBase = 0x09020000ull;
+constexpr uint64_t kDevFwCfgSize = 0x18ull;
+constexpr uint64_t kDevPflashBase = 0x00000000ull;
+constexpr uint64_t kDevPflashSize = 128ull * 1024ull * 1024ull; /* both 64 MiB banks */
+constexpr uint64_t kDevVirtioBase = 0x0a000000ull;
+constexpr uint64_t kDevVirtioSize = 32ull * 0x200ull;
+constexpr uint64_t kDevPayloadBase = 0xf0000000ull;
+constexpr uint64_t kDevPayloadSize = 256ull * 1024ull * 1024ull; /* 0xF0000000..4GiB */
 
 bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
 {
@@ -57,8 +72,22 @@ bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
 
 bool xlt_device_window(uint64_t addr, unsigned size)
 {
-    return window_contains(addr, size, 0, kDevSpaceLimit);
+    const bool ok = window_contains(addr, size, kDevGicdBase, kDevGicdSize) ||
+                    window_contains(addr, size, kDevUartBase, kDevUartSize) ||
+                    window_contains(addr, size, kDevFwCfgBase, kDevFwCfgSize) ||
+                    window_contains(addr, size, kDevPflashBase, kDevPflashSize) ||
+                    window_contains(addr, size, kDevVirtioBase, kDevVirtioSize) ||
+                    window_contains(addr, size, kDevPayloadBase, kDevPayloadSize) ||
+                    window_contains(addr, size, kGicrBase, kGicrFrame * kGicrFrames);
+    if (!ok && std::getenv("XLT_DEV_LOG") != nullptr) {
+        static unsigned rejected = 0;
+        if (++rejected <= 48u || (rejected & 0xfffffu) == 0u)
+            std::fprintf(stderr, "xlt: DEV-REJECT addr=%016llx size=%u n=%u\n",
+                         (unsigned long long)addr, size, rejected);
+    }
+    return ok;
 }
+
 constexpr uint32_t kPageMask = 0xfff;
 
 P2Engine *g_engine = nullptr;
@@ -576,7 +605,8 @@ struct P2Engine::Impl {
     uint64_t redist_typer(unsigned frame) const
     {
         /* Affinity_Value in bits 63:32, Processor_Number valid, Last on the final frame. */
-        uint64_t typer = (static_cast<uint64_t>(frame) << 32) | 0x11ull;
+        uint64_t typer = (static_cast<uint64_t>(frame) << 32) |
+                         (static_cast<uint64_t>(frame) << 8) | 0x11ull;
         if (frame + 1 >= cpu_count)
             typer |= 1ull << 32;
         return typer;
@@ -617,8 +647,9 @@ struct P2Engine::Impl {
             if (off == 0x0000) {
                 value = gicd_ctlr;
             } else if (off == 0x0004) {
-                /* ITLines=8, CPUNumber=(cpu_count-1)<<5, DS. */
-                value = 0x037a0008u | (static_cast<uint32_t>(cpu_count - 1u) << 5);
+                /* Matches QEMU 8.2.2 GICv3 without security: ITLinesNumber=8, DS=1 and no
+                 * CPUNumber field (QEMU leaves it zero regardless of the vCPU count). */
+                value = 0x037a0008u;
             } else if (off == 0x0008) {
                 value = 0x0000043bu;
             } else if (off >= 0x0080 && off < 0x00a0) {
@@ -647,7 +678,7 @@ struct P2Engine::Impl {
             } else {
                 value = 0; /* RAZ/WI reserved offsets inside the 64 KiB frame */
             }
-        } else if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * cpu_count) {
+        } else if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * kGicrFrames) {
             const uint64_t frame_off = addr - kGicrBase;
             const unsigned frame = static_cast<unsigned>(frame_off / kGicrFrame);
             const uint64_t off = frame_off % kGicrFrame;
@@ -757,7 +788,7 @@ struct P2Engine::Impl {
             }
             return true;
         }
-        if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * cpu_count) {
+        if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * kGicrFrames) {
             const uint64_t frame_off = addr - kGicrBase;
             if (frame_off / kGicrFrame != cpu_index)
                 return true; /* foreign redistributor frame: RAZ/WI here */
@@ -2253,6 +2284,11 @@ struct P2Engine::Impl {
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr_pc, uint64_t fault_addr,
                            bool set_far_flag)
     {
+        if (std::getenv("XLT_FAULT_LOG") != nullptr)
+            std::fprintf(stderr, "xlt: SYNC_FAULT cpu=%u ec=%x iss=%x elr=%016llx far=%016llx "
+                                 "sctlr=%016llx\n", cpu_index, ec, iss,
+                         (unsigned long long)elr_pc, (unsigned long long)fault_addr,
+                         (unsigned long long)sctlr);
         exit_reason = JitExitReason::kSyncFault;
         pending_ec = ec;
         pending_iss = iss;
