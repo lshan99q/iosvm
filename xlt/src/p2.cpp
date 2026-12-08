@@ -92,6 +92,15 @@ constexpr uint32_t kPageMask = 0xfff;
 
 P2Engine *g_engine = nullptr;
 
+/* Registered vCPUs, in PSCI index order. SEV has to reach all of them; the cooperative
+ * scheduler runs on one host thread, so the registry needs no locking. */
+std::vector<P2Engine *> g_engines;
+
+/* Monotonic source of Inline-SoftTLB epochs. Never reuse a value: an epoch is namespaced by
+ * vCPU index and published into the shared JitTlbState, so a TLB entry filled by one vCPU can
+ * never match another vCPU's current epoch. */
+uint64_t g_tlb_epoch_seq = 1;
+
 /* Cooperative SMP: IC invalidation and the compiled-page index are process-wide because the
  * translated block cache is shared by every vCPU.  Any CPU's IC IVAU/IALLU must therefore
  * invalidate blocks that any other CPU may execute. */
@@ -157,8 +166,13 @@ uint64_t sext(uint64_t value, unsigned bits)
 
 } // namespace
 
+static void excl_invalidate_peers(uint64_t addr, uint32_t size);
+
 struct P2Engine::Impl {
     const HostOps *host = nullptr;
+    /* Back-pointer to the public object, so interpreter trampolines can bind the process-wide
+     * current-engine slot (g_engine) to this vCPU without a scheduler call. */
+    P2Engine *owner = nullptr;
     CpuRegs *regs = nullptr;
 
     /* System registers. */
@@ -378,6 +392,11 @@ struct P2Engine::Impl {
     unsigned cpu_index = 0;
     unsigned cpu_count = 1;
     bool slice_mode = false;
+    /* Per-vCPU architectural state (F3): the exclusive monitor and the event register belong to
+     * the guest PE, not to the host thread that happens to run its slice. */
+    ExclusiveMonitor excl;
+    bool event_flag = false;
+    uint64_t tlb_epoch_local = 0;
     bool wfi_stalled = false;
     bool off_requested = false;
 
@@ -1160,6 +1179,28 @@ struct P2Engine::Impl {
         entry.valid = true;
     }
 
+    /* The shared JitTlbState is referenced by an absolute symbol baked into every translated
+     * block, so it cannot be swapped per vCPU. Instead every vCPU owns a private epoch namespace
+     * (index << 40 | counter) and make_current() publishes the running vCPU's value: entries
+     * filled by another vCPU can never match. */
+    void publish_tlb_epoch()
+    {
+        if (soft_tlb == nullptr)
+            return;
+        if (tlb_epoch_local == 0)
+            tlb_epoch_local = g_tlb_epoch_seq++;
+        soft_tlb->tlb_epoch =
+            (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
+    }
+
+    void bump_tlb_epoch()
+    {
+        tlb_epoch_local = g_tlb_epoch_seq++;
+        publish_tlb_epoch();
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_flushes++;
+    }
+
     void invalidate_tlb()
     {
         generation++;
@@ -1167,9 +1208,8 @@ struct P2Engine::Impl {
         for (auto &entry : tlb)
             entry.valid = false;
         if (soft_tlb != nullptr) {
-            /* O(1) flush across all 3 Inline SoftTLB tables (zero memset). */
-            soft_tlb->tlb_epoch++;
-            soft_tlb->tlb_flushes++;
+            /* O(1) flush of this vCPU's Inline SoftTLB: only its epoch namespace advances. */
+            bump_tlb_epoch();
         }
     }
 
@@ -2324,7 +2364,7 @@ struct P2Engine::Impl {
         const bool set_far_flag = pending_set_far;
         exit_reason = JitExitReason::kNormal;
         /* Architectural exceptions clear the local exclusive monitor. */
-        exclusive_monitor().clear();
+        excl.clear();
         if (getenv("XLT_P2_FAULT") != nullptr && set_far_flag) {
             fprintf(stderr,
                     "P2FAULT(JIT) ec=%x pc=%llx far=%llx iss=%x el=%u sctlr=%llx ttbr0=%llx "
@@ -2486,6 +2526,11 @@ struct P2Engine::Impl {
 
     int step_one(std::string *error)
     {
+        /* Interpreter trampolines (exclusive monitor, event, sysregs) resolve through the
+         * process-wide current-engine slot; bind it so a directly driven engine (tests, unit
+         * harnesses) uses its own per-vCPU state instead of the shared fallback. */
+        g_engine = owner;
+        publish_tlb_epoch();
         cur_pc = regs->pc;
         if ((pstate & (1u << 20)) != 0) {
             deliver_illegal_state(cur_pc);
@@ -2599,6 +2644,12 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     : impl_(std::make_unique<Impl>())
 {
     impl_->host = host;
+    impl_->owner = this;
+    static bool peer_invalidator_installed = false;
+    if (!peer_invalidator_installed) {
+        peer_invalidator_installed = true;
+        xlt_excl_set_peer_invalidator(excl_invalidate_peers);
+    }
     impl_->regs = regs;
     impl_->sp_el1 = regs->sp;
     impl_->sp_el0 = 0;
@@ -2619,11 +2670,19 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     }
     impl_->force_flat = std::getenv("XLT_P2_FORCE") != nullptr;
     impl_->legacy_mmu_jit = legacy != nullptr;
+    g_engines.push_back(this);
     g_engine = this;
 }
 
 P2Engine::~P2Engine()
 {
+    impl_->excl.clear();
+    for (auto it = g_engines.begin(); it != g_engines.end(); ++it) {
+        if (*it == this) {
+            g_engines.erase(it);
+            break;
+        }
+    }
     if (g_engine == this)
         g_engine = nullptr;
 }
@@ -2706,12 +2765,56 @@ bool P2Engine::has_pending_fault() const
 void P2Engine::make_current()
 {
     g_engine = this;
+    /* A slice always starts with its own TLB epoch published, so a block that was linked
+     * against the shared JitTlbState cannot hit an entry filled by another vCPU. */
+    impl_->publish_tlb_epoch();
+    /* Trace one line per vCPU switch: enough to prove every vCPU runs its own slice without
+     * perturbing the schedule. */
+    static unsigned trace_cpu = ~0u;
+    if (std::getenv("XLT_SMP_TRACE") != nullptr && impl_->cpu_index != trace_cpu) {
+        trace_cpu = impl_->cpu_index;
+        std::fprintf(stderr, "XLTSMP cpu=%u tlb_epoch=%llx excl=%d event=%d\n", impl_->cpu_index,
+                     static_cast<unsigned long long>(impl_->tlb_epoch_local),
+                     impl_->excl.valid() ? 1 : 0, impl_->event_flag ? 1 : 0);
+    }
+}
+
+ExclusiveMonitor &P2Engine::excl()
+{
+    return impl_->excl;
+}
+
+void P2Engine::set_event()
+{
+    impl_->event_flag = true;
+}
+
+bool P2Engine::consume_event()
+{
+    const bool had = impl_->event_flag;
+    impl_->event_flag = false;
+    return had;
+}
+
+/* Called by xlt_excl_invalidate() after the storing vCPU invalidated its own monitor: every
+ * other vCPU watching this physical block must drop its reservation too. */
+static void excl_invalidate_peers(uint64_t addr, uint32_t size)
+{
+    for (P2Engine *engine : g_engines)
+        engine->excl().invalidate(addr, size);
+}
+
+void P2Engine::broadcast_event()
+{
+    for (P2Engine *engine : g_engines)
+        engine->impl_->event_flag = true;
 }
 
 void P2Engine::set_cpu(unsigned index, unsigned count)
 {
     impl_->cpu_index = index;
     impl_->cpu_count = count == 0 ? 1 : count;
+    impl_->publish_tlb_epoch();
 }
 
 unsigned P2Engine::cpu_index() const
@@ -2784,6 +2887,8 @@ void P2Engine::reset_for_cpu_on()
     s.in_exception = false;
     s.wait_yield = false;
     s.wfi_stalled = false;
+    s.excl.clear();
+    s.event_flag = false;
     s.timer_active = false;
     s.cntp_ctl = 0;
     s.cntv_ctl = 0;
@@ -3002,6 +3107,11 @@ bool p2_sysreg_read(uint32_t reg, uint64_t *value)
     return g_engine != nullptr && g_engine->sysreg_read(reg, value);
 }
 
+ExclusiveMonitor *xlt_engine_exclusive_monitor()
+{
+    return g_engine != nullptr ? &g_engine->excl() : nullptr;
+}
+
 bool p2_sysreg_write(uint32_t reg, uint64_t value)
 {
     return g_engine != nullptr && g_engine->sysreg_write(reg, value);
@@ -3151,12 +3261,25 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
 
     switch (insn.opcode) {
     case Opcode::kNop:
-    case Opcode::kWfe:
     case Opcode::kWfi:
         wait_yield = true;
         return true;
+    case Opcode::kWfe:
+        /* WFE only waits when the event register is clear; SEV/SEVL (or a wake-up from the
+         * GIC path) sets it. Consuming it must not change any guest-visible state. */
+        if (event_flag) {
+            event_flag = false;
+            return true;
+        }
+        wait_yield = true;
+        return true;
     case Opcode::kSev:
+        /* SEV signals the event register of every PE in the system. */
+        P2Engine::broadcast_event();
+        return true;
     case Opcode::kSevl:
+        event_flag = true;
+        return true;
     case Opcode::kYield:
     case Opcode::kIsb:
     case Opcode::kDsb:

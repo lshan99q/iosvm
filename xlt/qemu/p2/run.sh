@@ -7,6 +7,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 tcg="${XLT_TCG_QEMU:-/home/lshan/xlt/qemu-8.2.2-build/qemu-system-aarch64}"
 xlt="${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}"
+# Fixtures only run on the boot CPU; the knob lets the same parity suite also cover the
+# machine with 2/4 vCPUs registered (P2.5 SMP scaffolding). Defaults to the P2.1 baseline.
+smp="${XLT_P2_SMP:-1}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -35,7 +38,7 @@ run_qemu() {
     local net=()
     [[ "$accel" == tcg ]] && net=(-net none)
     timeout 30 "$qemu" -M "$machine" -accel "$accel" "${net[@]}" "$@" \
-        -cpu cortex-a76 -smp 1 -m 256M -kernel "$elf" -display none \
+        -cpu cortex-a76 -smp "$smp" -m 256M -kernel "$elf" -display none \
         -serial stdio -monitor none -no-reboot >"$out" 2>"$err" </dev/null || rc=$?
     echo "$rc"
 }

@@ -41,12 +41,12 @@ void test_exclusive_monitor()
     CHECK(!m.claim(0x1000, 8));
 
     m.reserve(0x1000, 8);
-    m.invalidate(0x1020, 8); // same 64-byte granule: a conflicting store
+    m.invalidate(0x1020, 8); // same 128-byte monitor block: a conflicting store
     CHECK(!m.valid());
     CHECK(!m.claim(0x1000, 8));
 
     m.reserve(0x1000, 8);
-    m.invalidate(0x1040, 8); // next granule: unrelated store
+    m.invalidate(0x1080, 8); // next 128-byte monitor block: unrelated store
     CHECK(m.valid());
     CHECK(m.claim(0x1000, 8));
 
@@ -135,18 +135,17 @@ void test_exclusive_jit()
     std::free(ram);
 }
 
-void test_va_alias_documented_deviation()
+void test_pa_keying_and_aliases()
 {
-    // SMP-0 keys reservations by guest VA, not PA. P2.1 has an alias at
-    // 0x80080000 -> 0x40200000; an exclusive through one address does not
-    // conflict with a store through the other. This is a deliberate P2.5
-    // deviation from SMP-PLAN's 64 B PA granularity, revisited in P3.
-    auto &m = exclusive_monitor();
+    // F3 keys reservations by translated PA with a 128-byte monitor block: two virtual aliases
+    // of the same physical page now hit the same reservation, matching ARM's monitor behaviour.
+    ExclusiveMonitor m;
     m.clear();
-    m.reserve(0x80080000, 8);
+    m.reserve(0x40200000, 8);
     CHECK(m.valid());
-    CHECK(!m.claim(0x40200000, 8));
-    CHECK(!m.claim(0x80080000, 8));
+    CHECK(m.claim(0x40200000, 8)); // same PA through any VA succeeds
+    m.reserve(0x40200000, 8);
+    CHECK(!m.claim(0x40201000, 8)); // different PA page still fails
 }
 
 void test_clrex_and_c_api()
@@ -162,7 +161,7 @@ void test_clrex_and_c_api()
     CHECK(xlt_excl_claim(0x6000, 4) == 0);
 
     xlt_excl_reserve(0x7000, 16);
-    xlt_excl_invalidate(0x7040, 8);
+    xlt_excl_invalidate(0x7080, 8); // next monitor block: no conflict
     CHECK(xlt_excl_claim_pair(0x7000, 8) == 1);
 }
 
@@ -172,7 +171,7 @@ int main()
 {
     test_exclusive_monitor();
     test_clrex_and_c_api();
-    test_va_alias_documented_deviation();
+    test_pa_keying_and_aliases();
     test_exclusive_jit();
     if (g_failures != 0) {
         std::fprintf(stderr, "exclusive_test: %d of %d checks failed\n", g_failures, g_checks);
