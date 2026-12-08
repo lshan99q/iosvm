@@ -107,11 +107,12 @@ void xlt_vec_rev(int op, unsigned eb, unsigned width, uint64_t alo, uint64_t ahi
 void xlt_vec_reduce(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
                     uint64_t *dlo, uint64_t *dhi);
 
-/* SADALP/UADALP: op 0 = signed, 1 = unsigned. seb is the source element size;
- * lanes is the source element count (8/16 for byte, 4/8 for half, 2/4 for word).
- * The destination lanes are twice as wide; pair sums are accumulated into the old
- * destination and truncated to the destination element width (no saturation:
- * the ISA has no saturating ADALP variant). */
+/* SADALP/UADALP: op bit 0 = unsigned (0 = signed). op bit 1 = plain pairwise add
+ * long (SADDLP/UADDLP): overwrite the destination instead of accumulating into it
+ * (SADDLP = 0, UADDLP = 2). seb is the source element size; lanes is the source
+ * element count (8/16 for byte, 4/8 for half, 2/4 for word). The destination lanes
+ * are twice as wide and the pair sums are truncated to the destination element width
+ * (no saturation: the ISA has no saturating ADALP/ADDLP variant). */
 void xlt_vec_adalp(int op, unsigned seb, unsigned lanes, uint64_t alo, uint64_t ahi,
                    uint64_t dlo, uint64_t dhi, uint64_t *olo, uint64_t *ohi);
 

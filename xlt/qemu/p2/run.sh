@@ -23,12 +23,14 @@ exc="$repo/xlt/build/fixtures/p2/exc.elf"
 irq="$repo/xlt/build/fixtures/p2/irq.elf"
 exc_off="$repo/xlt/build/fixtures/p2/exc-off.elf"
 sbfiz="$repo/xlt/build/fixtures/p2/sbfiz.elf"
+uaddlp="$repo/xlt/build/fixtures/p2/uaddlp.elf"
 [ -f "$mmu" ] || "$repo/xlt/tests/fixtures/p2/mmu/build.sh" >/dev/null
 [ -f "$semihost" ] || "$repo/xlt/tests/fixtures/p2/semihost/build.sh" >/dev/null
 [ -f "$exc" ] || "$repo/xlt/tests/fixtures/p2/exc/build.sh" >/dev/null
 [ -f "$irq" ] || "$repo/xlt/tests/fixtures/p2/irq/build.sh" >/dev/null
 [ -f "$exc_off" ] || "$repo/xlt/tests/fixtures/p2/exc-off/build.sh" >/dev/null
 [ -f "$sbfiz" ] || "$repo/xlt/tests/fixtures/p2/sbfiz/build.sh" >/dev/null
+[ -f "$uaddlp" ] || "$repo/xlt/tests/fixtures/p2/uaddlp/build.sh" >/dev/null
 
 # run_qemu <out> <err> <qemu> <machine> <accel> <elf> [extra...]
 run_qemu() {
@@ -107,5 +109,13 @@ sbfiz_out="$tmp/p2-sbfiz.out"
 timeout 10 "$repo/xlt/build/xlt" run "$sbfiz" >"$sbfiz_out" 2>"$tmp/p2-sbfiz.err" ||
     die "p2-sbfiz under xlt failed"
 grep -qx "sbfiz-ok" "$sbfiz_out" || die "p2-sbfiz: bad insert form"
+
+# t303 pairwise add long: TCG's semihosting output (stderr) is the reference.
+uaddlp_tcg_out="$tmp/p2-uaddlp.tcg"
+uaddlp_tcg_err="$tmp/p2-uaddlp.tcg.err"
+uaddlp_rc="$(run_qemu "$uaddlp_tcg_out" "$uaddlp_tcg_err" "$tcg" virt tcg "$uaddlp" -semihosting)"
+[ "$uaddlp_rc" -eq 1 ] || die "p2-uaddlp under TCG expected rc=1, got $uaddlp_rc"
+[ ! -s "$uaddlp_tcg_out" ] || die "p2-uaddlp under TCG unexpectedly wrote stdout"
+check_xlt p2-uaddlp "$uaddlp" "$uaddlp_tcg_err"
 
 echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity + pre-MMU SVC funnel)"
