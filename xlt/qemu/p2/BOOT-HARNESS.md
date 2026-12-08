@@ -64,8 +64,11 @@ Such a run is valid only for "how far does the firmware get and which instructio
 diagnostics. At the default 12G the single-vCPU firmware run stalls before the FP abort window;
 `--mem 7G` plus the DEBUG firmware assets reaches the real payload chain (26,628 B,
 `== XNULOADER v3 ==`, kernel entry at 839.88 s in t152); the 3.5 KB serial / `stp d8,d9` stop is
-historical (fixed in `1b4d96a`). `-M xlt` has no ramfb, so the harness is serial-only for that machine (no
-screenshots) and a home-screen PASS is impossible. P2.5 parity evidence requires SMP-1
+historical (fixed in `1b4d96a`). `-M xlt` instantiates `ramfb` itself (MACHINE-SPEC §3), so the
+harness's screendump path works for that machine as well; before P2.5 it captured the 640×480
+placeholder because the missing fw_cfg DT node kept `QemuRamfbDxe` from programming the panel
+(`p2/display-selftest.sh` is the payload-free check for that). The remaining gap for a home-screen
+PASS is SMP: P2.5 parity evidence requires SMP-1
 (cooperative four-vCPU) to land and a `--smp 4` run with the same assets; until then, do not
 compare single-vCPU results against `BOOT-BASELINE.md`. `--machine virt` behaviour is unchanged.
 

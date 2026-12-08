@@ -146,12 +146,14 @@ timestamps too (`[ <sec> ]:` lines) so the comparison does not depend on host sc
 
 Two capture modes exist and they mean different things:
 
-* **Serial-only acceptance (`-display none`)** — the mode P2.4/P2.5 use until ramfb is enabled.
-  It gates the four serial anchors and boot time; it cannot check the frame.
-* **ramfb mode (`-device ramfb` + fw_cfg)** — the mode P2.5 needs for screenshot parity. The
-  machine spec already creates fw_cfg with DMA (MACHINE-SPEC §3), so `-device ramfb` attaches
-  without machine changes; EDK2's `QemuRamfbDxe` exposes a GOP and the loader repoints it at
-  1125×2436 XR24. The QMP capture has exactly the guest-programmed *panel* size — QEMU does not
+* **Serial-only acceptance (`-display none`)** — still the mode for the four serial anchors and
+  boot time; it cannot check the frame.
+* **ramfb mode (`-display none` + the machine's own `ramfb`, optionally `-device ramfb`)** — the
+  mode P2.5 needs for screenshot parity. `-M xlt` creates fw_cfg with DMA *and* publishes the
+  `qemu,fw-cfg-mmio` DT node the firmware's fw_cfg client needs, and instantiates `ramfb` by
+  default (MACHINE-SPEC §3, patches/0003); without the node `QemuRamfbDxe` never writes `etc/ramfb`
+  and every capture is the 640×480 placeholder. With the node it exposes a GOP and the loader
+  repoints it at 1125×2436 XR24. The QMP capture has exactly the guest-programmed *panel* size — QEMU does not
   scale — so a different panel resolution is not comparable and must not be substituted. (The
   750×1624 size seen in the guest GL path is a separate IOSurface that the guest composites into
   the panel; it is P3 context, not an alternative capture size — see MACHINE-SPEC §10.4.)
@@ -170,9 +172,10 @@ gate; the repo has done screenshot sha256 equivalence before (docs/handover.md).
 (same size, identical non-black pixel fraction within 0.1%, mean absolute difference < 1 LSB) is a
 *diagnostic* for narrowing a diff, never a substitute for the byte comparison.
 
-Before capturing, verify the scanout path: the loader must not print `no display (QEMU without
--device ramfb)`, and the QEMU console must not warn about a missing ramfb/fw_cfg file. If either
-appears, the frame is black or stale and parity is meaningless.
+Before capturing, verify the scanout path: the loader must not print `no display`, and the first
+QMP `screendump` must not still be the 640×480 placeholder. The cheap way is
+`p2/display-selftest.sh`, which boots EDK2 alone and requires an 800×600+ frame with >=1% lit
+pixels. If either check fails, the frame is black or stale and parity is meaningless.
 
 ## 3. Device checklist
 

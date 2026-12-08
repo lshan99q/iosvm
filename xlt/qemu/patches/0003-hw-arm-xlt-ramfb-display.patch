@@ -1,0 +1,124 @@
+From bbf35570becbcbabfdec6becd3c221772baf4071 Mon Sep 17 00:00:00 2001
+From: lshan99q <lshan99q@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:34:05 +0800
+Subject: [PATCH] hw/arm: publish fw_cfg in the xlt device tree and add ramfb
+
+ArmVirtQemu links OvmfPkg's QemuFwCfgLibMmio, which finds the fw_cfg
+registers through the device-tree node compatible with
+"qemu,fw-cfg-mmio" instead of a built-in base address.  Without that node
+QemuFwCfgIsAvailable() stays false, QemuRamfbDxe exits with
+EFI_NOT_FOUND before it ever writes "etc/ramfb", and a QMP screendump
+only returns the 640x480 placeholder: -M xlt could not hand the payload a
+boot framebuffer, so MiniIOMobileFramebuffer reports no display.
+
+Add /fw-cfg@9020000 with the same layout as hw/arm/virt.c (data register
+at 0x09020000, selector at +8, DMA at +0x10, dma-coherent), and
+instantiate the ramfb display by default so the machine has a console and
+a screendump surface without an extra -device ramfb.  An explicit
+-device ramfb keeps working and is not duplicated.
+
+Verified with EDK2: QemuRamfbDxe now programs an 800x600 XR24 surface and
+QMP screendump returns the TianoCore boot logo, while the unpatched
+machine keeps the 640x480 placeholder for the whole boot.  The P1/P2
+fixture suites and the new p2/display-selftest.sh pass.
+---
+ hw/arm/xltm.c | 48 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
+index a2c4ba8..e9ec9bf 100644
+--- a/hw/arm/xltm.c
++++ b/hw/arm/xltm.c
+@@ -10,6 +10,8 @@
+ #include "qemu/error-report.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
++#include "qemu/option.h"
++#include "qemu/config-file.h"
+ #include "qemu/timer.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+@@ -20,6 +22,7 @@
+ #include "hw/char/pl011.h"
+ #include "hw/display/ramfb.h"
+ #include "hw/irq.h"
++#include "hw/sysbus.h"
+ #include "hw/loader.h"
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/qdev-properties.h"
+@@ -38,6 +41,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(XltMachineState, XLT_MACHINE)
+ #define XLT_RAM_BASE 0x40000000ULL
+ #define XLT_UART_BASE 0x09000000ULL
+ #define XLT_FW_CFG_BASE 0x09020000ULL
++#define XLT_FW_CFG_SIZE 0x18ULL
+ #define XLT_GIC_DIST_BASE 0x08000000ULL
+ #define XLT_GIC_REDIST_BASE 0x080A0000ULL
+ #define XLT_PFLASH_BASE 0x00000000ULL
+@@ -496,6 +500,23 @@ static void xltm_build_fdt(XltMachineState *s)
+     qemu_fdt_setprop_cells(fdt, "/pl011@9000000", "interrupts",
+                            GIC_FDT_IRQ_TYPE_SPI, 1, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
+ 
++    /*
++     * ArmVirtQemu's QemuFwCfgLibMmio finds the fw_cfg registers through this
++     * node (FdtClient->FindCompatibleNodeReg("qemu,fw-cfg-mmio")), and every
++     * fw_cfg consumer silently degrades to "not available" without it: the
++     * firmware's QemuRamfbDxe then returns EFI_NOT_FOUND before it ever
++     * writes "etc/ramfb", so QMP screendump only reports "Guest has not
++     * initialized the display".  The node layout matches hw/arm/virt.c:
++     * data register at the base, selector at +8, DMA at +0x10; the 0x18
++     * size is what lets the library enable the DMA interface.
++     */
++    qemu_fdt_add_subnode(fdt, "/fw-cfg@9020000");
++    qemu_fdt_setprop_string(fdt, "/fw-cfg@9020000", "compatible",
++                            "qemu,fw-cfg-mmio");
++    qemu_fdt_setprop_sized_cells(fdt, "/fw-cfg@9020000", "reg",
++                                 2, XLT_FW_CFG_BASE, 2, XLT_FW_CFG_SIZE);
++    qemu_fdt_setprop(fdt, "/fw-cfg@9020000", "dma-coherent", NULL, 0);
++
+     qemu_fdt_add_subnode(fdt, "/flash@0");
+     qemu_fdt_setprop_string(fdt, "/flash@0", "compatible", "cfi-flash");
+     qemu_fdt_setprop_sized_cells(fdt, "/flash@0", "reg",
+@@ -531,6 +552,14 @@ static void xltm_build_fdt(XltMachineState *s)
+                           &address_space_memory);
+ }
+ 
++static int xltm_has_user_ramfb(void *opaque, QemuOpts *opts, Error **errp)
++{
++    if (g_strcmp0(qemu_opt_get(opts, "driver"), "ramfb") == 0) {
++        *(bool *)opaque = true;
++    }
++    return 0;
++}
++
+ static void xltm_init(MachineState *machine)
+ {
+     XltMachineState *s = XLT_MACHINE(machine);
+@@ -587,6 +616,25 @@ static void xltm_init(MachineState *machine)
+                                      &address_space_memory);
+     fw_cfg_add_i16(s->fw_cfg, FW_CFG_NB_CPUS, (uint16_t)machine->smp.cpus);
+ 
++    /*
++     * The guest loader programs "etc/ramfb" as soon as that fw_cfg file
++     * exists.  Instantiate the ramfb display by default so -M xlt has a
++     * console/screendump surface without an extra -device ramfb; keep the
++     * explicit device working by not adding a second one when the user
++     * already asked for it.
++     */
++    {
++        bool user_ramfb = false;
++
++        qemu_opts_foreach(qemu_find_opts("device"), xltm_has_user_ramfb,
++                          &user_ramfb, &error_fatal);
++        if (!user_ramfb) {
++            DeviceState *ramfb = qdev_new(TYPE_RAMFB_DEVICE);
++
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(ramfb), &error_fatal);
++        }
++    }
++
+     s->sysregs.current_el = 4;
+     memset(&s->regs, 0, sizeof(s->regs));
+ 
+-- 
+2.51.0
+

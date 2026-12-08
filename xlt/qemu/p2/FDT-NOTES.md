@@ -59,7 +59,7 @@ hard-coded in the loader and must match the machine's memory map, not its DTB.
 | `/virtio_mmio@...` compatible `virtio,mmio`, `reg` = 16 bytes | `VirtioFdtDxe` | no virtio transports → the ESP (and any virtio disk) is invisible. The driver asserts `RegSize == 16` and calls `VirtioMmioInstallDevice(base, handle)` per node (`OvmfPkg/Fdt/VirtioFdtDxe/VirtioFdtDxe.c:84`, `:127`); `interrupts` is ignored. |
 | `/psci` compatible `arm,psci-0.2`, `method = "hvc"` | `ArmVirtPsciResetSystemLib` | the reset/shutdown library finds no method and does nothing (`ArmVirtPkg/Library/ArmVirtPsciResetSystemLib/ArmVirtPsciResetSystemLib.c:51-67`, `:95-108`). With `method = "hvc"` the driver issues `PSCI SYSTEM_RESET`(0x84000009) / `SYSTEM_OFF`(0x84000008) as HVC calls. QEMU's node lists `"arm,psci-1.0", "arm,psci-0.2", "arm,psci"`, so the `0.2` match succeeds. |
 | `/chosen/stdout-path` | `FdtSerialPortAddressLib` | see the PL011 row; without it the firmware picks no console. |
-| `/fw-cfg@9020000` | — | not required for boot. EDK2's `QemuFwCfgLib` talks to the fixed MMIO base (`0x09020000`); `QemuRamfbDxe` needs the **device**, not the node (`OvmfPkg/QemuRamfbDxe/QemuRamfb.c:260` looks up the `etc/ramfb` file through fw_cfg). |
+| `/fw-cfg@9020000` compatible `qemu,fw-cfg-mmio`, `reg` = base `0x09020000` + size `0x18`, `dma-coherent` | `QemuFwCfgLibMmio` → `QemuRamfbDxe` | the library finds the registers with `FdtClient->FindCompatibleNodeReg(FdtClient, "qemu,fw-cfg-mmio", …)` and leaves both addresses zero, so `QemuFwCfgIsAvailable()` is FALSE; `QemuRamfbDxe` exits with `EFI_NOT_FOUND` before writing `etc/ramfb` (`OvmfPkg/QemuRamfbDxe/QemuRamfb.c`, "Ramfb: no FwCfg") and the screendump stays the 640×480 placeholder. The `ramfb` *device* itself only needs `fw_cfg_find()`, but the firmware's fw_cfg client needs the node. |
 | `/pcie@...` | PCIe host bridge enumeration | with `virt`'s default `-drive if=virtio`, the ESP is a **virtio-pci** disk; without a `/pcie` node EDK2 never enumerates it and boots to the UEFI Shell instead. Verified empirically (§4, T1 vs A). |
 | `/cpus`, `/cpus/cpu@0`, optional `cpu-map` | MP services / topology | boot works with a single `cpu@0` node; `cpu-map` is optional (T3 removed it and the stack still booted). |
 | `/pmu`, `/its`, `/platform-bus`, `/pl031` | optional drivers | none needed for the payload: T3 removed all four and the stack still reached the loader. |
@@ -268,8 +268,13 @@ does. The path is entirely fw_cfg-based:
 * If either half is missing, the loader prints `no display (QEMU without -device ramfb)` and
   the kernel still boots; SpringBoard then draws into memory nobody scans out.
 
-Adding fw_cfg + `-device ramfb` to `-M xlt` is cheap (both are device models that already exist
-in QEMU); the DT node for fw_cfg is optional, but harmless and matches `virt`.
+`-M xlt` publishes the fw_cfg DT node (`/fw-cfg@9020000`, data `0x09020000`, size `0x18`,
+`dma-coherent`) and instantiates `ramfb` by default, because the firmware's fw_cfg client is
+DT-driven: without the node `QemuFwCfgIsAvailable()` is FALSE and `QemuRamfbDxe` never publishes a
+GOP, no matter that the device exists (patches/0003-hw-arm-xlt-ramfb-display.patch; the earlier
+"the node is optional" claim in this file was wrong and only survived the P2.4 reduced-DT runs
+because they never looked at the display). `p2/display-selftest.sh` is the payload-free gate: it
+boots EDK2 alone and requires an 800×600+ frame with >=1% lit pixels from QMP `screendump`.
 
 ## 7. PSCI
 

@@ -25,7 +25,8 @@ task brief are called out explicitly.
   §9; no PCIe host bridge is modelled in P2.4.
 * PSCI is the `HVC` conduit; the machine answers the 32-bit and 64-bit function IDs listed in §7.
 * Display is not required for P2.4: serial-only (`-display none`) is the acceptance path, and the
-  fw_cfg device is created so that `-device ramfb` can be enabled in P2.5 without a machine change.
+  fw_cfg device and its DT node are created so that the firmware can find fw_cfg, and the machine
+  instantiates `ramfb` itself in P2.5 (no command-line change needed).
 
 ## 1. Address map
 
@@ -209,12 +210,28 @@ cheap, matches `virt`, and makes the display path work later without touching th
   to `-M xlt` with no additional machine code.
 * EDK2's `QemuRamfbDxe` turns that file into a GOP (OvmfPkg/QemuRamfbDxe/QemuRamfb.c:255-260), and
   the xnuloader writes its own 1125×2436 configuration through the same file.
-* P2.4's acceptance run is `-display none` + serial. If `-device ramfb` is absent the loader prints
-  `no display (QEMU without -device ramfb)` and the kernel still boots; SpringBoard rendering is a
-  P2.5 concern (screenshot parity).
+* P2.4's acceptance run is `-display none` + serial. If the loader finds no GOP it prints
+  `no display` and the kernel still boots; SpringBoard rendering is a P2.5 concern (screenshot
+  parity).
 
-Do not add the fw_cfg DT node unless it is wanted for cosmetic parity with `virt`; EDK2's
-`QemuFwCfgLib` uses the fixed MMIO base, and the reduced-DT boots in FDT-NOTES §4 ran without it.
+The machine also instantiates the `ramfb` display by default, so `-display none` plus a QMP
+screendump always has a console, and P2.5 does not have to add `-device ramfb` on the command line
+(an explicit `-device ramfb` is still honoured and is not duplicated; the machine scans the
+remaining `-device` options with `qemu_opts_foreach()` and skips its own). The device stays a
+dynamic sysbus child (`machine_class_allow_dynamic_sysbus_dev()`), which is what makes the
+`graphic_console_init(dev, 0, …)` in `hw/display/ramfb-standalone.c:41` map to console 0.
+
+The fw_cfg **device-tree node is required**, not cosmetic: ArmVirtQemu links `OvmfPkg`'s
+`QemuFwCfgLibMmio`, whose `QemuFwCfgInitialize()` finds the registers with
+`FdtClient->FindCompatibleNodeReg(FdtClient, "qemu,fw-cfg-mmio", …)`
+(`OvmfPkg/Library/QemuFwCfgLib/QemuFwCfgLibMmio.c`) and leaves both addresses zero when the node is
+missing. `QemuFwCfgIsAvailable()` then returns FALSE, `QemuRamfbDxe` bails out with
+`EFI_NOT_FOUND` *before* it writes `etc/ramfb` (`OvmfPkg/QemuRamfbDxe/QemuRamfb.c`, "Ramfb: no
+FwCfg"), EDK2 reports `Error: Image at … start failed: Not Found`, and a QMP screendump can only
+ever return QEMU's 640×480 placeholder. The machine therefore publishes `/fw-cfg@9020000` (data
+`0x09020000`, `size 0x18`, `dma-coherent`), the same shape `hw/arm/virt.c` emits; see
+`patches/0003-hw-arm-xlt-ramfb-display.patch`. The reduced-DT boots in FDT-NOTES §4 only exercised
+serial markers and so could not observe this.
 
 ## 4. Boot handoff
 
@@ -512,9 +529,13 @@ directory are already there (`hw/nvram/fw_cfg.c:1177-1205`).
   `etc/table-loader` is intentionally absent, which is what puts EDK2's `PlatformHasAcpiDtDxe` on
   the DeviceTree path instead of ACPI ([FDT-NOTES.md](FDT-NOTES.md) §7). `etc/system-states` is
   only for S3 and `etc/e820` is x86-only; neither is needed.
-* The fw_cfg DT node is optional: EDK2's `QemuFwCfgLib` and the ramfb device use the fixed MMIO
-  base, and the reduced-DT boots in [FDT-NOTES.md](FDT-NOTES.md) §4 ran without the node. Add it
-  only if a future driver starts probing by DT.
+* The fw_cfg DT node is **mandatory** for the firmware we boot. The `ramfb` *device* uses
+  `fw_cfg_find()`, but EDK2's `QemuRamfbDxe` first calls `QemuFwCfgIsAvailable()`, and
+  `QemuFwCfgLibMmio` only finds the registers through the DT node compatible with
+  `qemu,fw-cfg-mmio` (§3). Without `/fw-cfg@9020000` the file is never written, `QemuRamfbDxe`
+  returns `EFI_NOT_FOUND`, and the screenshot gate sees the 640×480 placeholder even though fw_cfg
+  and the ramfb device both exist. Publish the node (data `0x09020000`, `size 0x18`, `dma-coherent`)
+  as `hw/arm/virt.c` does.
 
 ### 10.4 Framebuffer and screendump
 
@@ -542,6 +563,11 @@ directory are already there (`hw/nvram/fw_cfg.c:1177-1205`).
   written `etc/ramfb` already (otherwise QMP returns `no surface`); the VM must be running and QMP
   must be in the `qmp_capabilities` state. No `device` argument is needed. The default output is PPM;
   `-display none` is fine because the console is software-only — no host window is required.
+* **Machine default.** `-M xlt` instantiates `ramfb` itself (§3), so `-display none` is enough both
+  for `boot.sh` and for `p2/display-selftest.sh`, a payload-free gate (EDK2 only, no 12 GiB image)
+  that polls `screendump` and passes once the surface is at least 800×600 with >=1% lit pixels —
+  the size EDK2's `QemuRamfbDxe` programs. It fails on the 640×480 placeholder, which is exactly
+  what a missing fw_cfg DT node produces.
 * **Harness check** ([BOOT-HARNESS.md](BOOT-HARNESS.md)): capture PPM via QMP, convert to PNG, crop,
   then require both PNG ≥ 30,000 bytes and a lit fraction ≥ 0.5 %, where "lit" means a pixel whose
   maximum channel is > 32. The size test alone false-positived on a 67,975-byte black-noise frame,

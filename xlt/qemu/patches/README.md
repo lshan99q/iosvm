@@ -18,6 +18,12 @@ done
   callback (`xltm_irq_handler` -> `xlt_engine_set_irq`, INTID 33), and the
   P2.4 firmware-mode pflash/DTB/fw_cfg/virtio-mmio devices.  The P2.4 EDK2
   boot gate is not yet met; see `xlt/qemu/p2/P2.4-STATUS.md`.
+- `0003-hw-arm-xlt-ramfb-display.patch`: publishes the `qemu,fw-cfg-mmio` DT
+  node (the firmware's DT-driven fw_cfg client needs it before
+  `QemuRamfbDxe` will program `etc/ramfb`) and instantiates `ramfb` by
+  default, so `-M xlt` has a real framebuffer for QMP screendumps.  See
+  `xlt/qemu/p2/MACHINE-SPEC.md` §3/§10.3-10.4 and
+  `reports/xlt-p25-framebuffer.md`.
 
 `xlt/qemu/build-xlt.sh` performs this sequence on a disposable copy in
 `$QEMU_WORK_DIR/qemu-8.2.2-xlt`, so the pristine tree stays untouched. On a
