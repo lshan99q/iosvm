@@ -605,10 +605,16 @@ struct P2Engine::Impl {
     uint64_t redist_typer(unsigned frame) const
     {
         /* Affinity_Value in bits 63:32, Processor_Number valid, Last on the final frame. */
+        /* GICR_TYPER layout: Affinity_Value in 63:32, Processor_Number in 31:8,
+         * bit 4 Last (set only on the final redistributor frame), bit 0 always 1.
+         * With a single vCPU the old encoding also set bit 32, which firmware reads
+         * as Affinity_Value 1: its GICv3 driver then rejects its own redistributor,
+         * never enables the timer PPI and the DXE core idles forever after the
+         * TianoCore splash. */
         uint64_t typer = (static_cast<uint64_t>(frame) << 32) |
-                         (static_cast<uint64_t>(frame) << 8) | 0x11ull;
+                         (static_cast<uint64_t>(frame) << 8) | 0x1ull;
         if (frame + 1 >= cpu_count)
-            typer |= 1ull << 32;
+            typer |= 1ull << 4;
         return typer;
     }
 
