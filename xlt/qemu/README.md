@@ -437,34 +437,40 @@ from stale bytes is a correctness bug, so invalidation must cover both writers:
 ## Translation cache on disk
 
 Re-translating the kernel and SpringBoard on every boot is the largest avoidable cost of a boot,
-so xlt's block cache has a persistent form. The key is a pair of hashes, never a path:
+so the JIT object cache has a persistent form. Every guest region is compiled into a position
+independent, relocatable PIC ELF object (`xlt/src/jit.cpp`), and the disk cache stores those objects byte for byte in one append-only pack:
 
 ```
-cache_root/<sha256(payload) : 16 bytes hex>/<abi_hash : 16 bytes hex>/
-    index.bin     header + block directory
-    blocks.bin    code bytes, one record per block
+cache_dir/pack.bin     header + records {key, insns, tier, page count, CRC32, ELF object}
+cache_dir/cache.lock   flock(2) guard shared by every process using the directory
 ```
 
-- `abi_hash` covers everything that changes generated code without changing guest bytes: xlt
-  version, LLVM major version, host CPU features used, guest page size, the exit-ABI number, and
-  the set of reserved host registers.
-- Each block record stores the guest physical address and flags (EL, single-step) it was
-  translated for, the length and a `sha256` of the guest bytes it covers, the host code bytes, and
-  a relocation list. The record is valid only if re-hashing the guest bytes at the recorded address
-  matches; otherwise it is discarded and retranslated.
-- Relocations exist because M1 codegen embeds absolute host addresses (RAM base, helper function
-  pointers, block-table entries). Kinds: `REL_HOST_IMM64` (patch the host pointer),
-  `REL_RAM_OFFSET` (host = `ram_host + offset`), `REL_BLOCK_SLOT` (patch a block-table slot). The
-  loader patches them at map time; a future PIC codegen using a reserved base register would drop
-  the first and second kinds.
-- Writes are `write(tmp) + fsync + rename`, and a header checksum protects against a truncated
-  file. A corrupt or unreadable cache is a warning, never an error: xlt deletes the entry and
-  translates.
-- Location: `$XLT_CACHE_DIR`, else `$XDG_CACHE_HOME/xlt`, else `~/.cache/xlt`. `XLT_CACHE=0`
-  disables reads and writes. The guest image hash comes from the bytes the loader consumed, so a
-  changed kernel or ramdisk invalidates the cache by construction.
-
-Self-modifying code invalidates both levels (memory and disk) per page.
+- Cache directory: `$XLT_CACHE_DIR`, else `$XDG_CACHE_HOME/xlt`, else `~/.cache/xlt`.
+  `XLT_CACHE=off` (also `0` / `false`) disables reads and writes; on is the default.
+  `xlt cache info` prints directory, enabled state, version tag, entry count and pack size,
+  `xlt cache clear` removes `pack.bin` and the lock file.
+- Key = SHA-256 of (engine identity, guest VA, translation tier, config flags, page count,
+  SHA-256 of the exact 4 KiB guest code page plus up to four extra flat-mode pages). It is a hash,
+  never a path.
+- Engine identity is the GNU build-id of the running binary (`/proc/self/exe`) — the `xlt` CLI, or
+  the QEMU binary `libxlt.a` is linked into — with a size/mtime fallback for toolchains without
+  build-ids. A rebuilt engine therefore never loads objects produced by a different code
+  generator; `XLT_CACHE_TAG=<text>` appends an extra manual tag for forced invalidation.
+- Config flags cover `jit_mmu`, the current `mmu_mode` (EL0/EL1, read/write) and the SoftTLB /
+  TLB-state / chain-state pointers, so an engine whose block exit ABI or helpers changed misses
+  instead of loading an incompatible object.
+- The guest page digest gives automatic invalidation on firmware, kernel, kext or ramdisk
+  changes, on self-modifying stores (the JIT-MMU store path bumps `code_epoch` and re-hashes the
+  page), on `IC IVAU`/`IALLU`, and on every `TLBI`/`DC` maintenance that invalidates the page.
+- Lookups `mmap` the pack read-only and verify the record with CRC32; a hit re-adds the object to
+  the single LLJIT under the `ResourceTracker` of the current `code_epoch`, so epoch reclamation
+  still frees it. A cold miss first looks for the *Hot* (tier-2) object of the same region and
+  loads it directly, so a second boot executes optimized code with zero promotions and zero
+  recompiles.
+- Writes are batched (256 records) and flushed at exit; a corrupt or unreadable record is skipped,
+  never fatal. When `pack.bin` reaches the 512 MiB cap (`XLT_CACHE_MAX_MB`) new records are no
+  longer appended until it is cleared.
+- Both `--stats` and the `XLTCACHE` line report `disk_hits` and `disk_writes`.
 
 ## Limits and non-goals
 
