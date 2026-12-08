@@ -109,6 +109,8 @@ struct CodeCacheStats {
     uint64_t chain_misses = 0;
     uint64_t chain_flushes = 0;
     uint64_t tier0_blocks = 0;
+    uint64_t disk_cache_hits = 0;
+    uint64_t disk_cache_writes = 0;
 };
 
 /* A host-neutral translation engine over one flat guest RAM window. */

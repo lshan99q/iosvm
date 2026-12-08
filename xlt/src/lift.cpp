@@ -82,6 +82,8 @@ struct Region {
     bool jit_mmu = false;
     bool mmu_on = false;
     bool soft_tlb = false;
+    uint8_t mmu_mode = 0;
+    bool has_tlb_state = false;
     uint64_t page_base = 0;
     uint64_t page_end = 0;
     uint64_t pa_page = 0;
@@ -182,6 +184,11 @@ Value *c32(Region &r, uint32_t v)
 Value *cpuField(Region &r, unsigned off)
 {
     return r.B.CreateGEP(i8T(r), r.cpu_arg, c64(r, off));
+}
+
+GlobalVariable *externSym(Region &r, const char *name, Type *ty)
+{
+    return cast<GlobalVariable>(r.M->getOrInsertGlobal(name, ty));
 }
 
 /* Lazy register materialization: allocate and load a guest register slot into the entry
@@ -932,10 +939,7 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     Value *cmp_tag = buildCmpTag(r, addr, span_bytes, &va_page);
     Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
     if (is_write && notify_exclusive) {
-        GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
-        if (!active)
-            active = new GlobalVariable(*r.M, i32T(r), false, GlobalValue::ExternalLinkage, nullptr,
-                                        "xlt_excl_active");
+        GlobalVariable *active = externSym(r, "xlt_excl_active", i32T(r));
         Value *armed = r.B.CreateZExt(r.B.CreateAlignedLoad(i32T(r), active, Align(4)), i64T(r));
         diff = r.B.CreateOr(diff, armed);
     }
@@ -1119,10 +1123,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
         return;
     }
     if (notify_exclusive) {
-        GlobalVariable *active = r.M->getGlobalVariable("xlt_excl_active");
-        if (!active)
-            active = new GlobalVariable(*r.M, i32T(r), false, GlobalValue::ExternalLinkage, nullptr,
-                                        "xlt_excl_active");
+        GlobalVariable *active = externSym(r, "xlt_excl_active", i32T(r));
         Value *armed = r.B.CreateAlignedLoad(i32T(r), active, Align(4));
         Value *need = r.B.CreateICmpNE(armed, c32(r, 0));
         BasicBlock *invbb = BasicBlock::Create(r.C, "x.inv", r.F);
@@ -3662,16 +3663,15 @@ void finalizeRegion(Region &r)
             can_chain_phi->addIncoming(r.B.getInt1(e.chainable), e.from_bb);
     }
 
-    /* P3.5 direct patchable static-target jump slots: if every chainable exit in this
-     * region has a compile-time constant target VA, allocate permanent JitDirectEdge
-     * slot(s) from JitChainState::direct_edges[] to bypass the 16K hash + key_va check. */
+    /* P3.5/t249 direct patchable static-target jump slots: if every chainable exit in this
+     * region has a compile-time constant target VA, embed self-contained JitDirectEdge slot(s)
+     * in this object's own .data section (RIP-relative, position-independent, zero pool cap). */
     bool use_direct_edge = false;
-    uint32_t single_edge_id = kNoDirectEdge;
-    PHINode *edge_id_phi = nullptr;
-    auto *cs_host = static_cast<JitChainState *>(r.chain_state_addr);
-    if (cs_host != nullptr && any_chainable) {
+    Value *single_edge_gv = nullptr;
+    PHINode *edge_ptr_phi = nullptr;
+    if (r.chain_state_addr != nullptr && any_chainable) {
         bool all_const = true;
-        std::unordered_map<uint64_t, uint32_t> unique_targets;
+        std::unordered_map<uint64_t, GlobalVariable *> unique_targets;
         for (auto &e : r.exits) {
             if (!e.chainable)
                 continue;
@@ -3680,30 +3680,36 @@ void finalizeRegion(Region &r)
                 all_const = false;
                 break;
             }
-            unique_targets.emplace(ci->getZExtValue(), kNoDirectEdge);
+            unique_targets.emplace(ci->getZExtValue(), nullptr);
         }
-        if (all_const && !unique_targets.empty() &&
-            cs_host->next_direct_edge + unique_targets.size() <= kDirectEdges) {
+        if (all_const && !unique_targets.empty()) {
+            StructType *edge_st =
+                StructType::get(r.C, {i64T(r), i64T(r), ptrT(r), i64T(r)}, false);
+            unsigned idx = 0;
             for (auto &kv : unique_targets) {
-                uint32_t eid = cs_host->next_direct_edge++;
-                cs_host->direct_edges[eid].key_epoch = 0;
-                cs_host->direct_edges[eid].expected_va = kv.first;
-                cs_host->direct_edges[eid].fn = nullptr;
-                cs_host->direct_edges[eid].insns = 0;
-                kv.second = eid;
+                Constant *init = ConstantStruct::get(
+                    edge_st, {ConstantInt::get(i64T(r), 0), ConstantInt::get(i64T(r), kv.first),
+                              ConstantPointerNull::get(PointerType::getUnqual(r.C)),
+                              ConstantInt::get(i64T(r), 0)});
+                auto *gv = cast<GlobalVariable>(
+                    r.M->getOrInsertGlobal("xlt.de." + std::to_string(idx++), edge_st));
+                gv->setLinkage(GlobalValue::InternalLinkage);
+                gv->setInitializer(init);
+                gv->setAlignment(Align(32));
+                kv.second = gv;
             }
             use_direct_edge = true;
             if (unique_targets.size() == 1) {
-                single_edge_id = unique_targets.begin()->second;
+                single_edge_gv = unique_targets.begin()->second;
             } else {
-                edge_id_phi = r.B.CreatePHI(i32T(r), (unsigned)r.exits.size(), "edge.id");
+                edge_ptr_phi = r.B.CreatePHI(ptrT(r), (unsigned)r.exits.size(), "edge.ptr");
                 for (auto &e : r.exits) {
-                    uint32_t eid = kNoDirectEdge;
+                    Value *ep = ConstantPointerNull::get(PointerType::getUnqual(r.C));
                     if (e.chainable) {
                         uint64_t tva = cast<ConstantInt>(e.next_pc)->getZExtValue();
-                        eid = unique_targets[tva];
+                        ep = unique_targets[tva];
                     }
-                    edge_id_phi->addIncoming(c32(r, eid), e.from_bb);
+                    edge_ptr_phi->addIncoming(ep, e.from_bb);
                 }
             }
         }
@@ -3758,9 +3764,9 @@ void finalizeRegion(Region &r)
         return;
     }
 
-    /* P3.4 direct tail-call block chaining: probe JitChainState::slots[] and jump
-     * directly into the next hot block via `musttail` without returning to C++. */
-    Value *cs = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.chain_state_addr), ptrT(r));
+    /* P3.4 direct tail-call block chaining: probe JitChainState::slots[] or local
+     * JitDirectEdge and jump directly into the next block via `musttail`. */
+    Value *cs = externSym(r, "xlt_sym_chain_state", i8T(r));
     Value *budget_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, budget)));
     Value *budget = r.B.CreateAlignedLoad(i64T(r), budget_p, Align(8));
     Value *try_chain = r.B.CreateICmpNE(budget, c64(r, 0));
@@ -3775,7 +3781,6 @@ void finalizeRegion(Region &r)
 
     r.B.SetInsertPoint(probe_bb);
     Value *ent = nullptr;
-    Value *edge_id_val = nullptr;
     size_t fn_off = offsetof(JitChainEntry, fn);
     size_t insns_off = offsetof(JitChainEntry, insns);
     Value *active_ep = r.B.CreateAlignedLoad(
@@ -3784,18 +3789,7 @@ void finalizeRegion(Region &r)
     if (use_direct_edge) {
         fn_off = offsetof(JitDirectEdge, fn);
         insns_off = offsetof(JitDirectEdge, insns);
-        if (edge_id_phi != nullptr) {
-            edge_id_val = edge_id_phi;
-            Value *edges_base =
-                r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, direct_edges)));
-            Value *edge_off =
-                r.B.CreateShl(r.B.CreateZExt(edge_id_val, i64T(r)), c64(r, 5));
-            ent = r.B.CreateGEP(i8T(r), edges_base, edge_off);
-        } else {
-            edge_id_val = c32(r, single_edge_id);
-            ent = r.B.CreateIntToPtr(
-                c64(r, (uint64_t)(uintptr_t)&cs_host->direct_edges[single_edge_id]), ptrT(r));
-        }
+        ent = edge_ptr_phi != nullptr ? (Value *)edge_ptr_phi : single_edge_gv;
         Value *key_ep = r.B.CreateAlignedLoad(
             i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitDirectEdge, key_epoch))),
             Align(8));
@@ -3836,7 +3830,7 @@ void finalizeRegion(Region &r)
     if (use_direct_edge) {
         Value *pend_p =
             r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, pending_patch_edge)));
-        r.B.CreateAlignedStore(edge_id_val, pend_p, Align(4));
+        r.B.CreateAlignedStore(ent, pend_p, Align(8));
     }
     Value *cmiss_p = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, chain_misses)));
     r.B.CreateAlignedStore(
@@ -3863,8 +3857,19 @@ void buildEntry(Region &r, uint64_t entry_pc)
     r.unlikely_md = MDNode::get(r.C, {MDString::get(r.C, "branch_weights"),
                                       ConstantAsMetadata::get(w_lo),
                                       ConstantAsMetadata::get(w_hi)});
-    r.ram_base = r.B.CreateIntToPtr(c64(r, (uint64_t)r.ram), ptrT(r));
-    if (r.soft_tlb && r.tlb_table_addr != nullptr && r.tlb_epoch_addr != nullptr) {
+    r.ram_base = externSym(r, "xlt_sym_ram", i8T(r));
+    if (r.soft_tlb && r.has_tlb_state && r.mmu_mode >= 1 && r.mmu_mode <= 3) {
+        Value *ts = externSym(r, "xlt_sym_tlb_state", i8T(r));
+        const size_t tbl_off = offsetof(JitTlbState, tables) +
+                               static_cast<size_t>(r.mmu_mode - 1) * sizeof(JitTlbEntry) *
+                                   kSoftTlbEntries;
+        r.tlb_base = tbl_off == 0 ? ts : r.B.CreateGEP(i8T(r), ts, c64(r, tbl_off));
+        Value *ep_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_epoch)));
+        r.tlb_epoch = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        if (r.tlb_hits_addr != nullptr) {
+            r.tlb_hits_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_hits)));
+        }
+    } else if (r.soft_tlb && r.tlb_table_addr != nullptr && r.tlb_epoch_addr != nullptr) {
         r.tlb_base = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_table_addr), ptrT(r));
         Value *ep_ptr = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_epoch_addr), ptrT(r));
         r.tlb_epoch = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
@@ -3885,12 +3890,13 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                                                uint64_t *instruction_count, std::string *error,
                                                const TranslateOptions &opts)
 {
+    const std::string fn_name = opts.sym_name.empty() ? ("g" + std::to_string(entry_pc))
+                                                      : opts.sym_name;
     auto module = std::make_unique<Module>("r" + std::to_string(entry_pc), context);
     Type *i64 = Type::getInt64Ty(context);
     FunctionType *ft = FunctionType::get(
         i64, {PointerType::getUnqual(context), i64, i64, i64, i64, i64}, false);
-    Function *fn = Function::Create(ft, Function::ExternalLinkage, "g" + std::to_string(entry_pc),
-                                    module.get());
+    Function *fn = Function::Create(ft, Function::ExternalLinkage, fn_name, module.get());
     fn->getArg(0)->setName("cpu");
     fn->getArg(1)->setName("sp");
     fn->getArg(2)->setName("x0");
@@ -3905,6 +3911,8 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.jit_mmu = opts.jit_mmu;
     r.mmu_on = opts.jit_mmu && opts.mmu_on;
     r.soft_tlb = r.mmu_on && opts.soft_tlb;
+    r.mmu_mode = opts.mmu_mode;
+    r.has_tlb_state = (opts.tlb_state != nullptr);
     r.tlb_table_addr = opts.tlb_table;
     r.tlb_epoch_addr = opts.tlb_epoch_ptr;
     r.tlb_hits_addr = opts.tlb_hits_ptr;
@@ -3954,11 +3962,17 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 break;
             }
             uint32_t word = 0;
-            if (r.jit_mmu && !r.mmu_on) {
+            if (!r.mmu_on) {
                 const uint64_t cur_page = p & ~0xfffULL;
-                if (cur_page != last_reg_page) {
+                if (r.jit_mmu && cur_page != last_reg_page) {
                     p2_register_compiled_page(cur_page, cur_page);
                     last_reg_page = cur_page;
+                }
+                if (opts.touched_pages != nullptr && cur_page != r.page_base) {
+                    if (std::find(opts.touched_pages->begin(), opts.touched_pages->end(),
+                                  cur_page) == opts.touched_pages->end()) {
+                        opts.touched_pages->push_back(cur_page);
+                    }
                 }
             }
             if (r.mmu_on) {

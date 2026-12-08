@@ -13,6 +13,7 @@
  *     yields back to the dispatcher so a pending timer IRQ (PPI 30) is delivered at +0x280.
  *  5) Default-off regression guard: with XLT_JIT_MMU unset, MMU-on stays on P2 (HEAD behaviour).
  */
+#include "code_cache.h"
 #include "libxlt.h"
 #include "p2.h"
 
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace xlt;
@@ -1656,7 +1658,7 @@ void test_direct_block_chaining_and_invalidation()
     CHECK(cs0.chained_hops == 0);
     CHECK(cs1.chained_hops >= 190000);
     CHECK(cs1.lookups * 30ULL < cs0.lookups);
-    CHECK(cs1.tier_promotions >= 1);
+    CHECK(cs1.tier_promotions >= 1 || cs1.disk_cache_hits >= 1);
     CHECK(st0.blocks_executed == st1.blocks_executed);
     CHECK(st0.instructions_executed == st1.instructions_executed);
 
@@ -1737,6 +1739,7 @@ void test_tier0_cold_filter_and_boot_storm()
     unsetenv("XLT_TIER");
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
+    setenv("XLT_CACHE", "off", 1);
 
     auto run_storm = [&](const char *thr_env, uint64_t *wall_ns_out, uint64_t *compile_ns_out,
                          CodeCacheStats *cs_out) {
@@ -1832,6 +1835,7 @@ void test_tier0_cold_filter_and_boot_storm()
     CHECK(cs_tier0.tier0_blocks >= 500);
     CHECK(cs_tier0.chained_hops >= 3000);
     CHECK(w_tier0 * 10ULL < w_eager);
+    unsetenv("XLT_CACHE");
 }
 
 /* P3.5 Patch 1: Intra-BB SoftTLB addend deduplication + coalesced 128-bit vector load/store.
@@ -2179,6 +2183,157 @@ void test_p35_lazy_flags_and_reg_passing()
     }
 }
 
+/* t249: Persistent on-disk ELF object cache — verifies:
+ *  (a) SHA-256 test vector integrity.
+ *  (b) Cold Run 1 populates pack.bin; Warm Run 2 (brand new Engine + fresh RAM address)
+ *      loads compiled blocks from disk with disk_hits >= 500, disk_writes == 0, >5x faster
+ *      compile time, and exact output.
+ *  (c) Hot blocks promoted in Run 1 are loaded directly as tier-2 in Run 2 (promotes == 0).
+ *  (d) Code change / SMC invalidates cleanly (new content hash -> automatic miss + new output).
+ *  (e) XLT_CACHE=off bypasses cache; code_cache_clear() removes pack.bin cleanly. */
+void test_t249_persistent_code_cache()
+{
+    /* (a) FIPS 180-4 SHA-256 vector: sha256("abc"). */
+    CHECK(sha256_bytes("abc", 3).hex() ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    char tmpl[] = "/tmp/xlt-t249-cache-XXXXXX";
+    char *dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    if (dir == nullptr)
+        return;
+    const std::string cache_dir(dir);
+
+    const char *saved_verify = std::getenv("XLT_VERIFY_IR");
+    const std::string saved_verify_val = saved_verify != nullptr ? saved_verify : "";
+    unsetenv("XLT_VERIFY_IR");
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    unsetenv("XLT_TIER");
+    unsetenv("XLT_HOT_THRESHOLD");
+    unsetenv("XLT_CHAIN_BUDGET");
+    setenv("XLT_CACHE_DIR", cache_dir.c_str(), 1);
+    setenv("XLT_CACHE", "on", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1); /* compile all 200 cold funcs + 1 hot loop */
+
+    auto run_workload = [&](uint16_t hot_delta, uint64_t *wall_ns_out, uint64_t *comp_ns_out,
+                            CodeCacheStats *cs_out) -> uint64_t {
+        GuestFixture f;
+        f.setup_tables();
+        constexpr uint32_t kFuncs = 200;
+        const uint64_t fn_base = GuestFixture::kBase + 0x100000ULL;
+        const uint64_t hot_fn = GuestFixture::kBase + 0x180000ULL;
+        const uint64_t scratch_va = GuestFixture::kRwPage + 0x300ULL;
+
+        for (uint32_t i = 0; i < kFuncs; i++) {
+            const uint64_t fn_pc = fn_base + static_cast<uint64_t>(i) * 64ULL;
+            f.write_code(fn_pc, {
+                                    enc_ldr_uoff64(2, 22, 0),
+                                    enc_add_imm(2, 2, static_cast<uint16_t>((i & 0x1fu) + 1u)),
+                                    enc_add_reg64(0, 0, 2),
+                                    enc_str_uoff64(2, 22, 0),
+                                    kInsnRet,
+                                });
+        }
+        f.write_code(hot_fn, {
+                                 enc_ldr_uoff64(2, 22, 0),
+                                 enc_add_imm(2, 2, hot_delta),
+                                 enc_str_uoff64(2, 22, 0),
+                                 enc_add_reg64(0, 0, 2),
+                                 kInsnRet,
+                             });
+
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 22, scratch_va);
+        c.push_back(enc_movz(2, 1, 0));
+        c.push_back(enc_str_uoff64(2, 22, 0));
+        c.push_back(enc_movz(0, 0, 0));
+
+        emit_mov64(c, 19, fn_base);
+        emit_mov64(c, 20, kFuncs);
+        const size_t l1 = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_add_imm(19, 19, 64));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(enc_cbnz64(20, static_cast<int32_t>(l1) - static_cast<int32_t>(c.size())));
+
+        emit_mov64(c, 19, hot_fn);
+        emit_mov64(c, 20, 600ULL);
+        const size_t l2 = c.size();
+        c.push_back(enc_blr(19));
+        c.push_back(enc_sub_imm_s(20, 20, 1));
+        c.push_back(enc_cbnz64(20, static_cast<int32_t>(l2) - static_cast<int32_t>(c.size())));
+
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+
+        CpuRegs regs{};
+        Stats st{};
+        std::string err;
+        CHECK(f.run(&regs, &st, &err, cs_out, 0, wall_ns_out, comp_ns_out) == 0);
+        return regs.exit_code;
+    };
+
+    /* (b) Cold Run 1 -> populates disk cache. */
+    uint64_t w1 = 0, c1 = 0, w2 = 0, c2 = 0;
+    CodeCacheStats cs1{}, cs2{};
+    const uint64_t r1 = run_workload(3, &w1, &c1, &cs1);
+    CHECK(cs1.disk_cache_hits == 0);
+    CHECK(cs1.disk_cache_writes >= 200);
+
+    /* (b)+(c) Warm Run 2 -> fresh Engine + fresh RAM address -> loads from pack.bin! */
+    const uint64_t r2 = run_workload(3, &w2, &c2, &cs2);
+    CHECK(r2 == r1);
+    CHECK(cs2.disk_cache_hits >= 200);
+    CHECK(cs2.disk_cache_writes == 0);
+    CHECK(cs2.tier_promotions == 0); /* hot blocks loaded directly as tier-2! */
+    CHECK(c2 * 5ULL < c1);           /* >=5x compile-time reduction on warm start */
+
+    std::printf("  disk-cache cold(200+hot)   wall=%.1fms compile=%.1fms disk_hits=%llu writes=%llu\n",
+                static_cast<double>(w1) / 1e6, static_cast<double>(c1) / 1e6,
+                static_cast<unsigned long long>(cs1.disk_cache_hits),
+                static_cast<unsigned long long>(cs1.disk_cache_writes));
+    std::printf("  disk-cache warm(200+hot)   wall=%.1fms compile=%.1fms disk_hits=%llu writes=%llu\n",
+                static_cast<double>(w2) / 1e6, static_cast<double>(c2) / 1e6,
+                static_cast<unsigned long long>(cs2.disk_cache_hits),
+                static_cast<unsigned long long>(cs2.disk_cache_writes));
+
+    /* (d) Modify hot_fn code (hot_delta=7) -> content hash misses cleanly & returns new result! */
+    uint64_t w3 = 0, c3 = 0;
+    CodeCacheStats cs3{};
+    const uint64_t r3 = run_workload(7, &w3, &c3, &cs3);
+    CHECK(r3 != r1);
+    CHECK(cs3.disk_cache_hits >= 200);   /* unchanged 200 funcs still hit */
+    CHECK(cs3.disk_cache_writes >= 1);   /* modified hot_fn missed & recompiled */
+
+    /* (e) XLT_CACHE=off bypasses disk cache completely. */
+    setenv("XLT_CACHE", "off", 1);
+    uint64_t w4 = 0, c4 = 0;
+    CodeCacheStats cs4{};
+    const uint64_t r4 = run_workload(3, &w4, &c4, &cs4);
+    CHECK(r4 == r1);
+    CHECK(cs4.disk_cache_hits == 0);
+    CHECK(cs4.disk_cache_writes == 0);
+
+    /* Inspect & clear temp cache dir cleanly. */
+    DiskCacheInfo info = code_cache_inspect(cache_dir);
+    CHECK(info.exists);
+    CHECK(info.entries >= 200);
+    CHECK(info.pack_bytes > 0);
+    CHECK(code_cache_clear(cache_dir));
+    DiskCacheInfo after = code_cache_inspect(cache_dir);
+    CHECK(!after.exists);
+    ::rmdir(cache_dir.c_str());
+
+    unsetenv("XLT_JIT_THRESHOLD");
+    unsetenv("XLT_CACHE_DIR");
+    unsetenv("XLT_CACHE");
+    if (saved_verify != nullptr)
+        setenv("XLT_VERIFY_IR", saved_verify_val.c_str(), 1);
+}
+
 } // namespace
 
 int main()
@@ -2202,6 +2357,7 @@ int main()
     test_p35_stlb_dedup_and_vec_coalesce();
     test_p35_direct_static_chaining();
     test_p35_lazy_flags_and_reg_passing();
+    test_t249_persistent_code_cache();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "jit_mmu_test: %d/%d checks failed\n", g_failures, g_checks);

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace llvm
 {
@@ -30,17 +31,22 @@ constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 
 struct TranslateOptions {
-    bool jit_mmu = false;            /* XLT_JIT_MMU=1 safety net enabled */
-    bool mmu_on = false;             /* SCTLR_EL1.M == 1 for this block */
-    bool soft_tlb = false;           /* P3.3 inline SoftTLB fast path enabled */
-    uint8_t opt_tier = 2;            /* 0=cold fast-mem2reg, 1=O1, 2=O2 (or XLT_OPT override) */
-    uint64_t pa_page = 0;            /* translated physical page of entry_pc when mmu_on */
-    uint64_t code_epoch = 0;         /* current code_epoch for ORC ResourceTracker binding */
-    void *tlb_table = nullptr;       /* &JitTlbState::tables[mmu_mode - 1][0] */
+    bool jit_mmu = false;              /* XLT_JIT_MMU=1 safety net enabled */
+    bool mmu_on = false;               /* SCTLR_EL1.M == 1 for this block */
+    bool soft_tlb = false;             /* P3.3 inline SoftTLB fast path enabled */
+    uint8_t opt_tier = 2;              /* 0=cold fast-mem2reg, 1=O1, 2=O2 (or XLT_OPT override) */
+    uint8_t mmu_mode = 0;              /* 1=EL1/PAN0, 2=EL1/PAN1, 3=EL0 (selects SoftTLB table) */
+    uint64_t pa_page = 0;              /* translated physical page of entry_pc when mmu_on */
+    uint64_t code_epoch = 0;           /* current code_epoch for ORC ResourceTracker binding */
+    void *tlb_state = nullptr;         /* &JitTlbState (symbolized as xlt_sym_tlb_state) */
+    void *tlb_table = nullptr;         /* &JitTlbState::tables[mmu_mode - 1][0] */
     uint64_t *tlb_epoch_ptr = nullptr; /* &JitTlbState::tlb_epoch */
     uint64_t *tlb_hits_ptr = nullptr;  /* optional &JitTlbState::tlb_hits (XLT_CACHE_STATS=1) */
-    uint64_t *page_splits = nullptr; /* optional counter of 4 KiB boundary splits in this region */
-    void *chain_state = nullptr;     /* optional JitChainState* for hot-tier musttail chaining */
+    uint64_t *page_splits = nullptr;   /* optional counter of 4 KiB boundary splits in this region */
+    void *chain_state = nullptr;       /* optional JitChainState* (symbolized as xlt_sym_chain_state) */
+    std::string sym_name;              /* optional deterministic symbol name for persistent cache */
+    uint8_t *out_tier = nullptr;       /* optional actual tier loaded (e.g. 2 on hot disk-cache hit) */
+    std::vector<uint64_t> *touched_pages = nullptr; /* optional extra 4 KiB VA pages read (!mmu_on) */
 };
 
 /* Translate the region starting at entry_pc. On success returns a module containing the

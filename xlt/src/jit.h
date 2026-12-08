@@ -42,6 +42,12 @@ class Jit
     uint64_t reclaimed_modules() const;
     uint64_t reclaimed_epochs() const;
 
+    /* Persistent on-disk ELF object cache maintenance and counters. */
+    void invalidate_page_digests();
+    void flush_disk_cache();
+    uint64_t disk_cache_hits() const;
+    uint64_t disk_cache_writes() const;
+
     /* Timings of the most recent get(), in nanoseconds. */
     struct Timing {
         uint64_t translate_ns = 0;

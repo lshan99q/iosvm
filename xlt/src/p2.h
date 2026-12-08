@@ -53,6 +53,7 @@ struct JitTlbState {
     uint64_t tlb_flushes = 0; /* O(1) tlb_epoch increments */
     uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
 };
+static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 
 /* P3.4 direct block-chaining tail-call table.
  * Hot translated blocks probe slots[((next_pc >> 2) ^ (next_pc >> 16)) & kChainMask] and
@@ -64,13 +65,6 @@ constexpr uint32_t kChainEntries = 1u << kChainBits;
 constexpr uint64_t kChainMask = kChainEntries - 1;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
 
-/* P3.5 direct patchable jump slots for compile-time constant block exits (BL/B/fallthrough).
- * Each slot is owned permanently by one compiled static edge (never reused for another VA);
- * runtime probe checks only key_epoch == active_epoch_mode (zero hash, zero key_va compare,
- * zero 16K table conflicts). */
-constexpr uint32_t kDirectEdges = 65536u;
-constexpr uint32_t kNoDirectEdge = 0xffffffffu;
-
 struct alignas(32) JitChainEntry {
     uint64_t key_va = kChainInvalidVa;
     uint64_t key_epoch = 0;
@@ -80,6 +74,8 @@ struct alignas(32) JitChainEntry {
 static_assert(sizeof(JitChainEntry) == 32, "JitChainEntry must be 32 bytes for shift-indexed GEP");
 static_assert(std::is_standard_layout<JitChainEntry>::value, "JIT computes offsets on JitChainEntry");
 
+/* P3.5/t249 self-contained direct patchable jump slot embedded in each compiled object's
+ * own .data section (RIP-relative, position-independent, zero pool limit across restarts). */
 struct alignas(32) JitDirectEdge {
     uint64_t key_epoch = 0;
     uint64_t expected_va = kChainInvalidVa;
@@ -95,11 +91,9 @@ struct alignas(64) JitChainState {
     uint64_t chained_hops = 0;
     uint64_t chained_insns = 0;
     uint64_t chain_misses = 0;
-    uint32_t next_direct_edge = 0;
-    uint32_t pending_patch_edge = kNoDirectEdge;
+    JitDirectEdge *pending_patch_edge = nullptr;
     uint64_t pad[2] = {};
     JitChainEntry slots[kChainEntries];
-    JitDirectEdge direct_edges[kDirectEdges];
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
 

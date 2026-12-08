@@ -6,6 +6,7 @@
  * opening or translating the image are reported on stderr and map to exit status 1; a command
  * line mistake maps to 2, matching the scaffold's convention.
  */
+#include "code_cache.h"
 #include "xlt.h"
 
 #include <cstdio>
@@ -15,6 +16,7 @@ namespace
 {
 
 const char kUsage[] = "usage: xlt run <elf> [--stats]\n"
+                      "       xlt cache info|clear\n"
                       "       xlt --version\n"
                       "       xlt --help\n"
                       "  --stats   print translation/execution counters\n";
@@ -42,6 +44,33 @@ int main(int argc, char **argv)
     if (std::strcmp(cmd, "--version") == 0) {
         std::printf("xlt %s\n", xlt::Engine::version());
         return 0;
+    }
+    if (std::strcmp(cmd, "cache") == 0) {
+        if (argc < 3) {
+            return usage(stderr);
+        }
+        if (std::strcmp(argv[2], "info") == 0) {
+            const xlt::DiskCacheInfo info = xlt::code_cache_inspect();
+            std::printf("xlt cache: dir=%s enabled=%s version=%s entries=%llu bytes=%llu\n",
+                        info.dir.empty() ? "(none)" : info.dir.c_str(),
+                        xlt::code_cache_enabled_by_env() ? "on" : "off",
+                        info.version_tag.c_str(), static_cast<unsigned long long>(info.entries),
+                        static_cast<unsigned long long>(info.pack_bytes));
+            return 0;
+        }
+        if (std::strcmp(argv[2], "clear") == 0) {
+            xlt::DiskCacheInfo before{};
+            if (!xlt::code_cache_clear("", &before)) {
+                std::fprintf(stderr, "xlt: failed to clear cache at %s\n", before.dir.c_str());
+                return 1;
+            }
+            std::printf("xlt cache: cleared dir=%s entries=%llu bytes=%llu\n", before.dir.c_str(),
+                        static_cast<unsigned long long>(before.entries),
+                        static_cast<unsigned long long>(before.pack_bytes));
+            return 0;
+        }
+        std::fprintf(stderr, "xlt: unknown cache subcommand '%s'\n", argv[2]);
+        return usage(stderr);
     }
     if (std::strcmp(cmd, "run") != 0) {
         std::fprintf(stderr, "xlt: unknown command '%s'\n", cmd);
