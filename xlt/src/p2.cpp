@@ -487,13 +487,23 @@ struct P2Engine::Impl {
     uint64_t pending_far = 0;
     bool pending_set_far = false;
 
-    static uint64_t monotonic_ticks()
+    static uint64_t monotonic_ticks_raw()
     {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
                 static_cast<uint64_t>(ts.tv_nsec)) /
                16ull;
+    }
+
+    /* The guest counter must start near zero: XNU derives wall-clock time and timer
+     * deadlines from CNTVCT/CNTPCT, and handing it the host's absolute uptime (tens of
+     * hours of 24 MHz ticks) put the kernel log at [394423] seconds instead of [8.6].
+     * The baseline is process-wide, so every vCPU shares one time base. */
+    static uint64_t monotonic_ticks()
+    {
+        static const uint64_t base = monotonic_ticks_raw();
+        return monotonic_ticks_raw() - base;
     }
 
     void timer_update()
@@ -1440,6 +1450,23 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        if (in_exception) {
+            /* A second exception while the first one is still being handled means
+             * the vector entry itself faulted.  Re-entering the vector is what
+             * produces XNU's "Nested panic ... entry count: 111" cascade and
+             * buries the first fault site, so park the vCPU with a diagnostic. */
+            std::fprintf(stderr,
+                         "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx halted\n",
+                         cpu_index, ec, iss, (unsigned long long)trap_pc,
+                         (unsigned long long)fault_addr, (unsigned long long)vbar,
+                         (unsigned long long)sctlr, (unsigned long long)elr,
+                         (unsigned long long)regs->sp);
+            regs->halted = 1;
+            regs->exit_code = 70;
+            exit_reason = JitExitReason::kNormal;
+            return;
+        }
         const unsigned from_el = current_el();
         const bool from_spx = uses_sp_elx();
         save_active_sp();
@@ -2888,7 +2915,13 @@ void P2Engine::reset_for_cpu_on()
     s.ttbr1 = 0;
     s.tcr = 0;
     s.mair = 0;
-    s.vbar = 0;
+    /* Architectural reset leaves VBAR_EL1 at 0, but a vCPU that takes an
+     * interrupt before programming its vectors would branch to 0 and fault in
+     * the empty vector table.  Seed the boot vCPU's vector base as a safety
+     * net; the guest overwrites it during bring-up. */
+    s.vbar = (g_boot_engine != nullptr && g_boot_engine != this)
+                 ? g_boot_engine->impl_->vbar
+                 : 0;
     s.esr = 0;
     s.far = 0;
     s.elr = 0;
