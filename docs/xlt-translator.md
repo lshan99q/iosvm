@@ -33,7 +33,10 @@
 > with serial 34.0–34.6 kB and exactly one `far=0x4000` fault (the unpatched engine livelocks at
 > 27,719 faults, rc 124). **p36 merged (`e2dc314`)**: cold 7G 175 s / serial 34,883 B vs warm 101 s
 > (`opt_jit` 71.5→2.9 s), both ending at the same `exec launchd` + errno-8 panic
-> ([`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md)). The home-screen gate is still not
+> ([`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md)). **The SMP scaffolding is on
+> `main`** (`e76bdad`…`a30c3c8`, docs `870d680`): `-smp 1` EDK2 reaches `Shell>` at 512M/1G/2G
+> (1,354 B), 7G `-smp 1` reaches launchd errno 8 in 108.7–116 s, and `-smp 2/4` do not regress;
+> F1 (VA-as-PA) and F2 (one-vCPU GICR_TYPER) are fixed. The home-screen gate is still not
 > claimed: `-M xlt` has no framebuffer path and the payload handover is not solved yet — verifying it
 > needs the SMP + framebuffer work ([`reports/xlt-p37-verify.md`](../reports/xlt-p37-verify.md), t275). See
 > [M2/P2.5: launchd and home-screen parity](#m2p25-launchd-and-home-screen-parity-p251-reached),
@@ -990,8 +993,39 @@ disk hits, 10,118 writes, 85 MB cache. Warm 7G (same cache dir): wall **101 s**,
 `panic(errno 8 @kern_exec.c:7161)` — no rc70, no engine fatal and no new stop point. Evidence:
 [`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md).
 
-The flaky `DxeCore Pool.c(484)` assert is still a P2.5.0 run-statistics open item; cooperative SMP
-(P2.5.3) and the performance comparison (P2.5.4) remain pending.
+**Cooperative SMP and the F1/F2 fixes (`e76bdad`…`a30c3c8`).** Two engine bugs had to be fixed
+before the four-vCPU machine could be trusted; both are on `main` now.
+
+- **F1 — a guest VA reaching the host as a PA.** The MMU-off paths (the JIT flat load/store
+  branches and the P2 identity exit) handed the guest address straight to the host bridge, so an
+  unmapped high-half access became `xlt: guest MMIO write failed` and `exit(70)` instead of a guest
+  data abort. `e07bb2d` adds the `phys_ok()` check (`ram_window || is_device_window`) on every P2
+  physical access and the `p2_device_window()`/`p2_flat_data_abort()` guard on the JIT flat path,
+  so an invalid PA records EC 0x24/0x25, DFSC 0x06 with FAR = the original VA; `fdac7dc` models
+  every GICR frame at `0x080A0000 + frame*0x20000` and narrows the host MMIO windows so legal
+  device writes are not misclassified. The `mmio_guard` fixture pins the contract: 11 cases, the
+  same `ok`/`fault` output as the TCG oracle (`mmio_guard_test`).
+- **F2 — the one-vCPU GICR_TYPER mis-encoding.** `redist_typer()` put the GICR "Last" flag in bit 32
+  — the top of `Affinity_Value` — and set bit 4 unconditionally. With `ncpu == 1` frame 0 therefore
+  advertised affinity 1 while CPU0's MPIDR is 0; EDK2's `ArmGicV3Dxe` skipped the frame, left every
+  PPI disabled and the DXE core idled after the TianoCore splash. `a30c3c8` moves Last to bit 4 and
+  reports `Affinity_Value = frame` (+8/−2 in `xlt/src/p2.cpp`).
+
+Verified on the merged tree (t296): `-smp 1` EDK2 pflash-only at 512M, 1G and 2G all reach `Shell>`
+with the identical 1,354 B serial (sha256 `8568fa25…`); 7G `-smp 1` reaches `hakios: exec pid=1
+/sbin/launchd` and the errno-8 panic in **108.7/109.3 s** (serial 34,354/34,379 B), with no new stop;
+`-smp 2/4` keep the 1,354 B Shell, `make -C xlt test` is 34/34 with the fresh QEMU and the P1/P2
+matrices are byte-identical. On 7G `-smp 4` (t286) F1 no longer fires (0 `guest MMIO`, no rc70), but
+the guest reaches only `BSD root: md0` and then panics/hangs in XNU's own preemption and mutex
+checks — the four-vCPU home-screen path is not claimed, and 7G `-smp 1` remains the CI recipe.
+Evidence: [`reports/xlt-p25-f2-verify.md`](../reports/xlt-p25-f2-verify.md),
+[`reports/xlt-p25-f2-one-vcpu.md`](../reports/xlt-p25-f2-one-vcpu.md),
+[`reports/xlt-p25-mmio-guard-fixture.md`](../reports/xlt-p25-mmio-guard-fixture.md) and
+[`reports/xlt-p25-smp4-verify.md`](../reports/xlt-p25-smp4-verify.md).
+
+The flaky `DxeCore Pool.c(484)` assert is still a P2.5.0 run-statistics open item; the cooperative
+SMP scaffolding (P2.5.3) is in but its 7G path has not reached userland, and the performance
+comparison (P2.5.4) remains pending.
 
 ### M2/P2.5 (SMP-0): exclusive accesses
 

@@ -28,8 +28,21 @@ code path the kernel takes after bring-up, which is P2.5/P3 work.
 | Flakes | type and ratio recorded; a pre-marker flake (BDS/DXE assert, wild PC) does not count toward the three runs — retry |
 | Old wording | `== XNULOADER v3 ==` is a checkpoint, and the first `Darwin Kernel Version` line is only a conditional milestone |
 
-The current backlog's first entry is `casp x0,x1,x0,x1,[x8]` (`0x48207d00`) at kernel `+0x2FA918`,
-reached after `pmap_startup` in the PAN run; see [P2.4-STATUS.md](P2.4-STATUS.md).
+The engine now carries the payload past the P2.4 marker to PID1: on `09e11aa` three fresh 7G
+runs reach `BSD root: md0` → `hakios: exec pid=1 /sbin/launchd` and then the TCG-identical
+`panic(errno 8 @kern_exec.c:7161)` (t275;
+[`reports/xlt-p37-verify.md`](../../../reports/xlt-p37-verify.md)). That is P2.5 evidence, not P2.4
+acceptance. What the home-screen gate still needs is the payload/userland handover (SpringBoard)
+with the SMP + framebuffer path; until then marker 5 (`home-screen screendump`) is not reachable and
+no acceptance run is attempted. The engine stops that preceded it (`casp x0,x1,x0,x1,[x8]` at
+kernel `+0x2FA918` and the earlier ladder entries) are passed; see
+[P2.4-STATUS.md](P2.4-STATUS.md).
+
+The SMP scaffolding (`e76bdad`…`a30c3c8`, docs `870d680`) is on `main`: `-smp 1` EDK2 reaches
+`Shell>` at 512M/1G/2G (1,354 B), 7G `-smp 1` reaches launchd errno 8 in 108.7–116 s, and
+`-smp 2/4` do not regress (t296). The acceptance recipe stays **7G `-smp 1`**; the four-vCPU 7G
+path stops at `BSD root: md0` and then panics in XNU's own scheduler checks (t286), so no
+home-screen acceptance run is attempted.
 
 ## 0. What "accepted" means
 
@@ -214,6 +227,7 @@ All of these must pass on the candidate build, in this order:
 | P2.1 semihosting | same | `p2-semihost: ... (19 bytes)` |
 | P2.2 exceptions | same | `p2-exc: ... (419 bytes)`, sha256 `b9eef314…` for the xlt output too |
 | P2.3 oracles | `xlt/qemu/p2/run.sh` | `p2-irq: ... (316 bytes)`, sha256 `f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893`; TCG uses `-M virt,gic-version=3` |
+| P2.6 SMP display | `xlt/qemu/p2/smp4-smoke.py --cpus 4` | `PASS cpus=4 800x600 with <n> distinct rows` within 120 s on a fresh vars copy; `-smp 4` serial reaches the UEFI shell |
 | fixtures under `-M xlt` | p1 + p2 runs | exit 0, no QEMU assertion, `-M xlt` alone still rc 1 |
 | provenance | `python3 tools/provenance-check.py --root .` | clean on tracked files; no new SPDX gaps |
 | links | `python3 tools/check-links.py` | no new FAIL lines from touched files (repo baseline is already red) |
