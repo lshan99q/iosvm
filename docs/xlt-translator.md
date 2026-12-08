@@ -25,18 +25,19 @@
 > (1,488.7/1,648.1/1,540.9 s; serial 29,761–30,968 B;
 > [`reports/xlt-p24-gate-verification.md`](../reports/xlt-p24-gate-verification.md)). The guest now
 > receives undefined instructions as EC 0x00, PAN/SPAN is modelled, and the CASP trap is passed in
-> `ac3f3a2`; the UADALP site at kernel `+0x9A233C` is passed too, and the current stop is a
-> kernel data abort at `thread_func+0x18` (t210). **P2.5 is in progress**: the P2.5.0 device set
-> is verified on `a254a1e`, the SIMD/flag stage commits are in, and the measurement harness is
-> committed, but no home-screen capture exists yet — see
-> [M2/P2.5: home-screen bring-up](#m2p25-home-screen-bring-up-p250-in-progress),
+> `ac3f3a2`; the UADALP site at kernel `+0x9A233C` is passed too, and the ladder has since cleared
+> `thread_func+0x18` (t238's SBFX/SBFM fix `b0c6486`) and the later UDIV/SP-bank stops. **P2.5 reached userland**: three fresh 7G runs on HEAD `b43eb4c`
+> enter the BSD root and load `launchd.development` with 0 panic / 0 engine trap / 0 SIGFPE
+> (`67505ad` SP-bank, `3599e50` UDIV, `b43eb4c` lost-thread reporting), but the home-screen gate is
+> not claimed yet — `-M xlt` still has no framebuffer path (t252), so no screenshot exists. See
+> [M2/P2.5: launchd and home-screen parity](#m2p25-launchd-and-home-screen-parity-p251-reached),
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and
 > [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). The EL0/EL1
 > interrupt path and `CNTPCT_EL0` are independently verified at `274136f`. **P3's execution fast
 > path is in**: merged `822fb55` adds the JIT-MMU safety net, the keyed code cache and the inline
 > SoftTLB; the measured 7G run on `b93cf17` reaches `pmap_startup` in 121.2 s with the default JIT
 > (wall 161.645 s, 4.625 MIPS) — 10.90× faster than the P2 baseline, still 10.19× slower than
-> TCG — and then hits the known `vm_kern.c:1259` panic (t238). See
+> TCG (the `vm_kern.c:1259` panic that run hit was fixed by `b0c6486`). See
 > [P3: the JIT-MMU, code cache and SoftTLB fast path](#p3-the-jit-mmu-code-cache-and-softtlb-fast-path).
 > The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
@@ -886,10 +887,11 @@ cooperative four-vCPU machine (SMP-1); until then `--smp 4` against `-M xlt` fai
 The machine's memory map and device set did not change for any of these commits, so MACHINE-SPEC
 needs no edit.
 
-## M2/P2.5: home-screen bring-up (P2.5.0, in progress)
+## M2/P2.5: launchd and home-screen parity (P2.5.1 reached)
 
-P2.5 is **in progress**: the payload boot chain runs from EDK2 to kernel threads on `-M xlt`, but
-there is no home-screen capture, so the P2.5 gate is not claimed. The contract is
+P2.5 has **reached userland**: the payload boot chain runs from EDK2 through XNU to the BSD root
+and `launchd` on `-M xlt`, but there is no framebuffer path and no home-screen capture, so the P2.5
+home-screen gate is not claimed. The contract is
 [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md), the gate rules are in
 [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md), and the running state (devices, stop
 ladder, baseline, open items) is
@@ -929,15 +931,31 @@ lighter load is 486.96 s), while the xlt starting point (`ac3f3a2`, 7 GiB, one v
 and exited rc 70 at `mla v2.2s` (kernel `+0x84FE04`), serial 30,968 B sha `1794b776…`. Marker ratios
 are ~73–153× slower than TCG; that is P3 work and no home-screen time is claimed.
 
-Current stop: after the SADALP/UADALP site (`+0x9A233C`) is passed — `mbinit` completes, 26 built-in
-drivers load and dlil threads are scheduled — the kernel panics with `Kernel data abort` at
-`thread_func+0x18` (pc `0xfffffff0076f76c8`, lr `thread_func+0x10`, ESR `0x96000047` — EC 0x25,
-WnR=1, DFSC 0x07 — FAR `0xfffffff298764000`, serial 54,233 B sha `a59ec5aa…`). The diagnosis is
-t210; MLA/MLS is the next ladder item (t211). The static-region fault at `+0x8542FC` seen in the
-t192 run was traced in t195 to the P2 V-flag bug (`add_flags` widened the sign-extended negative
-operand to a huge positive and never set V) and fixed in t202 `d3c8b05`; it has not reproduced since. P2.5.1–P2.5.4 (launchd, home screen, cooperative SMP,
-performance) are all pending, and the flaky `DxeCore Pool.c(484)` assert still needs accounting in
-the P2.5.0 run statistics.
+**Ladder status.** The stop recorded here when this section was written (`thread_func+0x18`,
+t210) is superseded: t238's SBFX/SBFM fix (`b0c6486`) cleared the `vm_kern.c:1259` `pe_result`
+panic, t251 fixed UDIV/SDIV zero and 32-bit width (`3599e50`, removing the launchd `SIGFPE`), and
+t254 traced the following small-FAR kernel data abort (ESR `0x96000005`, FAR `0x878`) to the
+SP-bank desynchronization in `emitFlushHotRegs`; `67505ad` restores the SP write-through and t260
+verified it on a clean snapshot. The static-region fault at `+0x8542FC` seen in the t192 run was
+traced in t195 to the P2 V-flag bug (`add_flags` widened the sign-extended negative operand to a
+huge positive and never set V) and fixed in t202 `d3c8b05`; it has not reproduced since.
+
+**First userland (t260, HEAD `b43eb4c`).** Three fresh 7G runs under the documented recipe now
+reach the BSD root and `load_init_program: attempting to load … launchd.development` with
+**0 panic / 0 engine trap / 0 SIGFPE** — wall **946.8 / 743.6 / 705.5 s**, engine time
+**912.7 / 705.7 / 669.4 s**, serial 11,066 / 10,406 / 10,406 B. Marker times collapse to loader
+33.3–35.6 s, `jumping` 34.2–36.4 s, Darwin 37.5–40.0 s, VM pages 39.2–41.7 s and `MAC Framework`
+68.4–71.9 s; throughput 4.85/5.27/5.36 MIPS, translation 2.57 s and `opt_jit` 72–73 s per run,
+SoftTLB hit 98.65 %, chains 257–268M. The runs were stopped by hand (SIGTERM, rc 247) after
+userland was confirmed at 669–913 s engine time, so "0 panic" is **window-limited**, not an
+unlimited soak. `-M xlt` still has no framebuffer path (t252), so there is no QMP screenshot and
+P2.5.2 (home screen) is not attempted; P2.5.1 (launchd) is met. Evidence:
+[`reports/xlt-p25-spbank-verify.md`](../reports/xlt-p25-spbank-verify.md) (t260 clean-snapshot
+verification) and [`reports/xlt-p3-sp-bank-desync.md`](../reports/xlt-p3-sp-bank-desync.md) (t254
+root cause and the C1 cross-check).
+
+The flaky `DxeCore Pool.c(484)` assert is still a P2.5.0 run-statistics open item; cooperative SMP
+(P2.5.3) and the performance comparison (P2.5.4) remain pending.
 
 ### M2/P2.5 (SMP-0): exclusive accesses
 
@@ -1078,8 +1096,10 @@ TCG's 15.86 s it is still **10.19× slower** (was ~150×); the inline fast path 
 target. The record is [`reports/xlt-p3.3-7g-rerun.md`](../reports/xlt-p3.3-7g-rerun.md).
 
 The P3 gate criterion — the default JIT reaches at least `pmap_startup` with no engine trap — is
-met. The full ladder is still blocked by the known guest panic at `vm_kern.c:1259` after
-`pmap_startup` (t238), so no home-screen claim follows. Known limits: `TLBI VAE1` still
+met. The `vm_kern.c:1259` panic that stopped this particular run was fixed afterwards by `b0c6486`
+(SBFX/SBFM extract form), and with the later `3599e50`/`67505ad` fixes the payload reaches userland
+on `b43eb4c` (see [M2/P2.5](#m2p25-launchd-and-home-screen-parity-p251-reached)); the home-screen
+gate is still not claimed because there is no framebuffer path. Known limits: `TLBI VAE1` still
 invalidates the whole table (P3.4 will add per-VA slots), fetch still uses the 512-entry
 `p2.tlb`, a single-entry loop stays cold until `XLT_HOT_THRESHOLD=64`, and epoch-based ORC
 reclamation is coarse. The run is also recorded in
@@ -1100,21 +1120,23 @@ reclamation is coarse. The run is also recorded in
 - **Numbers are noisy on a shared host.** The benchmark host also runs other work; the report
   records load averages and medians, and the comparison is pairing-based for that reason.
 - **`unsupported` diagnostics are author-facing**, not a guest-visible fault model.
-- **P2.4 is gate-met; P2.5 is in progress and the payload is not at SpringBoard yet.** The
+- **P2.4 is gate-met; P2.5 reached userland but the payload is not at SpringBoard yet.** The
   marker-scoped gate is met on `e0b4383` (three fresh 7G runs through
-  `pmap_startup`/`vm_page_bootstrap`, t191), the CASP trap is passed in `ac3f3a2`, and the
-  current stop is a kernel data abort at `thread_func+0x18` (ESR `0x96000047`, FAR
-  `0xfffffff298764000`, t210). The P2.5.0 device set is verified on `a254a1e` and the first
+  `pmap_startup`/`vm_page_bootstrap`, t191); the later kernel stops were fixed (`b0c6486` SBFX,
+  `3599e50` UDIV, `67505ad` SP bank), and on `b43eb4c` three fresh 7G runs reach the BSD root and
+  `launchd` with no panic in the observed window (t260, 669–913 s engine time). The P2.5.0 device set is verified on `a254a1e` and the first
   `bench.sh` baseline exists (TCG 725.57 s to the home screen vs the xlt starting point
-  1,732.28 s at `mla v2.2s`), but there is no home-screen capture and P2.5 is not claimed; see
+  1,732.28 s at `mla v2.2s`). There is still no framebuffer path (t252), so no home-screen
+  screenshot exists and the P2.5 acceptance gate is not claimed; see
   [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). Open items: `FMINNM`/`FMAXNM` are not
   decoded (checked by the independent verification of `4bbae92`; FMIN/FMAX and the FRINT family
   are present), and a `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after
   one iteration at `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation
   (t165)** — not an open bug until that task confirms its scope. The distro build still stops at
   its banner after 60 s (78 B). After the P3 fast path the measured 7G run is 10.19× slower than
-  TCG (161.6 s vs 15.86 s) and still stops at the known `vm_kern.c:1259` panic before any
-  home-screen marker; closing that gap is P3.4/P4 work, not a gate. P2.5's home-screen parity and performance comparison are planned in
+  TCG at `pmap_startup` (161.6 s vs 15.86 s); the `vm_kern.c:1259` panic that run hit was fixed
+  afterwards by `b0c6486`, and the payload now reaches userland (above), but there is still no
+  home-screen marker; closing the performance gap is P3.4/P4 work, not a gate. P2.5's home-screen parity and performance comparison are planned in
   [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md); the evidence list is in
   [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) and the section is
   [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met).
