@@ -1659,6 +1659,19 @@ void LibXlt::set_irq_all(unsigned intid, bool level)
 int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error)
 {
     if (impl_->vcpus.size() > 1) {
+        /* The distributor is one piece of hardware: replay cpu0's GICD_* programming into
+         * every other vCPU's register copy so the secondary cores see the same groups,
+         * enables, priorities and SPI routing as the boot CPU. */
+        p2_set_gic_mirror(
+            +[](unsigned cpu, uint64_t addr, unsigned size, uint32_t value, void *opaque) {
+                auto *impl = static_cast<LibXlt::Impl *>(opaque);
+                for (std::size_t i = 0; i < impl->vcpus.size(); i++) {
+                    if (i == cpu || impl->vcpus[i]->p2 == nullptr)
+                        continue;
+                    impl->vcpus[i]->p2->mirror_gic_write(addr, size, value);
+                }
+            },
+            impl_.get());
         /* Route cross-CPU SGIs into the target vCPU's redistributor. */
         p2_set_sgi_router(
             +[](unsigned cpu, unsigned intid, void *opaque) {

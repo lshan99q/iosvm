@@ -92,6 +92,11 @@ constexpr uint32_t kPageMask = 0xfff;
 
 P2Engine *g_engine = nullptr;
 
+/* The vCPU that owns the GICv3 distributor programming (cpu0 = the first engine).  A new
+ * vCPU's private copy of the distributor state is seeded from it on PSCI CPU_ON so that
+ * GICD_CTLR/IGROUPR/priority — programmed once by the boot CPU — are visible to every core. */
+P2Engine *g_boot_engine = nullptr;
+
 /* Registered vCPUs, in PSCI index order. SEV has to reach all of them; the cooperative
  * scheduler runs on one host thread, so the registry needs no locking. */
 std::vector<P2Engine *> g_engines;
@@ -115,6 +120,9 @@ P2IcState g_ic;
 
 /* SGI delivery across vCPUs; installed by LibXlt when more than one engine exists. */
 P2SgiRouter g_sgi_router = nullptr;
+P2GicMirror g_gic_mirror = nullptr;
+void *g_gic_mirror_opaque = nullptr;
+bool g_gic_mirror_active = false;
 void *g_sgi_opaque = nullptr;
 
 const Operand &none_operand()
@@ -558,6 +566,12 @@ struct P2Engine::Impl {
                 const unsigned id = w * 32u + bit;
                 if (active[id])
                     continue;
+                /* SPIs are routed by GICD_IROUTER affinity: a core must not take an
+                 * interrupt that the distributor steers at another core.  PPIs/SGIs
+                 * (id < 32) are inherently per-CPU. */
+                if (cpu_count > 1 && id >= 32u &&
+                    ((gicd_irouter[id] >> 8) & 0xffu) != (cpu_index & 0xffu))
+                    continue;
                 const uint32_t prio = gic_priority[id];
                 if (respect_pmr && prio >= icc_pmr)
                     continue;
@@ -777,6 +791,11 @@ struct P2Engine::Impl {
             return false;
         const uint32_t v = static_cast<uint32_t>(value);
         if (addr >= 0x08000000ull && addr < 0x08010000ull) {
+            if (g_gic_mirror != nullptr && !g_gic_mirror_active) {
+                g_gic_mirror_active = true;
+                g_gic_mirror(cpu_index, addr, size, v, g_gic_mirror_opaque);
+                g_gic_mirror_active = false;
+            }
             const uint64_t off = addr - 0x08000000ull;
             if (off == 0x0000) {
                 gicd_ctlr = v;
@@ -2672,6 +2691,8 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     impl_->legacy_mmu_jit = legacy != nullptr;
     g_engines.push_back(this);
     g_engine = this;
+    if (g_boot_engine == nullptr)
+        g_boot_engine = this;
 }
 
 P2Engine::~P2Engine()
@@ -2914,6 +2935,23 @@ void P2Engine::reset_for_cpu_on()
     s.pending_elr = 0;
     s.pending_far = 0;
     s.pending_set_far = false;
+
+    /* Seed the distributor-side state from the boot CPU.  Each vCPU keeps its own copy (the
+     * model is register-granular), but the distributor is programmed once by cpu0; without
+     * this a secondary core starts with GICD_CTLR reset (Group 1 disabled) and never takes
+     * an interrupt. */
+    if (g_boot_engine != nullptr && g_boot_engine != this) {
+        const Impl &boot = *g_boot_engine->impl_;
+        s.gicd_ctlr = boot.gicd_ctlr;
+        s.gic_active = boot.gic_active;
+        std::memcpy(s.gicd_igroupr, boot.gicd_igroupr, sizeof(s.gicd_igroupr));
+        std::memcpy(s.gicd_ienabler, boot.gicd_ienabler, sizeof(s.gicd_ienabler));
+        std::memcpy(s.gicd_ispendr, boot.gicd_ispendr, sizeof(s.gicd_ispendr));
+        std::memcpy(s.gicd_iactiver, boot.gicd_iactiver, sizeof(s.gicd_iactiver));
+        std::memcpy(s.gicd_icfgr, boot.gicd_icfgr, sizeof(s.gicd_icfgr));
+        std::memcpy(s.gicd_irouter, boot.gicd_irouter, sizeof(s.gicd_irouter));
+        std::memcpy(s.gic_priority, boot.gic_priority, sizeof(s.gic_priority));
+    }
 }
 
 bool P2Engine::mmu_on() const
@@ -3094,6 +3132,20 @@ bool P2Engine::mmu_excl_pa(uint64_t va, uint64_t *pa)
 uint64_t P2Engine::ptw_walks() const
 {
     return impl_->ptw_walk_count;
+}
+
+void p2_set_gic_mirror(P2GicMirror mirror, void *opaque)
+{
+    g_gic_mirror = mirror;
+    g_gic_mirror_opaque = opaque;
+}
+
+void P2Engine::mirror_gic_write(uint64_t addr, unsigned size, uint32_t value)
+{
+    const bool was_active = g_gic_mirror_active;
+    g_gic_mirror_active = true;
+    impl_->gic_write(addr, size, value);
+    g_gic_mirror_active = was_active;
 }
 
 void p2_set_sgi_router(P2SgiRouter router, void *opaque)
