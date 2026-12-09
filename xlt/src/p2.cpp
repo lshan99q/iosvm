@@ -2385,6 +2385,11 @@ struct P2Engine::Impl {
         const uint64_t stop_pc = stop_env != nullptr ? strtoull(stop_env, nullptr, 0)
                                                      : (~static_cast<uint64_t>(0));
         bool at_block_start = true;
+        /* t328: guest IRQs are delivered at linear-block boundaries only (the start of an
+         * engine call and the dispatch loop between JIT blocks), matching QEMU TCG's
+         * TB-boundary granularity. XLT_IRQ_AT_ANY_PC=1 restores the old behavior of also
+         * taking them at branch targets inside a block. */
+        static const bool irq_any_pc = std::getenv("XLT_IRQ_AT_ANY_PC") != nullptr;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             if (halt_requested() || (stop_env != nullptr && cur_pc == stop_pc)) {
@@ -2394,7 +2399,8 @@ struct P2Engine::Impl {
             }
             timer_update();
             uint32_t irq = 0;
-            if (at_block_start && (pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
+            if (at_block_start && (count == 0 || irq_any_pc) && (pstate & 0x80u) == 0 &&
+                !in_exception && gic_irq_pending(&irq)) {
                 take_irq(irq);
                 continue;
             }
