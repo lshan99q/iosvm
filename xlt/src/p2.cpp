@@ -92,6 +92,11 @@ constexpr uint32_t kPageMask = 0xfff;
 
 P2Engine *g_engine = nullptr;
 
+/* The vCPU that owns the GICv3 distributor programming (cpu0 = the first engine).  A new
+ * vCPU's private copy of the distributor state is seeded from it on PSCI CPU_ON so that
+ * GICD_CTLR/IGROUPR/priority — programmed once by the boot CPU — are visible to every core. */
+P2Engine *g_boot_engine = nullptr;
+
 /* Registered vCPUs, in PSCI index order. SEV has to reach all of them; the cooperative
  * scheduler runs on one host thread, so the registry needs no locking. */
 std::vector<P2Engine *> g_engines;
@@ -115,6 +120,9 @@ P2IcState g_ic;
 
 /* SGI delivery across vCPUs; installed by LibXlt when more than one engine exists. */
 P2SgiRouter g_sgi_router = nullptr;
+P2GicMirror g_gic_mirror = nullptr;
+void *g_gic_mirror_opaque = nullptr;
+bool g_gic_mirror_active = false;
 void *g_sgi_opaque = nullptr;
 
 const Operand &none_operand()
@@ -479,13 +487,23 @@ struct P2Engine::Impl {
     uint64_t pending_far = 0;
     bool pending_set_far = false;
 
-    static uint64_t monotonic_ticks()
+    static uint64_t monotonic_ticks_raw()
     {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
                 static_cast<uint64_t>(ts.tv_nsec)) /
                16ull;
+    }
+
+    /* The guest counter must start near zero: XNU derives wall-clock time and timer
+     * deadlines from CNTVCT/CNTPCT, and handing it the host's absolute uptime (tens of
+     * hours of 24 MHz ticks) put the kernel log at [394423] seconds instead of [8.6].
+     * The baseline is process-wide, so every vCPU shares one time base. */
+    static uint64_t monotonic_ticks()
+    {
+        static const uint64_t base = monotonic_ticks_raw();
+        return monotonic_ticks_raw() - base;
     }
 
     void timer_update()
@@ -557,6 +575,12 @@ struct P2Engine::Impl {
                 pend &= pend - 1u;
                 const unsigned id = w * 32u + bit;
                 if (active[id])
+                    continue;
+                /* SPIs are routed by GICD_IROUTER affinity: a core must not take an
+                 * interrupt that the distributor steers at another core.  PPIs/SGIs
+                 * (id < 32) are inherently per-CPU. */
+                if (cpu_count > 1 && id >= 32u &&
+                    ((gicd_irouter[id] >> 8) & 0xffu) != (cpu_index & 0xffu))
                     continue;
                 const uint32_t prio = gic_priority[id];
                 if (respect_pmr && prio >= icc_pmr)
@@ -777,6 +801,11 @@ struct P2Engine::Impl {
             return false;
         const uint32_t v = static_cast<uint32_t>(value);
         if (addr >= 0x08000000ull && addr < 0x08010000ull) {
+            if (g_gic_mirror != nullptr && !g_gic_mirror_active) {
+                g_gic_mirror_active = true;
+                g_gic_mirror(cpu_index, addr, size, v, g_gic_mirror_opaque);
+                g_gic_mirror_active = false;
+            }
             const uint64_t off = addr - 0x08000000ull;
             if (off == 0x0000) {
                 gicd_ctlr = v;
@@ -1418,9 +1447,64 @@ struct P2Engine::Impl {
 
     /* Common architectural exception entry: save ELR/SPSR, mask DAIF, switch to EL1h and
      * take the synchronous vector for the source EL. */
+    /* Fault-site forensics: replay the page-table walk for a faulting VA and print
+     * every level so a stale per-vCPU TTBR, an un-broadcast table update and a PTE
+     * that was never written can be told apart from a log. */
+    void dump_fault_walk(uint64_t va)
+    {
+        const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits);
+        uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first);
+        std::fprintf(stderr,
+                     "xlt: walk cpu=%u va=%016llx ttbr0=%016llx ttbr1=%016llx tcr=%016llx "
+                     "sctlr=%016llx el=%u level=%d table=%016llx\n",
+                     cpu_index, (unsigned long long)va, (unsigned long long)ttbr0,
+                     (unsigned long long)ttbr1, (unsigned long long)tcr,
+                     (unsigned long long)sctlr, current_el(), first, (unsigned long long)table);
+        for (int level = first; level <= 3; level++) {
+            const unsigned shift = 12 + 9 * (3 - level);
+            unsigned index_bits = 9;
+            if (level == first && va_bits < shift + 9)
+                index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(index_bits);
+            uint8_t raw[8];
+            const size_t got = read_phys(table + index * 8, 8, raw);
+            uint64_t desc = 0;
+            for (unsigned i = 0; i < 8 && i < got; i++)
+                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
+            std::fprintf(stderr, "xlt:   L%d pa=%016llx index=%03llx desc=%016llx%s\n", level,
+                         (unsigned long long)(table + index * 8), (unsigned long long)index,
+                         (unsigned long long)desc, got != 8 ? " (unreadable)" : "");
+            if (got != 8 || (desc & 1u) == 0)
+                break;
+            if (level == 3 || (desc & 3u) == 1u)
+                break;
+            table = desc & 0x0000fffffffff000ULL;
+        }
+    }
+
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        if (in_exception) {
+            /* A second exception while the first one is still being handled means
+             * the vector entry itself faulted.  Re-entering the vector is what
+             * produces XNU's "Nested panic ... entry count: 111" cascade and
+             * buries the first fault site, so park the vCPU with a diagnostic. */
+            std::fprintf(stderr,
+                         "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx halted\n",
+                         cpu_index, ec, iss, (unsigned long long)trap_pc,
+                         (unsigned long long)fault_addr, (unsigned long long)vbar,
+                         (unsigned long long)sctlr, (unsigned long long)elr,
+                         (unsigned long long)regs->sp);
+            dump_fault_walk(fault_addr);
+            regs->halted = 1;
+            regs->exit_code = 70;
+            exit_reason = JitExitReason::kNormal;
+            return;
+        }
         const unsigned from_el = current_el();
         const bool from_spx = uses_sp_elx();
         save_active_sp();
@@ -2672,6 +2756,8 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     impl_->legacy_mmu_jit = legacy != nullptr;
     g_engines.push_back(this);
     g_engine = this;
+    if (g_boot_engine == nullptr)
+        g_boot_engine = this;
 }
 
 P2Engine::~P2Engine()
@@ -2867,7 +2953,13 @@ void P2Engine::reset_for_cpu_on()
     s.ttbr1 = 0;
     s.tcr = 0;
     s.mair = 0;
-    s.vbar = 0;
+    /* Architectural reset leaves VBAR_EL1 at 0, but a vCPU that takes an
+     * interrupt before programming its vectors would branch to 0 and fault in
+     * the empty vector table.  Seed the boot vCPU's vector base as a safety
+     * net; the guest overwrites it during bring-up. */
+    s.vbar = (g_boot_engine != nullptr && g_boot_engine != this)
+                 ? g_boot_engine->impl_->vbar
+                 : 0;
     s.esr = 0;
     s.far = 0;
     s.elr = 0;
@@ -2914,6 +3006,23 @@ void P2Engine::reset_for_cpu_on()
     s.pending_elr = 0;
     s.pending_far = 0;
     s.pending_set_far = false;
+
+    /* Seed the distributor-side state from the boot CPU.  Each vCPU keeps its own copy (the
+     * model is register-granular), but the distributor is programmed once by cpu0; without
+     * this a secondary core starts with GICD_CTLR reset (Group 1 disabled) and never takes
+     * an interrupt. */
+    if (g_boot_engine != nullptr && g_boot_engine != this) {
+        const Impl &boot = *g_boot_engine->impl_;
+        s.gicd_ctlr = boot.gicd_ctlr;
+        s.gic_active = boot.gic_active;
+        std::memcpy(s.gicd_igroupr, boot.gicd_igroupr, sizeof(s.gicd_igroupr));
+        std::memcpy(s.gicd_ienabler, boot.gicd_ienabler, sizeof(s.gicd_ienabler));
+        std::memcpy(s.gicd_ispendr, boot.gicd_ispendr, sizeof(s.gicd_ispendr));
+        std::memcpy(s.gicd_iactiver, boot.gicd_iactiver, sizeof(s.gicd_iactiver));
+        std::memcpy(s.gicd_icfgr, boot.gicd_icfgr, sizeof(s.gicd_icfgr));
+        std::memcpy(s.gicd_irouter, boot.gicd_irouter, sizeof(s.gicd_irouter));
+        std::memcpy(s.gic_priority, boot.gic_priority, sizeof(s.gic_priority));
+    }
 }
 
 bool P2Engine::mmu_on() const
@@ -3096,6 +3205,20 @@ uint64_t P2Engine::ptw_walks() const
     return impl_->ptw_walk_count;
 }
 
+void p2_set_gic_mirror(P2GicMirror mirror, void *opaque)
+{
+    g_gic_mirror = mirror;
+    g_gic_mirror_opaque = opaque;
+}
+
+void P2Engine::mirror_gic_write(uint64_t addr, unsigned size, uint32_t value)
+{
+    const bool was_active = g_gic_mirror_active;
+    g_gic_mirror_active = true;
+    impl_->gic_write(addr, size, value);
+    g_gic_mirror_active = was_active;
+}
+
 void p2_set_sgi_router(P2SgiRouter router, void *opaque)
 {
     g_sgi_router = router;
@@ -3205,14 +3328,20 @@ void p2_request_step()
 
 void p2_tlbi()
 {
-    if (g_engine != nullptr)
-        g_engine->tlbi();
+    /* TLBI is system-wide.  Each vCPU owns a private SoftTLB epoch namespace
+     * (cpu_index << 40 | counter) so a translation cached by one vCPU survives a
+     * flush performed by another; every engine must therefore advance. */
+    for (P2Engine *engine : g_engines)
+        engine->tlbi();
 }
 
 void p2_ic_invalidate()
 {
-    if (g_engine != nullptr)
-        (void)g_engine->ic_iallu();
+    /* Instruction-cache invalidation is system-wide too: translated blocks are
+     * shared through LibXlt's cache, so every vCPU's compiled-page digest has to
+     * be dropped, not just the caller's. */
+    for (P2Engine *engine : g_engines)
+        (void)engine->ic_iallu();
 }
 
 uint32_t p2_ic_ivau(uint64_t va)

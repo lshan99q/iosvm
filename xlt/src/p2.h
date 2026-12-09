@@ -158,6 +158,8 @@ class P2Engine
     void reset_for_cpu_on();
     /* Deliver SGI `intid` into this CPU's redistributor pending set. */
     void inject_sgi(unsigned intid);
+    /* Replay a GICD register write into this vCPU's distributor copy (no re-broadcast). */
+    void mirror_gic_write(uint64_t addr, unsigned size, uint32_t value);
     /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
     void set_slice_mode(bool enabled);
     bool take_wfi_yield();
@@ -209,6 +211,12 @@ class P2Engine
 /* SGI routing across vCPUs: LibXlt registers a router that injects into the target engine. */
 using P2SgiRouter = void (*)(unsigned cpu, unsigned intid, void *opaque);
 void p2_set_sgi_router(P2SgiRouter router, void *opaque);
+
+/* Broadcast of distributor (GICD) register writes to the sibling vCPUs.  The distributor is
+ * global hardware but the cooperative engine keeps a register-granular copy per vCPU; the
+ * hook lets LibXlt replay cpu0's GICD_* programming into every other engine. */
+using P2GicMirror = void (*)(unsigned cpu, uint64_t addr, unsigned size, uint32_t value, void *opaque);
+void p2_set_gic_mirror(P2GicMirror mirror, void *opaque);
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);
