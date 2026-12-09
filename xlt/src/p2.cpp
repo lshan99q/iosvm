@@ -382,6 +382,11 @@ struct P2Engine::Impl {
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
+    unsigned exc_prints = 0;
+    unsigned in_exc_kind = 0; /* 1 = IRQ handler, 2 = synchronous handler */
+    struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
+    IrqRec irq_ring[8] = {};
+    unsigned irq_ring_pos = 0;
     mutable uint64_t bad_phys_events = 0;
     /* Shared with every vCPU: the block cache is process-wide. */
     uint64_t &code_epoch = g_ic.epoch;
@@ -1494,11 +1499,17 @@ struct P2Engine::Impl {
              * buries the first fault site, so park the vCPU with a diagnostic. */
             std::fprintf(stderr,
                          "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
-                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx halted\n",
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u halted\n",
                          cpu_index, ec, iss, (unsigned long long)trap_pc,
                          (unsigned long long)fault_addr, (unsigned long long)vbar,
                          (unsigned long long)sctlr, (unsigned long long)elr,
-                         (unsigned long long)regs->sp);
+                         (unsigned long long)regs->sp, in_exc_kind);
+            for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
+                const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
+                std::fprintf(stderr,
+                             "xlt:   irq[-%u] intid=%u el=%u elr=%llx spsr=%llx\n", i, r.intid,
+                             r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
+            }
             dump_fault_walk(fault_addr);
             regs->halted = 1;
             regs->exit_code = 70;
@@ -1507,6 +1518,35 @@ struct P2Engine::Impl {
         }
         const unsigned from_el = current_el();
         const bool from_spx = uses_sp_elx();
+        /* First-exception record: keep the very first synchronous/IRQ entries
+         * per vCPU so the entry that starts a nested cascade is distinguishable
+         * from the suppressed secondaries. */
+        if (exc_prints < 2) {
+            const uint64_t spsr_now = pack_spsr();
+            const uint64_t sp_now = regs->sp;
+            const uint64_t sp0 = from_spx ? sp_el0 : sp_now;
+            const uint64_t sp1 = from_spx ? sp_now : sp_el1;
+            std::fprintf(stderr,
+                         "xlt: FIRST-EXC cpu=%u ec=%x iss=%x elr=%llx spsr=%llx far=%llx "
+                         "sp_el0=%llx sp_el1=%llx vec=%03llx el=%u in_exc=%u\n",
+                         cpu_index, ec, iss, (unsigned long long)trap_pc,
+                         (unsigned long long)spsr_now,
+                         (unsigned long long)(set_far ? fault_addr : far),
+                         (unsigned long long)sp0, (unsigned long long)sp1,
+                         (unsigned long long)(from_el == 0 ? 0x400 : (from_spx ? 0x200 : 0x000)),
+                         from_el, 0u);
+            exc_prints++;
+            if (!from_spx ? sp_now == 0 : false) {
+                if (getenv("XLT_PARK_SP0") != nullptr) {
+                    std::fprintf(stderr, "xlt: park cpu=%u null SP_EL0 at ec=%x pc=%llx\n",
+                                 cpu_index, ec, (unsigned long long)trap_pc);
+                    regs->halted = 1;
+                    regs->exit_code = 70;
+                    exit_reason = JitExitReason::kNormal;
+                    return;
+                }
+            }
+        }
         save_active_sp();
         elr = trap_pc;
         spsr = pack_spsr();
@@ -1575,7 +1615,25 @@ struct P2Engine::Impl {
     void take_irq(uint32_t intid)
     {
         const unsigned from_el = current_el();
+        if (exc_prints < 2) {
+            const uint64_t spsr_now = pack_spsr();
+            const bool spx_now = uses_sp_elx();
+            const uint64_t sp_now = regs->sp;
+            std::fprintf(stderr,
+                         "xlt: FIRST-IRQ cpu=%u intid=%u elr=%llx spsr=%llx far=%llx "
+                         "sp_el0=%llx sp_el1=%llx vec=%03x el=%u in_exc=%u\n",
+                         cpu_index, intid, (unsigned long long)regs->pc,
+                         (unsigned long long)spsr_now, (unsigned long long)far,
+                         (unsigned long long)(spx_now ? sp_el0 : sp_now),
+                         (unsigned long long)(spx_now ? sp_now : sp_el1),
+                         from_el == 0 ? 0x480 : (spx_now ? 0x280 : 0x080), from_el,
+                         static_cast<unsigned>(in_exception));
+            exc_prints++;
+        }
+        irq_ring[irq_ring_pos % 8] = IrqRec{intid, from_el, regs->pc, spsr = pack_spsr()};
+        irq_ring_pos++;
         in_exception = true;
+        in_exc_kind = 1;
         irq_seq++;
         static const bool irq_life = getenv("XLT_IRQ_LIFE") != nullptr;
         if (irq_life && irq_seq <= 64) {
@@ -2957,7 +3015,8 @@ void P2Engine::reset_for_cpu_on()
      * interrupt before programming its vectors would branch to 0 and fault in
      * the empty vector table.  Seed the boot vCPU's vector base as a safety
      * net; the guest overwrites it during bring-up. */
-    s.vbar = (g_boot_engine != nullptr && g_boot_engine != this)
+    s.vbar = (getenv("XLT_NO_SEED_VBAR") == nullptr && g_boot_engine != nullptr &&
+              g_boot_engine != this)
                  ? g_boot_engine->impl_->vbar
                  : 0;
     s.esr = 0;
