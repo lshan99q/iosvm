@@ -2932,6 +2932,27 @@ bool P2Engine::has_pending_fault() const
     return impl_->has_pending_fault();
 }
 
+bool P2Engine::probe_translate(uint64_t va, uint64_t *pa, uint32_t *fsc)
+{
+    return impl_->translate(va, false, false, pa, fsc, -1, nullptr, true);
+}
+
+bool P2Engine::probe_read_phys(uint64_t pa, unsigned size, uint64_t *value)
+{
+    if (impl_->host == nullptr || impl_->host->read_mem == nullptr || size > 8)
+        return false;
+    *value = impl_->host->read_mem(impl_->host->opaque, pa, size);
+    return true;
+}
+
+void P2Engine::probe_regs(uint64_t *ttbr0, uint64_t *ttbr1, uint64_t *tcr, uint64_t *sctlr)
+{
+    *ttbr0 = impl_->ttbr0;
+    *ttbr1 = impl_->ttbr1;
+    *tcr = impl_->tcr;
+    *sctlr = impl_->sctlr;
+}
+
 void P2Engine::clear_exception_state()
 {
     impl_->clear_exception_state();
@@ -5130,6 +5151,49 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     default:
         return false;
     }
+}
+
+
+/* t318: one-shot probe for the pmap_enter_pte exclusive pair. Enabled by XLT_PTE_SITE=1 and
+ * emitted by the lifter at the two consumer instructions:
+ *   0xfffffff00743f1d0  cmp  x8, x9  (x8 = value LDAXR returned, x9 = expected old PTE)
+ *   0xfffffff00743f1dc  cbnz w10     (w10 = STLXR status)
+ * It prints what the engine's own walk says about x22, the physical contents of that PA and
+ * the page-table walk registers, so a stale load can be told apart from a wrong translation. */
+extern "C" void xlt_pte_site_probe(uint64_t pc, uint64_t x22, uint64_t x8, uint64_t x9,
+                                   uint64_t x19, uint64_t w10)
+{
+    static bool done_ldaxr = false;
+    static bool done_stlxr = false;
+    const bool at_ldaxr = pc == 0xfffffff00743f1d0ull;
+    bool &done = at_ldaxr ? done_ldaxr : done_stlxr;
+    if (done)
+        return;
+    done = true;
+
+    P2Engine *engine = g_engine;
+    if (engine == nullptr) {
+        std::fprintf(stderr, "xlt: PTE-SITE pc=%llx no active engine\n",
+                     (unsigned long long)pc);
+        return;
+    }
+    uint64_t pa = 0;
+    uint32_t fsc = 0;
+    const bool ok = engine->probe_translate(x22, &pa, &fsc);
+    uint64_t content = 0;
+    const bool have = ok && engine->probe_read_phys(pa, 8, &content);
+    uint64_t ttbr0 = 0, ttbr1 = 0, tcr = 0, sctlr = 0;
+    engine->probe_regs(&ttbr0, &ttbr1, &tcr, &sctlr);
+    std::fprintf(stderr,
+                 "xlt: PTE-SITE %s pc=%llx x22=%llx x8=%llx x9=%llx x19=%llx w10=%llx "
+                 "walk_ok=%d pa=%llx fsc=%x content=%llx have=%d ttbr0=%llx ttbr1=%llx "
+                 "tcr=%llx sctlr=%llx\n",
+                 at_ldaxr ? "ldaxr" : "stlxr", (unsigned long long)pc,
+                 (unsigned long long)x22, (unsigned long long)x8, (unsigned long long)x9,
+                 (unsigned long long)x19, (unsigned long long)w10, ok ? 1 : 0,
+                 (unsigned long long)pa, fsc, (unsigned long long)content, have ? 1 : 0,
+                 (unsigned long long)ttbr0, (unsigned long long)ttbr1,
+                 (unsigned long long)tcr, (unsigned long long)sctlr);
 }
 
 } // namespace xlt

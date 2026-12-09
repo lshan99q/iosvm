@@ -1510,6 +1510,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     auto read = [&](unsigned i) { return readRegRef(r, op(i).reg); };
     auto write = [&](unsigned i, Value *v) { writeRegRef(r, op(i).reg, v); };
 
+    /* t318: XLT_PTE_SITE=1 emits a one-shot probe at the two consumer instructions of the
+     * pmap_enter_pte LDAXR/STLXR pair (cmp x8,x9 / cbnz w10 after stlxr). */
+    if (std::getenv("XLT_PTE_SITE") != nullptr &&
+        (pc == 0xfffffff00743f1d0ull || pc == 0xfffffff00743f1dcull)) {
+        Function *probe = declFn(r, "xlt_pte_site_probe", r.B.getVoidTy(),
+                                 {i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r)});
+        r.B.CreateCall(probe, {c64(r, pc), read(22), read(8), read(9), read(19), read(10)});
+    }
+
     switch (insn.opcode) {
     // --- no-ops / cache / barriers / system ---------------------------------
     case Opcode::kNop:

@@ -152,6 +152,11 @@ class P2Engine
      * executes; the constructor only claims it when no other engine owns it. */
     void make_current();
     void clear_exception_state();
+    /* t318 field probe: translate a VA with the engine's current MMU state and read the
+     * physical bytes a store would hit. Declared for the lift-time probe helper. */
+    bool probe_translate(uint64_t va, uint64_t *pa, uint32_t *fsc);
+    bool probe_read_phys(uint64_t pa, unsigned size, uint64_t *value);
+    void probe_regs(uint64_t *ttbr0, uint64_t *ttbr1, uint64_t *tcr, uint64_t *sctlr);
     void set_cpu(unsigned index, unsigned count);
     unsigned cpu_index() const;
     unsigned cpu_count() const;
