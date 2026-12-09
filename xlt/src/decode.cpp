@@ -467,7 +467,13 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kVecShiftImm;
     case ARM64_INS_USHL:
     case ARM64_INS_SSHL:
+    case ARM64_INS_UQRSHL:
+    case ARM64_INS_SQRSHL:
         return Opcode::kVecShiftReg;
+    case ARM64_INS_UQSHL:
+    case ARM64_INS_SQSHL:
+    case ARM64_INS_SQSHLU:
+        return Opcode::kVecShiftImm;
     case ARM64_INS_SQADD:
     case ARM64_INS_UQADD:
     case ARM64_INS_SQSUB:
@@ -2233,7 +2239,10 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if (out.opcode == Opcode::kVecAddhn) {
                 out.vec_op = (ci->id == ARM64_INS_ADDHN || ci->id == ARM64_INS_ADDHN2) ? 0 : 1;
             } else if (out.opcode == Opcode::kVecShiftReg) {
-                out.vec_op = (ci->id == ARM64_INS_USHL) ? 0 : 1;
+                out.vec_op = (ci->id == ARM64_INS_USHL) ? 0
+                             : (ci->id == ARM64_INS_SSHL) ? 1
+                             : (ci->id == ARM64_INS_SQRSHL) ? 4
+                                                            : 5;
             } else if (out.opcode == Opcode::kVecSat) {
                 switch (ci->id) {
                 case ARM64_INS_SQADD: out.vec_op = 0; break;
@@ -2242,7 +2251,11 @@ Insn decode(uint64_t pc, uint32_t word)
                 default: out.vec_op = 3; break;
                 }
             } else { /* kVecShiftImm */
-                switch (ci->id) {
+                if ((ci->id == ARM64_INS_UQSHL || ci->id == ARM64_INS_SQSHL) &&
+                    out.operand_count == 3 && out.operands[2].kind != OperandKind::kImm) {
+                    out.opcode = Opcode::kVecShiftReg;
+                    out.vec_op = ci->id == ARM64_INS_UQSHL ? 3 : 2;
+                } else switch (ci->id) {
                 case ARM64_INS_SHL: out.vec_op = 0; break;
                 case ARM64_INS_USHR: out.vec_op = 1; break;
                 case ARM64_INS_SSHR: out.vec_op = 2; break;
@@ -2254,6 +2267,9 @@ Insn decode(uint64_t pc, uint32_t word)
                 case ARM64_INS_SSRA: out.vec_op = 8; break;
                 case ARM64_INS_USRA: out.vec_op = 9; break;
                 case ARM64_INS_SLI: out.vec_op = 10; break;
+                case ARM64_INS_UQSHL: out.vec_op = 16; break;
+                case ARM64_INS_SQSHL: out.vec_op = 17; break;
+                case ARM64_INS_SQSHLU: out.vec_op = 18; break;
                 case ARM64_INS_SQSHRN: case ARM64_INS_SQSHRN2: out.vec_op = 12; break;
                 case ARM64_INS_UQSHRN: case ARM64_INS_UQSHRN2: out.vec_op = 13; break;
                 case ARM64_INS_SQRSHRN: case ARM64_INS_SQRSHRN2: out.vec_op = 14; break;
