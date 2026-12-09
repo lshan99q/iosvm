@@ -151,6 +151,7 @@ class P2Engine
      * make_current() rebinds the process-wide trampoline target (g_engine) before a slice
      * executes; the constructor only claims it when no other engine owns it. */
     void make_current();
+    void clear_exception_state();
     void set_cpu(unsigned index, unsigned count);
     unsigned cpu_index() const;
     unsigned cpu_count() const;

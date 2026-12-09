@@ -328,9 +328,15 @@ extern "C" void xlt_request_p2_step()
     xlt::p2_request_step();
 }
 
+/* The LibXlt that owns the run currently executing generated code, so the TLBI helper can
+ * drop JIT page digests (a guest TLBI may have re-mapped a compiled page). */
+static xlt::LibXlt *g_active_lib = nullptr;
+
 extern "C" void xlt_tlbi()
 {
     xlt::p2_tlbi();
+    if (g_active_lib != nullptr)
+        g_active_lib->invalidate_jit_page_digests();
 }
 
 extern "C" void xlt_ic_invalidate()
@@ -622,9 +628,15 @@ BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error
                            instruction_count, error);
 }
 
+void LibXlt::invalidate_jit_page_digests()
+{
+    impl_->jit->invalidate_page_digests();
+}
+
 int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
                      bool trace, Stats *stats, std::string *error, int *slice_reason)
 {
+    g_active_lib = this;
     if (impl_->vcpus.empty()) {
         if (add_vcpu(regs) < 0) {
             if (error != nullptr) {
@@ -1640,6 +1652,9 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->make_current();
+        /* New slice, possibly a new thread after a handler switch without ERET: do not
+         * inherit the previous handler's in_exception state. */
+        vc.p2->clear_exception_state();
     }
     vc.p2->inject_sgi(intid);
 }
