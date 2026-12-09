@@ -1447,6 +1447,43 @@ struct P2Engine::Impl {
 
     /* Common architectural exception entry: save ELR/SPSR, mask DAIF, switch to EL1h and
      * take the synchronous vector for the source EL. */
+    /* Fault-site forensics: replay the page-table walk for a faulting VA and print
+     * every level so a stale per-vCPU TTBR, an un-broadcast table update and a PTE
+     * that was never written can be told apart from a log. */
+    void dump_fault_walk(uint64_t va)
+    {
+        const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits);
+        uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first);
+        std::fprintf(stderr,
+                     "xlt: walk cpu=%u va=%016llx ttbr0=%016llx ttbr1=%016llx tcr=%016llx "
+                     "sctlr=%016llx el=%u level=%d table=%016llx\n",
+                     cpu_index, (unsigned long long)va, (unsigned long long)ttbr0,
+                     (unsigned long long)ttbr1, (unsigned long long)tcr,
+                     (unsigned long long)sctlr, current_el(), first, (unsigned long long)table);
+        for (int level = first; level <= 3; level++) {
+            const unsigned shift = 12 + 9 * (3 - level);
+            unsigned index_bits = 9;
+            if (level == first && va_bits < shift + 9)
+                index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(index_bits);
+            uint8_t raw[8];
+            const size_t got = read_phys(table + index * 8, 8, raw);
+            uint64_t desc = 0;
+            for (unsigned i = 0; i < 8 && i < got; i++)
+                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
+            std::fprintf(stderr, "xlt:   L%d pa=%016llx index=%03llx desc=%016llx%s\n", level,
+                         (unsigned long long)(table + index * 8), (unsigned long long)index,
+                         (unsigned long long)desc, got != 8 ? " (unreadable)" : "");
+            if (got != 8 || (desc & 1u) == 0)
+                break;
+            if (level == 3 || (desc & 3u) == 1u)
+                break;
+            table = desc & 0x0000fffffffff000ULL;
+        }
+    }
+
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
@@ -1462,6 +1499,7 @@ struct P2Engine::Impl {
                          (unsigned long long)fault_addr, (unsigned long long)vbar,
                          (unsigned long long)sctlr, (unsigned long long)elr,
                          (unsigned long long)regs->sp);
+            dump_fault_walk(fault_addr);
             regs->halted = 1;
             regs->exit_code = 70;
             exit_reason = JitExitReason::kNormal;
@@ -3290,14 +3328,20 @@ void p2_request_step()
 
 void p2_tlbi()
 {
-    if (g_engine != nullptr)
-        g_engine->tlbi();
+    /* TLBI is system-wide.  Each vCPU owns a private SoftTLB epoch namespace
+     * (cpu_index << 40 | counter) so a translation cached by one vCPU survives a
+     * flush performed by another; every engine must therefore advance. */
+    for (P2Engine *engine : g_engines)
+        engine->tlbi();
 }
 
 void p2_ic_invalidate()
 {
-    if (g_engine != nullptr)
-        (void)g_engine->ic_iallu();
+    /* Instruction-cache invalidation is system-wide too: translated blocks are
+     * shared through LibXlt's cache, so every vCPU's compiled-page digest has to
+     * be dropped, not just the caller's. */
+    for (P2Engine *engine : g_engines)
+        (void)engine->ic_iallu();
 }
 
 uint32_t p2_ic_ivau(uint64_t va)
