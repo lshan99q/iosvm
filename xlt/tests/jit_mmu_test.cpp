@@ -1122,6 +1122,62 @@ void test_softtlb_invalidation_and_mmu_off()
     unsetenv("XLT_CACHE_STATS");
 }
 
+
+/* t365: a single-entry long loop must be promoted out of the FastISel tier by counting
+ * backward dispatches, not by 256 forward dispatches (the chain only returns to the
+ * dispatcher once per 4096-iteration budget slice). */
+void test_loop_backedge_promotion()
+{
+    setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+    setenv("XLT_LOOP_HOT", "2", 1);
+    unsetenv("XLT_P2_FORCE");
+
+    GuestFixture f;
+    std::vector<uint32_t> c;
+    f.emit_enable_mmu(c);
+    emit_mov64(c, 0, 0);                 /* x0 = 0 */
+    const size_t loop = c.size();
+    c.push_back(0x91000400u);            /* add x0, x0, #1 */
+    emit_mov64(c, 1, 100000);            /* x1 = 100000 */
+    c.push_back(0xeb01001fu);            /* cmp x0, x1 */
+    const size_t br_idx = c.size();
+    c.push_back(0x54000000u);            /* b.ne loop (patched below) */
+    {
+        const int64_t off = static_cast<int64_t>(loop) - static_cast<int64_t>(br_idx);
+        c[br_idx] = 0x54000000u | ((static_cast<uint32_t>(off) & 0x7ffffu) << 5) | 1u;
+    }
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    CpuRegs regs{};
+    Stats stats{};
+    CodeCacheStats cstats{};
+    std::string err;
+    const int rc = f.run(&regs, &stats, &err, &cstats);
+    CHECK(rc == 0);
+    CHECK(regs.x[0] == 100000ULL);
+    CHECK(cstats.tier_promotions >= 1);
+    if (rc != 0 || regs.x[0] != 100000ULL || cstats.tier_promotions < 1)
+        std::fprintf(stderr, "test_loop_promote err: rc=%d x0=%llu promotes=%u %s\n", rc,
+                     (unsigned long long)regs.x[0], cstats.tier_promotions, err.c_str());
+
+    /* A/B: with the back-edge rule disabled the same loop never reaches 256 dispatches
+     * (100000 iterations / 4096 per budget slice = 24), so it must stay in the cold tier. */
+    setenv("XLT_LOOP_HOT", "0", 1);
+    GuestFixture g;
+    g.write_code(GuestFixture::kCodeAddr, c);
+    CpuRegs regs2{};
+    Stats stats2{};
+    CodeCacheStats cstats2{};
+    std::string err2;
+    const int rc2 = g.run(&regs2, &stats2, &err2, &cstats2);
+    CHECK(rc2 == 0);
+    CHECK(regs2.x[0] == 100000ULL);
+    CHECK(cstats2.tier_promotions == 0);
+    unsetenv("XLT_LOOP_HOT");
+}
+
 void test_exclusive_pa_aliasing()
 {
     setenv("XLT_JIT_MMU", "1", 1);
@@ -2416,6 +2472,7 @@ int main()
     test_code_cache_microbench();
     test_softtlb_invalidation_and_mmu_off();
     test_exclusive_pa_aliasing();
+    test_loop_backedge_promotion();
     test_softtlb_mmu_throughput_bench();
     test_ic_ivau_selective_and_smc();
     test_timer_rearm_past_deadline();

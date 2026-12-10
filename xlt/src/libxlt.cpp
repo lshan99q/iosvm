@@ -399,6 +399,7 @@ struct CachedBlock {
     BlockFn fn = nullptr;
     uint64_t insns = 0;
     uint32_t exec_count = 0;
+    uint32_t back_edges = 0; /* backward dispatches (loop-budget expiries) */
     uint8_t tier = 0;
 };
 struct L1Slot {
@@ -406,6 +407,7 @@ struct L1Slot {
     BlockFn fn = nullptr;
     uint64_t insns = 0;
     uint32_t exec_count = 0;
+    uint32_t back_edges = 0; /* backward dispatches (loop-budget expiries) */
     uint8_t tier = 0;
 };
 
@@ -830,6 +832,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             !opt_override &&
             (tier_env == nullptr || (tier_env[0] != '\0' && std::strcmp(tier_env, "0") != 0));
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
+        /* t365: a single-entry loop keeps the block resident with exec_count==1 because the
+         * backward-edge budget (4096) makes it return to the dispatcher only every 4096
+         * iterations.  Promote after a few such loop expiries instead of 256 dispatches. */
+        const char *loop_hot_env = std::getenv("XLT_LOOP_HOT");
+        const uint32_t loop_hot = loop_hot_env != nullptr
+                                      ? static_cast<uint32_t>(std::strtoul(loop_hot_env, nullptr, 0))
+                                      : 2u;
         const uint32_t hot_threshold =
             hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;
         const char *jit_thr_env = std::getenv("XLT_JIT_THRESHOLD");
@@ -939,7 +948,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         bool diag_halted = false;
         JitDirectEdge *patch_edge = nullptr;
         impl_->chain_state->pending_patch_edge = nullptr;
+        uint64_t last_dispatched_pc = std::numeric_limits<uint64_t>::max();
+        bool loop_backward = false;
         while (regs->halted == 0) {
+            /* A dispatch whose pc is at or below the previous block's pc came from a
+             * backward edge (loop-budget expiry), i.e. the same single-entry loop is still
+             * hot even though exec_count only advances once per 4096 iterations. */
+            loop_backward = last_dispatched_pc != std::numeric_limits<uint64_t>::max() &&
+                            pc <= last_dispatched_pc;
+            last_dispatched_pc = pc;
             if (slice_reason != nullptr && impl_->p2->take_off_request()) {
                 *slice_reason = kSliceOff;
                 break;
@@ -1113,7 +1130,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (slot.fn != nullptr && slot.key == key) {
                 impl_->cache_stats.l1_hits++;
                 if (tiered && slot.tier == 0 && hot_threshold != 0 &&
-                    ++slot.exec_count == hot_threshold) {
+                    (++slot.exec_count == hot_threshold ||
+                     (loop_backward && loop_hot != 0 && ++slot.back_edges >= loop_hot))) {
                     uint64_t hot_insns = 0;
                     TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
                     hot_opts.page_splits = nullptr;
@@ -1152,7 +1170,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     dbg_level = "l2hit";
                     impl_->cache_stats.l2_hits++;
                     if (tiered && it->second.tier == 0 && hot_threshold != 0 &&
-                        ++it->second.exec_count == hot_threshold) {
+                        (++it->second.exec_count == hot_threshold ||
+                         (loop_backward && loop_hot != 0 && ++it->second.back_edges >= loop_hot))) {
                         uint64_t hot_insns = 0;
                         TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
                         hot_opts.page_splits = nullptr;
