@@ -1178,6 +1178,47 @@ void test_loop_backedge_promotion()
     unsetenv("XLT_LOOP_HOT");
 }
 
+/* t368: the first-tier codegen policy is a pure A/B knob — every XLT_TIER1 value must
+ * produce the same guest result, and an unknown value must fall back to fastisel. */
+void test_tier1_codegen_policies()
+{
+    setenv("XLT_JIT_MMU", "1", 1);
+    unsetenv("XLT_P2_FORCE");
+    const char *modes[] = {"fastisel", "lean", "o1", "bogus"};
+    uint64_t first = 0;
+    for (int i = 0; i < 4; i++) {
+        setenv("XLT_TIER1", modes[i], 1);
+        GuestFixture f;
+        std::vector<uint32_t> c;
+        f.emit_enable_mmu(c);
+        emit_mov64(c, 0, 0);
+        const size_t loop = c.size();
+        c.push_back(0x91000400u);      /* add x0, x0, #1 */
+        emit_mov64(c, 1, 2000);
+        c.push_back(0xeb01001fu);      /* cmp x0, x1 */
+        const size_t br = c.size();
+        c.push_back(0x54000000u);
+        {
+            const int64_t off = static_cast<int64_t>(loop) - static_cast<int64_t>(br);
+            c[br] = 0x54000000u | ((static_cast<uint32_t>(off) & 0x7ffffu) << 5) | 1u;
+        }
+        emit_mov64(c, 2, 0x1234);       /* x2 = 0x1234 (result witness) */
+        c.push_back(kInsnHltSemi);
+        f.write_code(GuestFixture::kCodeAddr, c);
+        CpuRegs regs{};
+        Stats stats{};
+        std::string err;
+        const int rc = f.run(&regs, &stats, &err);
+        CHECK(rc == 0);
+        CHECK(regs.x[0] == 2000ULL);
+        CHECK(regs.x[2] == 0x1234ULL);
+        if (i == 0)
+            first = regs.x[0];
+        CHECK(regs.x[0] == first);
+    }
+    unsetenv("XLT_TIER1");
+}
+
 void test_exclusive_pa_aliasing()
 {
     setenv("XLT_JIT_MMU", "1", 1);
@@ -2473,6 +2514,7 @@ int main()
     test_softtlb_invalidation_and_mmu_off();
     test_exclusive_pa_aliasing();
     test_loop_backedge_promotion();
+    test_tier1_codegen_policies();
     test_softtlb_mmu_throughput_bench();
     test_ic_ivau_selective_and_smc();
     test_timer_rearm_past_deadline();

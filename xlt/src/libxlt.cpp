@@ -557,7 +557,7 @@ struct LibXlt::Impl {
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
             "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
-            "chain_gen=%llu tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
+            "chain_gen=%llu tier0=%llu tier1_lean=%llu tier1_o1=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f lost_fallbacks=%llu%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
@@ -581,6 +581,8 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(chain_misses),
             static_cast<unsigned long long>(chain_gen),
             static_cast<unsigned long long>(cs.tier0_blocks),
+            static_cast<unsigned long long>(cs.tier1_lean_blocks),
+            static_cast<unsigned long long>(cs.tier1_o1_blocks),
             static_cast<unsigned long long>(disk_hits),
             static_cast<unsigned long long>(disk_writes),
             static_cast<unsigned long long>(d_lookups), static_cast<unsigned long long>(d_chains),
@@ -1277,6 +1279,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         impl_->cache_stats.recompiles++;
                     }
                     const uint8_t init_tier = tiered ? 0 : 2;
+                    if (init_tier == 0) {
+                        const char *t1 = std::getenv("XLT_TIER1");
+                        if (t1 != nullptr && std::strcmp(t1, "lean") == 0)
+                            impl_->cache_stats.tier1_lean_blocks++;
+                        else if (t1 != nullptr && std::strcmp(t1, "o1") == 0)
+                            impl_->cache_stats.tier1_o1_blocks++;
+                    }
                     uint8_t actual_tier = init_tier;
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;

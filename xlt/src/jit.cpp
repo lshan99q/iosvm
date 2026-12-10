@@ -322,6 +322,20 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     uint64_t t0 = nowNs();
 
     const char *opt_env = std::getenv("XLT_OPT");
+    /* t368: first-tier (cold-block) codegen policy.
+     *   fastisel (default) - FastISel codegen + Promote/EarlyCSE/DCE/SimplifyCFG
+     *   lean               - FastISel codegen + the targeted scalar O1 pass set
+     *   o1                 - O1 codegen machine + the O1 module pipeline
+     * XLT_TIER1 accepts those names (unknown values fall back to fastisel). */
+    const char *tier1_env = std::getenv("XLT_TIER1");
+    int tier1_policy = 0;
+    if (tier1_env != nullptr) {
+        if (std::strcmp(tier1_env, "lean") == 0)
+            tier1_policy = 1;
+        else if (std::strcmp(tier1_env, "o1") == 0)
+            tier1_policy = 2;
+    }
+    const bool first_tier_block = opt_env == nullptr && opts.jit_mmu && opts.opt_tier == 0;
     const bool use_cold =
         (opt_env != nullptr && std::atoi(opt_env) == 0) ||
         (opt_env == nullptr && opts.jit_mmu && opts.opt_tier == 0);
@@ -513,12 +527,53 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     if (can_cache && opts.page_splits != nullptr)
         *opts.page_splits += region_splits;
 
-    TargetMachine &tm = use_cold ? *impl_->cold_tm : *impl_->hot_tm;
-    SimpleCompiler &compiler = use_cold ? *impl_->cold_compiler : *impl_->hot_compiler;
+    const bool cold_machine = use_cold && !(first_tier_block && tier1_policy == 2);
+    TargetMachine &tm = cold_machine ? *impl_->cold_tm : *impl_->hot_tm;
+    SimpleCompiler &compiler = cold_machine ? *impl_->cold_compiler : *impl_->hot_compiler;
     module->setDataLayout(tm.createDataLayout());
     module->setTargetTriple(tm.getTargetTriple().str());
 
-    if (opt_env == nullptr && opts.jit_mmu && opts.opt_tier == 0) {
+    if (first_tier_block && tier1_policy == 1) {
+        /* FastISel codegen plus the targeted scalar O1 pass set (no module/loop/CGSCC
+         * pipeline): the extra InstCombine/ADCE rounds cost a few hundred us per block
+         * and clean up the lifter's address arithmetic before FastISel sees it. */
+        ModuleAnalysisManager mam;
+        mam.registerPass([] { return PassInstrumentationAnalysis(); });
+        FunctionAnalysisManager fam;
+        fam.registerPass([] { return PassInstrumentationAnalysis(); });
+        fam.registerPass([&] { return ModuleAnalysisManagerFunctionProxy(mam); });
+        fam.registerPass([] { return DominatorTreeAnalysis(); });
+        fam.registerPass([] { return PostDominatorTreeAnalysis(); });
+        fam.registerPass([] { return AssumptionAnalysis(); });
+        fam.registerPass([] { return TargetIRAnalysis(); });
+        fam.registerPass([] { return TargetLibraryAnalysis(); });
+        fam.registerPass([] { return AAManager(); });
+        fam.registerPass([] { return OptimizationRemarkEmitterAnalysis(); });
+        FunctionPassManager fpm;
+        fpm.addPass(PromotePass());
+        fpm.addPass(EarlyCSEPass(false));
+        fpm.addPass(InstCombinePass());
+        fpm.addPass(SimplifyCFGPass());
+        fpm.addPass(ADCEPass());
+        for (Function &fn : *module) {
+            if (!fn.isDeclaration())
+                fpm.run(fn, fam);
+        }
+    } else if (first_tier_block && tier1_policy == 2) {
+        /* Direct O1: full O1 module pipeline on the O1 codegen machine. */
+        LoopAnalysisManager lam;
+        FunctionAnalysisManager fam;
+        CGSCCAnalysisManager cgam;
+        ModuleAnalysisManager mam;
+        PassBuilder pb;
+        pb.registerModuleAnalyses(mam);
+        pb.registerCGSCCAnalyses(cgam);
+        pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam);
+        pb.crossRegisterProxies(lam, fam, cgam, mam);
+        ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
+        mpm.run(*module, mam);
+    } else if (first_tier_block) {
         /* Cold-block tier: direct FunctionAnalysisManager with only the 4 analyses
          * required by Mem2Reg/EarlyCSE/DCE/SimplifyCFG, skipping PassBuilder + 40+
          * unused module/loop/CGSCC analyses. */
