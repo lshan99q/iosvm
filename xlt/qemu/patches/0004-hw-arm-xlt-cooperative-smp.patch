@@ -1,41 +1,7 @@
-From cee8e1b4659a2761696d3e538fa0807c59d1a081 Mon Sep 17 00:00:00 2001
-From: lshan99q <lshan99q@users.noreply.github.com>
-Date: Tue, 8 Dec 2026 15:38:13 +0800
-Subject: [PATCH] hw/arm: run the xlt machine as cooperative 4-vCPU SMP
-
-The xlt accelerator modelled a single guest vCPU: PSCI CPU_ON always
-returned INVALID_PARAMETERS, the device tree described one CPU, and the
-GIC redistributor window was a single frame, so EDK2 and any payload
-stayed uniprocessor on -M xlt -smp 4.
-
-Model up to four vCPUs cooperatively on the one existing guest thread.
-Each vCPU owns its CpuRegs, its AArch64 system registers, its GIC
-redistributor frame and its timers, while the page-translation cache, the
-compiled block cache and the IC invalidation index stay process-wide.
-xltm_guest_run() round-robins 20,000-instruction slices and honours
-per-vCPU HALT, WFI and PSCI CPU_OFF.
-
-PSCI CPU_ON resets the target vCPU to EL1h at the requested entry point
-and reports ALREADY_ON / INVALID_PARAMETERS like arm,psci-1.0;
-AFFINITY_INFO reports on, off or invalid; CPU_OFF parks the caller and
-returns 0.  The device tree gains cpu@0..N-1 with enable-method = "psci"
-and an interrupt-controller reg that covers one redistributor frame per
-vCPU; the GIC reports CPUNumber = ncpus-1 in GICD_TYPER, lets the BSP
-read a foreign frame's TYPER so firmware can enumerate the frames, and
-routes SGI target lists across vCPUs.  A guest WFI now yields the slice
-instead of sleeping, so an idle vCPU does not stall its siblings.
-
-Verified with EDK2: -smp 4 boots the firmware shell and reaches an
-800x600 ramfb console; -smp 1 keeps the previous single-CPU behaviour.
----
- hw/arm/xltm.c | 149 ++++++++++++++++++++++++++++++++++++++++++--------
- 1 file changed, 126 insertions(+), 23 deletions(-)
-
 diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
-index e9ec9bfa4..065ca0e96 100644
 --- a/hw/arm/xltm.c
 +++ b/hw/arm/xltm.c
-@@ -51,6 +51,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(XltMachineState, XLT_MACHINE)
+@@ -51,6 +51,8 @@
  #define XLT_VIRTIO_SIZE 0x200ULL
  #define XLT_VIRTIO_COUNT 32
  #define XLT_VIRTIO_IRQ_BASE 16
@@ -44,7 +10,7 @@ index e9ec9bfa4..065ca0e96 100644
  #define XLT_STACK_SIZE (8ULL * MiB)
  #define XLT_DTB_LIMIT (512ULL * KiB)
  
-@@ -79,6 +81,16 @@ typedef struct ArmSysRegs {
+@@ -79,6 +81,16 @@
      uint64_t current_el;
  } ArmSysRegs;
  
@@ -61,7 +27,7 @@ index e9ec9bfa4..065ca0e96 100644
  struct XltMachineState {
      MachineState parent;
  
-@@ -97,9 +109,10 @@ struct XltMachineState {
+@@ -97,9 +109,10 @@
  
      xlt_host_ops ops;
      xlt_engine *engine;
@@ -74,7 +40,7 @@ index e9ec9bfa4..065ca0e96 100644
      Chardev *serial;
      bool guest_started;
  };
-@@ -142,7 +155,7 @@ static void xltm_write_mem(void *opaque, uint64_t addr, uint64_t value, unsigned
+@@ -142,7 +155,7 @@
  static uint64_t xltm_read_sysreg(void *opaque, uint32_t reg)
  {
      XltMachineState *s = opaque;
@@ -83,7 +49,7 @@ index e9ec9bfa4..065ca0e96 100644
  
      switch (reg) {
      case 0xc080: return r->sctlr;
-@@ -198,7 +211,7 @@ static uint64_t xltm_read_sysreg(void *opaque, uint32_t reg)
+@@ -198,7 +211,7 @@
  static void xltm_write_sysreg(void *opaque, uint32_t reg, uint64_t value)
  {
      XltMachineState *s = opaque;
@@ -92,10 +58,38 @@ index e9ec9bfa4..065ca0e96 100644
  
      switch (reg) {
      case 0xc080: r->sctlr = value; break;
-@@ -270,8 +283,35 @@ static void xltm_semihost(void *opaque, xlt_cpu_regs *regs)
+@@ -270,8 +283,63 @@
      xltm_fatal(s, "unsupported semihosting operation", 71);
  }
  
++/* Experimental fallback (XLT_AP_STUB_FALLBACK=1): the loader is expected to publish the
++ * start state and the AP entry in the boot stub slot, but this image never gets them.
++ * Pre-seed the XNU start-state slot (state=1, target=_start_cpu) before CPU_ON so the
++ * secondary can enter common_start.  Deviation: TCG/iBoot have the loader do this. */
++static void xltm_ap_stub_fallback(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++        enabled = g_getenv("XLT_AP_STUB_FALLBACK") != NULL ? 1 : 0;
++    if (!enabled)
++        return;
++    const uint64_t slot = 0xF745E7F8ull;
++    const uint64_t state_pa = 0xF745E800ull;
++    uint64_t resume = 0;
++    address_space_read(&address_space_memory, slot, MEMTXATTRS_UNSPECIFIED, &resume, 8);
++    if (g_getenv("XLT_AP_STUB_FORCE") != NULL || resume == 0xa1001100ull || resume == 0 ||
++        (resume >= 0xF0000000ull && resume < 0x100000000ull)) {
++        const uint64_t entry = 0xfffffff00746000cull; /* _start_cpu */
++        const uint64_t state = 1;
++        address_space_rw(&address_space_memory, slot, MEMTXATTRS_UNSPECIFIED,
++                         (uint8_t *)&entry, 8, true);
++        address_space_rw(&address_space_memory, state_pa, MEMTXATTRS_UNSPECIFIED,
++                         (uint8_t *)&state, 8, true);
++        fprintf(stderr, "xlt: AP stub fallback seeded state=1 target=%llx (old resume=%llx)\n",
++                (unsigned long long)entry, (unsigned long long)resume);
++    }
++}
++
 +static void xltm_psci_cpu_on(XltMachineState *s, xlt_cpu_regs *regs)
 +{
 +    const uint64_t mpidr = regs->x[1];
@@ -109,7 +103,7 @@ index e9ec9bfa4..065ca0e96 100644
 +
 +        if (cpu->on && !cpu->off) {
 +            ret = -4; /* PSCI_ALREADY_ON */
-+        } else if (xlt_engine_reset_vcpu(s->engine, target) == 0) {
++        } else if ((xltm_ap_stub_fallback(), xlt_engine_reset_vcpu(s->engine, target) == 0)) {
 +            memset(&cpu->regs, 0, sizeof(cpu->regs));
 +            memset(&cpu->sysregs, 0, sizeof(cpu->sysregs));
 +            cpu->regs.pc = entry;
@@ -128,7 +122,7 @@ index e9ec9bfa4..065ca0e96 100644
      const uint64_t fn = regs->x[0];
      int64_t ret = -1;
  
-@@ -284,6 +324,9 @@ static void xltm_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
+@@ -284,6 +352,9 @@
      case 0x8400000A: /* PSCI_FEATURES */
          switch (regs->x[1]) {
          case 0x84000000:
@@ -138,7 +132,7 @@ index e9ec9bfa4..065ca0e96 100644
          case 0x84000008:
          case 0x84000009:
          case 0x8400000A:
-@@ -300,16 +343,27 @@ static void xltm_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
+@@ -300,16 +371,27 @@
      case 0xC4000001: /* CPU_SUSPEND */
          ret = -1;
          break;
@@ -171,7 +165,7 @@ index e9ec9bfa4..065ca0e96 100644
          break;
      case 0x84000006: /* MIGRATE_INFO_TYPE */
          ret = 2;
-@@ -334,11 +388,44 @@ static void xltm_guest_run(void *opaque)
+@@ -334,11 +416,55 @@
      XltMachineState *s = opaque;
      char error[512] = { 0 };
  
@@ -212,7 +206,18 @@ index e9ec9bfa4..065ca0e96 100644
 +            }
 +        }
 +        if (!runnable || all_idle) {
-+            g_usleep(200);
++            static unsigned idle_us;
++            if (idle_us == 0) {
++                const char *idle_env = getenv("XLT_IDLE_US");
++                idle_us = 20;
++                if (idle_env != NULL && idle_env[0] != '\0') {
++                    unsigned long idle_val = strtoul(idle_env, NULL, 10);
++                    if (idle_val >= 1 && idle_val <= 200) {
++                        idle_us = (unsigned)idle_val;
++                    }
++                }
++            }
++            g_usleep(idle_us);
 +        }
      }
 -    fflush(NULL);
@@ -220,7 +225,7 @@ index e9ec9bfa4..065ca0e96 100644
  }
  
  static void xltm_pl011_irq_handler(void *opaque, int n, int level)
-@@ -463,12 +550,13 @@ static void xltm_build_fdt(XltMachineState *s)
+@@ -463,12 +589,13 @@
      qemu_fdt_add_subnode(fdt, "/cpus");
      qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
      qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
@@ -237,7 +242,7 @@ index e9ec9bfa4..065ca0e96 100644
          g_free(cpu);
      }
  
-@@ -489,7 +577,7 @@ static void xltm_build_fdt(XltMachineState *s)
+@@ -489,7 +616,7 @@
      qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#size-cells", 2);
      qemu_fdt_setprop_sized_cells(fdt, "/intc@8000000", "reg",
                                   2, XLT_GIC_DIST_BASE, 2, 0x10000,
@@ -246,7 +251,7 @@ index e9ec9bfa4..065ca0e96 100644
      qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#redistributor-regions", 1);
      qemu_fdt_setprop_cell(fdt, "/intc@8000000", "phandle", gic_phandle);
  
-@@ -635,8 +723,13 @@ static void xltm_init(MachineState *machine)
+@@ -635,8 +762,13 @@
          }
      }
  
@@ -262,7 +267,7 @@ index e9ec9bfa4..065ca0e96 100644
  
      if (machine->kernel_filename != NULL) {
          if (blk0 != NULL || blk1 != NULL) {
-@@ -654,8 +747,8 @@ static void xltm_init(MachineState *machine)
+@@ -654,8 +786,8 @@
          }
          s->entry = entry;
          s->firmware_mode = false;
@@ -273,7 +278,7 @@ index e9ec9bfa4..065ca0e96 100644
      } else {
          if (blk0 == NULL) {
              error_report("xlt: -kernel <elf> is required for fixture mode; "
-@@ -664,8 +757,8 @@ static void xltm_init(MachineState *machine)
+@@ -664,8 +796,8 @@
          }
          s->entry = 0;
          s->firmware_mode = true;
@@ -284,7 +289,7 @@ index e9ec9bfa4..065ca0e96 100644
      }
  
      s->ops = (xlt_host_ops){
-@@ -689,6 +782,16 @@ static void xltm_init(MachineState *machine)
+@@ -689,6 +821,16 @@
          exit(1);
      }
  
@@ -301,6 +306,3 @@ index e9ec9bfa4..065ca0e96 100644
      if (s->firmware_mode) {
          xltm_build_fdt(s);
      }
--- 
-2.51.0
-
