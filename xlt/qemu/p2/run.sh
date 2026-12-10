@@ -24,6 +24,7 @@ irq="$repo/xlt/build/fixtures/p2/irq.elf"
 exc_off="$repo/xlt/build/fixtures/p2/exc-off.elf"
 sbfiz="$repo/xlt/build/fixtures/p2/sbfiz.elf"
 satshift="$repo/xlt/build/fixtures/p2/satshift.elf"
+extr="$repo/xlt/build/fixtures/p2/extr.elf"
 uaddlp="$repo/xlt/build/fixtures/p2/uaddlp.elf"
 [ -f "$mmu" ] || "$repo/xlt/tests/fixtures/p2/mmu/build.sh" >/dev/null
 [ -f "$semihost" ] || "$repo/xlt/tests/fixtures/p2/semihost/build.sh" >/dev/null
@@ -32,6 +33,7 @@ uaddlp="$repo/xlt/build/fixtures/p2/uaddlp.elf"
 [ -f "$exc_off" ] || "$repo/xlt/tests/fixtures/p2/exc-off/build.sh" >/dev/null
 [ -f "$sbfiz" ] || "$repo/xlt/tests/fixtures/p2/sbfiz/build.sh" >/dev/null
 [ -f "$satshift" ] || "$repo/xlt/tests/fixtures/p2/satshift/build.sh" >/dev/null
+[ -f "$extr" ] || "$repo/xlt/tests/fixtures/p2/extr/build.sh" >/dev/null
 [ -f "$uaddlp" ] || "$repo/xlt/tests/fixtures/p2/uaddlp/build.sh" >/dev/null
 
 # run_qemu <out> <err> <qemu> <machine> <accel> <elf> [extra...]
@@ -137,5 +139,22 @@ uaddlp_rc="$(run_qemu "$uaddlp_tcg_out" "$uaddlp_tcg_err" "$tcg" virt tcg "$uadd
 [ "$uaddlp_rc" -eq 1 ] || die "p2-uaddlp under TCG expected rc=1, got $uaddlp_rc"
 [ ! -s "$uaddlp_tcg_out" ] || die "p2-uaddlp under TCG unexpectedly wrote stdout"
 check_xlt p2-uaddlp "$uaddlp" "$uaddlp_tcg_err"
+
+# EXTR semantics: the P2 interpreter used to shift in the wrong direction.
+extr_ref="$repo/xlt/tests/fixtures/p2/extr/expected.txt"
+for mode in jit p2; do
+    extr_out="$tmp/p2-extr.$mode.out"
+    if [ "$mode" = p2 ]; then
+        XLT_P2_FORCE=1 timeout 10 "$repo/xlt/build/xlt" run "$extr" >"$extr_out" 2>"$tmp/p2-extr.$mode.err" ||
+            die "p2-extr ($mode) under xlt failed"
+    else
+        timeout 10 "$repo/xlt/build/xlt" run "$extr" >"$extr_out" 2>"$tmp/p2-extr.$mode.err" ||
+            die "p2-extr ($mode) under xlt failed"
+    fi
+    cmp -s "$extr_ref" "$extr_out" || {
+        diff -u "$extr_ref" "$extr_out" >&2 || true
+        die "p2-extr ($mode) differs from TCG reference"
+    }
+done
 
 echo "run.sh: PASS (P2.1 MMU/fault/ERET + semihosting, P2.2 exceptions and P2.3 GICv3/timer IRQ parity + pre-MMU SVC funnel)"

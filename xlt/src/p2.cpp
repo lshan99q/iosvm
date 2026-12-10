@@ -3844,7 +3844,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const unsigned lsb = static_cast<unsigned>(op(insn, 3).imm) & (w ? 31 : 63);
         const unsigned bits = w ? 32 : 64;
         const uint64_t mask = mask_width(bits);
-        const uint64_t result = lsb == 0 ? b : (((a & mask) >> lsb) | ((b & mask) << (bits - lsb)));
+        /* EXTR is concat(Rn:Rm) >> lsb, i.e. (Rn << (bits-lsb)) | (Rm >> lsb). */
+        const uint64_t result =
+            lsb == 0 ? b : (((a & mask) << (bits - lsb)) | ((b & mask) >> lsb));
         write(0, result & mask);
         return true;
     }
