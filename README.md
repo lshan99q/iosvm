@@ -187,6 +187,7 @@ The long version, with dead ends, is in [`docs/research/linux-kernel-build.md`](
 | [`docs/multicore.md`](docs/multicore.md) | Multi-core measurements and status |
 | [`docs/architecture.md`](docs/architecture.md) | How the pieces fit |
 | [`docs/phases.md`](docs/phases.md) | Milestones, one acceptance command each |
+| [`docs/zh/ios27-xlt-vgpu-fusion-architecture.md`](docs/zh/ios27-xlt-vgpu-fusion-architecture.md) | The iOS 27 × xlt × reims-vgpu fusion architecture (Chinese) |
 | [`docs/adr/`](docs/adr) | Decisions, with their evidence |
 | [`docs/research/linux-kernel-build.md`](docs/research/linux-kernel-build.md) | The long note: every measurement, and the mistakes |
 | [`docs/zh/`](docs/zh) | Chinese translations |

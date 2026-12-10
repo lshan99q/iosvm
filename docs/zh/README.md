@@ -21,12 +21,13 @@
 
 ## 其他中文文档
 
-以下三份是较新英文文档的中文译文，不属于上面的设计基线；数字以英文版为准。
+以下几份不属于上面的设计基线：前三份是较新英文文档的中文译文，最后一份是新的融合工程设计。数字以英文版为准；没有英文版的以本文件为准。
 
 | 文件 | 内容 | 对应英文版 |
 |---|---|---|
 | `metal-translation-feasibility.md` | Metal → Vulkan 翻译可行性（M1 调研） | `docs/research/metal-translation-feasibility.md` |
 | `stage29-metal-translation.md` | 第 29 阶段实验记录 | `docs/stage29-metal-translation.md` |
 | `adr-013-metal-translation.md` | ADR-013 决策记录 | `docs/adr/ADR-013-metal-translation.md` |
+| `ios27-xlt-vgpu-fusion-architecture.md` | iOS 27 × xlt × reims-vgpu 融合工程架构：挂载点、16 KiB 页、GXF/PAC、里程碑门禁 | —（新文档，无英文版） |
 
 英文文档优先，冲突时以英文为准。
