@@ -50,6 +50,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -95,7 +96,11 @@ struct Jit::Impl {
     std::unique_ptr<SimpleCompiler> hot_compiler;
     std::unique_ptr<SimpleCompiler> cold_compiler;
     std::unique_ptr<LLVMContext> ctx;
+    static constexpr size_t kPinnedModules = 8192; /* disk hits kept across epoch flushes */
+    static constexpr uint64_t kPinnedEpoch = ~static_cast<uint64_t>(0);
     std::unordered_map<uint64_t, EpochTracker> epoch_trackers;
+    ResourceTrackerSP pinned_rt;
+    std::unordered_set<std::string> pinned_syms;
     std::unordered_map<std::string, uint64_t> loaded_syms;
     std::unordered_map<uint64_t, Sha256Digest> page_digests;
     DiskCodeCache disk_cache;
@@ -410,15 +415,30 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         return h.finish();
     };
 
-    auto load_object = [&](std::unique_ptr<MemoryBuffer> obj_buf,
-                           const std::string &sym_name) -> BlockFn {
+    auto load_object = [&](std::unique_ptr<MemoryBuffer> obj_buf, const std::string &sym_name,
+                           bool from_disk) -> BlockFn {
         if (impl_->loaded_syms.count(sym_name) != 0) {
             auto sym = impl_->jit->lookup(sym_name);
             if (sym)
                 return sym->toPtr<BlockFn>();
             consumeError(sym.takeError());
         }
-        if (opts.jit_mmu) {
+        if (opts.jit_mmu && from_disk && impl_->pinned_syms.size() < Impl::kPinnedModules) {
+            /* Objects restored from the disk cache were verified against the guest page digest,
+             * so keeping them alive across code-epoch flushes is safe and avoids re-materialising
+             * them through ORC on every SMC/IC IALLU. */
+            if (!impl_->pinned_rt) {
+                impl_->pinned_rt = impl_->jit->getMainJITDylib().createResourceTracker();
+            }
+            if (auto err = impl_->jit->addObjectFile(impl_->pinned_rt, std::move(obj_buf))) {
+                if (error)
+                    *error = "addObjectFile: " + toString(std::move(err));
+                return nullptr;
+            }
+            impl_->pinned_syms.insert(sym_name);
+            impl_->live_module_count++;
+            impl_->loaded_syms[sym_name] = Impl::kPinnedEpoch;
+        } else if (opts.jit_mmu) {
             auto &tracker = impl_->epoch_trackers[opts.code_epoch];
             if (!tracker.rt) {
                 tracker.rt = impl_->jit->getMainJITDylib().createResourceTracker();
@@ -486,7 +506,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             auto buf = MemoryBuffer::getMemBufferCopy(
                 StringRef(reinterpret_cast<const char *>(hit_res.obj_data), hit_res.obj_size),
                 sym_name);
-            BlockFn fn = load_object(std::move(buf), sym_name);
+            BlockFn fn = load_object(std::move(buf), sym_name, true);
             if (fn != nullptr) {
                 if (opts.jit_mmu) {
                     const uint64_t va_pg = pc & ~0xfffULL;
@@ -674,7 +694,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         }
     }
 
-    BlockFn fn = load_object(std::move(*obj), name);
+    BlockFn fn = load_object(std::move(*obj), name, false);
     if (fn == nullptr)
         return nullptr;
     if (opts.out_tier != nullptr)
@@ -706,7 +726,7 @@ uint64_t Jit::reclaim_before(uint64_t min_live_epoch)
         }
     }
     for (auto it = impl_->loaded_syms.begin(); it != impl_->loaded_syms.end();) {
-        if (it->second < min_live_epoch)
+        if (it->second != Impl::kPinnedEpoch && it->second < min_live_epoch)
             it = impl_->loaded_syms.erase(it);
         else
             ++it;
