@@ -42,7 +42,13 @@ The SMP scaffolding (`e76bdad`…`a30c3c8`, docs `870d680`) is on `main`: `-smp 
 `Shell>` at 512M/1G/2G (1,354 B), 7G `-smp 1` reaches launchd errno 8 in 108.7–116 s, and
 `-smp 2/4` do not regress (t296). The acceptance recipe stays **7G `-smp 1`**; the four-vCPU 7G
 path stops at `BSD root: md0` and then panics in XNU's own scheduler checks (t286), so no
-home-screen acceptance run is attempted.
+home-screen acceptance run is attempted. The EL1t demand-fault retry (`491b1f7`, t331; oracle
+t332; verified t333) is on its branch, not in the merged `5f60c1b`; that tree was cleanly
+re-verified in t349 as 1 PASS (107 s, serial 34,497 B `fffab2f4…`) plus one flake (127 B) at the
+same TCG-identical launchd errno-8 panic. The distro AAVMF baseline moved from the old 78 B
+banner stall to the built-in Shell: **1,354 B** sha256
+`df7c6c32…` on t333 and `d476c2f9…` on the seed-dependent t349 run, rc 124 (`BdsDxe: loading Boot0001 "EFI Internal Shell"`); 78 B is no longer
+reachable. `-smp 4` still early-stops at ~10.9–11.4 kB (~30 s).
 
 ## 0. What "accepted" means
 
@@ -227,6 +233,7 @@ All of these must pass on the candidate build, in this order:
 | P2.1 semihosting | same | `p2-semihost: ... (19 bytes)` |
 | P2.2 exceptions | same | `p2-exc: ... (419 bytes)`, sha256 `b9eef314…` for the xlt output too |
 | P2.3 oracles | `xlt/qemu/p2/run.sh` | `p2-irq: ... (316 bytes)`, sha256 `f1c4aa2156c36d3da84d00f391a4a7a7ec17c5beed96e81e671c58fc53006893`; TCG uses `-M virt,gic-version=3` |
+| distro AAVMF (EDK2-only) | one `-M xlt` 7G `-smp 1` run with the AAVMF pflash pair | reaches the built-in Shell; serial **1,354 B** sha256 `df7c6c32…` (t333) / `d476c2f9…` (t349, seed-dependent) (rc 124, `BdsDxe: loading Boot0001 "EFI Internal Shell"`); the pre-EL1t-fix 78 B banner stall is no longer reachable |
 | P2.6 SMP display | `xlt/qemu/p2/smp4-smoke.py --cpus 4` | `PASS cpus=4 800x600 with <n> distinct rows` within 120 s on a fresh vars copy; `-smp 4` serial reaches the UEFI shell |
 | fixtures under `-M xlt` | p1 + p2 runs | exit 0, no QEMU assertion, `-M xlt` alone still rc 1 |
 | provenance | `python3 tools/provenance-check.py --root .` | clean on tracked files; no new SPDX gaps |

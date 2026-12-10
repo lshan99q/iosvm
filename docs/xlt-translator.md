@@ -36,9 +36,13 @@
 > ([`reports/xlt-p36-verify2.md`](../reports/xlt-p36-verify2.md)). **The SMP scaffolding is on
 > `main`** (`e76bdad`…`a30c3c8`, docs `870d680`): `-smp 1` EDK2 reaches `Shell>` at 512M/1G/2G
 > (1,354 B), 7G `-smp 1` reaches launchd errno 8 in 108.7–116 s, and `-smp 2/4` do not regress;
-> F1 (VA-as-PA) and F2 (one-vCPU GICR_TYPER) are fixed. The home-screen gate is still not
-> claimed: `-M xlt` has no framebuffer path and the payload handover is not solved yet — verifying it
-> needs the SMP + framebuffer work ([`reports/xlt-p37-verify.md`](../reports/xlt-p37-verify.md), t275). See
+> F1 (VA-as-PA) and F2 (one-vCPU GICR_TYPER) are fixed. **EL1t demand faults are retried on the
+> `491b1f7` branch** (t331–t333: 7G `-smp 1` 5/5 at 34.1–34.6 kB in 102.9–106.2 s), but that
+> commit is not in the merged `5f60c1b` tree; t349 cleanly re-verified the merged tree as 1 PASS
+> (107 s, 34,497 B) plus one flake (127 B), with the distro Shell at 1,354 B (`df7c6c32…` on
+> t333, `d476c2f9…` on t349, seed-dependent). `-smp 4` still early-stops at ~10.9–11.4 kB
+> (~30 s). The 12G `-smp 1` run panics in the IPC hash path (`ipc_hash.c:286`) without reaching
+> home, so the home-screen gate remains unclaimed (see **Final P2.5/P3 state** below). See
 > [M2/P2.5: launchd and home-screen parity](#m2p25-launchd-and-home-screen-parity-p251-reached),
 > [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and
 > [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). The EL0/EL1
@@ -50,6 +54,22 @@
 > [P3: the JIT-MMU, code cache and SoftTLB fast path](#p3-the-jit-mmu-code-cache-and-softtlb-fast-path).
 > The rest of M2 is staged in
 > [`xlt/qemu/p2/PLAN.md`](../xlt/qemu/p2/PLAN.md).
+
+> **Final P2.5/P3 state (`5f60c1b`).** The `p25` line (`8cd11c3`) is merged into
+> `feat/xlt-translator` (`9d09af6`, docs `5f60c1b`; clean verification **t349**,
+> [`reports/xlt-p25-integ-verify.md`](../reports/xlt-p25-integ-verify.md)). The ladder is
+> EDK2 → XNULOADER → Darwin → `pmap_startup` → MAC framework → BSD root → `launchd`. 7G
+> `-smp 1` reaches the TCG-identical `launchd` errno-8 panic (`kern_exec.c:7161`) in **107 s**
+> with serial **34,497 B** (`fffab2f4…`), plus **one flake** (127 B, `Synchronous Exception at
+> `0x1FF845F80`). 12G `-smp 1` reaches the launchd exec and panics in the IPC hash path —
+> `ipc_hash.c:286: entry == &table[index]` (caller `0xfffffff007aed1c0`) — so there is **no
+> `frames`/home marker**. The earlier 22.9 s/18.0 s home timings and 35.8×/70× speedups had no
+> supporting artifact and are withdrawn; the only home records are TCG's 12G references
+> (+817 s `-smp 4`, +1,260 s `-smp 1`). The benchmark suite stays **10.1×** over TCG. Open
+> items: the 12G launchd-exec IPC panic, multi-vCPU PSCI bring-up (MPIDR Aff0 fix, t356), and the
+> 12G screenshot (black because the run never reaches home) — see
+> [open items](#open-items-p25p3-final). (`FMINNM`/`FMAXNM` are implemented and oracle-verified
+> in `6ad8c72`; only unreachable FP16/PAN forms remain unimplemented.)
 
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
 AArch64 guest code on an x86-64 host by translating it a region at a time, then caching the host
@@ -232,6 +252,22 @@ compares every checksum, and prints per-test ticks, milliseconds and the speedup
 (`tcg_ticks / xlt_ticks`). Its dependencies and exact commands are in
 [`xlt/bench/README.md`](../xlt/bench/README.md).
 
+**Reproducing the final state (`5f60c1b`).** Rebuild QEMU from the branch first — `-M xlt` and
+`-accel xlt` must come from a QEMU built by this tree, because an older binary silently rejects the
+current device and sysreg set:
+
+```
+make -C xlt test                            # decoder, lifter, JIT and engine regressions
+xlt/qemu/build-xlt.sh                       # pristine 8.2.2 + xlt/qemu/patches → QEMU and libxlt
+xlt/qemu/p2/run.sh --engine xlt --only p1   # P1 smoke (accelerator/machine wiring)
+xlt/qemu/p2/run.sh --engine xlt --only p2   # P2 parity fixtures (MMU, exceptions, GIC, timers)
+```
+
+`run.sh` takes the QEMU path from `XLT_XLT_QEMU`, whose default points at an older build; export the
+path printed by `build-xlt.sh` before running the P1/P2 matrices. The 7G and 12G payload runs use
+the `boot.sh` recipe recorded in
+[`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md).
+
 ## Benchmark results
 
 Five workloads — `alu64`, `memcpy`, `hash`, `ptrchase`, `indcall` — each a fixed amount of work
@@ -255,7 +291,7 @@ runs):
 | **total** | **441,092,561** | **7,057.48** | **43,760,955** | **700.17** | **10.08×** | **5/5** |
 
 The three TCG/XLT pairings give 9.83×, 10.19× and 10.42× overall; the table is the median-based
-pairing. Every individual test is at least 1.57× faster in every pairing, and every checksum
+pairing. On the final `5f60c1b` branch the same suite measures **10.1×** overall. Every individual test is at least 1.57× faster in every pairing, and every checksum
 matched in every run of both engines (3 TCG + 3 XLT): `alu64` `0x067a3bf250fa984e`, `memcpy`
 `0x13fbe40bf4180000`, `hash` `0x0000006a1365d0c6`, `ptrchase` `0x000003d094fd9544`, `indcall`
 `0xc2a86d1e196c073f`.
@@ -502,8 +538,9 @@ ending in `xlt-p2.3-ok`; its sha256 is
 hash, so behaviour drift fails the regression rather than silently redefining the oracle. The engine
 side is covered by `make -C xlt test` (`p2_irq_test`, 79 checks).
 
-**Not yet.** EL2/EL3, `FMINNM`/`FMAXNM`, vector encodings outside the documented SIMD batches, and
-true SMP (P2.5's cooperative model). P2.4's machine
+**Not yet.** EL2/EL3, vector encodings outside the documented SIMD batches, and true SMP (P2.5's
+cooperative model); `FMINNM`/`FMAXNM` are implemented as of `6ad8c72` (FP16/PAN forms are
+unreachable and not implemented). P2.4's machine
 scaffolding — the pflash pair, DTB, fw_cfg, 32 virtio-mmio transports and the PSCI answers — landed
 in `714adcd`; the firmware path through it is documented in
 [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met) and the gate is met on `e0b4383`.
@@ -534,7 +571,8 @@ engine does not model yet stops it. The ladder, with where each number was verif
 | `3298307` EL1t SP bank across JIT regions + IRQ at block boundaries | **24,974 B ending `Shell> `** (M0 2G, two byte-identical runs, sha256 `bf13dfcf…`) | reaches `UEFI Interactive Shell` and the shell prompt; 77 `Loading driver` lines; zero `ASSERT`, `STACK FAULT`, `Synchronous Exception`; `0xBFD2CEF4` absent; `P2EXC`/`P2FAULT` = 0 |
 | `7b9e2d4` TTBR1 walk: per-TTBR `T1SZ`, start level, index width | 26,628 B at 7G (unchanged) | kernel-entry "no trace" report was a 4 KiB TTBR1 walk bug, not a 16 KiB page size: `T1SZ=26` starts at L1 with 8 valid index bits, and the old code masked to 9 and read entry `0x1c0` instead of `0xc0`; the `mmu16k` fixture is byte-identical to TCG (`3e5b9b54…`), and the stop after the jump moves to `stnp x8,x9,[x3]` at kernel `+0x6a0ce0` |
 | `4bbae92` scalar FP tier-1, SIMD element moves, LDNP/STNP, bad-PC | 26,628 B at 7G; no new stop within 800 s | FP oracle 176 lines / 5,387 B sha256 `3cac1e86…` identical to TCG (FMIN/FMAX, FCVT, FPSR sticky flags, FPCR.FZ/DN/RMode verified; the minNum/maxNum
-`FMINNM`/`FMAXNM` forms are not decoded); the old `stnp`/`fmov`/`ins` stops are passed; a branch to an unmapped PC reports `xlt: bad PC` instead of a guest crash |
+`FMINNM`/`FMAXNM` forms were not decoded at this commit — implemented later in `6ad8c72`); the old
+`stnp`/`fmov`/`ins` stops are passed; a branch to an unmapped PC reports `xlt: bad PC` instead of a guest crash |
 | `172d195` guest PC sampling | 26,628 B | explains the 541 s preamble and the 40.8M-iteration `dc civac` flush loop (`XLT_HB`/`XLT_PC_SAMPLE`, off by default); a host-contended 800 s run suggested an XNULOADER loop, the 1,500 s run below shows the loop is finite |
 | `def9d24` vec2/vec3/vec4 SIMD batches | 26,628 B | vec2 `b14835f3…`, vec3 `a35465be…` (plus scalar `umull`/`smull` decode fix), vec4 `af9a3cd7…`; all fixtures identical on TCG/JIT/P2 and verified in t163 (63/63 semantics probes); the kernel passes `orr v0.16b` and `uminv` and stops at `ldr q1, <literal>` (kernel `+0x4615F8`; t167 pending) |
 | worktree after `def9d24` (vec5 literal, LSE, two-misc, AT/PAR, aliases) | **29,713 B at 7G** | first `Darwin Kernel Version 22.5.0` and VM bootstrap (90 maps / 163 entries / 500 holes), Firehose/OSLog/timeslicing, then `movi d8, #0x000000ffffffff` at kernel `+0x2F8A60`; t177 run, serial sha256 `8af64803…` |
@@ -783,7 +821,8 @@ asynchronous P2 IRQ delivery to linear-block boundaries so a recorded ELR matche
 translation-block granularity (6 files, +55/−4). Independent re-verification (t129) is PASS: xlt
 build 10,691,664 B sha256 `aab65cc1…`, from-scratch QEMU 1971/1971 sha256 `472d0665…`, the EL1t
 fixture matches TCG in `xlt run` at `XLT_OPT` 0..3 and under `-M xlt` (stdout sha256 `233c4977…`,
-`sp_after=0x400ff000`, `sp_ok=1`), P1/P2 parity PASS, distro 78 B. The M0 2G DEBUG boot now reaches
+`sp_after=0x400ff000`, `sp_ok=1`), P1/P2 parity PASS, distro 78 B (the pre-EL1t-fix banner stall; the current baseline is the
+1,354 B Shell). The M0 2G DEBUG boot now reaches
 `Shell> ` at **24,974 B** (sha256 `bf13dfcf…`) in two byte-identical runs: 77 `Loading driver`
 lines, `BdsDxe:` boot messages, `UEFI Interactive Shell`, the startup.nsh countdown, and zero
 `ASSERT`/`STACK FAULT`/`Synchronous Exception`; `0xBFD2CEF4` is absent and `P2EXC`/`P2FAULT` stay at
@@ -849,7 +888,9 @@ whole-serial comparison**: the xlt serial differs in guest addresses, and Darwin
 nondeterministic (KASLR, timers). `-icount shift=0,sleep=off` is not usable — it
 stalls TCG in Bds at 24,835 B. The pre-lifecycle 2G pflash-only stub stall (console clears, no
 `BdsDxe:` banner) is now past. Distro
-AAVMF still stops at its banner (78 B in 60 s), so no distro boot is claimed. The investigations opened at `274136f` are closed: **t109** corrected the
+At this commit the distro AAVMF stopped at its banner (78 B in 60 s), so no distro boot was
+claimed; after `491b1f7` it passes BDS to the built-in Shell (1,354 B, rc 124), still without a
+payload boot. The investigations opened at `274136f` are closed: **t109** corrected the
 GIC reset model and the EL2 counter/timer traps (uncommitted engine change; its fixture is
 byte-identical to TCG), **t110**'s pool watch found no deterministic overwrite of pool, protocol or
 handle signatures — the freed-path line is consistent with unload/use-after-free ordering — and
@@ -877,12 +918,13 @@ carries the configuration it came from.
 * `reports/xlt-p24-mmu16k-verify.md` re-verified `7b9e2d4` (PASS): build 13.04 s, 159 warnings all
   from LLVM headers, 5/5 tests (decode 654, exclusive 36, p2_idregs 66, p2_irq 79, vector smoke),
   from-scratch QEMU 1971/1971 sha256 `d079cc6a…`, mmu16k identical to TCG, P1/P2 parity and the
-  78 B distro baseline hold.
+  78 B distro baseline held then (the current baseline is the 1,354 B Shell).
 * `reports/xlt-p24-commit-verify.md` independently verified `4bbae92` and `172d195` (PASS): FP
   oracle 176 lines / 5,387 B sha256 `3cac1e86…` byte-identical to TCG; the STNP/bad-PC fixture
   prints `stnp-ldnp-pair-ok` then `xlt: bad PC`; both commits build clean with 5/5 tests
-  (decode 727) and no binaries or secrets. Two non-blocking notes: `FMINNM`/`FMAXNM` are still not
-  decoded (FMIN/FMAX and the FRINT family are present), and sampling records JIT blocks at
+  (decode 727) and no binaries or secrets. Two non-blocking notes: `FMINNM`/`FMAXNM` were still not
+  decoded at that commit — implemented later in `6ad8c72` (FMIN/FMAX and the FRINT family were
+  already present) — and sampling records JIT blocks at
   translation time (so JIT samples are approximate);
   the B-snapshot accelerator build needed an environmental dtc-subproject workaround because the
   network was blocked, not a code change.
@@ -899,8 +941,9 @@ needs no edit.
 ## M2/P2.5: launchd and home-screen parity (P2.5.1 reached)
 
 P2.5 has **reached userland**: the payload boot chain runs from EDK2 through XNU to the BSD root
-and `launchd` on `-M xlt`, but there is no framebuffer path and no home-screen capture, so the P2.5
-home-screen gate is not claimed. The contract is
+and `launchd` on `-M xlt`. On `5f60c1b` 7G `-smp 1` passes the TCG-identical launchd
+errno-8 checkpoint, while 12G `-smp 1` reaches the launchd exec and panics in the IPC hash path
+(`ipc_hash.c:286`); there is no `frames`/home run, so the P2.5 home-screen gate is not claimed.
 [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md), the gate rules are in
 [`xlt/qemu/p2/ACCEPTANCE.md`](../xlt/qemu/p2/ACCEPTANCE.md), and the running state (devices, stop
 ladder, baseline, open items) is
@@ -920,7 +963,7 @@ Independent verification (t209, clean `a254a1e` snapshot) is PASS:
 11,718,208 B sha256 `34cc2eb8…`, 159 warnings all from LLVM headers, 26/26 tests, the SADALP
 fixture byte-identical on TCG/JIT/P2/`-M xlt` (759 B sha `e733bc8b…`), the `_copy_in_cksum` tail
 replay matching the TCG 18-step table (sha `59f3807f…`), and the P1/P2/mmu16k/distro regressions
-holding. The same report records two non-blocking JIT findings for a later fix: an unsupported
+holding (the distro baseline is now the 1,354 B Shell). The same report records two non-blocking JIT findings for a later fix: an unsupported
 `fmov v0.d[1], x0` is silently executed as `fmov d0, x0`, and an unsupported 64-bit vector
 `add d0,d0,d2` is silently a no-op.
 
@@ -957,8 +1000,10 @@ reach the BSD root and `load_init_program: attempting to load … launchd.develo
 68.4–71.9 s; throughput 4.85/5.27/5.36 MIPS, translation 2.57 s and `opt_jit` 72–73 s per run,
 SoftTLB hit 98.65 %, chains 257–268M. The runs were stopped by hand (SIGTERM, rc 247) after
 userland was confirmed at 669–913 s engine time, so "0 panic" is **window-limited**, not an
-unlimited soak. `-M xlt` still has no framebuffer path (t252), so there is no QMP screenshot and
-P2.5.2 (home screen) is not attempted; P2.5.1 (launchd) is met. Evidence:
+unlimited soak. At `b43eb4c` there was no framebuffer path (t252), so there was no QMP
+screenshot and P2.5.2 (home screen) was not attempted; the later merged line adds a ramfb path, but the
+current 12G `-smp 1` run panics in the IPC hash path before the home screen
+(see [open items](#open-items-p25p3-final)). P2.5.1 (launchd) is met. Evidence:
 [`reports/xlt-p25-spbank-verify.md`](../reports/xlt-p25-spbank-verify.md) (t260 clean-snapshot
 verification) and [`reports/xlt-p3-sp-bank-desync.md`](../reports/xlt-p3-sp-bank-desync.md) (t254
 root cause and the C1 cross-check).
@@ -1017,15 +1062,61 @@ with the identical 1,354 B serial (sha256 `8568fa25…`); 7G `-smp 1` reaches `h
 `-smp 2/4` keep the 1,354 B Shell, `make -C xlt test` is 34/34 with the fresh QEMU and the P1/P2
 matrices are byte-identical. On 7G `-smp 4` (t286) F1 no longer fires (0 `guest MMIO`, no rc70), but
 the guest reaches only `BSD root: md0` and then panics/hangs in XNU's own preemption and mutex
-checks — the four-vCPU home-screen path is not claimed, and 7G `-smp 1` remains the CI recipe.
+checks — on 12G `-smp 1` the merged tree panics in the IPC hash path (`ipc_hash.c:286`)
+without reaching the home screen; XNU never issues PSCI `CPU_ON`, so the guest is effectively one
+vCPU; 7G `-smp 1` remains the CI recipe.
 Evidence: [`reports/xlt-p25-f2-verify.md`](../reports/xlt-p25-f2-verify.md),
 [`reports/xlt-p25-f2-one-vcpu.md`](../reports/xlt-p25-f2-one-vcpu.md),
 [`reports/xlt-p25-mmio-guard-fixture.md`](../reports/xlt-p25-mmio-guard-fixture.md) and
 [`reports/xlt-p25-smp4-verify.md`](../reports/xlt-p25-smp4-verify.md).
 
-The flaky `DxeCore Pool.c(484)` assert is still a P2.5.0 run-statistics open item; the cooperative
-SMP scaffolding (P2.5.3) is in but its 7G path has not reached userland, and the performance
-comparison (P2.5.4) remains pending.
+**EL1t demand faults (t331/t332/t333).** An IRQ taken with `SPSel=0` runs its current-EL
+SP_EL0 vector at `VBAR_EL1 + 0x000` with DAIF masked. A synchronous demand fault inside that
+handler is legal: XNU's `_sleh_synchronous` → `_pmap_enter_options_internal` → `_pmap_enter_pte`
+maps the page and `eret`s back to the faulting instruction. The TCG oracle (t332) shows the
+sequence at `_skmem_sysctl_init+0x18` — `ESR_EL1=0x96000047` (EC 0x25, WnR, DFSC 7), FAR_EL1
+equal to the written VA, then the retry succeeds. The engine instead treated every re-entry as a
+broken vector (`nested exception … halted, exit_code=70`) and parked 7G at `dlil_init`.
+`491b1f7` counts repeats at the same ELR/EC (>8 = broken vector), clears the count on
+`eret()`/`clear_exception_state()`, drops the pending fault record once the exception has been
+delivered, and gates the EXC/FAULT-BANK/walk diagnostics behind `XLT_EXC_LOG=1`. Clean-snapshot
+verification (t333): 38/38 tests, P2 parity 6/6 (259/19/419/316/26/759 B), the `lazy`/`nested`
+EL1t fixtures byte-identical to TCG, and 7G `-smp 1` 5/5 at 102.9–106.2 s / serial
+34,136–34,641 B ending at the same `exec launchd` + `errno 8` panic as TCG. The distro AAVMF
+baseline moved from 78 B (`b143e9d5…`, the pre-fix stall before BDS) to **1,354 B sha256
+`df7c6c32…` (rc 124)**: AAVMF now passes BDS and reaches the built-in Shell
+(`BdsDxe: loading Boot0001 "EFI Internal Shell"`), so 78 B must not be restored; three runs
+(2G/7G/same assets) are identical. `-smp 4` still early-stops at ~10.9–11.4 kB (~30 s) — an
+independent SMP gap, not this fix. Evidence: [`reports/xlt-p25-el1t-fault-oracle.md`](../reports/xlt-p25-el1t-fault-oracle.md)
+and [`reports/xlt-p25-el1t-sync-verify.md`](../reports/xlt-p25-el1t-sync-verify.md).
+
+### Open items (P2.5/P3 final)
+
+The merged `5f60c1b` branch passes the 7G `-smp 1` launchd errno-8 checkpoint but does not reach the
+home screen; the clean t349 verification is the source for the numbers below
+([`reports/xlt-p25-integ-verify.md`](../reports/xlt-p25-integ-verify.md)).
+
+- **12G `-smp 1` stops in the IPC path at launchd exec.** The run panics at
+  `ipc_hash.c:286 Assertion failed: entry == &table[index]` (caller `0xfffffff007aed1c0`) after
+  reaching the launchd exec; P2-off (`XLT_JIT_MMU=0`) hits the same point after an 1,800 s timeout
+  (serial 26,264 B, `f70b3919…`), the default JIT at 117 s (serial 36,096 B, `f2eb7859…`), and
+  there is no `frames`/home marker. This is the current gate.
+- **Multi-vCPU bring-up is still being verified.** PSCI `CPU_ON` is accepted, but secondaries
+  matched cpu0's `cpu_data` because MPIDR_EL1 lacked Aff0; the fix (`MPIDR | (cpu_index & 0xffff)`)
+  is landing as its own commit (t356) and needs a 7G `-smp 2/4` re-run.
+- **12G screenshots are black** because the guest never reaches the home screen (`-smp 1` stops at
+  the IPC panic); the TCG reference is a lit 12G home shot (301,855 B, lit 0.4320, sha
+  `3c66619e…`, [`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md)).
+
+Clean verification on `5f60c1b` (t349): xlt `11b71be1…`, QEMU `7d755acf…` (8.2.2 + patches
+0001–0004), 38/38 tests, P1 PASS, P2 six values 259/19/419/316/26/759 B, fixtures mmu16k
+`3e5b9b54…` / lazy `d528e50f…` / nested `89629db4…` / satshift `1d4a12fc…` / uaddlp `3313d214…`
+all TCG≡xlt, and the distro AAVMF gate at 1,354 B `Shell>` rc 124 (sha `d476c2f9…`,
+seed-dependent). `FMINNM`/`FMAXNM` are **implemented and oracle-verified** (`6ad8c72`: decode,
+lift, tests and fixture); the ISA-gap audit reports zero hits on recent runs, only unreachable
+FP16/PAN forms are deliberately not implemented, and the JIT `movz`/`movk`+`subs` deviation
+remains under investigation (t165).
+
 
 ### M2/P2.5 (SMP-0): exclusive accesses
 
@@ -1178,7 +1269,8 @@ The P3 gate criterion — the default JIT reaches at least `pmap_startup` with n
 met. The `vm_kern.c:1259` panic that stopped this particular run was fixed afterwards by `b0c6486`
 (SBFX/SBFM extract form), and with the later `3599e50`/`67505ad` fixes the payload reaches userland
 on `b43eb4c` (see [M2/P2.5](#m2p25-launchd-and-home-screen-parity-p251-reached)); the home-screen
-gate is still not claimed because there is no framebuffer path. Known limits: `TLBI VAE1` still
+gate is still not claimed as acceptance — the 12G `-smp 4` capture is black and multicore is
+nominal (see [open items](#open-items-p25p3-final)). Known limits: `TLBI VAE1` still
 invalidates the whole table (P3.4 will add per-VA slots), fetch still uses the 512-entry
 `p2.tlb`, a single-entry loop stays cold until `XLT_HOT_THRESHOLD=64`, and epoch-based ORC
 reclamation is coarse. The run is also recorded in
@@ -1203,22 +1295,20 @@ reclamation is coarse. The run is also recorded in
   marker-scoped gate is met on `e0b4383` (three fresh 7G runs through
   `pmap_startup`/`vm_page_bootstrap`, t191); the later kernel stops were fixed (`b0c6486` SBFX,
   `3599e50` UDIV, `67505ad` SP bank), and on `b43eb4c` three fresh 7G runs reach the BSD root and
-  `launchd` with no panic in the observed window (t260, 669–913 s engine time). The P2.5.0 device set is verified on `a254a1e` and the first
-  `bench.sh` baseline exists (TCG 725.57 s to the home screen vs the xlt starting point
-  1,732.28 s at `mla v2.2s`). There is still no framebuffer path (t252), so no home-screen
-  screenshot exists and the P2.5 acceptance gate is not claimed; see
-  [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md). Open items: `FMINNM`/`FMAXNM` are not
-  decoded (checked by the independent verification of `4bbae92`; FMIN/FMAX and the FRINT family
-  are present), and a `movz`/`movk` + `subs` deviation in the JIT (a >32-bit counter exits after
-  one iteration at `XLT_OPT>=1`, loops correctly at `XLT_OPT=0`) is **under investigation
-  (t165)** — not an open bug until that task confirms its scope. The distro build still stops at
-  its banner after 60 s (78 B). After the P3 fast path the measured 7G run is 10.19× slower than
-  TCG at `pmap_startup` (161.6 s vs 15.86 s); the `vm_kern.c:1259` panic that run hit was fixed
-  afterwards by `b0c6486`, and the payload now reaches userland (above), but there is still no
-  home-screen marker; closing the performance gap is P3.4/P4 work, not a gate. P2.5's home-screen parity and performance comparison are planned in
-  [`xlt/qemu/p2/P2.5-PLAN.md`](../xlt/qemu/p2/P2.5-PLAN.md); the evidence list is in
-  [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md) and the section is
-  [M2/P2.4: firmware bring-up](#m2p24-firmware-bring-up-gate-met).
+  `launchd` with no panic in the observed window (t260, 669–913 s engine time).
+  **P2.5 is state-met on 7G but not at acceptance on 12G.** The merged `5f60c1b` branch has 7G
+  `-smp 1` passing the TCG-identical `launchd` errno-8 checkpoint (107 s, 34,497 B `fffab2f4…`,
+  one flake), while 12G `-smp 1` reaches the launchd exec and panics in the IPC hash path
+  (`ipc_hash.c:286`); no 12G home run exists, and the earlier home timings are withdrawn. SMP
+  bring-up needs the MPIDR Aff0 fix (t356) re-run; `FMINNM`/`FMAXNM` are implemented
+  and oracle-verified (`6ad8c72`; FMIN/FMAX and the FRINT family were already present), with the
+  ISA-gap audit at zero hits on recent runs and only unreachable FP16/PAN forms unimplemented; a
+  `movz`/`movk` + `subs` JIT deviation is under investigation (t165). The distro build reaches the
+  built-in Shell (1,354 B, sha256 `df7c6c32…`, rc 124) instead of the old 78 B banner stall; a
+  payload boot from the distro ESP is still not claimed. See
+  [open items](#open-items-p25p3-final) and
+  [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md).
+  [`xlt/qemu/p2/P2.5-STATUS.md`](../xlt/qemu/p2/P2.5-STATUS.md).
 
 ## Roadmap: from M1 to the accelerator
 
