@@ -54,7 +54,7 @@ wall **122.33 s**、pmap **39.44 s**、promotes **428**、`opt_jit` **53.88 s**�
 |---|---|
 | `make -C xlt test` | **39/39 PASS**（3m26s） |
 | P1 | **PASS**（accel-needs-machine rc=1 等） |
-| P2 `run.sh` | **PASS**：mmu 259 B、svccarry 109 B、semihost 19 B、exc 419 B、irq 316 B、exc-off 26 B、uaddlp 759 B，TCG/xlt 逐字节一致 |
+| P2 `run.sh` | **PASS**（最终二进制复跑）：mmu 259 B、svccarry 109 B、pstate 1 B、semihost 19 B、exc 419 B、irq 316 B、exc-off 26 B、uaddlp 759 B，TCG/xlt 逐字节一致 |
 | mmu16k | **470 B，sha256 `3e5b9b54…`**（与基线一致） |
 
 ## 5. 提交
