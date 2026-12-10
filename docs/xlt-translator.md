@@ -1258,9 +1258,18 @@ into a forced miss without a branch, and fold `xlt_excl_active == 0` into the st
 MMIO, the GIC and pflash are never cached. `TLBI`/`SCTLR`/`TTBR`/`TCR`/`MAIR` invalidation is an
 O(1) `tlb_epoch++`, with no memset. The exclusive monitor is PA-keyed for both JIT and P2.
 Compilation is tiered: a cold block gets `FastISel` plus `Promote`/`EarlyCSE`/`DCE`/`SimplifyCFG`
-and is promoted to a full `O2` `LLJIT` after 64 entries (`XLT_TIER`, `XLT_HOT_THRESHOLD`;
+and is promoted to a full `O2` `LLJIT` after 256 entries (`XLT_TIER`, `XLT_HOT_THRESHOLD`;
 `XLT_SOFTTLB=0` is the slow-path control)
 ([`reports/xlt-p3.3-softtlb.md`](../reports/xlt-p3.3-softtlb.md)).
+
+**Hot-loop promotion is off by default (t380).** `XLT_LOOP_HOT=<n>` also promotes a block after
+`n` expiries of its backward-edge budget, which keeps a single-entry loop out of the FastISel tier
+forever; it defaults to `0` (off) because enabling it (`=2`) made a 7G cold boot compile 4,999
+blocks instead of 418 — wall **276.3 s → 121.9 s**, `opt_jit` **163.1 s → 52.6 s**, while chained
+hops, SoftTLB hits and lookup misses stayed flat, i.e. the extra `O2` work bought no execution
+speed. Cold start is the priority; opt in for compute-bound guests
+([`reports/xlt-p3-loop-hot-default.md`](../reports/xlt-p3-loop-hot-default.md),
+[`reports/xlt-p3-perf-breakdown.md`](../reports/xlt-p3-perf-breakdown.md)).
 
 Measured on the same host: compiling `mmu16k`'s 32 blocks falls from 2,176.4 ms to 232.2 ms
 (**9.37×**, 7.26 ms per block); the 64 KiB MMU benchmark runs at **308–334 MIPS** with a

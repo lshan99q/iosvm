@@ -844,11 +844,17 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
         /* t365: a single-entry loop keeps the block resident with exec_count==1 because the
          * backward-edge budget (4096) makes it return to the dispatcher only every 4096
-         * iterations.  Promote after a few such loop expiries instead of 256 dispatches. */
+         * iterations, so without this rule a hot loop can sit in the FastISel tier forever.
+         * It is off by default (t380): promoting on a handful of backward edges recompiles
+         * thousands of boot-time blocks at O2, and a 7G cold boot measured 276 s with the
+         * rule on (-2 => promote after 2 loop expiries) versus 122 s with it off, while the
+         * execution-side counters (chained hops, SoftTLB hits, lookup misses) did not move.
+         * Cold start therefore wins; set XLT_LOOP_HOT=<n> to opt in when a long-lived
+         * single-entry loop is the workload (e.g. compute kernels, not boot). */
         const char *loop_hot_env = std::getenv("XLT_LOOP_HOT");
         const uint32_t loop_hot = loop_hot_env != nullptr
                                       ? static_cast<uint32_t>(std::strtoul(loop_hot_env, nullptr, 0))
-                                      : 2u;
+                                      : 0u;
         const uint32_t hot_threshold =
             hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;
         const char *jit_thr_env = std::getenv("XLT_JIT_THRESHOLD");
