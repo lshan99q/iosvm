@@ -204,9 +204,12 @@ struct P2Engine::Impl {
     uint64_t fpsr = 0;
     uint64_t contextidr_el1 = 0;
     uint64_t par_el1 = 0;
-    /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
+    /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], SS[21], PAN[22], UAO[23],
+     * IL[20]. NZCV stays in CpuRegs. SS/UAO are kept for SPSR_EL1 round-trip
+     * fidelity on armv8.2 (A76): ERET restoring them is inert because the engine
+     * has no software-step or UAO execution semantics. */
     uint32_t pstate = 0x3c5;
-    static constexpr uint32_t kPstateMask = 0x005003cf; /* PAN (22), IL, DAIF, NZCV */
+    static constexpr uint32_t kPstateMask = 0x00f003cf; /* SS(21) UAO(23) PAN(22) IL DAIF M */
     static constexpr uint32_t kPstatePan = 1u << 22;
     bool last_fault_write = false;
     uint32_t last_fault_fsc = 0;
@@ -393,6 +396,7 @@ struct P2Engine::Impl {
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
     unsigned exc_prints = 0;
+    unsigned exc_dump_count = 0;
     unsigned in_exc_kind = 0; /* 1 = IRQ handler, 2 = synchronous handler */
     struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
     IrqRec irq_ring[8] = {};
@@ -1677,6 +1681,21 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        if (std::getenv("XLT_EXC_DUMP") != nullptr && current_el() == 0 && exc_dump_count < 40) {
+            std::fprintf(stderr,
+                         "xlt: EXC-DUMP n=%u cpu=%u el=%u ec=0x%x iss=0x%x pc=0x%llx "
+                         "elr=0x%llx spsr=0x%llx far=0x%llx sp=0x%llx in_exc=%u",
+                         exc_dump_count, cpu_index, current_el(), ec, iss,
+                         (unsigned long long)trap_pc, (unsigned long long)elr,
+                         (unsigned long long)spsr,
+                         (unsigned long long)(set_far ? fault_addr : far),
+                         (unsigned long long)regs->sp, (unsigned)in_exception);
+            for (unsigned i = 0; i < 31; i++) {
+                std::fprintf(stderr, " x%u=0x%llx", i, (unsigned long long)regs->x[i]);
+            }
+            std::fprintf(stderr, "\n");
+            exc_dump_count++;
+        }
         if (in_exception) {
             /* A second exception while the first one is still in flight is
              * legal when the guest has already saved its ELR/SPSR frame: XNU's

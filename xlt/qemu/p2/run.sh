@@ -26,6 +26,7 @@ sbfiz="$repo/xlt/build/fixtures/p2/sbfiz.elf"
 satshift="$repo/xlt/build/fixtures/p2/satshift.elf"
 extr="$repo/xlt/build/fixtures/p2/extr.elf"
 uaddlp="$repo/xlt/build/fixtures/p2/uaddlp.elf"
+pstate="$repo/xlt/build/fixtures/p2/pstate.elf"
 [ -f "$mmu" ] || "$repo/xlt/tests/fixtures/p2/mmu/build.sh" >/dev/null
 [ -f "$semihost" ] || "$repo/xlt/tests/fixtures/p2/semihost/build.sh" >/dev/null
 [ -f "$exc" ] || "$repo/xlt/tests/fixtures/p2/exc/build.sh" >/dev/null
@@ -35,6 +36,7 @@ uaddlp="$repo/xlt/build/fixtures/p2/uaddlp.elf"
 [ -f "$satshift" ] || "$repo/xlt/tests/fixtures/p2/satshift/build.sh" >/dev/null
 [ -f "$extr" ] || "$repo/xlt/tests/fixtures/p2/extr/build.sh" >/dev/null
 [ -f "$uaddlp" ] || "$repo/xlt/tests/fixtures/p2/uaddlp/build.sh" >/dev/null
+[ -f "$pstate" ] || "$repo/xlt/tests/fixtures/p2/pstate/build.sh" >/dev/null
 
 # run_qemu <out> <err> <qemu> <machine> <accel> <elf> [extra...]
 run_qemu() {
@@ -92,6 +94,29 @@ for mode in jit p2; do
     fi
     cmp -s "$svccarry_tcg_out" "$svccarry_cli_out" ||
         die "p2-svccarry ($mode) differs from TCG reference"
+done
+
+# Stage-2 PSTATE/SPSR audit: CurrentEL, DAIF set/clear, PAN, NZCV, ELR, SPSR and
+# SPSel bank switching, plus SS/UAO retention of SPSR_EL1 on armv8.2 (A76).
+pstate_tcg_out="$tmp/p2-pstate.tcg"
+pstate_tcg_err="$tmp/p2-pstate.tcg.err"
+pstate_rc="$(run_qemu "$pstate_tcg_out" "$pstate_tcg_err" "$tcg" virt tcg "$pstate")"
+[ "$pstate_rc" -eq 0 ] || die "p2-pstate under TCG failed (rc=$pstate_rc)"
+[ ! -s "$pstate_tcg_err" ] || { cat "$pstate_tcg_err" >&2; die "p2-pstate under TCG wrote to stderr"; }
+grep -qx "g" "$pstate_tcg_out" || die "p2-pstate: TCG reference is not 'g'"
+check_xlt p2-pstate "$pstate" "$pstate_tcg_out"
+for mode in jit p2; do
+    pstate_cli_out="$tmp/p2-pstate.$mode.out"
+    pstate_cli_err="$tmp/p2-pstate.$mode.err"
+    if [ "$mode" = p2 ]; then
+        XLT_P2_FORCE=1 timeout 30 "$repo/xlt/build/xlt" run "$pstate" >"$pstate_cli_out" 2>"$pstate_cli_err" ||
+            die "p2-pstate ($mode) under xlt failed"
+    else
+        timeout 30 "$repo/xlt/build/xlt" run "$pstate" >"$pstate_cli_out" 2>"$pstate_cli_err" ||
+            die "p2-pstate ($mode) under xlt failed"
+    fi
+    cmp -s "$pstate_tcg_out" "$pstate_cli_out" ||
+        die "p2-pstate ($mode) differs from TCG reference"
 done
 
 # Semihosting fixture: TCG's HLT semihosting writes to stderr and exits 1;
