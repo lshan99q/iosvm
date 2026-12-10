@@ -350,12 +350,19 @@ bool elf_build_id(const char *path, std::string *out)
     return ok;
 }
 
-/* Identity of the running engine binary. The GNU build-id changes whenever the executable
- * (xlt CLI or the QEMU binary libxlt is linked into) is relinked, so cached objects produced
- * by different codegen can never be mixed. Falls back to the /proc/self/exe stat triplet for
- * toolchains that emit no build-id. */
+/* Bump when the emitted code or the runtime ABI changes. This constant is the default cache
+ * identity, so relinking the host binary (for example a machine-model change in QEMU) keeps the
+ * on-disk objects warm. XLT_CACHE_STRICT=1 folds the GNU build-id back in for paranoia. */
+#define XLT_CODEGEN_ABI "1"
+
+/* Identity of the running engine binary. With XLT_CACHE_STRICT unset the ABI constant above is
+ * used, so a relink does not throw away a warm cache; strict mode adds the GNU build-id (falling
+ * back to the /proc/self/exe stat triplet for toolchains that emit no build-id). */
 std::string engine_identity()
 {
+    const char *strict = std::getenv("XLT_CACHE_STRICT");
+    if (strict == nullptr || strict[0] == '\0' || std::string(strict) == "0")
+        return std::string();
     std::string id;
     if (elf_build_id("/proc/self/exe", &id) && !id.empty())
         return id;
@@ -372,9 +379,12 @@ std::string engine_identity()
 
 std::string code_cache_version_tag()
 {
-    std::string tag = "xlt-ocache-v1|llvm" LLVM_VERSION_STRING "|pic-small-6reg";
-    tag += "|eng=";
-    tag += engine_identity();
+    std::string tag = "xlt-ocache-v1|llvm" LLVM_VERSION_STRING "|pic-small-6reg|abi=" XLT_CODEGEN_ABI;
+    const std::string eng = engine_identity();
+    if (!eng.empty()) {
+        tag += "|eng=";
+        tag += eng;
+    }
     if (const char *force = std::getenv("XLT_CACHE_TAG")) {
         if (force[0] != '\0') {
             tag += "|tag=";
