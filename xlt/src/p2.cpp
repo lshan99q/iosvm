@@ -221,6 +221,7 @@ struct P2Engine::Impl {
         bool uxn = false;
         bool pxn = false;
         uint32_t generation = 0;
+        uint16_t asid = 0;
         bool valid = false;
     };
     TlbEntry tlb[512];
@@ -1184,7 +1185,8 @@ struct P2Engine::Impl {
                     WalkExtra *extra = nullptr) const
     {
         const TlbEntry &entry = tlb[(va >> 12) & 511];
-        if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL))
+        if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL) ||
+            entry.asid != asid_for_va(va))
             return false;
         const bool el0 = current_el() == 0;
         /* PSTATE.PAN blocks EL1 data accesses to mappings that are accessible at
@@ -1220,6 +1222,7 @@ struct P2Engine::Impl {
         entry.uxn = uxn;
         entry.pxn = pxn;
         entry.generation = generation;
+        entry.asid = static_cast<uint16_t>(asid_for_va(entry.va_page));
         entry.valid = true;
     }
 
@@ -1227,6 +1230,17 @@ struct P2Engine::Impl {
      * block, so it cannot be swapped per vCPU. Instead every vCPU owns a private epoch namespace
      * (index << 40 | counter) and make_current() publishes the running vCPU's value: entries
      * filled by another vCPU can never match. */
+    /* Low-half VAs use TTBR0's ASID (TCR.A1=0; A1=1 would use TTBR1's), high-half VAs
+     * always use TTBR1's ASID. Kernel entries therefore survive a process switch: only
+     * the low-half slots carry the user ASID. */
+    uint64_t asid_for_va(uint64_t va) const
+    {
+        if ((va >> 63) != 0)
+            return (ttbr1 >> 48) & 0xffffULL;
+        const uint64_t ttbr = (tcr & (1ULL << 22)) != 0 ? ttbr1 : ttbr0;
+        return (ttbr >> 48) & 0xffffULL;
+    }
+
     void publish_tlb_epoch()
     {
         if (soft_tlb == nullptr)
@@ -1235,6 +1249,10 @@ struct P2Engine::Impl {
             tlb_epoch_local = g_tlb_epoch_seq++;
         soft_tlb->tlb_epoch =
             (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
+        /* Entries are tagged with their ASID so an address-space switch only has to
+         * change this word instead of flushing the whole table. */
+        soft_tlb->asid_shift = (asid_for_va(0) << 52);
+        soft_tlb->asid_shift_hi = (asid_for_va(~0ULL) << 52);
     }
 
     void bump_tlb_epoch()
@@ -1243,6 +1261,138 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
+    }
+
+    /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
+     * changes: the other half's translations (kernel text/data) stay cached. */
+    void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (!entry.valid || ((entry.va_page >> 63) != 0) != high_half)
+                continue;
+            if (all_asids || entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        const uint64_t half_mask = high_half ? (1ULL << 51) : 0ULL;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid)
+                        return;
+                    const uint64_t va_page = tag & 0x000fffffffff000ULL;
+                    if (((va_page & half_mask) != 0) != high_half)
+                        return;
+                    if (!all_asids && (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
+    /* Stage 2A-1: drop only the slots whose (VA page, ASID) matches. The epoch is left
+     * alone, so unrelated entries survive a user/kernel address-space switch. */
+    void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
+    {
+        const uint64_t va_page = va & ~0xfffULL;
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.va_page == va_page &&
+                (all_asids || entry.asid == static_cast<uint16_t>(asid)))
+                entry.valid = false;
+        }
+        /* (soft table below) */
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            JitTlbEntry &e = soft_tlb->tables[m][(va >> 12) & kSoftTlbMask];
+            auto drop = [&](uint64_t &tag) {
+                if (tag == kSoftTlbInvalid)
+                    return;
+                if ((tag & 0x000fffffffff000ULL) != (va_page & 0x000fffffffff000ULL))
+                    return;
+                if (!all_asids && (tag >> 52) != asid)
+                    return;
+                tag = kSoftTlbInvalid;
+                soft_tlb->tlb_selective++;
+            };
+            drop(e.tag_r);
+            drop(e.tag_w);
+        }
+    }
+
+    void invalidate_tlb_asid(uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid || (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
+    /* Decode a TLBI instruction. Only the single-VA/single-ASID forms are selective;
+     * anything else (VMALLE1/ALLE1/VAAE1-IS/OS variants, unknown encodings) keeps the
+     * conservative full flush. */
+    void tlbi_op(uint32_t raw)
+    {
+        const uint32_t op = raw & 0xffffffe0u;
+        const unsigned rt = raw & 0x1fu;
+        const uint64_t operand = rt == 31u ? 0 : regs->x[rt];
+        const uint64_t asid = asid_for_va(operand);
+        switch (op) {
+        case 0xd5088720: /* tlbi vae1, Xt */
+        case 0xd50887a0: /* tlbi vale1, Xt */
+            invalidate_tlb_va(operand, asid, false);
+            return;
+        case 0xd5088760: /* tlbi vaae1, Xt: every ASID */
+            invalidate_tlb_va(operand, 0, true);
+            return;
+        case 0xd5088740: /* tlbi aside1, Xt: ASID = Xt<63:48> */
+            invalidate_tlb_asid((operand >> 48) & 0xffffULL);
+            return;
+        case 0xd5088320: /* tlbi vae1is */
+        case 0xd50883a0: /* tlbi vale1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_va(operand, asid, false);
+            return;
+        case 0xd5088360: /* tlbi vaae1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_va(operand, 0, true);
+            return;
+        case 0xd5088340: /* tlbi aside1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_asid((operand >> 48) & 0xffffULL);
+            return;
+        case 0xd5088700: /* tlbi vmalle1 */
+            invalidate_tlb();
+            return;
+        case 0xd5088300: /* tlbi vmalle1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi();
+            return;
+        default:
+            /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
+            for (P2Engine *e : g_engines)
+                e->tlbi();
+            return;
+        }
     }
 
     void invalidate_tlb()
@@ -1270,12 +1420,16 @@ struct P2Engine::Impl {
         if (pa_page < host->ram_base || pa_page - host->ram_base + kPageSize > host->ram_size)
             return;
         const uint64_t va_page = va & ~0xfffULL;
+        /* ASID lives in bits 63:52 of the tag. 52-bit VAs cannot use the tagged table. */
+        if ((va_page >> 52) != 0)
+            return;
+        const uint64_t asid_bits = asid_for_va(va_page) << 52;
         const intptr_t addend = reinterpret_cast<intptr_t>(host->ram) +
                                 static_cast<intptr_t>(pa_page - host->ram_base) -
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
-        e.tag_r = can_r ? va_page : kSoftTlbInvalid;
-        e.tag_w = can_w ? va_page : kSoftTlbInvalid;
+        e.tag_r = can_r ? (va_page | asid_bits) : kSoftTlbInvalid;
+        e.tag_w = can_w ? (va_page | asid_bits) : kSoftTlbInvalid;
         e.addend = static_cast<int64_t>(addend);
         e.gen = soft_tlb->tlb_epoch;
         soft_tlb->tlb_fills++;
@@ -1755,12 +1909,16 @@ struct P2Engine::Impl {
         if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
-            if (!translate(address, false, false, &pa, &fsc)) {
+            WalkExtra extra;
+            if (!translate(address, false, false, &pa, &fsc, -1, &extra)) {
                 last_fault_write = false;
                 last_fault_fsc = fsc;
                 deliver_fault(false, cur_pc, address, false, fsc);
                 return false;
             }
+            /* Warm the JIT SoftTLB as well: the interpreter and translated blocks share the
+             * same translation cache, and a later block must not re-walk a hot page. */
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
             if (!phys_ok(pa, size)) {
                 /* The translation produced a PA that is neither RAM nor a known device.
                  * This is a guest data abort; it must never reach the host address space. */
@@ -1807,12 +1965,14 @@ struct P2Engine::Impl {
         if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
-            if (!translate(address, true, false, &pa, &fsc)) {
+            WalkExtra extra;
+            if (!translate(address, true, false, &pa, &fsc, -1, &extra)) {
                 last_fault_write = true;
                 last_fault_fsc = fsc;
                 deliver_fault(false, cur_pc, address, true, fsc);
                 return false;
             }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
             if (!phys_ok(pa, size)) {
                 last_fault_write = true;
                 last_fault_fsc = 0x06;
@@ -2238,14 +2398,27 @@ struct P2Engine::Impl {
             sctlr = value;
             invalidate_tlb();
             return true;
-        case 0xc100:
+        case 0xc100: {
+            /* A TTBR write that only changes the ASID leaves every entry valid: the new
+             * ASID cannot match the old tags, so skip the full flush (Stage 2A-1). */
+            const uint64_t base_mask = 0x0000fffffffff000ULL;
+            const bool base_changed = ((ttbr0 ^ value) & base_mask) != 0;
             ttbr0 = value;
-            invalidate_tlb();
+            /* Only the low half can change with TTBR0; kernel (high-half) entries stay. */
+            if (base_changed)
+                invalidate_tlb_half(false, true, 0);
+            publish_tlb_epoch();
             return true;
-        case 0xc101:
+        }
+        case 0xc101: {
+            const uint64_t base_mask = 0x0000fffffffff000ULL;
+            const bool base_changed = ((ttbr1 ^ value) & base_mask) != 0;
             ttbr1 = value;
-            invalidate_tlb();
+            if (base_changed)
+                invalidate_tlb_half(true, true, 0);
+            publish_tlb_epoch();
             return true;
+        }
         case 0xc102:
             tcr = value;
             invalidate_tlb();
@@ -3295,6 +3468,31 @@ void P2Engine::tlbi()
     impl_->invalidate_tlb();
 }
 
+uint64_t P2Engine::tlb_flushes() const
+{
+    return impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_flushes : 0;
+}
+
+uint64_t P2Engine::tlb_selective() const
+{
+    return impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_selective : 0;
+}
+
+void P2Engine::tlbi_va(uint64_t va, uint64_t asid, bool all_asids)
+{
+    impl_->invalidate_tlb_va(va, asid, all_asids);
+}
+
+void P2Engine::tlbi_asid(uint64_t asid)
+{
+    impl_->invalidate_tlb_asid(asid);
+}
+
+void P2Engine::tlbi_op(uint32_t raw)
+{
+    impl_->tlbi_op(raw);
+}
+
 bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
 {
     return impl_->mmu_slow_read(address, size, pc, value);
@@ -3505,6 +3703,12 @@ void p2_request_step()
 {
     if (g_engine != nullptr)
         g_engine->request_p2_step();
+}
+
+void p2_tlbi_op(uint32_t raw)
+{
+    if (g_engine != nullptr)
+        g_engine->tlbi_op(raw);
 }
 
 void p2_tlbi()
@@ -5204,7 +5408,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             }
         }
         if (insn.opcode == Opcode::kTlbi)
-            invalidate_tlb();
+            tlbi_op(insn.raw);
         return true;
     case Opcode::kSvc: {
         const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;

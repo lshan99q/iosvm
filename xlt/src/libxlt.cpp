@@ -339,6 +339,11 @@ extern "C" void xlt_tlbi()
         g_active_lib->invalidate_jit_page_digests();
 }
 
+extern "C" void xlt_tlbi_op(uint32_t raw)
+{
+    xlt::p2_tlbi_op(raw);
+}
+
 extern "C" void xlt_ic_invalidate()
 {
     xlt::p2_ic_invalidate();
@@ -523,6 +528,8 @@ struct LibXlt::Impl {
         const uint64_t stlb_misses = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_misses : 0;
         const uint64_t stlb_fills = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_fills : 0;
         const uint64_t stlb_flushes = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_flushes : 0;
+        const uint64_t stlb_selective =
+            impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_selective : 0;
         const uint64_t ptw = impl->p2 != nullptr ? impl->p2->ptw_walks() : 0;
         const uint64_t live = impl->jit != nullptr ? impl->jit->live_modules() : cs.live_modules;
         const uint64_t reclaimed =
@@ -549,7 +556,7 @@ struct LibXlt::Impl {
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
             "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
-            "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
+            "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
             "chain_gen=%llu tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f lost_fallbacks=%llu%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
@@ -566,7 +573,8 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(stlb_hits),
             static_cast<unsigned long long>(stlb_misses),
             static_cast<unsigned long long>(stlb_fills),
-            static_cast<unsigned long long>(stlb_flushes), static_cast<unsigned long long>(ptw),
+            static_cast<unsigned long long>(stlb_flushes),
+            static_cast<unsigned long long>(stlb_selective), static_cast<unsigned long long>(ptw),
             static_cast<unsigned long long>(cs.p2_steps),
             static_cast<unsigned long long>(cs.sync_faults),
             static_cast<unsigned long long>(chains),
