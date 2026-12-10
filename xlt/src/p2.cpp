@@ -2099,8 +2099,8 @@ struct P2Engine::Impl {
             *value = 0;
             return true;
         /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
-        case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31 */
-            *value = 0x80000000ull;
+        case 0xc005: /* MPIDR_EL1: RES1 in bit 31, Aff0 = this vCPU (PSCI affinity) */
+            *value = 0x80000000ull | (uint64_t)(cpu_index & 0xffffu);
             return true;
         case 0xc020: /* ID_AA64PFR0_EL1 */
             *value = 0x1100000011110012ull;
