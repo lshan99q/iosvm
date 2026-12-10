@@ -2441,7 +2441,9 @@ struct P2Engine::Impl {
             elr = value;
             return true;
         case 0xc200:
-            spsr = value & kPstateMask;
+            /* SPSR carries NZCV: XNU's syscall-error path sets PSR64_CF in the
+             * saved SPSR and expects ERET to restore it into PSTATE.C. */
+            spsr = value & (static_cast<uint64_t>(kPstateMask) | 0xf0000000ULL);
             return true;
         case 0xc208:
             sp_el0 = value;

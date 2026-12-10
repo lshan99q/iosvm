@@ -71,6 +71,29 @@ mmu_rc="$(run_qemu "$mmu_tcg_out" "$mmu_tcg_err" "$tcg" virt tcg "$mmu")"
 [ ! -s "$mmu_tcg_err" ] || { cat "$mmu_tcg_err" >&2; die "p2-mmu under TCG wrote to stderr"; }
 check_xlt p2-mmu "$mmu" "$mmu_tcg_out"
 
+# P0: MSR SPSR_EL1 must preserve NZCV; EL0 checks PSTATE.C after SVC+ERET.
+svccarry="$repo/xlt/build/fixtures/p2/svccarry.elf"
+[ -f "$svccarry" ] || "$repo/xlt/tests/fixtures/p2/svccarry/build.sh" >/dev/null
+svccarry_tcg_out="$tmp/p2-svccarry.tcg"
+svccarry_tcg_err="$tmp/p2-svccarry.tcg.err"
+svccarry_rc="$(run_qemu "$svccarry_tcg_out" "$svccarry_tcg_err" "$tcg" virt tcg "$svccarry")"
+[ "$svccarry_rc" -eq 0 ] || die "p2-svccarry under TCG failed (rc=$svccarry_rc)"
+[ ! -s "$svccarry_tcg_err" ] || { cat "$svccarry_tcg_err" >&2; die "p2-svccarry under TCG wrote to stderr"; }
+check_xlt p2-svccarry "$svccarry" "$svccarry_tcg_out"
+for mode in jit p2; do
+    svccarry_cli_out="$tmp/p2-svccarry.$mode.out"
+    svccarry_cli_err="$tmp/p2-svccarry.$mode.err"
+    if [ "$mode" = p2 ]; then
+        XLT_P2_FORCE=1 timeout 30 "$repo/xlt/build/xlt" run "$svccarry" >"$svccarry_cli_out" 2>"$svccarry_cli_err" ||
+            die "p2-svccarry ($mode) under xlt failed"
+    else
+        timeout 30 "$repo/xlt/build/xlt" run "$svccarry" >"$svccarry_cli_out" 2>"$svccarry_cli_err" ||
+            die "p2-svccarry ($mode) under xlt failed"
+    fi
+    cmp -s "$svccarry_tcg_out" "$svccarry_cli_out" ||
+        die "p2-svccarry ($mode) differs from TCG reference"
+done
+
 # Semihosting fixture: TCG's HLT semihosting writes to stderr and exits 1;
 # compare its semihosting text with the xlt machine's PL011/semihost output.
 semi_tcg_out="$tmp/p2-semihost.tcg"
