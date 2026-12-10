@@ -269,39 +269,40 @@ finding.
 
 ## 6. Reproduction and evidence
 
-The parity run must match the reference capture's vCPU count and device set
-([`BOOT-BASELINE.md`](BOOT-BASELINE.md) §3): four vCPUs, EDK2 2024.02 pflash pair, vvfat ESP,
-`-device loader` payload at `0xF0000000`, 12 GiB file-backed RAM, `-device ramfb`, and a fresh vars
-store. The command below is the `-M xlt` form of that recipe; substitute the payload paths used by
-the build:
+The single 12G capture is [`xlt12g-capture.sh`](xlt12g-capture.sh) (Stage 0, 2026-12-10). It
+pins the reference capture's vCPU count and device set ([`BOOT-BASELINE.md`](BOOT-BASELINE.md) §3):
+four vCPUs, EDK2 2024.02 pflash pair, vvfat ESP, `-device loader` payload at `0xF0000000`,
+12 GiB file-backed RAM, `-device ramfb`, and a fresh vars store. Substitute the payload paths used
+by the build and run it from the repository:
 
 ```sh
-cp /usr/share/AAVMF/AAVMF_VARS.fd /tmp/vars.fd     # fresh every time
-QEMU=<build>/qemu-system-aarch64                   # printed by xlt/qemu/build-xlt.sh
-$QEMU -M xlt -accel xlt -cpu cortex-a76 -smp 4 -m 12G \
-  -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
-  -drive if=pflash,format=raw,file=/tmp/vars.fd \
-  -drive file=fat:rw:/tmp/esp,format=raw,if=none,id=esp0 \
-  -device virtio-blk-device,drive=esp0 \
-  -device loader,file=/tmp/payload.bin,addr=0xF0000000,force-raw=on \
-  -device ramfb -display none -serial file:/tmp/p25.log \
-  -monitor tcp:127.0.0.1:4454,server,nowait -no-reboot
+bash xlt/qemu/p2/xlt12g-capture.sh --smp 4 --timeout 1800 --out /data3/xlt-logs/<label> \
+  --label <label> --qemu <build>/qemu-system-aarch64 --assets <assets-dir> --ram <12G-image>
 ```
 
-The vCPU count is part of the acceptance, not a convenience: the reference capture used `-smp 4`
-(`cpus=4` in the payload), because the single-vCPU probe only reached the boot logo. Until the
-machine implements four vCPUs (MACHINE-SPEC §TODO(vCPU count)), a `-smp 1` run is a diagnostic and
-cannot satisfy marker 5; it must not be reported as a P2.5 pass.
+The script polls `serial.log` for the marker ladder, takes QMP `screendump` frames every 30 s after
+the first frame, and applies one home rule: `frames in .* ms` **and** a 1,125×2,436 image with
+`lit >= 0.30` (lit is the share of pixels with max(R,G,B) > 32). Exit 0 means home, 1 means the boot
+ran but did not reach home (panic/timeout included), 2 is configuration/usage. `--smp 1` is a
+diagnostic; `--dry-run` prints the command without running.
+
+The vCPU count is part of the acceptance, not a convenience: the home reference used `-smp 4`
+(`cpus=4` in the payload). The machine now implements four vCPUs (per-vCPU MPIDR, t352/t357), but
+xlt has not reached home: 12G `-smp 1` panics in the launchd exec path (`ipc_entry.c:247`) and
+`-smp 4` nested-panics before launchd (`IOKitBSDInit.cpp:1042`), both TCG-reproduced (t351). A
+run without the home rule is diagnostic and must not be reported as a P2.5 pass.
 
 Evidence to attach to the acceptance report:
 
 * `git rev-parse HEAD`, the two patch files' sha256, and the QEMU binary's size/sha256;
 * the full serial log, plus the marker script's output (`== XNULOADER v3 ==`, `Darwin Kernel
   Version`, `vm_page_bootstrap`, `frames in`), and a diff against [`BOOT-BASELINE.md`](BOOT-BASELINE.md);
-* paired TCG and xlt timings (three runs each) with load averages, against the 486.96 s reference;
-* the TCG and xlt screenshots (or their sha256s) and the dimensions; the reference hash is
-  `08fd041d5a87a2cebeca2eb98ac52a9b9c43623a562427163140887bba5186b3` (1,125×2,436, 322,078 B,
-  lit fraction 0.4339), and each xlt capture must also show lit fraction ≥ 0.5 %;
+* paired TCG and xlt timings (three runs each) with load averages, against the TCG homes
+  (+817 s `-smp 4`, +1,260 s `-smp 1`, t341);
+* the TCG and xlt screenshots (or their sha256s) and the dimensions; the reference homes are
+  `3c66619e…` (301,855 B, lit 0.4320, `-smp 4`) and `ffe609ff…` (308,329 B, lit 0.4275,
+  `-smp 1`), each 1,125×2,436; an xlt capture must show the `frames` marker and `lit ≥ 0.30`
+  (the current xlt ramfb shots reach only 0.0985/0.0024);
 * the image md5 list before/after (unchanged expected);
 * the regression table from §4 with pass/fail per row;
 * any deviation from MACHINE-SPEC/FDT-NOTES, with the observed behaviour that justified it.

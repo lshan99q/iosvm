@@ -83,17 +83,20 @@ for usage or missing inputs.
 
 Required for PASS: loader (`== XNULOADER v3 ==`), darwin (`Darwin Kernel Version`), pages
 (`vm_page_bootstrap`), frames (`frames in .* ms`) and home, in that order. `MAC Framework
-successfully` and `process lsd[` are useful progress markers but not gates. A screenshot counts
-as the home screen when the PNG is at least 30,000 bytes and its lit fraction is at least
-0.005; the lit fraction is the share of pixels with max(R,G,B) > 32 over the top-left
-1125x2436 crop. The reference home screen is 322,078 bytes with lit fraction 0.4339 (sha256
-`08fd041d…`); the boot logo is 13,161 bytes and a black frame 8,061 bytes, so size alone is not
-sufficient.
+successfully` and `process lsd[` are useful progress markers but not gates. The single 12G
+acceptance capture is [`xlt12g-capture.sh`](xlt12g-capture.sh); it counts a home PASS only when
+the serial has the `frames in .* ms` marker **and** the QMP `screendump` PNG is 1,125×2,436 with a
+lit fraction of at least 0.30 (lit is the share of pixels with max(R,G,B) > 32 over the
+top-left 1,125×2,436 crop). TCG home references on the same assets are 301,855 B / lit 0.4320
+(`-smp 4`, t341) and 308,329 B / lit 0.4275 (`-smp 1`, t341); xlt's ramfb path currently reaches
+only lit 0.0985/0.0024 (t351), so size or "a screenshot exists" is not evidence of a home screen.
 ## Parity against `BOOT-BASELINE.md`
 
-For xlt, parity requires the cooperative SMP-1 work (see above); a single-vCPU run is
-diagnostic only and must not be used for the comparison below. Run `--machine virt` first,
-then `--machine xlt` with the same assets and options, and compare
+The 12G gate is the capture script above, run once per engine: `--machine virt` (TCG oracle)
+and `--machine xlt` (candidate) with the same assets and options. Four vCPUs are now accepted by
+the machine (per-vCPU MPIDR, t352/t357), but xlt stops earlier: 12G `-smp 1` panics in the
+launchd exec path (`ipc_entry.c:247`) and `-smp 4` nested-panics (`IOKitBSDInit.cpp:1042`,
+t351). Compare
 the marker set and order (early markers are within seconds; frames and home are timing-race
 numbers, so one run is not evidence), the marker lines in the serial log, the screenshot byte
 size, sha256 and lit fraction against the reference values above, and the exit status. Serial
@@ -105,8 +108,8 @@ finding: keep the run directory and attach it to the report.
 - `-smp 4` plus guest `cpus=4` is required, otherwise the guest clock runs about 8x slow.
   `-M virt` defaults to GICv2 on TCG, hence the explicit `gic-version=3`.
 - Host load strongly affects the roughly 40% home-screen race; the summary records loadavg.
-- `--machine xlt` defaults to `--smp 1` and prints the diagnostic quoted above; it runs
-  serial-only (no ramfb or virtio-input; the ESP is wired through virtio-mmio). Forcing
+- `--machine xlt` defaults to `--smp 1` and prints the diagnostic quoted above; it now
+  instantiates ramfb (MACHINE-SPEC §3), so QMP `screendump` works for xlt too. Forcing
   `--smp 4` against a single-vCPU build fails with `Invalid SMP CPUs`.
 - No binaries or run outputs are written into the repository; outputs go to `--out` or a
   temporary directory under `/tmp`.

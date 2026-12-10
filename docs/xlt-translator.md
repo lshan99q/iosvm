@@ -1107,6 +1107,12 @@ home screen; the clean t349 verification is the source for the numbers below
 - **12G screenshots are black** because the guest never reaches the home screen (`-smp 1` stops at
   the IPC panic); the TCG reference is a lit 12G home shot (301,855 B, lit 0.4320, sha
   `3c66619e…`, [`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md)).
+- **Stage-0 acceptance harness (2026-12-10).** The single 12G capture is
+  [`xlt/qemu/p2/xlt12g-capture.sh`](../xlt/qemu/p2/xlt12g-capture.sh): it polls the marker ladder,
+  takes QMP frames every 30 s after the first frame, and passes home only when `frames in .* ms`
+  **and** a 1,125×2,436 shot with `lit ≥ 0.30` are present (exit 0 home, 1 no-home, 2 config).
+  The earlier "22.9 s/18.0 s to home" numbers had no artifact and are withdrawn; the
+  artifact-backed TCG homes are +817 s (`-smp 4`) and +1,260 s (`-smp 1`, t341).
 
 Clean verification on `5f60c1b` (t349): xlt `11b71be1…`, QEMU `7d755acf…` (8.2.2 + patches
 0001–0004), 38/38 tests, P1 PASS, P2 six values 259/19/419/316/26/759 B, fixtures mmu16k
