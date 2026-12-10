@@ -328,9 +328,15 @@ extern "C" void xlt_request_p2_step()
     xlt::p2_request_step();
 }
 
+/* The LibXlt that owns the run currently executing generated code, so the TLBI helper can
+ * drop JIT page digests (a guest TLBI may have re-mapped a compiled page). */
+static xlt::LibXlt *g_active_lib = nullptr;
+
 extern "C" void xlt_tlbi()
 {
     xlt::p2_tlbi();
+    if (g_active_lib != nullptr)
+        g_active_lib->invalidate_jit_page_digests();
 }
 
 extern "C" void xlt_ic_invalidate()
@@ -460,6 +466,11 @@ struct LibXlt::Impl {
             hist_pos = (hist_pos + 1) & 7u;
         }
     } lost_pc;
+    /* t326: a missing chained successor is not fatal. Fall back to the dispatcher,
+     * count it, and only halt after a runaway streak on the same PC. */
+    uint64_t lost_successor_fallbacks = 0;
+    uint64_t lost_streak = 0;
+    uint64_t lost_streak_pc = 0;
 
     void report_lost_pc(const char *reason, uint64_t pc, uint64_t next, const CpuRegs *regs)
     {
@@ -538,7 +549,7 @@ struct LibXlt::Impl {
             "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
             "chain_gen=%llu tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
-            "d_chains=%llu d_opt_ms=%.1f%s\n",
+            "d_chains=%llu d_opt_ms=%.1f lost_fallbacks=%llu%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
             static_cast<unsigned long long>(cs.l1_hits),
@@ -563,7 +574,8 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(disk_hits),
             static_cast<unsigned long long>(disk_writes),
             static_cast<unsigned long long>(d_lookups), static_cast<unsigned long long>(d_chains),
-            d_opt_ms, is_final ? " final=1" : "");
+            d_opt_ms, static_cast<unsigned long long>(impl->lost_successor_fallbacks),
+            is_final ? " final=1" : "");
         std::fflush(impl->stats_fp);
     }
 
@@ -622,9 +634,15 @@ BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error
                            instruction_count, error);
 }
 
+void LibXlt::invalidate_jit_page_digests()
+{
+    impl_->jit->invalidate_page_digests();
+}
+
 int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
                      bool trace, Stats *stats, std::string *error, int *slice_reason)
 {
+    g_active_lib = this;
     if (impl_->vcpus.empty()) {
         if (add_vcpu(regs) < 0) {
             if (error != nullptr) {
@@ -1395,14 +1413,28 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 break;
             }
             if (next == 0) {
-                /* The engine lost the guest thread. Preserve the state on stderr,
-                 * stop the guest cleanly and count it; do not hand back a bare -1. */
+                /* A missing chained successor is a cache event, not a guest fault:
+                 * fall back to the dispatcher and re-resolve the block from the
+                 * guest PC. XLT_LOST_SUCCESSOR_HALT=1 restores the old hard stop. */
                 impl_->report_lost_pc("lost_successor", pc, next, regs);
-                regs->pc = pc;
-                regs->halted = 1;
-                regs->exit_code = kDiagHaltExitCode;
-                diag_halted = true;
-                break;
+                impl_->lost_successor_fallbacks++;
+                if (impl_->lost_streak_pc == pc) {
+                    impl_->lost_streak++;
+                } else {
+                    impl_->lost_streak_pc = pc;
+                    impl_->lost_streak = 1;
+                }
+                static const bool lost_halt = std::getenv("XLT_LOST_SUCCESSOR_HALT") != nullptr;
+                if (lost_halt || impl_->lost_streak > 16) {
+                    regs->pc = pc;
+                    regs->halted = 1;
+                    regs->exit_code = kDiagHaltExitCode;
+                    diag_halted = true;
+                    break;
+                }
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
             }
             impl_->dispatch_count++;
             pc = next;
@@ -1547,11 +1579,23 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }
         if (next == 0) {
             impl_->report_lost_pc("lost_successor", pc, next, regs);
-            regs->pc = pc;
-            regs->halted = 1;
-            regs->exit_code = kDiagHaltExitCode;
-            legacy_diag_halted = true;
-            break;
+            impl_->lost_successor_fallbacks++;
+            if (impl_->lost_streak_pc == pc) {
+                impl_->lost_streak++;
+            } else {
+                impl_->lost_streak_pc = pc;
+                impl_->lost_streak = 1;
+            }
+            static const bool lost_halt = std::getenv("XLT_LOST_SUCCESSOR_HALT") != nullptr;
+            if (lost_halt || impl_->lost_streak > 16) {
+                regs->pc = pc;
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                legacy_diag_halted = true;
+                break;
+            }
+            pc = regs->pc;
+            continue;
         }
         impl_->dispatch_count++;
         pc = next;
@@ -1640,6 +1684,9 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->make_current();
+        /* New slice, possibly a new thread after a handler switch without ERET: do not
+         * inherit the previous handler's in_exception state. */
+        vc.p2->clear_exception_state();
     }
     vc.p2->inject_sgi(intid);
 }

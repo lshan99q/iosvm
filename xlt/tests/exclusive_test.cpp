@@ -135,6 +135,90 @@ void test_exclusive_jit()
     std::free(ram);
 }
 
+void run_program(const uint32_t *code, std::size_t words, CpuRegs &regs, uint8_t *ram,
+                 std::size_t offset)
+{
+    std::memcpy(ram + offset, code, words * sizeof(uint32_t));
+    Jit jit;
+    std::string error;
+    CHECK(jit.init(&error));
+    uint64_t translated = 0;
+    BlockFn fn = jit.get(xlt::kRamBase + offset, ram, xlt::kRamBase, 0x1000, &translated, &error);
+    CHECK(fn != nullptr);
+    if (!fn) {
+        std::fprintf(stderr, "jit get: %s\n", error.c_str());
+        return;
+    }
+    regs.pc = xlt::kRamBase + offset;
+    fn(&regs, regs.sp, regs.x[0], regs.x[1], regs.x[2], regs.x[3]);
+}
+
+/* t317: pmap_enter_pte publishes a PTE with LDAXR/STLXR. Verify the exclusive store really
+ * lands (8-byte and 4-byte) and that a failed STLXR neither stores nor returns success. */
+void test_stlxr_lands_the_store()
+{
+    auto *ram = static_cast<uint8_t *>(std::aligned_alloc(4096, 0x1000));
+    CHECK(ram != nullptr);
+    if (!ram)
+        return;
+
+    { /* 8-byte success: ldaxr x8,[x22]; stlxr w10,x19,[x22]; ldr x11,[x22] */
+        const uint32_t code[] = {0xc85f7ec8u, 0xc80a7ed3u, 0xf94002cbu, 0xd65f03c0u};
+        std::memset(ram, 0, 0x1000);
+        const uint64_t data = xlt::kRamBase + 0x200;
+        *reinterpret_cast<uint64_t *>(ram + 0x200) = 0x1122334455667788ull;
+        CpuRegs regs = {};
+        regs.x[22] = data;
+        regs.x[19] = 0x99aabbccddeeff00ull;
+        run_program(code, 4, regs, ram, 0x100);
+        CHECK(regs.x[10] == 0);
+        CHECK(regs.x[11] == 0x99aabbccddeeff00ull);
+        CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x99aabbccddeeff00ull);
+    }
+
+    { /* 4-byte success: only the low word changes */
+        const uint32_t code[] = {0x885f7ec8u, 0x880a7ed3u, 0xb94002cbu, 0xd65f03c0u};
+        std::memset(ram, 0, 0x1000);
+        const uint64_t data = xlt::kRamBase + 0x200;
+        *reinterpret_cast<uint64_t *>(ram + 0x200) = 0x1122334455667788ull;
+        CpuRegs regs = {};
+        regs.x[22] = data;
+        regs.x[19] = 0xdeadbeefull;
+        run_program(code, 4, regs, ram, 0x100);
+        CHECK(regs.x[10] == 0);
+        CHECK(regs.x[11] == 0xdeadbeefull);
+        CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x11223344deadbeefull);
+    }
+
+    { /* no reservation: stlxr must fail, leave memory alone and return 1 */
+        const uint32_t code[] = {0xc80a7ed3u, 0xf94002cbu, 0xd65f03c0u};
+        std::memset(ram, 0, 0x1000);
+        const uint64_t data = xlt::kRamBase + 0x200;
+        *reinterpret_cast<uint64_t *>(ram + 0x200) = 0x1122334455667788ull;
+        CpuRegs regs = {};
+        regs.x[22] = data;
+        regs.x[19] = 0x99aabbccddeeff00ull;
+        run_program(code, 3, regs, ram, 0x100);
+        CHECK(regs.x[10] == 1);
+        CHECK(regs.x[11] == 0x1122334455667788ull);
+        CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x1122334455667788ull);
+    }
+
+    { /* a plain store between ldaxr and stlxr kills the reservation (monitor granule) */
+        const uint32_t code[] = {0xc85f7ec8u, 0xf90002c9u, 0xc80a7ed3u, 0xd65f03c0u};
+        std::memset(ram, 0, 0x1000);
+        const uint64_t data = xlt::kRamBase + 0x200;
+        CpuRegs regs = {};
+        regs.x[22] = data;
+        regs.x[9] = 0x1234;
+        regs.x[19] = 0x99aabbccddeeff00ull;
+        run_program(code, 4, regs, ram, 0x100);
+        CHECK(regs.x[10] == 1);
+        CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x1234);
+    }
+    std::free(ram);
+}
+
 void test_pa_keying_and_aliases()
 {
     // F3 keys reservations by translated PA with a 128-byte monitor block: two virtual aliases
@@ -172,6 +256,7 @@ int main()
     test_exclusive_monitor();
     test_clrex_and_c_api();
     test_pa_keying_and_aliases();
+    test_stlxr_lands_the_store();
     test_exclusive_jit();
     if (g_failures != 0) {
         std::fprintf(stderr, "exclusive_test: %d of %d checks failed\n", g_failures, g_checks);

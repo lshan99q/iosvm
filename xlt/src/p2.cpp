@@ -375,6 +375,15 @@ struct P2Engine::Impl {
 
     bool has_exception = false;
     bool in_exception = false;
+    const char *exc_site = "?";
+    static bool exc_log_enabled()
+    {
+        static const bool enabled = std::getenv("XLT_EXC_LOG") != nullptr;
+        return enabled;
+    }
+    uint64_t nested_pc = 0;
+    uint32_t nested_ec = 0;
+    unsigned nested_repeats = 0;
     bool force_active = false;
     bool jit_mmu = false;
     bool force_flat = false;
@@ -387,6 +396,7 @@ struct P2Engine::Impl {
     struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
     IrqRec irq_ring[8] = {};
     unsigned irq_ring_pos = 0;
+    unsigned fault_prints = 0;
     mutable uint64_t bad_phys_events = 0;
     /* Shared with every vCPU: the block cache is process-wide. */
     uint64_t &code_epoch = g_ic.epoch;
@@ -1461,6 +1471,7 @@ struct P2Engine::Impl {
         const unsigned va_bits = va_bits_for(use_ttbr1);
         const int first = start_level(va_bits);
         uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first);
+        uint64_t miss_table = 0;
         std::fprintf(stderr,
                      "xlt: walk cpu=%u va=%016llx ttbr0=%016llx ttbr1=%016llx tcr=%016llx "
                      "sctlr=%016llx el=%u level=%d table=%016llx\n",
@@ -1481,11 +1492,31 @@ struct P2Engine::Impl {
             std::fprintf(stderr, "xlt:   L%d pa=%016llx index=%03llx desc=%016llx%s\n", level,
                          (unsigned long long)(table + index * 8), (unsigned long long)index,
                          (unsigned long long)desc, got != 8 ? " (unreadable)" : "");
-            if (got != 8 || (desc & 1u) == 0)
+            if (got != 8 || (desc & 1u) == 0) {
+                miss_table = table;
                 break;
+            }
             if (level == 3 || (desc & 3u) == 1u)
                 break;
             table = desc & 0x0000fffffffff000ULL;
+        }
+        if (std::getenv("XLT_PT_DUMP") != nullptr && miss_table != 0 && host != nullptr &&
+            host->read_mem != nullptr) {
+            /* Dump the descriptor page that produced the miss: a table that is
+             * populated for its neighbours but zero at the faulting index is a
+             * stale/missing PTE, an all-zero page is an unreadable table base. */
+            unsigned nonzero = 0;
+            std::fprintf(stderr, "xlt: pt page pa=%016llx", (unsigned long long)miss_table);
+            for (unsigned i = 0; i < 512; i++) {
+                const uint64_t d = host->read_mem(host->opaque, miss_table + i * 8, 8);
+                if (d != 0) {
+                    nonzero++;
+                    if (nonzero <= 10)
+                        std::fprintf(stderr, " [%03x]=%016llx", i, (unsigned long long)d);
+                }
+            }
+            std::fprintf(stderr, " nonzero=%u\n", nonzero);
+            std::fflush(stderr);
         }
     }
 
@@ -1493,35 +1524,50 @@ struct P2Engine::Impl {
                         bool set_far)
     {
         if (in_exception) {
-            /* A second exception while the first one is still being handled means
-             * the vector entry itself faulted.  Re-entering the vector is what
-             * produces XNU's "Nested panic ... entry count: 111" cascade and
-             * buries the first fault site, so park the vCPU with a diagnostic. */
+            /* A second exception while the first one is still in flight is
+             * legal when the guest has already saved its ELR/SPSR frame: XNU's
+             * IRQ path does exactly that, and a demand fault inside an IRQ
+             * handler must be allowed to run the pmap handler and retry.  Only
+             * a re-entry that repeats at the same ELR/EC is a broken vector
+             * (the classic "Nested panic ... entry count: 111" cascade), so
+             * count repeats and park the vCPU only after the loop is proven. */
+            if (trap_pc == nested_pc && ec == nested_ec) {
+                ++nested_repeats;
+            } else {
+                nested_pc = trap_pc;
+                nested_ec = ec;
+                nested_repeats = 1;
+            }
+            if (nested_repeats > 8) {
             std::fprintf(stderr,
                          "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
-                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u halted\n",
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u site=%s cur_pc=%llx "
+                         "regs_pc=%llx halted\n",
                          cpu_index, ec, iss, (unsigned long long)trap_pc,
                          (unsigned long long)fault_addr, (unsigned long long)vbar,
                          (unsigned long long)sctlr, (unsigned long long)elr,
-                         (unsigned long long)regs->sp, in_exc_kind);
+                         (unsigned long long)regs->sp, in_exc_kind, exc_site,
+                         (unsigned long long)cur_pc, (unsigned long long)regs->pc);
             for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
                 const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
                 std::fprintf(stderr,
                              "xlt:   irq[-%u] intid=%u el=%u elr=%llx spsr=%llx\n", i, r.intid,
                              r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
             }
-            dump_fault_walk(fault_addr);
+            if (exc_log_enabled())
+                dump_fault_walk(fault_addr);
             regs->halted = 1;
             regs->exit_code = 70;
             exit_reason = JitExitReason::kNormal;
             return;
+            }
         }
         const unsigned from_el = current_el();
         const bool from_spx = uses_sp_elx();
         /* First-exception record: keep the very first synchronous/IRQ entries
          * per vCPU so the entry that starts a nested cascade is distinguishable
          * from the suppressed secondaries. */
-        if (exc_prints < 2) {
+        if (exc_prints < 2 && exc_log_enabled()) {
             const uint64_t spsr_now = pack_spsr();
             const uint64_t sp_now = regs->sp;
             const uint64_t sp0 = from_spx ? sp_el0 : sp_now;
@@ -1574,6 +1620,9 @@ struct P2Engine::Impl {
         regs->pc = (vbar & ~0x7ffULL) + offset;
         has_exception = true;
         in_exception = true;
+        /* The fault is delivered: drop any pending record so a later commit at
+         * a block boundary cannot deliver it again. */
+        exit_reason = JitExitReason::kNormal;
     }
 
     void deliver_fault(bool instruction, uint64_t fault_pc, uint64_t address, bool write,
@@ -1590,6 +1639,19 @@ struct P2Engine::Impl {
                     (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
                     (unsigned long long)regs->sp);
         }
+        if (exc_log_enabled() && (fsc & 0x3f) >= 0x04 &&
+            (fsc & 0x3f) <= 0x07 && fault_prints < 3) {
+            std::fprintf(stderr,
+                         "xlt: FAULT-BANK cpu=%u ec=%x fsc=%x pc=%llx far=%llx spsel=%u mmu=%u "
+                         "sp=%llx x0=%llx sp_el0=%llx sp_el1=%llx x29=%llx\n",
+                         cpu_index, ec, fsc & 0x3f, (unsigned long long)fault_pc,
+                         (unsigned long long)address, static_cast<unsigned>(pstate & 1u),
+                         static_cast<unsigned>(sctlr & 1u), (unsigned long long)regs->sp,
+                         (unsigned long long)regs->x[0], (unsigned long long)sp_el0,
+                         (unsigned long long)sp_el1, (unsigned long long)regs->x[29]);
+            fault_prints++;
+        }
+        exc_site = "slow";
         take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
     }
 
@@ -1608,6 +1670,7 @@ struct P2Engine::Impl {
 
     void deliver_illegal_state(uint64_t pc)
     {
+        exc_site = "illegal";
         take_exception(0x0e, 0, pc, 0, false);
     }
 
@@ -1618,7 +1681,17 @@ struct P2Engine::Impl {
         if (exc_prints < 2) {
             const uint64_t spsr_now = pack_spsr();
             const bool spx_now = uses_sp_elx();
+            if (std::getenv("XLT_BANK_LOG") != nullptr)
+                std::fprintf(stderr,
+                         "xlt: IRQ-BANK cpu=%u el=%u spsel=%u mmu=%u vec=%03x sp_el0=%llx "
+                         "sp_el1=%llx sp=%llx elr=%llx\n",
+                         cpu_index, from_el, static_cast<unsigned>(pstate & 1u),
+                         static_cast<unsigned>(sctlr & 1u),
+                         from_el == 0 ? 0x480 : (spx_now ? 0x280 : 0x080),
+                         (unsigned long long)sp_el0, (unsigned long long)sp_el1,
+                         (unsigned long long)regs->sp, (unsigned long long)regs->pc);
             const uint64_t sp_now = regs->sp;
+            if (exc_log_enabled())
             std::fprintf(stderr,
                          "xlt: FIRST-IRQ cpu=%u intid=%u elr=%llx spsr=%llx far=%llx "
                          "sp_el0=%llx sp_el1=%llx vec=%03x el=%u in_exc=%u\n",
@@ -1898,6 +1971,14 @@ struct P2Engine::Impl {
     }
 
     bool execute(const Insn &insn, bool *pc_written);
+    /* A handler may switch threads/continuations without ERET; the next guest entry
+     * therefore cannot inherit the previous handler's exception nesting state. */
+    void clear_exception_state()
+    {
+        in_exception = false;
+        nested_repeats = 0;
+    }
+
     void eret()
     {
         const uint32_t saved = static_cast<uint32_t>(spsr);
@@ -1912,6 +1993,7 @@ struct P2Engine::Impl {
             regs->nzcv = saved & 0xf0000000u;
             regs->pc = elr;
             in_exception = false;
+            nested_repeats = 0;
             return;
         }
         /* The interrupted bank was saved at exception entry.  Do NOT save the
@@ -1926,6 +2008,7 @@ struct P2Engine::Impl {
             regs->sp = sp_el0;
         regs->pc = elr;
         in_exception = false;
+        nested_repeats = 0;
     }
 
     bool sysreg_read(uint32_t reg, uint64_t *value) const
@@ -2359,6 +2442,11 @@ struct P2Engine::Impl {
         const uint64_t stop_pc = stop_env != nullptr ? strtoull(stop_env, nullptr, 0)
                                                      : (~static_cast<uint64_t>(0));
         bool at_block_start = true;
+        /* t328: guest IRQs are delivered at linear-block boundaries only (the start of an
+         * engine call and the dispatch loop between JIT blocks), matching QEMU TCG's
+         * TB-boundary granularity. XLT_IRQ_AT_ANY_PC=1 restores the old behavior of also
+         * taking them at branch targets inside a block. */
+        static const bool irq_any_pc = std::getenv("XLT_IRQ_AT_ANY_PC") != nullptr;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             if (halt_requested() || (stop_env != nullptr && cur_pc == stop_pc)) {
@@ -2368,7 +2456,8 @@ struct P2Engine::Impl {
             }
             timer_update();
             uint32_t irq = 0;
-            if (at_block_start && (pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
+            if (at_block_start && (count == 0 || irq_any_pc) && (pstate & 0x80u) == 0 &&
+                !in_exception && gic_irq_pending(&irq)) {
                 take_irq(irq);
                 continue;
             }
@@ -2499,6 +2588,12 @@ struct P2Engine::Impl {
     {
         if (exit_reason != JitExitReason::kSyncFault)
             return;
+        /* An interpreter-side helper may already have taken the exception
+         * synchronously (deliver_fault); in that case the pending record is
+         * stale and must not be delivered a second time, otherwise the retry
+         * of a demand-fault instruction looks like a nested fault. */
+        if (in_exception)
+            return;
         const uint32_t ec = pending_ec;
         const uint32_t iss = pending_iss;
         const uint64_t trap_pc = pending_elr;
@@ -2516,6 +2611,7 @@ struct P2Engine::Impl {
                     (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
                     (unsigned long long)regs->sp);
         }
+        exc_site = "commit";
         take_exception(ec, iss, trap_pc, fault_addr, set_far_flag);
     }
 
@@ -2904,6 +3000,32 @@ void P2Engine::flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool w
 bool P2Engine::has_pending_fault() const
 {
     return impl_->has_pending_fault();
+}
+
+bool P2Engine::probe_translate(uint64_t va, uint64_t *pa, uint32_t *fsc)
+{
+    return impl_->translate(va, false, false, pa, fsc, -1, nullptr, true);
+}
+
+bool P2Engine::probe_read_phys(uint64_t pa, unsigned size, uint64_t *value)
+{
+    if (impl_->host == nullptr || impl_->host->read_mem == nullptr || size > 8)
+        return false;
+    *value = impl_->host->read_mem(impl_->host->opaque, pa, size);
+    return true;
+}
+
+void P2Engine::probe_regs(uint64_t *ttbr0, uint64_t *ttbr1, uint64_t *tcr, uint64_t *sctlr)
+{
+    *ttbr0 = impl_->ttbr0;
+    *ttbr1 = impl_->ttbr1;
+    *tcr = impl_->tcr;
+    *sctlr = impl_->sctlr;
+}
+
+void P2Engine::clear_exception_state()
+{
+    impl_->clear_exception_state();
 }
 
 void P2Engine::make_current()
@@ -5099,6 +5221,49 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     default:
         return false;
     }
+}
+
+
+/* t318: one-shot probe for the pmap_enter_pte exclusive pair. Enabled by XLT_PTE_SITE=1 and
+ * emitted by the lifter at the two consumer instructions:
+ *   0xfffffff00743f1d0  cmp  x8, x9  (x8 = value LDAXR returned, x9 = expected old PTE)
+ *   0xfffffff00743f1dc  cbnz w10     (w10 = STLXR status)
+ * It prints what the engine's own walk says about x22, the physical contents of that PA and
+ * the page-table walk registers, so a stale load can be told apart from a wrong translation. */
+extern "C" void xlt_pte_site_probe(uint64_t pc, uint64_t x22, uint64_t x8, uint64_t x9,
+                                   uint64_t x19, uint64_t w10)
+{
+    static bool done_ldaxr = false;
+    static bool done_stlxr = false;
+    const bool at_ldaxr = pc == 0xfffffff00743f1d0ull;
+    bool &done = at_ldaxr ? done_ldaxr : done_stlxr;
+    if (done)
+        return;
+    done = true;
+
+    P2Engine *engine = g_engine;
+    if (engine == nullptr) {
+        std::fprintf(stderr, "xlt: PTE-SITE pc=%llx no active engine\n",
+                     (unsigned long long)pc);
+        return;
+    }
+    uint64_t pa = 0;
+    uint32_t fsc = 0;
+    const bool ok = engine->probe_translate(x22, &pa, &fsc);
+    uint64_t content = 0;
+    const bool have = ok && engine->probe_read_phys(pa, 8, &content);
+    uint64_t ttbr0 = 0, ttbr1 = 0, tcr = 0, sctlr = 0;
+    engine->probe_regs(&ttbr0, &ttbr1, &tcr, &sctlr);
+    std::fprintf(stderr,
+                 "xlt: PTE-SITE %s pc=%llx x22=%llx x8=%llx x9=%llx x19=%llx w10=%llx "
+                 "walk_ok=%d pa=%llx fsc=%x content=%llx have=%d ttbr0=%llx ttbr1=%llx "
+                 "tcr=%llx sctlr=%llx\n",
+                 at_ldaxr ? "ldaxr" : "stlxr", (unsigned long long)pc,
+                 (unsigned long long)x22, (unsigned long long)x8, (unsigned long long)x9,
+                 (unsigned long long)x19, (unsigned long long)w10, ok ? 1 : 0,
+                 (unsigned long long)pa, fsc, (unsigned long long)content, have ? 1 : 0,
+                 (unsigned long long)ttbr0, (unsigned long long)ttbr1,
+                 (unsigned long long)tcr, (unsigned long long)sctlr);
 }
 
 } // namespace xlt

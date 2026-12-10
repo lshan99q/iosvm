@@ -144,6 +144,10 @@ class LibXlt
      * Returns 0 on success, -1 on an engine error (error is set). */
     int run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *stats, std::string *error);
 
+    /* Drop the compiled-page digests, for example after a guest TLBI that may have
+     * re-mapped a code page. */
+    void invalidate_jit_page_digests();
+
     /* Cooperative SMP: register a guest CPU; returns its index or -1. The regs pointer must
      * stay valid for the lifetime of the engine. */
     int add_vcpu(CpuRegs *regs);

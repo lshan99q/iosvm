@@ -1623,6 +1623,39 @@ static void test_casp()
     CHECK(odd_store.unsupported && odd_store.undefined_encoding);
 }
 
+
+void test_vector_saturating_shift()
+{
+    /* uqshl v30.4s, v30.4s, #6 — the kernel's _adler32_arm_neon instruction. */
+    Insn i = decode(0x1000, 0x6f2677deu);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kVecShiftImm);
+    CHECK(i.vec_op == 16);
+    CHECK(i.operand_count == 3);
+    CHECK(i.operands[0].kind == OperandKind::kVec && i.operands[0].vec == 30);
+    CHECK(i.operands[1].kind == OperandKind::kVec && i.operands[1].vec == 30);
+    CHECK(i.operands[2].kind == OperandKind::kImm && i.operands[2].imm == 6);
+    CHECK(i.access_width == 4 && i.access_count == 4);
+
+    i = decode(0x1000, 0x4f277400u); /* sqshl v0.4s, v0.4s, #7 */
+    CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftImm && i.vec_op == 17);
+
+    i = decode(0x1000, 0x6f276400u); /* sqshlu v0.4s, v0.4s, #7 */
+    CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftImm && i.vec_op == 18);
+
+    i = decode(0x1000, 0x6ea14c00u); /* uqshl v0.4s, v0.4s, v1.4s */
+    CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftReg && i.vec_op == 3);
+
+    i = decode(0x1000, 0x4ea14c00u); /* sqshl v0.4s, v0.4s, v1.4s */
+    CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftReg && i.vec_op == 2);
+
+    i = decode(0x1000, 0x6ea15c00u); /* uqrshl v0.4s, v0.4s, v1.4s */
+    CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftReg && i.vec_op == 5);
+
+    i = decode(0x1000, 0x4ea15c00u); /* sqrshl v0.4s, v0.4s, v1.4s */
+    CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftReg && i.vec_op == 4);
+}
+
 int main()
 {
     test_arithmetic();
@@ -1636,6 +1669,7 @@ int main()
     test_exclusive_and_barriers();
     test_unsupported();
     test_vector_memory();
+    test_vector_saturating_shift();
     test_vector_batch();
     test_fp_scalar();
     test_vector_batch3();
