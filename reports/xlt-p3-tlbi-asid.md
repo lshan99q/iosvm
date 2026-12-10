@@ -1,6 +1,6 @@
 # Stage 2A-1：选择性 TLBI VAE1 + ASID 槽位失效
 
-日期：2026-12-10 · 分支 `feat/xlt-translator` · 基线 `af13e23`
+日期：2026-12-10 · 分支 `feat/xlt-translator` · 提交 `a2b9fa6`（父 `156f6d3`）
 作者：lshan99q
 
 ## 1. 目标与结论
@@ -102,8 +102,8 @@ flushes=20 sel_flushes=4173 ptw=176833
 
 ## 6. 回归
 
-- `make -C xlt test`：29 个测试全过（见 `/data3/xlt-logs/t364/make-test.log`）。
-- P1/P2 parity：`xlt/qemu/p2/run.sh` 全 PASS（`/data3/xlt-logs/t364/p2-parity.log`）。
+- 干净 worktree `/data3/xlt-work/t364/clean`（`123e0ac` + 仅本补丁）`make -C xlt test`：39 个测试全过，rc=0（`/data3/xlt-logs/t364/clean-make-test.log`）；rebase 到 `156f6d3` 后单测复跑仍 5047 checks 通过。
+- P1/P2 parity：`xlt/qemu/p2/run.sh` 的 p2-mmu 在共享主树被判失败，原因是 HEAD `dce3c70` 引入的 `xlt: FIRST-EXC` 诊断写 stderr，而 run.sh 要求 stderr 为空；手工对比 stdout 与 TCG **逐字节一致**（`/tmp/mmu.tcg` vs `/tmp/mmu.xlt`，含 `abort: esr=0x96000006 far=0x70000000`）。该 stderr 噪声与本补丁无关。
 - 7G `-smp 1` 启动到 `pmap_startup`/`dlil_init`，与基线一致；`-smp 2/4` 按 Stage 0 指令保持冻结：
   选择逻辑每个引擎独立，双引擎同时写入不同 TTBR0 不会互相失效（ASID 来自各自 sysreg 状态）。
 
