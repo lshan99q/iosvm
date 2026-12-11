@@ -186,6 +186,13 @@ class P2Engine
     void request_off();
     bool take_off_request();
 
+    /* M1.5a: per-engine halt (a slice ends cleanly at the next block boundary). The AP and
+     * SEP engines share one QEMU process, so this must never be a process-wide flag; a host
+     * kick calls clear_wfi_stall() instead, which wakes the vCPU without halting it. */
+    void request_halt();
+    bool halt_requested() const;
+    void clear_wfi_stall();
+
     /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);
     uint64_t ptw_walks() const;

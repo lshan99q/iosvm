@@ -19,6 +19,7 @@
 #include "xlt_insn.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +40,13 @@ namespace
 
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
+
+/* HALT-SET-* diagnostics: opt-in. Under QEMU every vCPU kick used to print one. */
+bool halt_diag()
+{
+    static const bool enabled = std::getenv("XLT_HALT_DIAG") != nullptr;
+    return enabled;
+}
 constexpr uint64_t kPageSize = 4096;
 constexpr uint64_t kGicrBase = 0x080a0000ull;
 constexpr uint64_t kGicrFrame = 0x20000ull;
@@ -75,6 +83,16 @@ bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
 bool is_icc_sysreg(uint32_t reg)
 {
     return reg == 0xc230u || (reg >= 0xc65bu && reg <= 0xc667u);
+}
+
+/* M1.5b: with an external GIC the host also owns the generic timer.  Forwarding the
+ * guest's CNTV/CNTP programming (and the counter reads) is what actually makes host timer
+ * interrupts happen: the engine's private timer can only raise its own PPI, so the host's
+ * arch timer was never armed and every timer IRQ was lost. */
+bool is_host_timer_sysreg(uint32_t reg)
+{
+    return reg == 0xdf00u || reg == 0xdf01u || reg == 0xdf02u ||
+           (reg >= 0xdf10u && reg <= 0xdf12u) || (reg >= 0xdf18u && reg <= 0xdf1au);
 }
 
 bool xlt_device_window(uint64_t addr, unsigned size)
@@ -390,8 +408,16 @@ struct P2Engine::Impl {
             gicd_ispendr[w] &= ~bit;
     }
 
-    /* Generic timer: 62.5 MHz, monotonic 16 ns ticks. */
-    uint64_t cntfrq = 62500000;
+    /* M1.5a: one generic-timer timebase for every path. An accel host publishes its own
+     * frequency and counter through HostOps (QEMU: gt_cntfrq_hz = 24 MHz), so CNTFRQ_EL0, the
+     * CNTPCT/CNTVCT model and every timer deadline agree with the host's clock. Standalone
+     * hosts leave the callbacks null and keep the 62.5 MHz CLOCK_MONOTONIC/16 model. */
+    static constexpr uint64_t kStandaloneTimerHz = 62500000;
+    mutable uint64_t host_tick_base = 0;
+    mutable bool host_tick_base_set = false;
+    /* M1.5a: per-engine halt. Never a process-wide flag: the AP and SEP engines share one
+     * QEMU process and a kick (SIGUSR1) must not stop either of them. */
+    std::atomic<int> halt_flag{0};
     uint32_t cntp_ctl = 0;
     uint64_t cntp_cval = 0;
     uint32_t cntv_ctl = 0;
@@ -419,8 +445,10 @@ struct P2Engine::Impl {
     /* M1.2 external GIC: when the host owns the interrupt controller the engine never
      * inspects or mutates internal GIC/timer state; it only latches the two CPU lines and
      * takes them at a block boundary (poll_irq) subject to PSTATE.DAIF. */
-    bool ext_irq_line = false;
-    bool ext_fiq_line = false;
+    /* Written by the host's IRQ path, possibly from another thread; read at every
+     * block boundary by the engine thread. */
+    std::atomic<bool> ext_irq_line{false};
+    std::atomic<bool> ext_fiq_line{false};
     struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
     IrqRec irq_ring[8] = {};
     unsigned irq_ring_pos = 0;
@@ -538,18 +566,40 @@ struct P2Engine::Impl {
                16ull;
     }
 
+    uint64_t timer_hz() const
+    {
+        if (host != nullptr && host->cntfrq != nullptr) {
+            const uint64_t hz = host->cntfrq(host->opaque);
+            if (hz != 0)
+                return hz;
+        }
+        return kStandaloneTimerHz;
+    }
+
     /* The guest counter must start near zero: XNU derives wall-clock time and timer
      * deadlines from CNTVCT/CNTPCT, and handing it the host's absolute uptime (tens of
      * hours of 24 MHz ticks) put the kernel log at [394423] seconds instead of [8.6].
-     * The baseline is process-wide, so every vCPU shares one time base. */
-    static uint64_t monotonic_ticks()
+     * With a host counter the first sample becomes the guest's zero; without one the
+     * baseline is process-wide so every vCPU shares one time base. */
+    uint64_t monotonic_ticks() const
     {
+        if (host != nullptr && host->cntvct != nullptr) {
+            const uint64_t now = host->cntvct(host->opaque);
+            if (!host_tick_base_set) {
+                host_tick_base_set = true;
+                host_tick_base = now;
+            }
+            return now - host_tick_base;
+        }
         static const uint64_t base = monotonic_ticks_raw();
         return monotonic_ticks_raw() - base;
     }
 
     void timer_update()
     {
+        /* External GIC: the host's generic timer owns both the counter and the interrupt. */
+        if (external_gic())
+            return;
         const bool p_en = (cntp_ctl & 3u) == 1u;
         const bool v_en = (cntv_ctl & 3u) == 1u;
         if (!p_en && !v_en) {
@@ -1840,6 +1890,9 @@ struct P2Engine::Impl {
             }
             dump_fault_walk(fault_addr);
             regs->halted = 1;
+            if (halt_diag())
+                std::fprintf(stderr, "xlt: HALT-SET-P2-NESTED pc=%016llx\n",
+                             (unsigned long long)regs->pc);
             regs->exit_code = 70;
             exit_reason = JitExitReason::kNormal;
             return;
@@ -1869,6 +1922,9 @@ struct P2Engine::Impl {
                     std::fprintf(stderr, "xlt: park cpu=%u null SP_EL0 at ec=%x pc=%llx\n",
                                  cpu_index, ec, (unsigned long long)trap_pc);
                     regs->halted = 1;
+                    if (halt_diag())
+                        std::fprintf(stderr, "xlt: HALT-SET-P2-SP0 pc=%016llx\n",
+                                     (unsigned long long)regs->pc);
                     regs->exit_code = 70;
                     exit_reason = JitExitReason::kNormal;
                     return;
@@ -2053,6 +2109,17 @@ struct P2Engine::Impl {
             return true;
         }
         return false;
+    }
+
+    /* A WFI/WFE wake-up is an *event*, not an exception: on ARM a PE in a wait state
+     * wakes on a physical IRQ/FIQ assertion even when PSTATE masks that line (the
+     * exception itself is only taken later, once the mask is clear).  Modelling only the
+     * masked path here parked every guest that waits on a masked line while an idle loop
+     * re-arms it -- the iOS boot chain does exactly that around the SEP mailbox.
+     */
+    bool wake_event_pending() const
+    {
+        return external_gic() && (ext_irq_line || ext_fiq_line);
     }
 
     void take_irq(uint32_t intid)
@@ -2378,7 +2445,7 @@ struct P2Engine::Impl {
     {
         /* External GIC: the host owns ICC_* state; returning false routes MRS through the
          * host read_sysreg callback (see the kMrs handler). */
-        if (external_gic() && is_icc_sysreg(reg))
+        if (external_gic() && (is_icc_sysreg(reg) || is_host_timer_sysreg(reg)))
             return false;
         switch (reg) {
         case 0xc080:
@@ -2542,12 +2609,13 @@ struct P2Engine::Impl {
             *value = icc_rpr;
             return true;
         case 0xdf00: /* CNTFRQ_EL0 */
-            *value = cntfrq;
+            *value = timer_hz();
             return true;
         case 0xdf01: /* CNTPCT_EL0 */
         case 0xdf02: /* CNTVCT_EL0 */
-            /* Physical and virtual counters share the same 62.5 MHz
-             * CLOCK_MONOTONIC/16 clock; firmware timer waits poll CNTPCT. */
+            /* Physical and virtual counters share one timebase (host ticks when the accel
+             * publishes them, otherwise the standalone 62.5 MHz clock); firmware timer
+             * waits poll CNTPCT. */
             *value = monotonic_ticks();
             return true;
         case 0xdf11: { /* CNTP_CTL_EL0 */
@@ -2597,7 +2665,7 @@ struct P2Engine::Impl {
         if (host != nullptr && host->write_sysreg != nullptr) {
             host->write_sysreg(host->opaque, reg, value);
         }
-        if (external_gic() && is_icc_sysreg(reg))
+        if (external_gic() && (is_icc_sysreg(reg) || is_host_timer_sysreg(reg)))
             return true;
         switch (reg) {
         case 0xc3a0: /* PAR_EL1 is software-visible and writable */
@@ -2828,7 +2896,19 @@ struct P2Engine::Impl {
         bool at_block_start = true;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
-            if (halt_requested() || (stop_env != nullptr && cur_pc == stop_pc)) {
+            if (halt_flag.load(std::memory_order_relaxed) != 0 || xlt::halt_requested() ||
+                (stop_env != nullptr && cur_pc == stop_pc)) {
+                if (halt_diag()) {
+                    std::fprintf(stderr, "xlt: HALT-SET-P2-REQ pc=%016llx lr=%016llx sp=%016llx x0=%016llx x1=%016llx x2=%016llx x19=%016llx pstate=%08x el=%u\n",
+                             (unsigned long long)cur_pc,
+                             (unsigned long long)regs->x[30],
+                             (unsigned long long)regs->sp,
+                             (unsigned long long)regs->x[0],
+                             (unsigned long long)regs->x[1],
+                             (unsigned long long)regs->x[2],
+                             (unsigned long long)regs->x[19],
+                             pstate, current_el());
+                }
                 regs->halted = 1;
                 regs->exit_code = kDiagHaltExitCode;
                 break;
@@ -2909,6 +2989,9 @@ struct P2Engine::Impl {
                 if (!external_gic())
                     timer_update();
                 if (take_pending_interrupt()) {
+                    at_block_start = true;
+                } else if (wake_event_pending()) {
+                    /* Wake from WFI/WFE without taking an exception. */
                     at_block_start = true;
                 } else if (slice_mode) {
                     /* Cooperative SMP: an idle vCPU must hand the host thread back to the
@@ -3238,7 +3321,7 @@ struct P2Engine::Impl {
             wait_yield = false;
             if (!external_gic())
                 timer_update();
-            if (!take_pending_interrupt()) {
+            if (!take_pending_interrupt() && !wake_event_pending()) {
                 if (slice_mode) {
                     wfi_stalled = true;
                 } else {
@@ -3472,6 +3555,24 @@ static void excl_invalidate_peers(uint64_t addr, uint32_t size)
 {
     for (P2Engine *engine : g_engines)
         engine->excl().invalidate(addr, size);
+}
+
+void P2Engine::request_halt()
+{
+    impl_->halt_flag.store(1, std::memory_order_relaxed);
+}
+
+bool P2Engine::halt_requested() const
+{
+    return impl_->halt_flag.load(std::memory_order_relaxed) != 0 || xlt::halt_requested();
+}
+
+/* M1.5a: a host kick wakes a vCPU parked on WFI/WFE. It is explicitly not a halt: the guest
+ * stays runnable and the next slice simply re-executes the wait. */
+void P2Engine::clear_wfi_stall()
+{
+    impl_->wfi_stalled = false;
+    impl_->wait_yield = false;
 }
 
 void P2Engine::broadcast_event()

@@ -72,6 +72,18 @@ struct HostOps {
 
     uint64_t (*cntvct)(void *opaque) = nullptr;
 
+    /* M1.5a: the host's generic-timer frequency (QEMU publishes gt_cntfrq_hz, 24 MHz). When
+     * set, CNTFRQ_EL0 and the whole CNTPCT/CNTVCT model derive from cntvct() so the guest sees
+     * exactly one timebase no matter which path reads the counter (interpreted MRS, JIT
+     * trampoline, timer deadline). Standalone hosts leave it null and keep the 62.5 MHz
+     * CLOCK_MONOTONIC/16 model unchanged. */
+    uint64_t (*cntfrq)(void *opaque) = nullptr;
+
+    /* The host owns process signals. Safe default: QEMU's SIG_IPI is SIGUSR1 and it kicks
+     * every vCPU thread with it, so an embedded engine must install nothing. The standalone
+     * xlt CLI opts out (sets this false) to turn SIGTERM/SIGINT into a clean guest halt. */
+    bool host_owns_signals = true;
+
     /* Last-resort failure hook. Must not return. */
     void (*fatal)(void *opaque, const char *message, int exit_code) = nullptr;
 };
@@ -81,7 +93,8 @@ struct HostOps {
 void set_host_ops(const HostOps *ops);
 const HostOps *host_ops();
 
-/* Signal-safe halt request (SIGUSR1/SIGTERM or QEMU accel callback). */
+/* Signal-safe halt request for the standalone CLI (SIGTERM/SIGINT) and for tests. The
+ * accelerator never calls it, and engines in embedded mode never install a handler. */
 constexpr uint64_t kDiagHaltExitCode = 70;
 void request_halt();
 bool halt_requested();
@@ -186,12 +199,26 @@ class LibXlt
      * slice end (halt/budget/wfi), -1 on an engine error with error set. */
     int run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error);
 
+    /* Drive this engine's external IRQ/FIQ line (fiq=0/1).  The engine latches the level and
+     * takes the exception at the next block boundary subject to PSTATE.DAIF (external-GIC mode). */
+    void set_irq_level(bool fiq, bool level);
+
     /* Deliver a level-sensitive INTID to every vCPU (each one's GIC filters by routing). */
     void set_irq_all(unsigned intid, bool level);
     void inject_sgi(std::size_t index, unsigned intid);
     int reset_vcpu(std::size_t index);
     int stop_vcpu(std::size_t index);
     std::size_t vcpu_count() const;
+
+    /* M1.5a: per-engine halt. Stops this engine's vCPUs at their next block boundary without
+     * touching any other engine in the process (AP and SEP run in one QEMU process) and
+     * without setting the process-wide diagnostic flag the CLI uses. */
+    void request_halt();
+    bool halt_requested() const;
+
+    /* Wake a vCPU that ended its slice on WFI/WFE so the host can re-run it. A kick is not a
+     * halt: the guest stays runnable and its halted flag is left alone. */
+    void kick(std::size_t index);
 
     const Stats &stats() const;
     const CodeCacheStats &cache_stats() const;

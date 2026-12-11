@@ -34,45 +34,36 @@ namespace
 {
 
 const HostOps *g_host = nullptr;
+
+/* M1.5a: process-wide diagnostic halt. Only the standalone CLI (SIGTERM/SIGINT handler) and
+ * tests reach it. The QEMU accelerator never installs a handler and never calls
+ * xlt_request_halt(), so a QEMU kick (SIG_IPI == SIGUSR1) can no longer stop a guest, and the
+ * per-engine flag on LibXlt keeps AP and SEP from halting each other. */
 std::atomic<int> g_halt_requested{0};
 
+/* SIGTERM/SIGINT only: SIGUSR1 is QEMU's SIG_IPI and must stay untouched. */
 extern "C" void xlt_halt_signal_handler(int /*sig*/)
 {
     g_halt_requested.store(1, std::memory_order_relaxed);
 }
 
-struct SignalHaltGuard {
-    bool active = false;
-    struct sigaction old_usr1{};
-    struct sigaction old_term{};
-    sigset_t old_mask{};
-
-    SignalHaltGuard()
-    {
-        g_halt_requested.store(0, std::memory_order_relaxed);
-        struct sigaction sa{};
-        sa.sa_handler = xlt_halt_signal_handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;
-        sigaction(SIGUSR1, &sa, &old_usr1);
-        sigaction(SIGTERM, &sa, &old_term);
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, SIGUSR1);
-        sigaddset(&unblock, SIGTERM);
-        pthread_sigmask(SIG_UNBLOCK, &unblock, &old_mask);
-        active = true;
+/* Installed once per process, and only when the host does not own signals. The old
+ * SignalHaltGuard ran per slice and also claimed SIGUSR1, which turned every QEMU vCPU kick
+ * into "halt the guest" for every engine in the process. */
+void install_halt_signal_handlers()
+{
+    static bool installed = false;
+    if (installed) {
+        return;
     }
-
-    ~SignalHaltGuard()
-    {
-        if (active) {
-            pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
-            sigaction(SIGUSR1, &old_usr1, nullptr);
-            sigaction(SIGTERM, &old_term, nullptr);
-        }
-    }
-};
+    installed = true;
+    struct sigaction sa{};
+    sa.sa_handler = xlt_halt_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+}
 
 uint64_t now_ns()
 {
@@ -103,6 +94,13 @@ bool executable_pc(uint64_t pc, const HostOps *ops)
     const uint64_t ram_base = ops != nullptr ? ops->ram_base : 0;
     const uint64_t ram_size = ops != nullptr ? ops->ram_size : 0;
     return pc >= ram_base && pc - ram_base < ram_size;
+}
+
+/* HALT-SET-* diagnostics: opt-in. Under QEMU every vCPU kick used to print one. */
+bool halt_diag()
+{
+    static const bool enabled = std::getenv("XLT_HALT_DIAG") != nullptr;
+    return enabled;
 }
 
 std::string hex_value(uint64_t value)
@@ -477,9 +475,13 @@ struct LibXlt::Impl {
     struct Vcpu {
         CpuRegs *regs = nullptr;
         std::unique_ptr<P2Engine> p2;
+        /* M1.5a: a host kick wakes this vCPU from a WFI/WFE slice end. Never a halt. */
+        std::atomic<int> kick_pending{0};
     };
     std::vector<std::unique_ptr<Vcpu>> vcpus;
     P2Engine *p2 = nullptr; /* current vCPU's engine (non-owning) */
+    /* Per-engine halt flag: AP and SEP live in one process and must not stop each other. */
+    std::atomic<int> halt_requested{0};
     std::unique_ptr<MmuCache> mmu_cache;
     bool run_started = false;
     bool jit_ready = false;
@@ -641,6 +643,12 @@ LibXlt::LibXlt(const HostOps &ops) : impl_(std::make_unique<Impl>())
 {
     impl_->host = ops;
     set_host_ops(&impl_->host);
+    /* M1.5a: only the standalone CLI owns process signals. A QEMU accelerator kicks vCPU
+     * threads with SIGUSR1 (SIG_IPI); installing any handler there turned a kick into a guest
+     * halt for every engine in the process. */
+    if (!ops.host_owns_signals) {
+        install_halt_signal_handlers();
+    }
 }
 
 LibXlt::~LibXlt()
@@ -787,7 +795,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     impl_->prev_emit_lookups = 0;
     impl_->prev_emit_chains = 0;
     impl_->prev_emit_opt_ns = 0;
-    SignalHaltGuard sig_guard;
 
     const char *stop_env = std::getenv("XLT_STOP_PC");
     const uint64_t stop_pc = stop_env != nullptr ? std::strtoull(stop_env, nullptr, 0)
@@ -989,12 +996,23 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 *slice_reason = kSliceBudget;
                 break;
             }
+            if (impl_->vcpus[vcpu_index]->kick_pending.exchange(0, std::memory_order_relaxed) !=
+                0) {
+                /* M1.5a: a host kick wakes the vCPU (any WFI stall was cleared); it is never a
+                 * halt, so the guest keeps running. */
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
             if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
                 if (has_stop_pc && pc == stop_pc)
                     impl_->report_lost_pc("stop_pc", pc, 0, regs);
                 regs->pc = pc;
                 regs->halted = 1;
                 regs->exit_code = kDiagHaltExitCode;
+                if (halt_diag())
+                    std::fprintf(stderr, "xlt: HALT-SET-1 pc=%016llx exit=%d\n",
+                                 (unsigned long long)regs->pc, (int)regs->exit_code);
                 diag_halted = true;
                 break;
             }
@@ -1463,6 +1481,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 regs->pc = pc;
                 regs->halted = 1;
                 regs->exit_code = kDiagHaltExitCode;
+                if (halt_diag())
+                    std::fprintf(stderr, "xlt: HALT-SET-2 pc=%016llx exit=%d\n",
+                                 (unsigned long long)regs->pc, (int)regs->exit_code);
                 diag_halted = true;
                 break;
             }
@@ -1510,12 +1531,19 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             *slice_reason = kSliceBudget;
             break;
         }
+        if (impl_->vcpus[vcpu_index]->kick_pending.exchange(0, std::memory_order_relaxed) != 0) {
+            pc = regs->pc;
+            continue;
+        }
         if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
             if (has_stop_pc && pc == stop_pc)
                 impl_->report_lost_pc("stop_pc", pc, 0, regs);
             regs->pc = pc;
             regs->halted = 1;
             regs->exit_code = kDiagHaltExitCode;
+            if (halt_diag())
+                std::fprintf(stderr, "xlt: HALT-SET-L1 pc=%016llx exit=%d\n",
+                             (unsigned long long)regs->pc, (int)regs->exit_code);
             legacy_diag_halted = true;
             break;
         }
@@ -1612,6 +1640,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             regs->pc = pc;
             regs->halted = 1;
             regs->exit_code = kDiagHaltExitCode;
+            if (halt_diag())
+                std::fprintf(stderr, "xlt: HALT-SET-L2 pc=%016llx exit=%d\n",
+                             (unsigned long long)regs->pc, (int)regs->exit_code);
             legacy_diag_halted = true;
             break;
         }
@@ -1689,6 +1720,44 @@ int LibXlt::stop_vcpu(std::size_t index)
     return 0;
 }
 
+void LibXlt::request_halt()
+{
+    impl_->halt_requested.store(1, std::memory_order_relaxed);
+    for (auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            vc->p2->request_halt();
+        }
+    }
+}
+
+bool LibXlt::halt_requested() const
+{
+    if (impl_->halt_requested.load(std::memory_order_relaxed) != 0) {
+        return true;
+    }
+    for (const auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr && vc->p2->halt_requested()) {
+            return true;
+        }
+    }
+    /* Standalone CLI / tests: the legacy process-wide flag (SIGTERM, SIGINT). */
+    return xlt::halt_requested();
+}
+
+void LibXlt::kick(std::size_t index)
+{
+    if (index >= impl_->vcpus.size()) {
+        return;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    vc.kick_pending.store(1, std::memory_order_relaxed);
+    /* A kick wakes a vCPU parked on WFI/WFE; it never sets the halted flag, so a guest that
+     * was kicked by its host keeps running. */
+    if (vc.p2 != nullptr) {
+        vc.p2->clear_wfi_stall();
+    }
+}
+
 void LibXlt::inject_sgi(std::size_t index, unsigned intid)
 {
     if (index >= impl_->vcpus.size()) {
@@ -1704,6 +1773,17 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         vc.p2->make_current();
     }
     vc.p2->inject_sgi(intid);
+}
+
+void LibXlt::set_irq_level(bool fiq, bool level)
+{
+    /* Target this engine, not whatever engine happens to be current on the calling host
+     * thread: QEMU injects a line from its own (BQL) thread while the vCPU thread runs. */
+    if (impl_->p2 != nullptr) {
+        impl_->p2->set_irq_level(fiq, level);
+        return;
+    }
+    p2_set_irq_level(fiq, level);
 }
 
 void LibXlt::set_irq_all(unsigned intid, bool level)

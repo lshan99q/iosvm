@@ -69,6 +69,15 @@ typedef struct xlt_host_ops {
      * DRAM @0x70000000). The table must outlive the engine. */
     const xlt_ram_region *ram_regions;
     unsigned ram_region_count;
+    /* M1.5a: the host's generic-timer frequency (QEMU: gt_cntfrq_hz, 24 MHz). When set, the
+     * engine reports exactly this CNTFRQ_EL0 and takes CNTPCT/CNTVCT from cntvct(), so every
+     * path shares one timebase. NULL keeps the standalone 62.5 MHz model. */
+    uint64_t (*cntfrq)(void *opaque);
+    /* Opt-in: when non-zero the engine installs the CLI's SIGTERM/SIGINT handler. Zero (a
+     * zeroed struct, i.e. every embedded host) installs nothing — QEMU's SIG_IPI is SIGUSR1
+     * and it kicks every vCPU thread with it, so a handler here used to halt every engine in
+     * the process. */
+    int install_signal_handlers;
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,
@@ -101,6 +110,12 @@ void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
  * Cooperative SMP: the line belongs to the vCPU whose slice is current, so raise/lower it
  * for the CPU that QEMU's arm_cpu_set_irq() targeted. */
 void xlt_engine_set_irq_level(xlt_engine *engine, int fiq, int level);
+/* M1.5a: halt this engine only (AP and SEP share a process) and query its halt state. */
+void xlt_engine_request_halt(xlt_engine *engine);
+int xlt_engine_halt_requested(const xlt_engine *engine);
+/* M1.5a: wake a vCPU whose slice ended on WFI/WFE. A kick never halts the guest. */
+void xlt_engine_kick(xlt_engine *engine, unsigned index);
+/* Legacy process-wide halt (CLI SIGTERM/SIGINT and tests); the accelerator never calls it. */
 void xlt_request_halt(void);
 uint64_t xlt_engine_dispatches(const xlt_engine *engine);
 uint64_t xlt_engine_translate_ns(const xlt_engine *engine);

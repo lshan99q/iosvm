@@ -85,6 +85,12 @@ void bridge_hvc(void *opaque, xlt::CpuRegs *regs, uint32_t imm)
     engine->cops.hvc(engine->cops.opaque, as_c(regs), imm);
 }
 
+uint64_t bridge_cntfrq(void *opaque)
+{
+    auto *engine = static_cast<xlt_engine *>(opaque);
+    return engine->cops.cntfrq(engine->cops.opaque);
+}
+
 uint64_t bridge_cntvct(void *opaque)
 {
     auto *engine = static_cast<xlt_engine *>(opaque);
@@ -120,6 +126,8 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
     engine->ops.semihost = ops->semihost != nullptr ? bridge_semihost : nullptr;
     engine->ops.hvc = ops->hvc != nullptr ? bridge_hvc : nullptr;
     engine->ops.cntvct = ops->cntvct != nullptr ? bridge_cntvct : nullptr;
+    engine->ops.cntfrq = ops->cntfrq != nullptr ? bridge_cntfrq : nullptr;
+    engine->ops.host_owns_signals = ops->install_signal_handlers == 0;
     engine->ops.fatal = bridge_fatal;
     static_assert(sizeof(xlt_mmio_region) == sizeof(xlt::HostOps::MmioRegion),
                   "xlt_mmio_region must match xlt::HostOps::MmioRegion");
@@ -243,10 +251,29 @@ extern "C" void xlt_engine_set_irq_level(xlt_engine *engine, int fiq, int level)
 {
     /* External GIC only: with the embedded controller the lines belong to the GIC model, so
      * a host-provided level would be a configuration error rather than an interrupt. */
-    if (engine == nullptr || engine->ops.external_gic == 0) {
+    if (engine == nullptr || engine->lib == nullptr || engine->ops.external_gic == 0) {
         return;
     }
-    xlt::p2_set_irq_level(fiq != 0, level != 0);
+    engine->lib->set_irq_level(fiq != 0, level != 0);
+}
+
+extern "C" void xlt_engine_request_halt(xlt_engine *engine)
+{
+    if (engine != nullptr && engine->lib != nullptr) {
+        engine->lib->request_halt();
+    }
+}
+
+extern "C" int xlt_engine_halt_requested(const xlt_engine *engine)
+{
+    return engine != nullptr && engine->lib != nullptr && engine->lib->halt_requested() ? 1 : 0;
+}
+
+extern "C" void xlt_engine_kick(xlt_engine *engine, unsigned index)
+{
+    if (engine != nullptr && engine->lib != nullptr) {
+        engine->lib->kick(index);
+    }
 }
 
 extern "C" void xlt_request_halt(void)

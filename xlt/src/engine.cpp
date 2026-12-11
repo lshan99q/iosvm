@@ -264,6 +264,9 @@ bool Engine::load(const std::string &elf_path, std::string *error)
     impl_->host.semihost = Impl::semihost;
     impl_->host.hvc = cli_hvc;
     impl_->host.cntvct = cli_cntvct;
+    /* The standalone CLI is the only host that owns process signals (SIGTERM/SIGINT halt the
+     * guest cleanly); embedded accelerators leave this at its safe default. */
+    impl_->host.host_owns_signals = false;
     impl_->host.fatal = cli_fatal;
 
     regs_ = CpuRegs{};
