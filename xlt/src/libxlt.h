@@ -36,6 +36,21 @@ struct HostOps {
     const MmioRegion *mmio_regions = nullptr;
     unsigned mmio_region_count = 0;
 
+    /* Optional RAM region table (M1.4a). When non-null it replaces ram/ram_base/ram_size as
+     * the engine's view of guest RAM: each entry maps a contiguous guest physical range to a
+     * host buffer, so firmware, scratch and DRAM can be sparse and non-contiguous. `exec`
+     * marks the regions instructions may be fetched from (data-only windows cannot become
+     * a PC). The table must outlive the engine; the legacy single window stays valid when
+     * ram_region_count == 0. */
+    struct RamRegion {
+        uint64_t base = 0;
+        uint64_t size = 0;
+        uint8_t *host = nullptr;
+        bool exec = true;
+    };
+    const RamRegion *ram_regions = nullptr;
+    unsigned ram_region_count = 0;
+
     /* Host owns the GICv3 (QEMU's GIC). The engine then forwards GICD/GICR MMIO, IRQ lines
      * and ICC_* system registers to the host callbacks instead of modeling them locally.
      * Used by the QEMU accelerator; the CLI/fixture hosts leave it false. */
@@ -77,6 +92,10 @@ uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
 uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc);
 /* Compile-time instruction-word probe: device windows only, never raises a guest fault. */
 uint64_t xlt_host_probe_read(uint64_t addr, uint64_t size);
+/* M1.4a: region-aware guest RAM resolution (any region of the host's RAM table). */
+bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value);
+bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value);
+bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out);
 /* Non-zero when a flat-block host access recorded a guest data abort; the block must exit. */
 uint32_t xlt_flat_faulted(void);
 uint64_t xlt_sysreg_read(uint32_t reg);

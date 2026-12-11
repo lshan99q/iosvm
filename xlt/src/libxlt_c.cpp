@@ -127,6 +127,12 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
         reinterpret_cast<const xlt::HostOps::MmioRegion *>(ops->mmio_regions);
     engine->ops.mmio_region_count = ops->mmio_regions != nullptr ? ops->mmio_region_count : 0;
     engine->ops.external_gic = ops->external_gic != 0;
+    static_assert(sizeof(xlt_ram_region) == sizeof(xlt::HostOps::RamRegion),
+                  "xlt_ram_region must match xlt::HostOps::RamRegion");
+    static_assert(offsetof(xlt_ram_region, exec) == offsetof(xlt::HostOps::RamRegion, exec),
+                  "xlt_ram_region layout must match xlt::HostOps::RamRegion");
+    engine->ops.ram_regions = reinterpret_cast<const xlt::HostOps::RamRegion *>(ops->ram_regions);
+    engine->ops.ram_region_count = ops->ram_regions != nullptr ? ops->ram_region_count : 0;
     return engine;
 }
 

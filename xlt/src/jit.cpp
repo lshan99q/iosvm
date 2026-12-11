@@ -292,8 +292,13 @@ bool Jit::init(std::string *error)
 }
 
 BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
-                 uint64_t *instruction_count, std::string *error, const TranslateOptions &opts)
+                 uint64_t *instruction_count, std::string *error,
+                 const TranslateOptions &opts_in, bool ram_baked)
 {
+    TranslateOptions t_opts = opts_in;
+    if (ram_baked)
+        t_opts.ram_host_const = ram;
+    const TranslateOptions &opts = t_opts;
     auto define_rt_sym = [&](const char *sym_name, void *addr, void *&cached_slot) -> bool {
         if (addr == nullptr || cached_slot == addr)
             return true;
@@ -313,7 +318,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         cached_slot = addr;
         return true;
     };
-    if (!define_rt_sym("xlt_sym_ram", ram, impl_->sym_ram) ||
+    /* Region-table blocks bake their host pointer as an immediate (M1.4a), so they must not
+     * bind xlt_sym_ram: the symbol can only ever name one buffer per JIT. */
+    if ((!ram_baked && !define_rt_sym("xlt_sym_ram", ram, impl_->sym_ram)) ||
         !define_rt_sym("xlt_sym_tlb_state", opts.tlb_state, impl_->sym_tlb_state) ||
         !define_rt_sym("xlt_sym_chain_state", opts.chain_state, impl_->sym_chain_state)) {
         return nullptr;
@@ -340,6 +347,15 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             *out = sha256_bytes(ram + (pg - ram_base), 4096u);
             impl_->page_digests.emplace(pg, *out);
             return true;
+        }
+        /* A page of another RAM region (M1.4a): hash its host bytes. */
+        {
+            const uint8_t *region_bytes = nullptr;
+            if (p2_ram_window(pg, 4096u, &region_bytes)) {
+                *out = sha256_bytes(region_bytes, 4096u);
+                impl_->page_digests.emplace(pg, *out);
+                return true;
+            }
         }
         /* Pflash ROM window (0x00000000..0x04000000) is side-effect-free read-only code. */
         if (pg < 0x04000000ULL) {

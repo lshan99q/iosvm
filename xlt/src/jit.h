@@ -31,9 +31,11 @@ class Jit
     bool init(std::string *error);
 
     /* Translate, optimise and JIT the region at pc. Returns nullptr on failure. */
+    /* `ram_baked`: the host RAM pointer is one entry of the host's region table (M1.4a), so
+     * generated code bakes it as an immediate instead of reading xlt_sym_ram. */
     BlockFn get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
                 uint64_t *instruction_count, std::string *error,
-                const TranslateOptions &opts = TranslateOptions{});
+                const TranslateOptions &opts = TranslateOptions{}, bool ram_baked = false);
 
     /* Reclaim all ORC JIT modules bound to code_epoch < min_live_epoch via ResourceTracker.
      * Must only be called when no translated block from those epochs is on the call stack. */

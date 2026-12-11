@@ -35,6 +35,16 @@ typedef struct xlt_mmio_region {
     uint64_t size;
 } xlt_mmio_region;
 
+/* M1.4a guest RAM window: one contiguous guest physical range backed by host memory.
+ * Regions may be sparse (firmware at 0x00100000, scratch, DRAM at 0x70000000); `exec`
+ * marks the ranges instructions may be fetched from. */
+typedef struct xlt_ram_region {
+    uint64_t base;
+    uint64_t size;
+    uint8_t *host;
+    int exec;
+} xlt_ram_region;
+
 typedef struct xlt_host_ops {
     void *opaque;
     uint8_t *ram;
@@ -53,6 +63,12 @@ typedef struct xlt_host_ops {
     unsigned mmio_region_count;
     /* Non-zero: the host owns the GIC; GIC MMIO/IRQ/ICC_* go through the callbacks above. */
     int external_gic;
+    /* Optional sparse RAM table (M1.4a). When ram_region_count != 0 it replaces ram/ram_base/
+     * ram_size: every guest physical access and instruction fetch is resolved against these
+     * windows, so a guest may execute from non-contiguous RAM (e.g. firmware @0x00100000 and
+     * DRAM @0x70000000). The table must outlive the engine. */
+    const xlt_ram_region *ram_regions;
+    unsigned ram_region_count;
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,

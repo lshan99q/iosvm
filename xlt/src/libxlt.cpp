@@ -81,12 +81,27 @@ uint64_t now_ns()
                                      .count());
 }
 
-bool executable_pc(uint64_t pc, uint64_t ram_base, uint64_t ram_size)
+/* M1.4a: a PC may execute from any RAM region the host marked executable, from pflash, or
+ * from the legacy single window. Regions keep data-only windows (exec == false) out of the
+ * instruction stream, which is what makes a stray branch into them a clean "bad PC" error
+ * instead of a decode of arbitrary bytes. */
+bool executable_pc(uint64_t pc, const HostOps *ops)
 {
     /* Pflash window used by the QEMU pflash pair. */
     if (pc < 64ULL * 1024 * 1024) {
         return true;
     }
+    if (ops != nullptr && ops->ram_regions != nullptr && ops->ram_region_count != 0) {
+        for (unsigned i = 0; i < ops->ram_region_count; i++) {
+            const HostOps::RamRegion &r = ops->ram_regions[i];
+            if (r.host != nullptr && r.exec && pc - r.base < r.size) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const uint64_t ram_base = ops != nullptr ? ops->ram_base : 0;
+    const uint64_t ram_size = ops != nullptr ? ops->ram_size : 0;
     return pc >= ram_base && pc - ram_base < ram_size;
 }
 
@@ -141,6 +156,10 @@ bool halt_requested()
 extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc)
 {
     uint64_t p2_value = 0;
+    /* Another RAM region (M1.4a): the block's inline fast path is bounded by its own region,
+     * so cross-region accesses land here and resolve against the host's region table. */
+    if (xlt::p2_ram_read(addr, static_cast<unsigned>(size), &p2_value))
+        return p2_value;
     if (xlt::p2_mmio_read(addr, static_cast<unsigned>(size), &p2_value))
         return p2_value;
     if (xlt::p2_device_window(addr, static_cast<unsigned>(size))) {
@@ -156,6 +175,8 @@ extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc)
 
 extern "C" uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc)
 {
+    if (xlt::p2_ram_write(addr, static_cast<unsigned>(size), value))
+        return 0;
     if (xlt::p2_mmio_write(addr, static_cast<unsigned>(size), value))
         return 0;
     if (xlt::p2_device_window(addr, static_cast<unsigned>(size))) {
@@ -428,6 +449,28 @@ struct MmuCache {
 
 struct LibXlt::Impl {
     HostOps host;
+    /* M1.4a: the RAM region a block is compiled against. `baked` means the host pointer is an
+     * immediate in generated code (region table path) and the block must not read
+     * xlt_sym_ram; the legacy single window keeps the runtime symbol so its behaviour is
+     * bit-identical. */
+    struct RamMap {
+        uint8_t *host = nullptr;
+        uint64_t base = 0;
+        uint64_t size = 0;
+        bool baked = false;
+    };
+    RamMap ram_map_for(uint64_t pc) const
+    {
+        if (host.ram_regions != nullptr && host.ram_region_count != 0) {
+            for (unsigned i = 0; i < host.ram_region_count; i++) {
+                const HostOps::RamRegion &r = host.ram_regions[i];
+                if (r.host != nullptr && pc - r.base < r.size) {
+                    return {r.host, r.base, r.size, true};
+                }
+            }
+        }
+        return {host.ram, host.ram_base, host.ram_size, false};
+    }
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
     std::unique_ptr<JitChainState> chain_state;
@@ -626,8 +669,9 @@ bool LibXlt::init(std::string *error)
 
 BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error)
 {
-    return impl_->jit->get(pc, impl_->host.ram, impl_->host.ram_base, impl_->host.ram_size,
-                           instruction_count, error);
+    const Impl::RamMap map = impl_->ram_map_for(pc);
+    return impl_->jit->get(pc, map.host, map.base, map.size, instruction_count, error,
+                           TranslateOptions{}, map.baked);
 }
 
 int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
@@ -654,6 +698,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
      * kSliceBudget without being reported as an engine error; the per-call hard limit only
      * applies to the top-level run(). */
     const uint64_t max_instructions = slice_reason != nullptr ? 0 : budget_instructions;
+    /* M1.4a: several engines (e.g. an AP engine and a SEP engine) can share one host thread and
+     * interleave slices, while the JIT trampolines and the P2 engine resolve their host through
+     * process-wide state. Republish this engine's host ops and P2 context on every entry. */
+    set_host_ops(&impl_->host);
+    if (impl_->p2 != nullptr) {
+        impl_->p2->make_current();
+    }
     if (impl_->jit == nullptr) {
         impl_->jit = std::make_unique<Jit>();
     }
@@ -1019,7 +1070,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 fault_streak = 0;
             } else {
-                if (!executable_pc(pc, impl_->host.ram_base, impl_->host.ram_size)) {
+                if (!executable_pc(pc, &impl_->host)) {
                     if (error != nullptr) {
                         *error = "bad PC " + hex_value(pc);
                     }
@@ -1107,9 +1158,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     uint64_t hot_insns = 0;
                     TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
                     hot_opts.page_splits = nullptr;
+                    const Impl::RamMap hot_map = impl_->ram_map_for(pc);
                     BlockFn hot_fn =
-                        impl_->jit->get(pc, impl_->host.ram, impl_->host.ram_base,
-                                        impl_->host.ram_size, &hot_insns, error, hot_opts);
+                        impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
+                                        &hot_insns, error, hot_opts, hot_map.baked);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
@@ -1146,9 +1198,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         uint64_t hot_insns = 0;
                         TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
                         hot_opts.page_splits = nullptr;
+                        const Impl::RamMap hot_map = impl_->ram_map_for(pc);
                         BlockFn hot_fn =
-                            impl_->jit->get(pc, impl_->host.ram, impl_->host.ram_base,
-                                            impl_->host.ram_size, &hot_insns, error, hot_opts);
+                            impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
+                                            &hot_insns, error, hot_opts, hot_map.baked);
                         impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                         impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                         dbg_compile_ns =
@@ -1241,10 +1294,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     const uint8_t init_tier = tiered ? 0 : 2;
                     uint8_t actual_tier = init_tier;
+                    const Impl::RamMap map = impl_->ram_map_for(pc);
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;
-                    fn = impl_->jit->get(pc, impl_->host.ram, impl_->host.ram_base,
-                                         impl_->host.ram_size, &insns, error, opts);
+                    fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
+                                         map.baked);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns =
@@ -1484,7 +1538,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             pc = regs->pc;
             continue;
         }
-        if (!executable_pc(pc, impl_->host.ram_base, impl_->host.ram_size)) {
+        if (!executable_pc(pc, &impl_->host)) {
             if (error != nullptr) {
                 *error = "bad PC " + hex_value(pc);
             }

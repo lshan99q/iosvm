@@ -142,6 +142,10 @@ class P2Engine
     bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
     bool mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc);
     bool read_phys_u32(uint64_t pa, uint32_t *word) const;
+    /* M1.4a region-aware RAM access (any region, no GIC/device side effects). */
+    bool ram_read(uint64_t addr, unsigned size, uint64_t *value) const;
+    bool ram_write(uint64_t addr, unsigned size, uint64_t value);
+    bool ram_window_ptr(uint64_t addr, unsigned size, const uint8_t **host_out) const;
     void deliver_insn_abort(uint64_t pc, uint32_t fsc);
 
     JitExitReason exit_reason() const;
@@ -257,6 +261,10 @@ bool p2_set_irq_level(bool fiq, bool level);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
 bool p2_read_phys_u32(uint64_t pa, uint32_t *word);
+/* M1.4a: resolve a guest physical range against the engine's RAM region table. */
+bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value);
+bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value);
+bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out);
 void p2_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
 void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
 void p2_request_step();

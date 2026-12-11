@@ -977,10 +977,71 @@ struct P2Engine::Impl {
         return host != nullptr && host->ram_size != 0 ? host->ram_size : kRamSize;
     }
 
+    /* M1.4a: guest RAM is a sparse table of regions (firmware, scratch, DRAM...). Resolve a
+     * physical access to the host bytes backing it. The legacy single window is just a
+     * one-entry table, so both configurations share one code path. `require_exec` rejects
+     * data-only windows for instruction fetch. */
+    bool ram_lookup(uint64_t addr, unsigned size, uint8_t **out, bool require_exec = false) const
+    {
+        if (host == nullptr)
+            return false;
+        if (host->ram_regions != nullptr) {
+            for (unsigned i = 0; i < host->ram_region_count; i++) {
+                const HostOps::RamRegion &r = host->ram_regions[i];
+                if (r.host == nullptr || (require_exec && !r.exec))
+                    continue;
+                if (!window_contains(addr, size, r.base, r.size))
+                    continue;
+                if (out != nullptr)
+                    *out = r.host + (addr - r.base);
+                return true;
+            }
+            return false;
+        }
+        if (host->ram == nullptr || !window_contains(addr, size, ram_base(), ram_size()))
+            return false;
+        if (out != nullptr)
+            *out = host->ram + (addr - ram_base());
+        return true;
+    }
+
     bool ram_window(uint64_t addr, unsigned size) const
     {
-        return host != nullptr && host->ram != nullptr &&
-               window_contains(addr, size, ram_base(), ram_size());
+        return ram_lookup(addr, size, nullptr);
+    }
+
+    /* Region-aware helpers used by the JIT's slow paths and by the lift-time decoder, so a
+     * guest can reach RAM outside the block's own region without a host callback. */
+    bool ram_read(uint64_t addr, unsigned size, uint64_t *value) const
+    {
+        uint8_t *bytes = nullptr;
+        if (!ram_lookup(addr, size, &bytes))
+            return false;
+        uint64_t result = 0;
+        for (unsigned i = 0; i < size; i++)
+            result |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+        *value = result;
+        return true;
+    }
+
+    bool ram_write(uint64_t addr, unsigned size, uint64_t value)
+    {
+        uint8_t *bytes = nullptr;
+        if (!ram_lookup(addr, size, &bytes))
+            return false;
+        for (unsigned i = 0; i < size; i++)
+            bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+        return true;
+    }
+
+    bool ram_window_ptr(uint64_t addr, unsigned size, const uint8_t **host_out) const
+    {
+        uint8_t *bytes = nullptr;
+        if (!ram_lookup(addr, size, &bytes))
+            return false;
+        if (host_out != nullptr)
+            *host_out = bytes;
+        return true;
     }
 
     bool external_gic() const
@@ -1035,8 +1096,9 @@ struct P2Engine::Impl {
                 out[i] = static_cast<uint8_t>(gic_value >> (8 * i));
             return size;
         }
-        if (ram_window(addr, size)) {
-            std::memcpy(out, host->ram + (addr - ram_base()), size);
+        uint8_t *host_bytes = nullptr;
+        if (ram_lookup(addr, size, &host_bytes)) {
+            std::memcpy(out, host_bytes, size);
             return size;
         }
         if (host != nullptr && host->read_mem != nullptr && is_device_window(addr, size)) {
@@ -1053,10 +1115,10 @@ struct P2Engine::Impl {
     {
         if (gic_write(addr, size, value))
             return;
-        if (ram_window(addr, size)) {
-            const uint64_t off = addr - ram_base();
+        uint8_t *host_bytes = nullptr;
+        if (ram_lookup(addr, size, &host_bytes)) {
             for (unsigned i = 0; i < size; i++)
-                host->ram[off + i] = static_cast<uint8_t>(value >> (8 * i));
+                host_bytes[i] = static_cast<uint8_t>(value >> (8 * i));
             return;
         }
         if (host != nullptr && host->write_mem != nullptr && is_device_window(addr, size)) {
@@ -3677,6 +3739,21 @@ bool P2Engine::mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc)
     return impl_->translate(pc, false, true, pa, fsc);
 }
 
+bool P2Engine::ram_read(uint64_t addr, unsigned size, uint64_t *value) const
+{
+    return impl_->ram_read(addr, size, value);
+}
+
+bool P2Engine::ram_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return impl_->ram_write(addr, size, value);
+}
+
+bool P2Engine::ram_window_ptr(uint64_t addr, unsigned size, const uint8_t **host_out) const
+{
+    return impl_->ram_window_ptr(addr, size, host_out);
+}
+
 bool P2Engine::read_phys_u32(uint64_t pa, uint32_t *word) const
 {
     uint8_t bytes[4] = {};
@@ -3867,6 +3944,21 @@ bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value)
 {
     return g_engine != nullptr && g_engine->mmu_slow_write(addr, size, pc, value);
+}
+
+bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->ram_read(addr, size, value);
+}
+
+bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->ram_write(addr, size, value);
+}
+
+bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out)
+{
+    return g_engine != nullptr && g_engine->ram_window_ptr(addr, size, host_out);
 }
 
 bool p2_read_phys_u32(uint64_t pa, uint32_t *word)
