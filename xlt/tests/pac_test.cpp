@@ -123,25 +123,35 @@ int main()
     ops.opaque = &host;
     ops.fatal = fatal_abort;
 
-    /* Signing, authenticating and stripping are identity operations: the guest's
-     * pointers survive the round trip and no exception is raised. */
+    /* Signing, authenticating and stripping are identity operations: the modifier
+     * forms copy the pointer into Xd, the Z forms and XPAC leave Xd alone, and
+     * nothing raises an exception. */
     {
         const uint32_t program[] = {
-            0xdac123e0u, /* paciza x0  */
-            0xdac10041u, /* pacia x1, x2 */
-            0xdac10841u, /* autia x1, x2 */
-            0xdac143feu, /* xpaci x30  */
-            0xdac147e3u, /* xpacd x3   */
-            0xdac12c1fu, /* autizb x31 (writes XZR: harmless) */
-            0xd50320ffu, /* xpaclri    */
-            0xd503201fu, /* nop        */
-            0xd4000002u, /* hvc #0     */
+            0xdac10041u, /* pacia x1, x2      */
+            0xdac10883u, /* pacda x3, x4      */
+            0xdac110c5u, /* autia x5, x6      */
+            0xdac11d07u, /* autdb x7, x8      */
+            0xdac123e0u, /* paciza x0         */
+            0xdac12be9u, /* pacdza x9         */
+            0xdac133f1u, /* autiza x17        */
+            0xdac13feau, /* autdzb x10        */
+            0xdac143feu, /* xpaci x30         */
+            0xdac147ebu, /* xpacd x11         */
+            0xd50320ffu, /* xpaclri           */
+            0xd503201fu, /* nop               */
+            0xd4000002u, /* hvc #0            */
         };
         CpuRegs regs{};
         regs.x[0] = 0x0000000f00000001ULL;
-        regs.x[1] = 0x0000000f00000002ULL;
-        regs.x[2] = 0x0000000f00000003ULL;
-        regs.x[3] = 0x0000000f00000004ULL;
+        regs.x[2] = 0x0000000f00000002ULL;
+        regs.x[4] = 0x0000000f00000004ULL;
+        regs.x[6] = 0x0000000f00000006ULL;
+        regs.x[8] = 0x0000000f00000008ULL;
+        regs.x[9] = 0x0000000f00000009ULL;
+        regs.x[10] = 0x0000000f0000000aULL;
+        regs.x[11] = 0x0000000f0000000bULL;
+        regs.x[17] = 0x0000000f00000011ULL;
         regs.x[30] = 0x0000000f0000001eULL;
         regs.sp = kRamBase + 0x1000;
 
@@ -151,13 +161,18 @@ int main()
         CHECK(regs.halted == 1);
         CHECK(run.hvc_calls == 1);
         CHECK(!run.yielded); /* nothing in the block may park the vCPU */
-        CHECK(regs.x[0] == 0x0000000f00000001ULL);
-        CHECK(regs.x[1] == 0x0000000f00000002ULL);
-        CHECK(regs.x[2] == 0x0000000f00000003ULL);
-        CHECK(regs.x[3] == 0x0000000f00000004ULL);
-        CHECK(regs.x[30] == 0x0000000f0000001eULL);
-        /* No synchronous exception was taken: the vector table was never entered. */
-        CHECK(regs.pc >= kRamBase && regs.pc <= kRamBase + 4 * 9 + 4);
+        CHECK(regs.x[1] == regs.x[2]);  /* pacia  x1, x2 */
+        CHECK(regs.x[3] == regs.x[4]);  /* pacda  x3, x4 */
+        CHECK(regs.x[5] == regs.x[6]);  /* autia  x5, x6 */
+        CHECK(regs.x[7] == regs.x[8]);  /* autdb  x7, x8 */
+        CHECK(regs.x[0] == 0x0000000f00000001ULL);  /* paciza x0 keeps Xd  */
+        CHECK(regs.x[9] == 0x0000000f00000009ULL);  /* pacdza x9 keeps Xd  */
+        CHECK(regs.x[17] == 0x0000000f00000011ULL); /* autiza x17 keeps Xd  */
+        CHECK(regs.x[10] == 0x0000000f0000000aULL); /* autdzb x10 keeps Xd  */
+        CHECK(regs.x[30] == 0x0000000f0000001eULL); /* xpaci x30 keeps Xd   */
+        CHECK(regs.x[11] == 0x0000000f0000000bULL); /* xpacd x11 keeps Xd   */
+        /* No synchronous exception was taken: pc never reached a vector. */
+        CHECK(regs.pc >= kRamBase && regs.pc <= kRamBase + 4 * 13 + 4);
     }
 
     /* RETAA/RETAB authenticate X30: with identity auth they must branch exactly

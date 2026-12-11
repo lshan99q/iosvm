@@ -1368,32 +1368,65 @@ static void test_hint()
 
 static void test_pauth()
 {
-    // Data-processing PAC: identity semantics, never an undefined instruction.
+    // Modifier forms (auth_op 0..7): Xd = Xn under identity signing/auth.
     struct {
         uint32_t raw;
         const char *mnemonic;
-    } const words[] = {
-        {0xdac10020u, "pacia"},  // pacia x0, x1
-        {0xdac10420u, "pacib"},  // pacib x0, x1
-        {0xdac10820u, "autia"},  // autia x0, x1
-        {0xdac10c20u, "autib"},  // autib x0, x1
-        {0xdac123e0u, "paciza"}, // paciza x0 (AVPBooter +0x156298)
-        {0xdac127ffu, "pacizb"}, // pacizb x31
-        {0xdac12800u, "autiza"}, // autiza x0
-        {0xdac12c1fu, "autizb"}, // autizb x31
-        {0xdac143e0u, "xpaci"},  // xpaci x0
-        {0xdac147ffu, "xpacd"},  // xpacd x31
+        unsigned rd;
+        unsigned rn;
+    } const movs[] = {
+        {0xdac10020u, "pacia", 0, 1}, // pacia x0, x1
+        {0xdac10420u, "pacib", 0, 1}, // pacib x0, x1
+        {0xdac10820u, "pacda", 0, 1}, // pacda x0, x1
+        {0xdac10c20u, "pacdb", 0, 1}, // pacdb x0, x1
+        {0xdac11041u, "autia", 1, 2}, // autia x1, x2
+        {0xdac11441u, "autib", 1, 2}, // autib x1, x2
+        {0xdac11841u, "autda", 1, 2}, // autda x1, x2
+        {0xdac11c41u, "autdb", 1, 2}, // autdb x1, x2
     };
-    for (const auto &entry : words) {
+    for (const auto &entry : movs) {
+        Insn i = decode(0x40080000, entry.raw);
+        CHECK(!i.unsupported);
+        CHECK(i.opcode == Opcode::kMov);
+        CHECK(i.operand_count == 2);
+        CHECK(std::strcmp(i.mnemonic, entry.mnemonic) == 0);
+        CHECK(i.operands[0].kind == OperandKind::kReg);
+        CHECK(i.operands[1].kind == OperandKind::kReg);
+        CHECK(i.operands[0].reg.width == 64 && i.operands[1].reg.width == 64);
+        CHECK(static_cast<unsigned>(i.operands[0].reg.gpr) == entry.rd);
+        CHECK(static_cast<unsigned>(i.operands[1].reg.gpr) == entry.rn);
+    }
+    // Z forms (auth_op 8..15) keep Xd: identity signing/authentication is a no-op.
+    struct {
+        uint32_t raw;
+        const char *mnemonic;
+    } const nops[] = {
+        {0xdac123e0u, "paciza"},  // paciza x0  (AVPBooter +0x156298)
+        {0xdac127ffu, "pacizb"},  // pacizb x31
+        {0xdac12be0u, "pacdza"},  // pacdza x0
+        {0xdac12fffu, "pacdzb"},  // pacdzb x31
+        {0xdac133f1u, "autiza"},  // autiza x17 (AVPBooter +0x155220)
+        {0xdac137ffu, "autizb"},  // autizb x31
+        {0xdac13be0u, "autdza"},  // autdza x0
+        {0xdac13fffu, "autdzb"},  // autdzb x31
+        {0xdac143e0u, "xpaci"},   // xpaci x0
+        {0xdac147ffu, "xpacd"},   // xpacd x31
+    };
+    for (const auto &entry : nops) {
         Insn i = decode(0x40080000, entry.raw);
         CHECK(!i.unsupported);
         CHECK(i.opcode == Opcode::kNop);
         CHECK(i.operand_count == 0);
         CHECK(std::strcmp(i.mnemonic, entry.mnemonic) == 0);
     }
-    // XPACI requires Rn == 11111; anything else is not the allocated encoding.
-    Insn bad = decode(0x40080000, 0xdac14001u); // XPACI-form with Rn=0
-    CHECK(bad.unsupported || bad.opcode != Opcode::kNop);
+    // The Z and XPAC forms carry no modifier register: Rn must be 11111.
+    Insn bad_z = decode(0x40080000, 0xdac12201u); // PACIZA form with Rn = 1
+    CHECK(bad_z.unsupported || bad_z.opcode != Opcode::kNop);
+    Insn bad_x = decode(0x40080000, 0xdac14001u); // XPACI form with Rn = 0
+    CHECK(bad_x.unsupported || bad_x.opcode != Opcode::kNop);
+    // auth_op 18..63 is not PAuth at all.
+    Insn other = decode(0x40080000, 0xdac14800u); // auth_op 18
+    CHECK(other.unsupported || other.opcode != Opcode::kMov);
 
     // Authenticated branches degrade to the plain branch under identity auth.
     Insn retaa = decode(0x40080000, 0xd65f0bffu);

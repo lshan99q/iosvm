@@ -1697,52 +1697,45 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     /* Pointer authentication, data-processing forms. Capstone 4.0.2 predates
-     * FEAT_PAuth, so the class has to come from the encoding. xlt runs without
-     * QARMA keys and models identity semantics: signing leaves the pointer
-     * untouched, authenticating always succeeds and stripping is a no-op, so a
-     * signing/authenticating pair inside one binary stays self-consistent.
-     * (Guest-visible PAC codes are only ever compared against PAC codes the
-     * same guest produced, so identity is invisible to it.) */
+     * FEAT_PAuth, so the class has to come from the encoding. xlt runs without QARMA
+     * keys and models identity semantics: signing leaves the pointer value alone,
+     * authenticating always succeeds and stripping is a no-op, so a sign/authenticate
+     * pair inside one binary stays self-consistent. Guest-visible PAC codes are only
+     * ever compared against PAC codes the same guest produced, which makes identity
+     * invisible to it.
+     *
+     * auth_op (bits 15:10) per the ARM ARM:
+     *   0..7    PACIA PACIB PACDA PACDB AUTIA AUTIB AUTDA AUTDB  -- Xd = Xn
+     *   8..15   PACIZA PACIZB PACDZA PACDZB AUTIZA AUTIZB AUTDZA AUTDZB -- Xd unchanged
+     *   16, 17  XPACI XPACD -- strip nothing (Rn is fixed to 11111)
+     * The Z and XPAC forms take no modifier register, so Rn must be 11111. */
     if ((word & 0xffff0000u) == 0xdac10000u) {
         const unsigned auth_op = (word >> 10) & 0x3fu;
-        const char *mnemonic = nullptr;
-        switch (auth_op) {
-        case 0:
-            mnemonic = "pacia";
-            break;
-        case 1:
-            mnemonic = "pacib";
-            break;
-        case 2:
-            mnemonic = "autia";
-            break;
-        case 3:
-            mnemonic = "autib";
-            break;
-        case 8:
-            mnemonic = "paciza";
-            break;
-        case 9:
-            mnemonic = "pacizb";
-            break;
-        case 10:
-            mnemonic = "autiza";
-            break;
-        case 11:
-            mnemonic = "autizb";
-            break;
-        case 16:
-        case 17:
-            /* XPACI/XPACD take no modifier register: Rn is fixed to 11111. */
-            if (((word >> 5) & 0x1fu) == 0x1fu)
-                mnemonic = auth_op == 16 ? "xpaci" : "xpacd";
-            break;
-        default:
-            break;
+        const unsigned rd_num = word & 0x1fu;
+        const unsigned rn_num = (word >> 5) & 0x1fu;
+        static const char *const kAuthNames[16] = {
+            "pacia", "pacib", "pacda",  "pacdb",  "autia",  "autib",  "autda",  "autdb",
+            "paciza", "pacizb", "pacdza", "pacdzb", "autiza", "autizb", "autdza", "autdzb",
+        };
+        const auto gpr_ref = [](unsigned num) {
+            return RegRef{num == 31 ? Gpr::kZr : static_cast<Gpr>(num), 64};
+        };
+        if (auth_op < 8) {
+            /* Modifier form: the signed/authenticated result lands in Xd, which under
+             * identity signing is simply the input pointer. */
+            out.opcode = Opcode::kMov;
+            out.mnemonic = kAuthNames[auth_op];
+            out.operand_count = 2;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg = gpr_ref(rd_num);
+            out.operands[1].kind = OperandKind::kReg;
+            out.operands[1].reg = gpr_ref(rn_num);
+            return out;
         }
-        if (mnemonic != nullptr) {
+        if (auth_op <= 17 && rn_num == 31) {
             out.opcode = Opcode::kNop;
-            out.mnemonic = mnemonic;
+            out.mnemonic = auth_op < 16 ? kAuthNames[auth_op]
+                                        : (auth_op == 16 ? "xpaci" : "xpacd");
             out.operand_count = 0;
             return out;
         }
