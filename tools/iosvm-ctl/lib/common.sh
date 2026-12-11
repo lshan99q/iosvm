@@ -60,7 +60,7 @@ C_B=$'\033[1;34m'; C_Y=$'\033[1;33m'; C_R=$'\033[1;31m'; C_D=$'\033[2m'; C_0=$'\
 say()  { printf '%s==>%s %s\n' "$C_B" "$C_0" "$*"; }
 info() { printf '    %s\n' "$*"; }
 warn() { printf '%sWARN%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
-die()  { printf '%sERROR%s %s\n' "$C_R" "$C_0" "$*" >&2; _IOSVM_DYING=1; trap - ERR; exit "${2:-1}"; }
+die()  { local m=$1 c=${2:-1}; printf '%sERROR%s %s\n' "$C_R" "$C_0" "$m" >&2; _IOSVM_DYING=1; trap - ERR; exit "$c"; }
 dim()  { printf '%s%s%s\n' "$C_D" "$*" "$C_0"; }
 tty_ok() { [[ -t 0 && -t 1 ]]; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -117,7 +117,7 @@ guest_cid() { local d=$1; if [[ -f $d/cid ]]; then tr -dc '0-9' < "$d/cid"; else
 
 cid_in_use() { # cid -> 0 被占
   local cid=$1 p
-  [[ -f $VMS/*/cid ]] 2>/dev/null && grep -qsw "$cid" "$VMS"/*/cid 2>/dev/null && return 0
+  grep -qsw "$cid" "$VMS"/*/cid 2>/dev/null && return 0
   for p in $(pgrep -x qemu-system-aar 2>/dev/null || true); do
     tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | grep -q "guest-cid=$cid" && return 0
   done

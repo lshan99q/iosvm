@@ -77,7 +77,7 @@ _jb_ui_bootstrap() { # vm -> 0 已在主屏看到 Sileo，1 未完成
   for i in $(seq 1 40); do
     local tree; tree=$(guest_rpc "$d" ui.tree 2>/dev/null || true)
     [[ -z $tree ]] && { sleep 2; continue; }
-    local tap; tap=$(printf '%s' "$tree" | python3 - <<'PY'
+    local tap; tap=$(python3 /dev/fd/3 3<<'PY' <<<"$tree"
 import json,sys,re
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)

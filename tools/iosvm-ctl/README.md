@@ -1,4 +1,4 @@
-# iosvm-ctl —— IOSVM 一键镜像制作器（v1.5.0 / Phase 1.5）
+# iosvm-ctl —— IOSVM 一键镜像制作器（v1.5.1 / Phase 1.5）
 
 一条命令完成：**下载 iOS IPSW → 编译 vphone-Linux 四件套（按需）→ 制作启动 iOS 虚拟机所需的系统文件 → 起停 / 快照 / 克隆 / 装 App / 越狱引导**。
 
@@ -7,9 +7,14 @@
 ## 安装
 
 ```bash
-sudo ln -sf /data3/ios27/scripts/iosvm-ctl.sh /usr/local/bin/iosvm-ctl
+git clone https://github.com/lshan99q/iosvm.git
+sudo ln -sf "$PWD/iosvm/tools/iosvm-ctl/iosvm-ctl.sh" /usr/local/bin/iosvm-ctl
 iosvm-ctl doctor
 ```
+
+仓库内路径：`tools/iosvm-ctl/`（本机开发树 `/data3/ios27/scripts` 同结构，symlink 指过去即可）。
+Ubuntu 24.04 / 更老发行版缺 tatsu 与 1.4 版 libimobiledevice，`iosvm-ctl build` 会提示，
+可 `iosvm-ctl deps-build` 或 `IOSVM_AUTO_DEPS=1 iosvm-ctl build` 自动源码编译到 `/usr/local`；
 
 依赖：Linux x86_64、python3、7z(>=23)、qemu-img、curl、qemu-system-aarch64（vphone-linux 自带构建）、
 vphone-linux 源码树（默认 `/data3/ios27/vphone-linux`）。
@@ -61,17 +66,17 @@ iosvm-ctl net-fix       <VM> [--dns IP]
 ## 目录
 
 ```
-scripts/iosvm-ctl.sh        薄入口 / 参数派发
-scripts/lib/common.sh       配置、工具、VM 定位、RPC 封装
-scripts/lib/env.sh          doctor / build / artifacts
-scripts/lib/firmware.sh     IPSW 目录、下载、image 一键
-scripts/lib/vm.sh           create / start / stop / snapshot / clone
-scripts/lib/network.sh      net-check / net-fix / net-proxy
-scripts/lib/jb.sh           bootstrap-jb（Irisin / Sileo）
-scripts/lib/pkg.sh          install / install-deb / apps / uninstall
-scripts/lib/audio.sh camera.sh appleid.sh bench.sh   Phase 2–5 预留
-scripts/lib/guest.py        主机侧 vphoned HTTP 客户端
-scripts/lib/ipa.py          宿主机 IPA cryptid 检查
+iosvm-ctl.sh                薄入口 / 参数派发
+lib/common.sh               配置、工具、VM 定位、RPC 封装
+lib/env.sh                  doctor / build / deps-build / artifacts
+lib/firmware.sh             IPSW 目录、下载、image 一键
+lib/vm.sh                   create / start / stop / snapshot / clone
+lib/network.sh              net-check / net-fix / net-proxy
+lib/jb.sh                   bootstrap-jb（Irisin / Sileo）
+lib/pkg.sh                  install / install-deb / apps / uninstall
+lib/audio.sh camera.sh appleid.sh bench.sh   Phase 2–5 预留
+lib/guest.py                主机侧 vphoned HTTP 客户端
+lib/ipa.py                  宿主机 IPA cryptid 检查
 ```
 
 ## Phase 路线图

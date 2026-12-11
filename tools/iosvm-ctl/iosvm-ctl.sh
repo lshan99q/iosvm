@@ -59,6 +59,7 @@ iosvm-ctl —— IOSVM 一键镜像制作器 / 虚拟机工具（v$(cat "$SELF_D
   create  <名字> --device D --ios V [--scale N] [--start|--no-start] [--no-snapshot]
   build   [--force]          编译 host / guest / xlt / QEMU（缺什么编什么）
   artifacts                  只看缺哪些产物
+  deps-build                 源码编译移动端库到 /usr/local（Ubuntu 24.04 缺 libtatsu/1.4）
   doctor                     体检主机依赖、磁盘与编译产物
 
 【虚拟机】
@@ -98,6 +99,7 @@ main() {
     ''|-h|--help|help) usage; exit 0 ;;
     version|--version) cat "$SELF_DIR/VERSION" 2>/dev/null || echo 1.5.0 ;;
     doctor) cmd_doctor "$@" ;;
+    deps-build|deps) deps_build "$@" ;;
     build) cmd_build "$@" ;;
     artifacts) artifacts && say "产物齐全" || exit 1 ;;
     fetch) cmd_fetch "$@" ;;

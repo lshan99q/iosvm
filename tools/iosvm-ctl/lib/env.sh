@@ -1,14 +1,102 @@
 # shellcheck shell=bash
 # lib/env.sh —— 主机环境体检 / 编译编排
 # ---------------------------------------------------------------- build ----
+# ---- 移动端库：Ubuntu 24.04 及更老发行版不能靠 apt（缺 libtatsu / 1.4 版 libimobiledevice）----
+# 版本钉死，与 vphone-cli 1.4 恢复链匹配：
+#   libplist 2.8.1 / libimobiledevice-glue 1.3.3 / libusbmuxd 2.1.1 / libtatsu 1.1.1 / libimobiledevice 1.4.0
+DEPS_PREFIX=${IOSVM_DEPS_PREFIX:-/usr/local}
+DEPS_SRC=${IOSVM_DEPS_SRC:-$TMP/deps}
+
 deps_ok() {
-  local p v ok=1
-  for p in libplist-2.0 libimobiledevice-1.0 libimobiledevice-glue-1.0 libusbmuxd-2.0; do
-    v=$(pkg-config --modversion "$p" 2>/dev/null || true)
+  local p v ok=1 pc="${PKG_CONFIG_PATH:-}"
+  [[ -d $DEPS_PREFIX/lib/pkgconfig ]] && pc="$DEPS_PREFIX/lib/pkgconfig${pc:+:$pc}"
+  for p in libplist-2.0 libimobiledevice-1.0 libimobiledevice-glue-1.0 libusbmuxd-2.0 libtatsu-1.0; do
+    v=$(PKG_CONFIG_PATH=$pc pkg-config --modversion "$p" 2>/dev/null || true)
     [[ -n $v ]] || { warn "缺 $p"; ok=0; continue; }
   done
-  pkg-config --exists libtatsu 2>/dev/null || [[ -e /usr/local/lib/libtatsu.so ]] || { warn "缺 libtatsu"; ok=0; }
+  PKG_CONFIG_PATH=$pc pkg-config --exists libtatsu-1.0 2>/dev/null ||
+    [[ -e $DEPS_PREFIX/lib/libtatsu.so || -e /usr/local/lib/libtatsu.so ]] ||
+    { warn "缺 libtatsu"; ok=0; }
   (( ok ))
+}
+
+_deps_sudo() { # 需要 root 写 /usr/local；优先免密 sudo，其次交互 sudo
+  if sudo -n true 2>/dev/null; then sudo -n "$@"
+  elif tty_ok; then sudo "$@"
+  else die "需要 sudo 权限安装到 $DEPS_PREFIX（或改 IOSVM_DEPS_PREFIX 到可写目录）" 3
+  fi
+}
+
+_deps_apt_basics() {
+  have apt-get || return 0
+  say "安装编译基础包（autoconf/automake/libtool/libusb/openssl/curl…）"
+  sudo -n apt-get update -qq >/dev/null 2>&1 || true
+  sudo -n apt-get install -y --no-install-recommends \
+    autoconf automake libtool pkg-config make git curl ca-certificates \
+    libusb-1.0-0-dev libssl-dev libcurl4-openssl-dev libbz2-dev libzip-dev \
+    libreadline-dev zlib1g-dev >/dev/null 2>&1 || {
+      warn "apt 安装基础包失败（可能无 sudo/离线）；继续尝试用现有工具链"
+      return 1; }
+  return 0
+}
+
+_deps_from_tarball() { # name ver url
+  local name=$1 ver=$2 url=$3 dir log
+  dir=$DEPS_SRC/$name-$ver
+  log=$LOGS/deps-$name.log
+  if [[ ! -d $dir ]]; then
+    say "下载 $name $ver"
+    curl -fL --retry 3 --connect-timeout 15 -o "$dir.tar.bz2" "$url" || { warn "下载失败：$url"; return 1; }
+    mkdir -p "$DEPS_SRC"
+    tar -xjf "$dir.tar.bz2" -C "$DEPS_SRC" || { warn "解包失败"; return 1; }
+  fi
+  say "编译 $name $ver → $DEPS_PREFIX"
+  (
+    cd "$dir" || exit 1
+    { ./configure --prefix="$DEPS_PREFIX" --without-cython && make -j"$(nproc)" && _deps_sudo make install; } >>"$log" 2>&1
+  ) || { warn "$name 编译失败：$log"; return 1; }
+}
+
+_deps_from_git() { # name ver url [configure 额外参数...]
+  local name=$1 ver=$2 url=$3 dir log extra
+  dir=$DEPS_SRC/$name
+  shift 3; extra="$*"
+  log=$LOGS/deps-$name.log
+  if [[ -d $dir/.git ]]; then
+    git -C "$dir" fetch -q --depth 1 origin "refs/tags/$ver:refs/tags/$ver" 2>/dev/null || true
+    git -C "$dir" checkout -q "$ver" 2>/dev/null || true
+  else
+    say "克隆 $name $ver"
+    git clone -q --depth 1 --branch "$ver" "$url" "$dir" || { warn "克隆失败：$url"; return 1; }
+  fi
+  say "编译 $name $ver → $DEPS_PREFIX"
+  (
+    cd "$dir" || exit 1
+    { ./autogen.sh --prefix="$DEPS_PREFIX" $extra && make -j"$(nproc)" && _deps_sudo make install; } >>"$log" 2>&1 || \
+    { ./configure --prefix="$DEPS_PREFIX" $extra && make -j"$(nproc)" && _deps_sudo make install; } >>"$log" 2>&1
+  ) || { warn "$name 编译失败：$log"; return 1; }
+}
+
+deps_build() {
+  ensure_dirs
+  if deps_ok; then
+    say "移动端库已满足（$DEPS_PREFIX），跳过"
+    return 0
+  fi
+  mkdir -p "$DEPS_SRC"
+  need_gb "$TMP" 2 "源码补库"
+  _deps_apt_basics || true
+  _deps_sudo true            # 预先取 sudo 凭据，避免 make install 时在非交互环境卡住
+  _deps_from_tarball libplist 2.8.1 "https://github.com/libimobiledevice/libplist/releases/download/2.8.1/libplist-2.8.1.tar.bz2" || return 1
+  _deps_from_git libimobiledevice-glue 1.3.3 "https://github.com/libimobiledevice/libimobiledevice-glue.git" || return 1
+  _deps_from_git libusbmuxd 2.1.1 "https://github.com/libimobiledevice/libusbmuxd.git" || return 1
+  _deps_from_git libtatsu 1.1.1 "https://github.com/libimobiledevice/libtatsu.git" || return 1
+  _deps_from_git libimobiledevice 1.4.0 "https://github.com/libimobiledevice/libimobiledevice.git" --without-cython || return 1
+  _deps_sudo ldconfig
+  ldconfig -p | grep -q libtatsu && info "ldconfig 已刷新"
+  deps_ok && { say "移动端库补全完成（$DEPS_PREFIX）"; return 0; }
+  warn "编译完成但 pkg-config 仍看不到；检查 PKG_CONFIG_PATH=$DEPS_PREFIX/lib/pkgconfig 与 ldconfig"
+  return 1
 }
 
 artifacts() { # 打印缺失的产物
@@ -45,12 +133,19 @@ cmd_build() {
 
   if [[ $phase == all || $phase == deps ]]; then
     say "依赖库"
-    if deps_ok; then info "libplist/glue/usbmuxd/imobiledevice/libtatsu 已满足"
+    if deps_ok; then
+      info "libplist/glue/usbmuxd/imobiledevice/libtatsu 已满足"
     else
-      warn "Ubuntu 24.04 官方不支持，需要 /usr/local 新库；尝试安装基础包"
-      sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends \
-        libplist-dev libusbmuxd-dev libimobiledevice-dev libimobiledevice-glue-dev || true
-      deps_ok || die "移动端库仍不满足，请看 $IOSVM_HOME/logs/build-*.log（P1 文档的补库步骤尚未自动化）"
+      warn "移动端库不全：Ubuntu 24.04 及更老的发行版没有 libtatsu / libimobiledevice 1.4"
+      _deps_apt_basics || true
+      if ! deps_ok; then
+        if [[ ${IOSVM_AUTO_DEPS:-} == 1 ]] || ask_yes "从源码编译 libplist/glue/usbmuxd/libtatsu/libimobiledevice 到 $DEPS_PREFIX（约 3-8 分钟）？" y; then
+          deps_build || die "源码补库失败：见 $LOGS/deps-*.log" 1
+        else
+          die "缺移动端库；可先 $SELF deps-build，或加 IOSVM_AUTO_DEPS=1 让 build 自动补" 3
+        fi
+        deps_ok || die "补库后仍不满足：见 $LOGS/deps-*.log" 1
+      fi
     fi
   fi
 
