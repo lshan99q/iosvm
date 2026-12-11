@@ -30,6 +30,11 @@ typedef struct xlt_cpu_regs {
     } v[32];
 } xlt_cpu_regs;
 
+typedef struct xlt_mmio_region {
+    uint64_t base;
+    uint64_t size;
+} xlt_mmio_region;
+
 typedef struct xlt_host_ops {
     void *opaque;
     uint8_t *ram;
@@ -43,6 +48,11 @@ typedef struct xlt_host_ops {
     void (*hvc)(void *opaque, xlt_cpu_regs *regs, uint32_t imm);
     uint64_t (*cntvct)(void *opaque);
     void (*fatal)(void *opaque, const char *message, int exit_code);
+    /* Replaces the built-in -M xlt MMIO map when non-NULL (must outlive the engine). */
+    const xlt_mmio_region *mmio_regions;
+    unsigned mmio_region_count;
+    /* Non-zero: the host owns the GIC; GIC MMIO/IRQ/ICC_* go through the callbacks above. */
+    int external_gic;
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,

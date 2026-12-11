@@ -26,6 +26,21 @@ struct HostOps {
     uint64_t ram_base = 0x40000000ULL;
     uint64_t ram_size = 256ULL * 1024 * 1024;
 
+    /* Optional host-owned MMIO window table. When non-null it replaces the built-in -M xlt
+     * device map, so a host (e.g. a QEMU machine) can describe any layout. The table must
+     * outlive the engine and every call into translated code. */
+    struct MmioRegion {
+        uint64_t base;
+        uint64_t size;
+    };
+    const MmioRegion *mmio_regions = nullptr;
+    unsigned mmio_region_count = 0;
+
+    /* Host owns the GICv3 (QEMU's GIC). The engine then forwards GICD/GICR MMIO, IRQ lines
+     * and ICC_* system registers to the host callbacks instead of modeling them locally.
+     * Used by the QEMU accelerator; the CLI/fixture hosts leave it false. */
+    bool external_gic = false;
+
     /* Guest physical access outside the RAM window (MMIO and bus errors). */
     uint64_t (*read_mem)(void *opaque, uint64_t addr, unsigned size) = nullptr;
     void (*write_mem)(void *opaque, uint64_t addr, uint64_t value, unsigned size) = nullptr;

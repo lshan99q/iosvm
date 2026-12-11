@@ -70,6 +70,13 @@ bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
     return addr >= base && len >= size && addr - base <= len - size;
 }
 
+/* ICC_PMR_EL1 plus the ICC_* group the in-tree GIC model understands. In external-GIC mode
+ * these are owned by the host: the engine must not touch its local ICC state. */
+bool is_icc_sysreg(uint32_t reg)
+{
+    return reg == 0xc230u || (reg >= 0xc65bu && reg <= 0xc667u);
+}
+
 bool xlt_device_window(uint64_t addr, unsigned size)
 {
     const bool ok = window_contains(addr, size, kDevGicdBase, kDevGicdSize) ||
@@ -701,6 +708,8 @@ struct P2Engine::Impl {
 
     bool gic_read(uint64_t addr, unsigned size, uint64_t *out) const
     {
+        if (external_gic())
+            return false;
         if (size != 1 && size != 2 && size != 4 && size != 8)
             return false;
         uint64_t value = 0;
@@ -810,6 +819,8 @@ struct P2Engine::Impl {
 
     bool gic_write(uint64_t addr, unsigned size, uint64_t value)
     {
+        if (external_gic())
+            return false;
         if (size != 1 && size != 2 && size != 4 && size != 8)
             return false;
         const uint32_t v = static_cast<uint32_t>(value);
@@ -907,6 +918,8 @@ struct P2Engine::Impl {
 
     bool set_irq(unsigned intid, bool level)
     {
+        if (external_gic())
+            return false;
         if (intid >= kGicIntids)
             return false;
         gic_set_line(intid, level);
@@ -948,8 +961,21 @@ struct P2Engine::Impl {
                window_contains(addr, size, ram_base(), ram_size());
     }
 
+    bool external_gic() const
+    {
+        return host != nullptr && host->external_gic;
+    }
+
     bool is_device_window(uint64_t addr, unsigned size) const
     {
+        if (host != nullptr && host->mmio_regions != nullptr) {
+            for (unsigned i = 0; i < host->mmio_region_count; i++) {
+                if (window_contains(addr, size, host->mmio_regions[i].base,
+                                    host->mmio_regions[i].size))
+                    return true;
+            }
+            return false;
+        }
         return xlt_device_window(addr, size);
     }
 
@@ -2119,6 +2145,10 @@ struct P2Engine::Impl {
 
     bool sysreg_read(uint32_t reg, uint64_t *value) const
     {
+        /* External GIC: the host owns ICC_* state; returning false routes MRS through the
+         * host read_sysreg callback (see the kMrs handler). */
+        if (external_gic() && is_icc_sysreg(reg))
+            return false;
         switch (reg) {
         case 0xc080:
             *value = sctlr;
@@ -2336,6 +2366,8 @@ struct P2Engine::Impl {
         if (host != nullptr && host->write_sysreg != nullptr) {
             host->write_sysreg(host->opaque, reg, value);
         }
+        if (external_gic() && is_icc_sysreg(reg))
+            return true;
         switch (reg) {
         case 0xc3a0: /* PAR_EL1 is software-visible and writable */
             par_el1 = value;

@@ -121,6 +121,12 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
     engine->ops.hvc = ops->hvc != nullptr ? bridge_hvc : nullptr;
     engine->ops.cntvct = ops->cntvct != nullptr ? bridge_cntvct : nullptr;
     engine->ops.fatal = bridge_fatal;
+    static_assert(sizeof(xlt_mmio_region) == sizeof(xlt::HostOps::MmioRegion),
+                  "xlt_mmio_region must match xlt::HostOps::MmioRegion");
+    engine->ops.mmio_regions =
+        reinterpret_cast<const xlt::HostOps::MmioRegion *>(ops->mmio_regions);
+    engine->ops.mmio_region_count = ops->mmio_regions != nullptr ? ops->mmio_region_count : 0;
+    engine->ops.external_gic = ops->external_gic != 0;
     return engine;
 }
 
