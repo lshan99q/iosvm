@@ -8,7 +8,7 @@
  * What it exercises under `-M vresearch101 -accel xlt`:
  *   1. EL1h execution from the firmware RAM window (the engine's flat window)
  *   2. PL011 (VR_UART @ 0x20010000) MMIO writes -> QEMU AddressSpace callback
- *   3. CNTVCT_EL0/CNTFRQ_EL0 reads          -> host virtual clock
+ *   3. CNTVCT_EL0/CNTFRQ_EL0 reads          -> engine timer domain (62.5 MHz, accel callback)
  *   4. PSCI SYSTEM_OFF over HVC             -> QEMU clean shutdown
  *
  * The banner on the serial console is the observable milestone:
@@ -29,7 +29,8 @@ _start:
     mov     w2, #0x301                    /* CR: UARTEN | TXE | RXE */
     str     w2, [x1, #0x30]
 
-    /* --- read the timer and stash it in x19 (exercises CNTVCT_EL0) --- */
+    /* --- read the timer and stash it in x19 (exercises CNTVCT_EL0; the xlt accel answers
+     *     the engine's 62.5 MHz domain, TCG answers the machine's 24 MHz gt_cntfrq) --- */
     isb
     mrs     x19, cntvct_el0
     mrs     x20, cntfrq_el0
