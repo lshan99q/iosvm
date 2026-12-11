@@ -1100,13 +1100,15 @@ home screen; the clean t349 verification is the source for the numbers below
   `ipc_hash.c:286 Assertion failed: entry == &table[index]` (caller `0xfffffff007aed1c0`) after
   reaching the launchd exec; P2-off (`XLT_JIT_MMU=0`) hits the same point after an 1,800 s timeout
   (serial 26,264 B, `f70b3919…`), the default JIT at 117 s (serial 36,096 B, `f2eb7859…`), and
-  there is no `frames`/home marker. This is the current gate.
+  there is no `frames`/home marker. The dyld-window SIGSEGV at the same exec is a second observed
+  stop; its root cause is confirmed in *Stage-1* below, and the engine fix is pending code2's
+  commit.
 - **Multi-vCPU bring-up is still being verified.** PSCI `CPU_ON` is accepted, but secondaries
   matched cpu0's `cpu_data` because MPIDR_EL1 lacked Aff0; the fix (`MPIDR | (cpu_index & 0xffff)`)
   is landing as its own commit (t356) and needs a 7G `-smp 2/4` re-run.
 - **12G screenshots are black** because the guest never reaches the home screen (`-smp 1` stops at
-  the IPC panic); the TCG reference is a lit 12G home shot (301,855 B, lit 0.4320, sha
-  `3c66619e…`, [`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md)).
+  launchd exec; see *Stage-1* below); the TCG reference is a lit 12G home shot (301,855 B, lit
+  0.4320, sha `3c66619e…`, [`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md)).
 - **Stage-0 acceptance harness (2026-12-10).** The single 12G capture is
   [`xlt/qemu/p2/xlt12g-capture.sh`](../xlt/qemu/p2/xlt12g-capture.sh): it polls the marker ladder,
   takes QMP frames every 30 s after the first frame, and passes home only when `frames in .* ms`
@@ -1123,6 +1125,33 @@ lift, tests and fixture); the ISA-gap audit reports zero hits on recent runs, on
 FP16/PAN forms are deliberately not implemented, and the JIT `movz`/`movk`+`subs` deviation
 remains under investigation (t165).
 
+
+### Stage-1: the 12G dyld window (root cause confirmed)
+
+The 12G `-smp 1` stop at launchd exec is an engine PSTATE bug, not dyld logic. On a syscall error
+XNU sets the carry (`ss64->cpsr |= PSR64_CF`, `bsd/dev/arm/systemcalls.c:600-602`) and the return
+path writes it home with `locore.s:1011 msr SPSR_EL1, x2`. The P2 engine's `MSR SPSR_EL1` handler
+(`xlt/src/p2.cpp:2360-2362`) masked the value with `kPstateMask = 0x005003cf`
+(`xlt/src/p2.cpp:209`), which leaves out NZCV, so `eret()` restored `C=0`
+(`xlt/src/p2.cpp:2061-2072`). dyld's `___shared_region_check_np` stub branches on that carry after
+`svc` (`b.lo`), so the `ENOMEM` from syscall 294 was taken as success, the start address was
+dereferenced uninitialised, syscall 536 was never issued, and launchd died with SIGSEGV
+`subcode 0xb`.
+
+Minimal proof is the P0 fixture `svccarry` (added by code2's t372 worktree under
+`xlt/tests/fixtures/p2/`): EL0 issues two SVCs, an EL1 handler plants C=1 then C=0 in `SPSR_EL1`,
+and EL0 checks each return with `b.hs`/`b.lo`; it prints
+`svccarry: case1=X case2=Y svcs=2` and `xlt-p0-ok` when `x0 == 3`.
+
+| engine | case 1 (C=1) | case 2 (C=0) |
+|---|---|---|
+| TCG | 1 | 0 |
+| xlt before the fix | 0 | 0 |
+| xlt with NZCV kept on the `MSR SPSR_EL1` write | 1 | 0 |
+
+The fix keeps NZCV in the SPSR write (include `0xf0000000` in the mask, or keep the field separate).
+It is implemented in code2's t372 worktree; the commit sha and date will be filled in when t372
+lands. Full evidence: [`reports/xlt-p25-dyld-window.md`](../reports/xlt-p25-dyld-window.md).
 
 ### M2/P2.5 (SMP-0): exclusive accesses
 

@@ -221,6 +221,7 @@ struct P2Engine::Impl {
         bool uxn = false;
         bool pxn = false;
         uint32_t generation = 0;
+        uint16_t asid = 0;
         bool valid = false;
     };
     TlbEntry tlb[512];
@@ -375,15 +376,6 @@ struct P2Engine::Impl {
 
     bool has_exception = false;
     bool in_exception = false;
-    const char *exc_site = "?";
-    static bool exc_log_enabled()
-    {
-        static const bool enabled = std::getenv("XLT_EXC_LOG") != nullptr;
-        return enabled;
-    }
-    uint64_t nested_pc = 0;
-    uint32_t nested_ec = 0;
-    unsigned nested_repeats = 0;
     bool force_active = false;
     bool jit_mmu = false;
     bool force_flat = false;
@@ -392,11 +384,17 @@ struct P2Engine::Impl {
     uint64_t cur_pc = 0;
     uint64_t epoch = 0;
     unsigned exc_prints = 0;
+    /* XLT_SVC_TRACE: record the next EL0->EL1 SVC for syscall 294/536 so the
+     * return (ERET) can be checked against the kernel's x0/C contract. */
+    bool svc_trace = false;
+    bool svc_trace_pending = false;
+    uint64_t svc_trace_no = 0;
+    uint64_t svc_trace_x0_in = 0;
+    uint64_t svc_trace_ttbr0 = 0;
     unsigned in_exc_kind = 0; /* 1 = IRQ handler, 2 = synchronous handler */
     struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
     IrqRec irq_ring[8] = {};
     unsigned irq_ring_pos = 0;
-    unsigned fault_prints = 0;
     mutable uint64_t bad_phys_events = 0;
     /* Shared with every vCPU: the block cache is process-wide. */
     uint64_t &code_epoch = g_ic.epoch;
@@ -1184,7 +1182,8 @@ struct P2Engine::Impl {
                     WalkExtra *extra = nullptr) const
     {
         const TlbEntry &entry = tlb[(va >> 12) & 511];
-        if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL))
+        if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL) ||
+            entry.asid != asid_for_va(va))
             return false;
         const bool el0 = current_el() == 0;
         /* PSTATE.PAN blocks EL1 data accesses to mappings that are accessible at
@@ -1220,6 +1219,7 @@ struct P2Engine::Impl {
         entry.uxn = uxn;
         entry.pxn = pxn;
         entry.generation = generation;
+        entry.asid = static_cast<uint16_t>(asid_for_va(entry.va_page));
         entry.valid = true;
     }
 
@@ -1227,6 +1227,17 @@ struct P2Engine::Impl {
      * block, so it cannot be swapped per vCPU. Instead every vCPU owns a private epoch namespace
      * (index << 40 | counter) and make_current() publishes the running vCPU's value: entries
      * filled by another vCPU can never match. */
+    /* Low-half VAs use TTBR0's ASID (TCR.A1=0; A1=1 would use TTBR1's), high-half VAs
+     * always use TTBR1's ASID. Kernel entries therefore survive a process switch: only
+     * the low-half slots carry the user ASID. */
+    uint64_t asid_for_va(uint64_t va) const
+    {
+        if ((va >> 63) != 0)
+            return (ttbr1 >> 48) & 0xffffULL;
+        const uint64_t ttbr = (tcr & (1ULL << 22)) != 0 ? ttbr1 : ttbr0;
+        return (ttbr >> 48) & 0xffffULL;
+    }
+
     void publish_tlb_epoch()
     {
         if (soft_tlb == nullptr)
@@ -1235,6 +1246,10 @@ struct P2Engine::Impl {
             tlb_epoch_local = g_tlb_epoch_seq++;
         soft_tlb->tlb_epoch =
             (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
+        /* Entries are tagged with their ASID so an address-space switch only has to
+         * change this word instead of flushing the whole table. */
+        soft_tlb->asid_shift = (asid_for_va(0) << 52);
+        soft_tlb->asid_shift_hi = (asid_for_va(~0ULL) << 52);
     }
 
     void bump_tlb_epoch()
@@ -1243,6 +1258,138 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
+    }
+
+    /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
+     * changes: the other half's translations (kernel text/data) stay cached. */
+    void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (!entry.valid || ((entry.va_page >> 63) != 0) != high_half)
+                continue;
+            if (all_asids || entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        const uint64_t half_mask = high_half ? (1ULL << 51) : 0ULL;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid)
+                        return;
+                    const uint64_t va_page = tag & 0x000fffffffff000ULL;
+                    if (((va_page & half_mask) != 0) != high_half)
+                        return;
+                    if (!all_asids && (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
+    /* Stage 2A-1: drop only the slots whose (VA page, ASID) matches. The epoch is left
+     * alone, so unrelated entries survive a user/kernel address-space switch. */
+    void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
+    {
+        const uint64_t va_page = va & ~0xfffULL;
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.va_page == va_page &&
+                (all_asids || entry.asid == static_cast<uint16_t>(asid)))
+                entry.valid = false;
+        }
+        /* (soft table below) */
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            JitTlbEntry &e = soft_tlb->tables[m][(va >> 12) & kSoftTlbMask];
+            auto drop = [&](uint64_t &tag) {
+                if (tag == kSoftTlbInvalid)
+                    return;
+                if ((tag & 0x000fffffffff000ULL) != (va_page & 0x000fffffffff000ULL))
+                    return;
+                if (!all_asids && (tag >> 52) != asid)
+                    return;
+                tag = kSoftTlbInvalid;
+                soft_tlb->tlb_selective++;
+            };
+            drop(e.tag_r);
+            drop(e.tag_w);
+        }
+    }
+
+    void invalidate_tlb_asid(uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid || (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
+    /* Decode a TLBI instruction. Only the single-VA/single-ASID forms are selective;
+     * anything else (VMALLE1/ALLE1/VAAE1-IS/OS variants, unknown encodings) keeps the
+     * conservative full flush. */
+    void tlbi_op(uint32_t raw)
+    {
+        const uint32_t op = raw & 0xffffffe0u;
+        const unsigned rt = raw & 0x1fu;
+        const uint64_t operand = rt == 31u ? 0 : regs->x[rt];
+        const uint64_t asid = asid_for_va(operand);
+        switch (op) {
+        case 0xd5088720: /* tlbi vae1, Xt */
+        case 0xd50887a0: /* tlbi vale1, Xt */
+            invalidate_tlb_va(operand, asid, false);
+            return;
+        case 0xd5088760: /* tlbi vaae1, Xt: every ASID */
+            invalidate_tlb_va(operand, 0, true);
+            return;
+        case 0xd5088740: /* tlbi aside1, Xt: ASID = Xt<63:48> */
+            invalidate_tlb_asid((operand >> 48) & 0xffffULL);
+            return;
+        case 0xd5088320: /* tlbi vae1is */
+        case 0xd50883a0: /* tlbi vale1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_va(operand, asid, false);
+            return;
+        case 0xd5088360: /* tlbi vaae1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_va(operand, 0, true);
+            return;
+        case 0xd5088340: /* tlbi aside1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_asid((operand >> 48) & 0xffffULL);
+            return;
+        case 0xd5088700: /* tlbi vmalle1 */
+            invalidate_tlb();
+            return;
+        case 0xd5088300: /* tlbi vmalle1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi();
+            return;
+        default:
+            /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
+            for (P2Engine *e : g_engines)
+                e->tlbi();
+            return;
+        }
     }
 
     void invalidate_tlb()
@@ -1270,12 +1417,16 @@ struct P2Engine::Impl {
         if (pa_page < host->ram_base || pa_page - host->ram_base + kPageSize > host->ram_size)
             return;
         const uint64_t va_page = va & ~0xfffULL;
+        /* ASID lives in bits 63:52 of the tag. 52-bit VAs cannot use the tagged table. */
+        if ((va_page >> 52) != 0)
+            return;
+        const uint64_t asid_bits = asid_for_va(va_page) << 52;
         const intptr_t addend = reinterpret_cast<intptr_t>(host->ram) +
                                 static_cast<intptr_t>(pa_page - host->ram_base) -
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
-        e.tag_r = can_r ? va_page : kSoftTlbInvalid;
-        e.tag_w = can_w ? va_page : kSoftTlbInvalid;
+        e.tag_r = can_r ? (va_page | asid_bits) : kSoftTlbInvalid;
+        e.tag_w = can_w ? (va_page | asid_bits) : kSoftTlbInvalid;
         e.addend = static_cast<int64_t>(addend);
         e.gen = soft_tlb->tlb_epoch;
         soft_tlb->tlb_fills++;
@@ -1471,7 +1622,6 @@ struct P2Engine::Impl {
         const unsigned va_bits = va_bits_for(use_ttbr1);
         const int first = start_level(va_bits);
         uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first);
-        uint64_t miss_table = 0;
         std::fprintf(stderr,
                      "xlt: walk cpu=%u va=%016llx ttbr0=%016llx ttbr1=%016llx tcr=%016llx "
                      "sctlr=%016llx el=%u level=%d table=%016llx\n",
@@ -1492,31 +1642,11 @@ struct P2Engine::Impl {
             std::fprintf(stderr, "xlt:   L%d pa=%016llx index=%03llx desc=%016llx%s\n", level,
                          (unsigned long long)(table + index * 8), (unsigned long long)index,
                          (unsigned long long)desc, got != 8 ? " (unreadable)" : "");
-            if (got != 8 || (desc & 1u) == 0) {
-                miss_table = table;
+            if (got != 8 || (desc & 1u) == 0)
                 break;
-            }
             if (level == 3 || (desc & 3u) == 1u)
                 break;
             table = desc & 0x0000fffffffff000ULL;
-        }
-        if (std::getenv("XLT_PT_DUMP") != nullptr && miss_table != 0 && host != nullptr &&
-            host->read_mem != nullptr) {
-            /* Dump the descriptor page that produced the miss: a table that is
-             * populated for its neighbours but zero at the faulting index is a
-             * stale/missing PTE, an all-zero page is an unreadable table base. */
-            unsigned nonzero = 0;
-            std::fprintf(stderr, "xlt: pt page pa=%016llx", (unsigned long long)miss_table);
-            for (unsigned i = 0; i < 512; i++) {
-                const uint64_t d = host->read_mem(host->opaque, miss_table + i * 8, 8);
-                if (d != 0) {
-                    nonzero++;
-                    if (nonzero <= 10)
-                        std::fprintf(stderr, " [%03x]=%016llx", i, (unsigned long long)d);
-                }
-            }
-            std::fprintf(stderr, " nonzero=%u\n", nonzero);
-            std::fflush(stderr);
         }
     }
 
@@ -1524,50 +1654,35 @@ struct P2Engine::Impl {
                         bool set_far)
     {
         if (in_exception) {
-            /* A second exception while the first one is still in flight is
-             * legal when the guest has already saved its ELR/SPSR frame: XNU's
-             * IRQ path does exactly that, and a demand fault inside an IRQ
-             * handler must be allowed to run the pmap handler and retry.  Only
-             * a re-entry that repeats at the same ELR/EC is a broken vector
-             * (the classic "Nested panic ... entry count: 111" cascade), so
-             * count repeats and park the vCPU only after the loop is proven. */
-            if (trap_pc == nested_pc && ec == nested_ec) {
-                ++nested_repeats;
-            } else {
-                nested_pc = trap_pc;
-                nested_ec = ec;
-                nested_repeats = 1;
-            }
-            if (nested_repeats > 8) {
+            /* A second exception while the first one is still being handled means
+             * the vector entry itself faulted.  Re-entering the vector is what
+             * produces XNU's "Nested panic ... entry count: 111" cascade and
+             * buries the first fault site, so park the vCPU with a diagnostic. */
             std::fprintf(stderr,
                          "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
-                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u site=%s cur_pc=%llx "
-                         "regs_pc=%llx halted\n",
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u halted\n",
                          cpu_index, ec, iss, (unsigned long long)trap_pc,
                          (unsigned long long)fault_addr, (unsigned long long)vbar,
                          (unsigned long long)sctlr, (unsigned long long)elr,
-                         (unsigned long long)regs->sp, in_exc_kind, exc_site,
-                         (unsigned long long)cur_pc, (unsigned long long)regs->pc);
+                         (unsigned long long)regs->sp, in_exc_kind);
             for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
                 const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
                 std::fprintf(stderr,
                              "xlt:   irq[-%u] intid=%u el=%u elr=%llx spsr=%llx\n", i, r.intid,
                              r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
             }
-            if (exc_log_enabled())
-                dump_fault_walk(fault_addr);
+            dump_fault_walk(fault_addr);
             regs->halted = 1;
             regs->exit_code = 70;
             exit_reason = JitExitReason::kNormal;
             return;
-            }
         }
         const unsigned from_el = current_el();
         const bool from_spx = uses_sp_elx();
         /* First-exception record: keep the very first synchronous/IRQ entries
          * per vCPU so the entry that starts a nested cascade is distinguishable
          * from the suppressed secondaries. */
-        if (exc_prints < 2 && exc_log_enabled()) {
+        if (exc_prints < 2) {
             const uint64_t spsr_now = pack_spsr();
             const uint64_t sp_now = regs->sp;
             const uint64_t sp0 = from_spx ? sp_el0 : sp_now;
@@ -1620,9 +1735,6 @@ struct P2Engine::Impl {
         regs->pc = (vbar & ~0x7ffULL) + offset;
         has_exception = true;
         in_exception = true;
-        /* The fault is delivered: drop any pending record so a later commit at
-         * a block boundary cannot deliver it again. */
-        exit_reason = JitExitReason::kNormal;
     }
 
     void deliver_fault(bool instruction, uint64_t fault_pc, uint64_t address, bool write,
@@ -1639,19 +1751,6 @@ struct P2Engine::Impl {
                     (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
                     (unsigned long long)regs->sp);
         }
-        if (exc_log_enabled() && (fsc & 0x3f) >= 0x04 &&
-            (fsc & 0x3f) <= 0x07 && fault_prints < 3) {
-            std::fprintf(stderr,
-                         "xlt: FAULT-BANK cpu=%u ec=%x fsc=%x pc=%llx far=%llx spsel=%u mmu=%u "
-                         "sp=%llx x0=%llx sp_el0=%llx sp_el1=%llx x29=%llx\n",
-                         cpu_index, ec, fsc & 0x3f, (unsigned long long)fault_pc,
-                         (unsigned long long)address, static_cast<unsigned>(pstate & 1u),
-                         static_cast<unsigned>(sctlr & 1u), (unsigned long long)regs->sp,
-                         (unsigned long long)regs->x[0], (unsigned long long)sp_el0,
-                         (unsigned long long)sp_el1, (unsigned long long)regs->x[29]);
-            fault_prints++;
-        }
-        exc_site = "slow";
         take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
     }
 
@@ -1670,7 +1769,6 @@ struct P2Engine::Impl {
 
     void deliver_illegal_state(uint64_t pc)
     {
-        exc_site = "illegal";
         take_exception(0x0e, 0, pc, 0, false);
     }
 
@@ -1681,17 +1779,7 @@ struct P2Engine::Impl {
         if (exc_prints < 2) {
             const uint64_t spsr_now = pack_spsr();
             const bool spx_now = uses_sp_elx();
-            if (std::getenv("XLT_BANK_LOG") != nullptr)
-                std::fprintf(stderr,
-                         "xlt: IRQ-BANK cpu=%u el=%u spsel=%u mmu=%u vec=%03x sp_el0=%llx "
-                         "sp_el1=%llx sp=%llx elr=%llx\n",
-                         cpu_index, from_el, static_cast<unsigned>(pstate & 1u),
-                         static_cast<unsigned>(sctlr & 1u),
-                         from_el == 0 ? 0x480 : (spx_now ? 0x280 : 0x080),
-                         (unsigned long long)sp_el0, (unsigned long long)sp_el1,
-                         (unsigned long long)regs->sp, (unsigned long long)regs->pc);
             const uint64_t sp_now = regs->sp;
-            if (exc_log_enabled())
             std::fprintf(stderr,
                          "xlt: FIRST-IRQ cpu=%u intid=%u elr=%llx spsr=%llx far=%llx "
                          "sp_el0=%llx sp_el1=%llx vec=%03x el=%u in_exc=%u\n",
@@ -1755,12 +1843,16 @@ struct P2Engine::Impl {
         if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
-            if (!translate(address, false, false, &pa, &fsc)) {
+            WalkExtra extra;
+            if (!translate(address, false, false, &pa, &fsc, -1, &extra)) {
                 last_fault_write = false;
                 last_fault_fsc = fsc;
                 deliver_fault(false, cur_pc, address, false, fsc);
                 return false;
             }
+            /* Warm the JIT SoftTLB as well: the interpreter and translated blocks share the
+             * same translation cache, and a later block must not re-walk a hot page. */
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
             if (!phys_ok(pa, size)) {
                 /* The translation produced a PA that is neither RAM nor a known device.
                  * This is a guest data abort; it must never reach the host address space. */
@@ -1807,12 +1899,14 @@ struct P2Engine::Impl {
         if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
-            if (!translate(address, true, false, &pa, &fsc)) {
+            WalkExtra extra;
+            if (!translate(address, true, false, &pa, &fsc, -1, &extra)) {
                 last_fault_write = true;
                 last_fault_fsc = fsc;
                 deliver_fault(false, cur_pc, address, true, fsc);
                 return false;
             }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
             if (!phys_ok(pa, size)) {
                 last_fault_write = true;
                 last_fault_fsc = 0x06;
@@ -1971,14 +2065,6 @@ struct P2Engine::Impl {
     }
 
     bool execute(const Insn &insn, bool *pc_written);
-    /* A handler may switch threads/continuations without ERET; the next guest entry
-     * therefore cannot inherit the previous handler's exception nesting state. */
-    void clear_exception_state()
-    {
-        in_exception = false;
-        nested_repeats = 0;
-    }
-
     void eret()
     {
         const uint32_t saved = static_cast<uint32_t>(spsr);
@@ -1991,9 +2077,19 @@ struct P2Engine::Impl {
              * The next instruction fetch raises EC=0x0e before it executes. */
             pstate = (pstate & ~(0x3c0u | (1u << 20))) | (saved & 0x3c0u) | (1u << 20);
             regs->nzcv = saved & 0xf0000000u;
+            if (svc_trace_pending && svc_trace) {
+                std::fprintf(stderr,
+                             "xlt: SVC-RET svc=0x%llx x0_in=0x%llx x0_out=0x%llx spsr=0x%llx C=%d "
+                             "illegal=1 elr=0x%llx ttbr0=0x%llx\n",
+                             (unsigned long long)svc_trace_no,
+                             (unsigned long long)svc_trace_x0_in,
+                             (unsigned long long)regs->x[0], (unsigned long long)saved,
+                             (int)((saved >> 29) & 1u), (unsigned long long)elr,
+                             (unsigned long long)svc_trace_ttbr0);
+                svc_trace_pending = false;
+            }
             regs->pc = elr;
             in_exception = false;
-            nested_repeats = 0;
             return;
         }
         /* The interrupted bank was saved at exception entry.  Do NOT save the
@@ -2006,9 +2102,19 @@ struct P2Engine::Impl {
          * EL1h resumes on the same SP_EL1 that the handler epilogue restored. */
         if (target_el == 0 || (target_el == 1 && (saved & 1u) == 0))
             regs->sp = sp_el0;
+        if (svc_trace_pending && svc_trace) {
+            std::fprintf(stderr,
+                         "xlt: SVC-RET svc=0x%llx x0_in=0x%llx x0_out=0x%llx spsr=0x%llx C=%d "
+                         "elr=0x%llx ttbr0=0x%llx\n",
+                         (unsigned long long)svc_trace_no,
+                         (unsigned long long)svc_trace_x0_in,
+                         (unsigned long long)regs->x[0], (unsigned long long)saved,
+                         (int)((saved >> 29) & 1u), (unsigned long long)elr,
+                         (unsigned long long)svc_trace_ttbr0);
+            svc_trace_pending = false;
+        }
         regs->pc = elr;
         in_exception = false;
-        nested_repeats = 0;
     }
 
     bool sysreg_read(uint32_t reg, uint64_t *value) const
@@ -2099,8 +2205,8 @@ struct P2Engine::Impl {
             *value = 0;
             return true;
         /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
-        case 0xc005: /* MPIDR_EL1: RES1 in bit 31, Aff0 = this vCPU (PSCI affinity) */
-            *value = 0x80000000ull | (uint64_t)(cpu_index & 0xffffu);
+        case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31 */
+            *value = 0x80000000ull;
             return true;
         case 0xc020: /* ID_AA64PFR0_EL1 */
             *value = 0x1100000011110012ull;
@@ -2238,14 +2344,27 @@ struct P2Engine::Impl {
             sctlr = value;
             invalidate_tlb();
             return true;
-        case 0xc100:
+        case 0xc100: {
+            /* A TTBR write that only changes the ASID leaves every entry valid: the new
+             * ASID cannot match the old tags, so skip the full flush (Stage 2A-1). */
+            const uint64_t base_mask = 0x0000fffffffff000ULL;
+            const bool base_changed = ((ttbr0 ^ value) & base_mask) != 0;
             ttbr0 = value;
-            invalidate_tlb();
+            /* Only the low half can change with TTBR0; kernel (high-half) entries stay. */
+            if (base_changed)
+                invalidate_tlb_half(false, true, 0);
+            publish_tlb_epoch();
             return true;
-        case 0xc101:
+        }
+        case 0xc101: {
+            const uint64_t base_mask = 0x0000fffffffff000ULL;
+            const bool base_changed = ((ttbr1 ^ value) & base_mask) != 0;
             ttbr1 = value;
-            invalidate_tlb();
+            if (base_changed)
+                invalidate_tlb_half(true, true, 0);
+            publish_tlb_epoch();
             return true;
+        }
         case 0xc102:
             tcr = value;
             invalidate_tlb();
@@ -2442,11 +2561,6 @@ struct P2Engine::Impl {
         const uint64_t stop_pc = stop_env != nullptr ? strtoull(stop_env, nullptr, 0)
                                                      : (~static_cast<uint64_t>(0));
         bool at_block_start = true;
-        /* t328: guest IRQs are delivered at linear-block boundaries only (the start of an
-         * engine call and the dispatch loop between JIT blocks), matching QEMU TCG's
-         * TB-boundary granularity. XLT_IRQ_AT_ANY_PC=1 restores the old behavior of also
-         * taking them at branch targets inside a block. */
-        static const bool irq_any_pc = std::getenv("XLT_IRQ_AT_ANY_PC") != nullptr;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             if (halt_requested() || (stop_env != nullptr && cur_pc == stop_pc)) {
@@ -2456,8 +2570,7 @@ struct P2Engine::Impl {
             }
             timer_update();
             uint32_t irq = 0;
-            if (at_block_start && (count == 0 || irq_any_pc) && (pstate & 0x80u) == 0 &&
-                !in_exception && gic_irq_pending(&irq)) {
+            if (at_block_start && (pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
                 take_irq(irq);
                 continue;
             }
@@ -2558,6 +2671,37 @@ struct P2Engine::Impl {
         return 0;
     }
 
+    uint64_t diag_pte(uint64_t va)
+    {
+        if ((sctlr & 1) == 0)
+            return 0;
+        const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits);
+        uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
+        table &= root_table_base(va_bits, first);
+        uint64_t desc = 0;
+        for (int level = first; level <= 3; level++) {
+            const unsigned shift = 12 + 9 * (3 - level);
+            unsigned index_bits = 9;
+            if (level == first && va_bits < shift + 9)
+                index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(index_bits);
+            uint8_t raw[8];
+            if (read_phys(table + index * 8, 8, raw) != 8)
+                return 0;
+            desc = 0;
+            for (unsigned i = 0; i < 8; i++)
+                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
+            if ((desc & 1) == 0)
+                return desc;
+            if (level == 3 || (desc & 3) == 1)
+                return desc;
+            table = desc & 0x0000fffffffff000ULL;
+        }
+        return desc;
+    }
+
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr_pc, uint64_t fault_addr,
                            bool set_far_flag)
     {
@@ -2566,6 +2710,32 @@ struct P2Engine::Impl {
                                  "sctlr=%016llx\n", cpu_index, ec, iss,
                          (unsigned long long)elr_pc, (unsigned long long)fault_addr,
                          (unsigned long long)sctlr);
+            if (ec == 0x24u && regs != nullptr) {
+                uint64_t ipa = 0;
+                uint32_t ir = 0, ix = 0;
+                uint8_t raw[4] = {};
+                uint64_t insn = 0;
+                const bool elr_read = translate(elr_pc, false, false, &ipa, &ir, 0, nullptr, false);
+                if (elr_read && read_phys(ipa, 4, raw) == 4)
+                    for (unsigned i = 0; i < 4; i++)
+                        insn |= static_cast<uint64_t>(raw[i]) << (8 * i);
+                const bool elr_exec = translate(elr_pc, false, true, &ipa, &ix, 0, nullptr, false);
+                uint64_t fpa = 0;
+                uint32_t fr = 0, fw = 0, fwt = 0;
+                const bool far_read = translate(fault_addr, false, false, &fpa, &fr, 0, nullptr, false);
+                const bool far_write = translate(fault_addr, true, false, &fpa, &fw, 0, nullptr, false);
+                const bool far_write_tlb = translate(fault_addr, true, false, &fpa, &fwt, 0, nullptr, true);
+                std::fprintf(stderr,
+                             "xlt: FAULT_DIAG insn=%08llx elr_r=%d/%x elr_x=%d/%x far_r=%d/%x "
+                             "far_w=%d/%x far_w_tlb=%d/%x pte_elr=%016llx pte_far=%016llx "
+                             "ttbr0=%016llx tcr=%016llx ptw=%llu gen=%llu\n",
+                             (unsigned long long)insn, elr_read, ir, elr_exec, ix,
+                             far_read, fr, far_write, fw, far_write_tlb, fwt,
+                             (unsigned long long)diag_pte(elr_pc),
+                             (unsigned long long)diag_pte(fault_addr),
+                             (unsigned long long)ttbr0, (unsigned long long)tcr,
+                             (unsigned long long)ptw_walk_count, (unsigned long long)generation);
+            }
         exit_reason = JitExitReason::kSyncFault;
         pending_ec = ec;
         pending_iss = iss;
@@ -2588,12 +2758,6 @@ struct P2Engine::Impl {
     {
         if (exit_reason != JitExitReason::kSyncFault)
             return;
-        /* An interpreter-side helper may already have taken the exception
-         * synchronously (deliver_fault); in that case the pending record is
-         * stale and must not be delivered a second time, otherwise the retry
-         * of a demand-fault instruction looks like a nested fault. */
-        if (in_exception)
-            return;
         const uint32_t ec = pending_ec;
         const uint32_t iss = pending_iss;
         const uint64_t trap_pc = pending_elr;
@@ -2611,7 +2775,6 @@ struct P2Engine::Impl {
                     (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
                     (unsigned long long)regs->sp);
         }
-        exc_site = "commit";
         take_exception(ec, iss, trap_pc, fault_addr, set_far_flag);
     }
 
@@ -3002,32 +3165,6 @@ bool P2Engine::has_pending_fault() const
     return impl_->has_pending_fault();
 }
 
-bool P2Engine::probe_translate(uint64_t va, uint64_t *pa, uint32_t *fsc)
-{
-    return impl_->translate(va, false, false, pa, fsc, -1, nullptr, true);
-}
-
-bool P2Engine::probe_read_phys(uint64_t pa, unsigned size, uint64_t *value)
-{
-    if (impl_->host == nullptr || impl_->host->read_mem == nullptr || size > 8)
-        return false;
-    *value = impl_->host->read_mem(impl_->host->opaque, pa, size);
-    return true;
-}
-
-void P2Engine::probe_regs(uint64_t *ttbr0, uint64_t *ttbr1, uint64_t *tcr, uint64_t *sctlr)
-{
-    *ttbr0 = impl_->ttbr0;
-    *ttbr1 = impl_->ttbr1;
-    *tcr = impl_->tcr;
-    *sctlr = impl_->sctlr;
-}
-
-void P2Engine::clear_exception_state()
-{
-    impl_->clear_exception_state();
-}
-
 void P2Engine::make_current()
 {
     g_engine = this;
@@ -3295,6 +3432,31 @@ void P2Engine::tlbi()
     impl_->invalidate_tlb();
 }
 
+uint64_t P2Engine::tlb_flushes() const
+{
+    return impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_flushes : 0;
+}
+
+uint64_t P2Engine::tlb_selective() const
+{
+    return impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_selective : 0;
+}
+
+void P2Engine::tlbi_va(uint64_t va, uint64_t asid, bool all_asids)
+{
+    impl_->invalidate_tlb_va(va, asid, all_asids);
+}
+
+void P2Engine::tlbi_asid(uint64_t asid)
+{
+    impl_->invalidate_tlb_asid(asid);
+}
+
+void P2Engine::tlbi_op(uint32_t raw)
+{
+    impl_->tlbi_op(raw);
+}
+
 bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
 {
     return impl_->mmu_slow_read(address, size, pc, value);
@@ -3505,6 +3667,12 @@ void p2_request_step()
 {
     if (g_engine != nullptr)
         g_engine->request_p2_step();
+}
+
+void p2_tlbi_op(uint32_t raw)
+{
+    if (g_engine != nullptr)
+        g_engine->tlbi_op(raw);
 }
 
 void p2_tlbi()
@@ -3844,9 +4012,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const unsigned lsb = static_cast<unsigned>(op(insn, 3).imm) & (w ? 31 : 63);
         const unsigned bits = w ? 32 : 64;
         const uint64_t mask = mask_width(bits);
-        /* EXTR is concat(Rn:Rm) >> lsb, i.e. (Rn << (bits-lsb)) | (Rm >> lsb). */
-        const uint64_t result =
-            lsb == 0 ? b : (((a & mask) << (bits - lsb)) | ((b & mask) >> lsb));
+        const uint64_t result = lsb == 0 ? b : (((a & mask) >> lsb) | ((b & mask) << (bits - lsb)));
         write(0, result & mask);
         return true;
     }
@@ -5204,10 +5370,24 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             }
         }
         if (insn.opcode == Opcode::kTlbi)
-            invalidate_tlb();
+            tlbi_op(insn.raw);
         return true;
     case Opcode::kSvc: {
         const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;
+        if (std::getenv("XLT_SVC_TRACE") != nullptr && current_el() == 0) {
+            const uint64_t scno = regs->x[16];
+            if (scno == 294u || scno == 536u) {
+                svc_trace = true;
+                svc_trace_pending = true;
+                svc_trace_no = scno;
+                svc_trace_x0_in = regs->x[0];
+                svc_trace_ttbr0 = ttbr0;
+                std::fprintf(stderr,
+                             "xlt: SVC-ENTRY svc=0x%llx x0=0x%llx elr=0x%llx ttbr0=0x%llx\n",
+                             (unsigned long long)scno, (unsigned long long)regs->x[0],
+                             (unsigned long long)(cur_pc + 4), (unsigned long long)ttbr0);
+            }
+        }
         take_exception(0x15, imm, cur_pc + 4, 0, false);
         *pc_written = true;
         return true;
@@ -5223,49 +5403,6 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     default:
         return false;
     }
-}
-
-
-/* t318: one-shot probe for the pmap_enter_pte exclusive pair. Enabled by XLT_PTE_SITE=1 and
- * emitted by the lifter at the two consumer instructions:
- *   0xfffffff00743f1d0  cmp  x8, x9  (x8 = value LDAXR returned, x9 = expected old PTE)
- *   0xfffffff00743f1dc  cbnz w10     (w10 = STLXR status)
- * It prints what the engine's own walk says about x22, the physical contents of that PA and
- * the page-table walk registers, so a stale load can be told apart from a wrong translation. */
-extern "C" void xlt_pte_site_probe(uint64_t pc, uint64_t x22, uint64_t x8, uint64_t x9,
-                                   uint64_t x19, uint64_t w10)
-{
-    static bool done_ldaxr = false;
-    static bool done_stlxr = false;
-    const bool at_ldaxr = pc == 0xfffffff00743f1d0ull;
-    bool &done = at_ldaxr ? done_ldaxr : done_stlxr;
-    if (done)
-        return;
-    done = true;
-
-    P2Engine *engine = g_engine;
-    if (engine == nullptr) {
-        std::fprintf(stderr, "xlt: PTE-SITE pc=%llx no active engine\n",
-                     (unsigned long long)pc);
-        return;
-    }
-    uint64_t pa = 0;
-    uint32_t fsc = 0;
-    const bool ok = engine->probe_translate(x22, &pa, &fsc);
-    uint64_t content = 0;
-    const bool have = ok && engine->probe_read_phys(pa, 8, &content);
-    uint64_t ttbr0 = 0, ttbr1 = 0, tcr = 0, sctlr = 0;
-    engine->probe_regs(&ttbr0, &ttbr1, &tcr, &sctlr);
-    std::fprintf(stderr,
-                 "xlt: PTE-SITE %s pc=%llx x22=%llx x8=%llx x9=%llx x19=%llx w10=%llx "
-                 "walk_ok=%d pa=%llx fsc=%x content=%llx have=%d ttbr0=%llx ttbr1=%llx "
-                 "tcr=%llx sctlr=%llx\n",
-                 at_ldaxr ? "ldaxr" : "stlxr", (unsigned long long)pc,
-                 (unsigned long long)x22, (unsigned long long)x8, (unsigned long long)x9,
-                 (unsigned long long)x19, (unsigned long long)w10, ok ? 1 : 0,
-                 (unsigned long long)pa, fsc, (unsigned long long)content, have ? 1 : 0,
-                 (unsigned long long)ttbr0, (unsigned long long)ttbr1,
-                 (unsigned long long)tcr, (unsigned long long)sctlr);
 }
 
 } // namespace xlt

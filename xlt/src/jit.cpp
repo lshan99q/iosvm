@@ -266,6 +266,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_record_align_fault", &xlt_record_align_fault);
         add_symbol("xlt_request_p2_step", &xlt_request_p2_step);
         add_symbol("xlt_tlbi", &xlt_tlbi);
+        add_symbol("xlt_tlbi_op", &xlt_tlbi_op);
         add_symbol("xlt_ic_invalidate", &xlt_ic_invalidate);
         add_symbol("xlt_ic_ivau", &xlt_ic_ivau);
         add_symbol("xlt_mmu_excl_reserve", &xlt_mmu_excl_reserve);

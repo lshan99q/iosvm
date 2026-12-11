@@ -352,31 +352,6 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
                 const int64_t hi = (int64_t)((1ull << (dbits - 1)) - 1);
                 v = static_cast<uint64_t>(z < lo ? lo : z > hi ? hi : z) & dm;
             }
-        } else if (op == 16) { /* uqshl (immediate): unsigned saturating left shift */
-            if (shift == 0)
-                v = x & dm;
-            else if (shift >= dbits)
-                v = dm;
-            else
-                v = (x >> (dbits - shift)) != 0 ? dm : (x << shift) & dm;
-        } else if (op == 17) { /* sqshl (immediate): signed saturating left shift */
-            const int64_t lo = -(int64_t)(1ull << (dbits - 1));
-            const int64_t hi = (int64_t)((1ull << (dbits - 1)) - 1);
-            if (shift == 0)
-                v = x & dm;
-            else if (sx > (hi >> shift))
-                v = (uint64_t)hi & dm;
-            else if (sx < (lo >> shift))
-                v = (uint64_t)lo & dm;
-            else
-                v = (uint64_t)(sx << shift) & dm;
-        } else if (op == 18) { /* sqshlu (immediate): signed in, unsigned saturating out */
-            if (sx <= 0)
-                v = 0;
-            else if (shift == 0)
-                v = x & dm;
-            else
-                v = (uint64_t)sx > (dm >> shift) ? dm : ((uint64_t)sx << shift) & dm;
         } else { /* sri: keep the top shift bits of the destination, insert src >> shift */
             const uint64_t low = dbits >= shift ? ((1ull << (dbits - shift)) - 1ull) : 0ull;
             v = (lane(old, di, dst_eb) & ~low) | ((x >> shift) & low);
@@ -400,51 +375,17 @@ void xlt_vec_shift_reg(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
         const uint64_t x = lane(a, i, eb);
         const int64_t sx = sext(x, eb);
         uint64_t v;
-        const uint64_t em = lane_mask(eb);
-        if (op <= 1) {
-            if (s >= 0) {
-                v = static_cast<unsigned>(s) >= bits ? 0 : (x << s) & em;
-            } else if (op == 1) { /* sshl: arithmetic right shift, sign-fill on saturation */
-                const unsigned n = static_cast<unsigned>(-s);
-                if (n >= bits)
-                    v = (sx < 0) ? em : 0;
-                else
-                    v = static_cast<uint64_t>(sx >> n) & em;
-            } else { /* ushl: logical right shift, zero on saturation */
-                const unsigned n = static_cast<unsigned>(-s);
-                v = n >= bits ? 0 : (x >> n) & em;
-            }
-        } else { /* sqshl/uqshl/sq(r)shl/uq(r)shl (register) */
-            const bool sgn = op == 2 || op == 4;
-            const bool rnd = op >= 4;
-            const int64_t lo = -(int64_t)(1ull << (bits - 1));
-            const int64_t hi = (int64_t)((1ull << (bits - 1)) - 1);
-            if (s >= 0) {
-                if (sgn) {
-                    const int64_t q = sx;
-                    const int64_t r = q > (hi >> s) ? hi : q < (lo >> s) ? lo : (int64_t)((uint64_t)q << s);
-                    v = (uint64_t)r & em;
-                } else {
-                    const uint64_t q = x;
-                    v = q > (em >> s) ? em : (q << s) & em;
-                }
-            } else {
-                const unsigned n = static_cast<unsigned>(-s);
-                if (n >= bits) {
-                    v = sgn ? ((sx < 0) ? em : 0) : 0;
-                } else if (rnd) {
-                    if (sgn) {
-                        int64_t q = (sx + (int64_t)(1ull << (n - 1))) >> n;
-                        q = q < lo ? lo : q > hi ? hi : q;
-                        v = (uint64_t)q & em;
-                    } else {
-                        uint64_t q = (x + (1ull << (n - 1))) >> n;
-                        v = q > em ? em : q;
-                    }
-                } else {
-                    v = sgn ? (static_cast<uint64_t>(sx >> n) & em) : ((x >> n) & em);
-                }
-            }
+        if (s >= 0) {
+            v = static_cast<unsigned>(s) >= bits ? 0 : (x << s) & lane_mask(eb);
+        } else if (op == 1) { /* sshl: arithmetic right shift, sign-fill on saturation */
+            const unsigned n = static_cast<unsigned>(-s);
+            if (n >= bits)
+                v = (sx < 0) ? lane_mask(eb) : 0;
+            else
+                v = static_cast<uint64_t>(sx >> n) & lane_mask(eb);
+        } else { /* ushl: logical right shift, zero on saturation */
+            const unsigned n = static_cast<unsigned>(-s);
+            v = n >= bits ? 0 : (x >> n) & lane_mask(eb);
         }
         put_lane(d, i, eb, v);
     }

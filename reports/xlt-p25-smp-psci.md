@@ -156,13 +156,3 @@ trace（可选）：`XLT_HVC_TRACE=1` 加在 boot.sh 前，stderr 在 `<out>/qem
     合入后建议按第 6 节命令复跑一次。
 - worktree：`/data3/xlt-work/t352/wt`（`5f60c1b`）与 `/data3/xlt-work/t352/wt-7b`（`7b28244`）
 - 日志：`/data3/xlt-logs/t352/`（smp2-base、smp2-fix、smp4-fix、smp2-fix2、edk2-smp*、smp1-fix）
-
-## 8. 复现注意（t356，2026-12-10）
-
-默认的共享 RAM 镜像 `xlt/qemu/p2/boot.sh`（`$assets/ram.img`，即
-`/home/lshan/xlt/p2-fixtures/boot/ram.img`）**不能与其他 QEMU 并发使用**：`memory-backend-file,share=on`
-会让两个 VM 映射同一份 guest RAM。另一个 12G 运行在写这份文件时，`-M xlt` 的 EDK2 会稳定死在
-`Synchronous Exception at 0x7BBD51A8`（ArmCpuDxe ASSERT），与 MPIDR 修复无关。
-
-本次 t356 冒烟改用每次运行独立的 12 GiB 稀疏镜像（`--ram-img /data3/xlt-work/t356/ram-<tag>.img`，
-`truncate -s 12884901888`）后，同一二进制 2/2、4/4 一次通过。复跑 SMP 冒烟请沿用独立镜像。

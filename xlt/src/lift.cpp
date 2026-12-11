@@ -98,6 +98,10 @@ struct Region {
     Value *ram_base = nullptr;
     Value *tlb_base = nullptr;
     Value *tlb_epoch = nullptr;
+    /* Current ASID << 52 for each TTBR half; the SoftTLB tag carries the half's ASID so a
+     * process switch (ASID change) does not have to flush the other half. */
+    Value *asid_lo = nullptr;
+    Value *asid_hi = nullptr;
     Value *tlb_hits_ptr = nullptr;
 
     AllocaInst *a_x[31] = {};
@@ -923,6 +927,18 @@ Value *buildCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va_p
     return r.B.CreateOr(va_page, cross);
 }
 
+/* The SoftTLB tag carries the ASID of the TTBR half that owns the VA.  Selecting the half at
+ * probe time keeps translated blocks ASID-agnostic: a process switch only invalidates the
+ * entries whose tag carries the retired ASID (TTBR0), never the kernel half (TTBR1). */
+Value *select_asid_bits(Region &r, Value *addr)
+{
+    if (r.asid_lo == nullptr || r.asid_hi == nullptr)
+        return c64(r, 0);
+    Value *is_hi = r.B.CreateICmp(llvm::CmpInst::ICMP_UGE, addr,
+                                  c64(r, 0x8000000000000000ULL));
+    return r.B.CreateSelect(is_hi, r.asid_hi, r.asid_lo);
+}
+
 /* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
  * Returns (hit_i1, entry_ptr, va_page). */
 std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned span_bytes,
@@ -937,6 +953,8 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
     Value *va_page = nullptr;
     Value *cmp_tag = buildCmpTag(r, addr, span_bytes, &va_page);
+    if (r.asid_lo != nullptr)
+        cmp_tag = r.B.CreateOr(cmp_tag, select_asid_bits(r, addr));
     Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
     if (is_write && notify_exclusive) {
         GlobalVariable *active = externSym(r, "xlt_excl_active", i32T(r));
@@ -1510,15 +1528,6 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     auto read = [&](unsigned i) { return readRegRef(r, op(i).reg); };
     auto write = [&](unsigned i, Value *v) { writeRegRef(r, op(i).reg, v); };
 
-    /* t318: XLT_PTE_SITE=1 emits a one-shot probe at the two consumer instructions of the
-     * pmap_enter_pte LDAXR/STLXR pair (cmp x8,x9 / cbnz w10 after stlxr). */
-    if (std::getenv("XLT_PTE_SITE") != nullptr &&
-        (pc == 0xfffffff00743f1d0ull || pc == 0xfffffff00743f1dcull)) {
-        Function *probe = declFn(r, "xlt_pte_site_probe", r.B.getVoidTy(),
-                                 {i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r)});
-        r.B.CreateCall(probe, {c64(r, pc), read(22), read(8), read(9), read(19), read(10)});
-    }
-
     switch (insn.opcode) {
     // --- no-ops / cache / barriers / system ---------------------------------
     case Opcode::kNop:
@@ -1543,8 +1552,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     case Opcode::kTlbi:
         if (r.jit_mmu) {
-            Function *f = declFn(r, "xlt_tlbi", b.getVoidTy(), {});
-            b.CreateCall(f, {});
+            /* Pass the raw instruction so the engine can keep VAE1/ASIDE1 selective
+             * and only fall back to a full flush for the broadcast/invalidate-all forms. */
+            Function *f = declFn(r, "xlt_tlbi_op", b.getVoidTy(), {i32T(r)});
+            b.CreateCall(f, {c32(r, insn.raw)});
             emitExit(r, c64(r, pc + 4));
             return true;
         }
@@ -3893,6 +3904,10 @@ void buildEntry(Region &r, uint64_t entry_pc)
         r.tlb_base = tbl_off == 0 ? ts : r.B.CreateGEP(i8T(r), ts, c64(r, tbl_off));
         Value *ep_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_epoch)));
         r.tlb_epoch = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        Value *ap_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift)));
+        Value *aphi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift_hi)));
+        r.asid_lo = r.B.CreateAlignedLoad(i64T(r), ap_ptr, Align(8));
+        r.asid_hi = r.B.CreateAlignedLoad(i64T(r), aphi_ptr, Align(8));
         if (r.tlb_hits_addr != nullptr) {
             r.tlb_hits_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_hits)));
         }

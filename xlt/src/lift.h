@@ -79,6 +79,7 @@ void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far
 void xlt_record_align_fault(uint64_t pc, uint64_t addr, uint32_t is_write);
 void xlt_request_p2_step();
 void xlt_tlbi();
+void xlt_tlbi_op(uint32_t raw);
 void xlt_ic_invalidate();
 uint32_t xlt_ic_ivau(uint64_t va);
 void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);

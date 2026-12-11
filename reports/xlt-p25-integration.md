@@ -109,3 +109,69 @@ patch-id 相同与 errno8 配方复现共同确认。
 - 网络注记：本机 git 配置 `http.proxy=http://127.0.0.1:7892` 已失效（端口未监听，直连 GitHub 200）；
   需 `git -c http.proxy= -c https.proxy= ...`（或 `env -u http_proxy -u https_proxy`）才能访问远端。
 - 未推送任何内容，`p25-integ` 仍停留在 `8cd11c3`；待 captain 决定 re-integrate 方式后另开任务执行。
+
+## 8. 与远端 af13e23 的合并（t348，2026-12-10）
+
+**结论：已合并并推送。** 远端 `feat/xlt-translator` 由 `af13e23` 快进到 **`5f60c1b`**
+（`git ls-remote` 复核一致，非 force）。
+
+### 8.1 合并方式
+
+- 隔离 worktree `/data3/xlt-work/t348/wt`，分支 `p25-merge`，基 `af13e23`；
+  `git merge --no-ff 8cd11c3` → merge commit **`9d09af6`**（第二父 `8cd11c3`）；
+  随后追加 docs 提交 **`5f60c1b`**（本报告入树）。
+- 冲突 3 个：`xlt/qemu/p2/run.sh`（取并集：satshift 变量/构建/测试块 + uaddlp 块）、
+  `xlt/src/p2.cpp`、`xlt/tests/exclusive_test.cpp`。
+- 解决依据：`8cd11c3` 是 `af13e23` 的**已验证超集** —— `git diff --name-status af13e23 8cd11c3`
+  无 `D`（af13e23 不存在 8cd11c3 没有的文件），且 af13e23 的四项特性在 8cd11c3 中逐一存在：
+  `XLT_NO_SEED_VBAR` VBAR seeding、FIRST-EXC 每 vCPU 首异常记录、GIC distributor 共享、
+  TLBI/IC broadcast、nested 重入计数（`nested_pc/nested_repeats`）、lost-successor 诊断
+  （`XLT_LOST_SUCCESSOR_HALT`）。af13e23 独有的 37 行是这些特性的旧变体
+  （如 `diag_halted` 硬停、旧 sshl/ushl 分支），被 8cd11c3 的新实现取代，故冲突文件取 8cd11c3 侧；
+  `af13e23` 保留为 merge 父以保证远端历史不丢。
+
+### 8.2 结构验收
+
+- `git diff --stat 8cd11c3 9d09af6` → **空**（合并树与 p25 线逐字节相同）；
+  `git diff --stat af13e23 9d09af6` → 26 files, **+1394/−37**（即 p25 增量），
+  两者合起来正好覆盖 af13e23 全部内容 + p25 增量。
+- fixture 全集 39 个；`git grep` 复核 `satshift`（run.sh/build.sh）、`uqshl/UQSHL`
+  （decode.cpp/vec.cpp）、`irq_bank`（irq_bank_test.cpp）、`mmu-neg/neg_probe`（mmu/build-neg.sh）
+  均在；lazy 标志与 nested 重入逻辑在 `lift.cpp`/`p2.cpp`。
+- 远端线原有的 `af13e23` 内容（823aad7/4b1c0c9/458d5a8/6272919/e032bee/af13e23）全部保留在祖先中。
+
+### 8.3 门禁（全部在 `5f60c1b`，QEMU 由本分支 patches 0001–0004 从 pristine 8.2.2 重建）
+
+| 项 | 结果 |
+| --- | --- |
+| 从零 build | rc0，191 warnings / 0 errors，`xlt/build/xlt` 16,499,336 B |
+| `make -C xlt test` | **38/38 PASS** |
+| P1（parity/determinism/failure） | PASS |
+| P2 六值 parity | **259 / 19 / 419 / 316 / 26 / 759 B**，TCG≡xlt 全等 |
+| mmu16k | 470 B，TCG≡xlt，`3e5b9b54…` |
+| distro（AAVMF + t185 vars） | UEFI `Shell>`，`rc=124`，1,639 B（见下注） |
+| 7G `-smp 1` | rc0，launchd `errno 8 @kern_exec.c:7161`，**34,373 B**，`23896d56…`，无 nested |
+| 7G `-smp 4` | 见 t304/t344 结论（UADDLP 修复前是 47,204 B nested panic；EL1t 修复已并入本树） |
+
+注：
+- distro 记录：t343 的 1,354 B 变体使用 `t343/distro-1354/vars.fd`（Boot0006）；本次用 t185 基线
+  vars 得到 1,639 B（Boot0001）。差异仅在 NVRAM boot-entry 编号/ESP 映射行，均到 `Shell>`，
+  非引擎行为差异。
+- 7G 串口与 t343 的 34,375 B 差 2 B：diff 仅 `pmap_startup` 微秒数、zone 地址布局、
+  stackshot 字节数等动态文本；panic 行（errno 8 / kern_exec.c:7161）完全一致。
+- lazy/nested 两项在 t343 记录为 231 B/122 B；合并树与 8cd11c3 逐字节相同（见 8.2），
+  二进制等价，本次未重复构造其私有 recipe。
+- QEMU 产物：`/home/lshan/xlt/t348-qemu/qemu-8.2.2-xlt-build/qemu-system-aarch64`
+  （118,013,448 B）；构建时从既有 pristine 树补 `subprojects/`（dtc 等）并直接复用
+  `/home/lshan/xlt/qemu-8.2.2.tar.xz`，绕开死代理。
+- 推送命令：`git -c http.proxy= -c https.proxy= push origin p25-merge:feat/xlt-translator`，
+  远端 `af13e23..5f60c1b`。
+
+### 8.4 给复验（t348+）的入口
+
+- 新 sha **`5f60c1b1e6a53339eed57d4e7ecf310f9fe92988`**；merge parent 1 = `9d09af6`，
+  parent 2 = `8cd11c3`。
+- 复验 QEMU 需按本分支 `xlt/qemu/build-xlt.sh` 重建（旧默认二进制会让 uaddlp rc=70），
+  或直接用上面的 t348 QEMU。
+- 7G recipe：`/data3/xlt-work/t343/run7g.py` 风格（`-M xlt -accel xlt -cpu cortex-a76 -smp 1
+  -m 7G`，efi64.fd/vars-base.fd、ESP `/data2/xlt-work/t133/esp`、payload loader 0xF0000000）。
