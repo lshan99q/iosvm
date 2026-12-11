@@ -214,6 +214,11 @@ class P2Engine
 
     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
     static bool is_device_window(uint64_t addr, unsigned size);
+    /* Host-provided MMIO windows (xlt_host_ops.mmio_regions) when the embedding machine
+     * installed them; falls back to the built-in -M xlt map otherwise.  The flat (MMU-off)
+     * JIT trampolines route through this so an embedding accelerator can hand the engine a
+     * machine-specific device map. */
+    bool device_window(uint64_t addr, unsigned size) const;
     void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
     bool has_pending_fault() const;
 

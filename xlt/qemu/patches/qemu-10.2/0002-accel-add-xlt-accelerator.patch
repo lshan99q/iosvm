@@ -1,0 +1,982 @@
+diff --git a/accel/xlt/meson.build b/accel/xlt/meson.build
+new file mode 100644
+index 0000000..e3d2d20
+--- /dev/null
++++ b/accel/xlt/meson.build
+@@ -0,0 +1,3 @@
++xlt_ss = ss.source_set()
++xlt_ss.add(when: 'CONFIG_XLT', if_true: [files('xlt-accel-ops.c'), xlt])
++specific_ss.add_all(xlt_ss)
+diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
+new file mode 100644
+index 0000000..a7b2919
+--- /dev/null
++++ b/accel/xlt/xlt-accel-ops.c
+@@ -0,0 +1,967 @@
++/*
++ * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
++ *
++ * The xlt translator executes AArch64 guest code on x86-64 hosts.  This file is the
++ * QEMU-side glue: it registers the accelerator, runs one vCPU thread that drives the
++ * xlt engine slice by slice, and implements the host callbacks the engine needs:
++ *
++ *   - guest physical memory outside the engine's flat RAM window -> AddressSpace
++ *   - AArch64 system registers                                -> ARM cpregs
++ *   - MMIO (GICv3, PL011/16550, PCIe ECAM, ...)               -> AddressSpace
++ *   - IRQ/FIQ delivery                                        -> xlt_engine_set_irq_level()
++ *   - PSCI (HVC conduit)                                      -> QEMU runstate
++ *   - CNTVCT_EL0                                              -> QEMU virtual clock
++ *
++ * The engine has one flat RAM window (it JITs straight-line code against a host pointer)
++ * and any number of MMIO windows.  The window is chosen at the first vCPU execution from
++ * the memory region containing the reset PC, because that is where the guest starts
++ * executing; every other flattened range is registered as MMIO so the engine's physical
++ * accesses go through address_space_rw().
++ *
++ * M1.3 scope: one executing vCPU (cpu0).  Secondary CPUs get a parked QEMU vCPU thread so
++ * that `-smp` still initialises, but they do not execute guest code yet.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/accel.h"
++#include "qemu/error-report.h"
++#include "qemu/guest-random.h"
++#include "qemu/host-utils.h"
++#include "qemu/int128.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/rcu.h"
++#include "qemu/thread.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++
++#include "hw/core/cpu.h"
++#include "hw/boards.h"
++
++#include "system/address-spaces.h"
++#include "system/xlt.h"
++#include "system/cpus.h"
++#include "system/memory.h"
++#include "system/runstate.h"
++
++#include "exec/hwaddr.h"
++#include "exec/memattrs.h"
++
++#include "accel/accel-cpu-ops.h"
++#include "accel/accel-ops.h"
++
++/* target/arm: the accel is built into the per-target library, so the target's
++ * include directory is on the search path (see accel/xlt/meson.build). */
++#include "cpu.h"
++#include "cpregs.h"
++#include "internals.h"
++
++#include "libxlt_c.h"
++
++#define XLT_MAX_WINDOWS    512
++#define XLT_MAX_VCPUS      64
++#define XLT_DEFAULT_SLICE  200000
++#define XLT_DEFAULT_TIME_NS (1000000000ULL / 24000000ULL)
++
++/* ------------------------------------------------------------------------------------ */
++/* State                                                                                 */
++/* ------------------------------------------------------------------------------------ */
++
++typedef struct XltVcpuState {
++    xlt_cpu_regs regs;
++    bool added;                 /* registered with the engine */
++    bool irq_level;             /* last level pushed into the engine */
++    bool fiq_level;
++    bool line_valid;
++} XltVcpuState;
++
++struct XltAccelState {
++    AccelState parent_obj;
++
++    xlt_engine *engine;
++    xlt_host_ops cops;          /* must outlive the engine */
++    xlt_mmio_region windows[XLT_MAX_WINDOWS];
++    unsigned num_windows;
++
++    XltVcpuState vcpu[XLT_MAX_VCPUS];
++    unsigned max_cpus;
++
++    uint64_t ram_base;
++    uint64_t ram_size;
++    uint64_t slice_budget;
++    uint64_t cntfrq_hz;
++    uint64_t cntvct_base_ns;    /* CLOCK_MONOTONIC origin of the engine's 62.5 MHz counter */
++
++    bool engine_ready;
++    bool engine_failed;
++    bool started;               /* at least one slice has run */
++    bool need_reset;            /* guest reset: reload state before the next slice */
++    bool shutdown;              /* PSCI SYSTEM_OFF/RESET requested */
++    ShutdownCause shutdown_cause;
++    bool boot_logged;
++    bool warned_sysreg;
++};
++
++#define TYPE_XLT_ACCEL "xlt-accel"
++OBJECT_DECLARE_SIMPLE_TYPE(XltAccelState, XLT_ACCEL)
++
++/* Only cpu0 runs guest code in M1.3, so the engine's process-wide "current engine"
++ * pointer always belongs to this accelerator's engine while a slice runs. */
++static XltAccelState *xlt_accel_singleton;
++bool xlt_allowed;
++
++
++static XltAccelState *xlt_state(void)
++{
++    return xlt_accel_singleton;
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Helpers                                                                               */
++/* ------------------------------------------------------------------------------------ */
++
++static uint32_t xlt_sysreg_key(uint32_t sysreg)
++{
++    /* CP_REG_AA64_MASK | CP_REG_ARM64_SYSREG, see target/arm/kvm-consts.h.  The engine
++     * passes the 16-bit ARM64 SYSREG field layout verbatim. */
++    return 0x10130000u | (sysreg & 0xffffu);
++}
++
++static void xlt_bql_lock_if_needed(bool *took)
++{
++    *took = !bql_locked();
++    if (*took) {
++        bql_lock();
++    }
++}
++
++static void xlt_bql_unlock_if_needed(bool took)
++{
++    if (took) {
++        bql_unlock();
++    }
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Register state <-> CPUARMState                                                        */
++/* ------------------------------------------------------------------------------------ */
++
++static void xlt_save_regs(XltAccelState *s, CPUState *cs)
++{
++    ARMCPU *cpu = ARM_CPU(cs);
++    CPUARMState *env = &cpu->env;
++    xlt_cpu_regs *r = &s->vcpu[0].regs;
++    int i;
++
++    for (i = 0; i < 31; i++) {
++        env->xregs[i] = r->x[i];
++    }
++    env->pc = r->pc;
++    env->NF = (r->nzcv >> 31) & 1;
++    env->ZF = (r->nzcv >> 30) & 1;
++    env->CF = (r->nzcv >> 29) & 1;
++    env->VF = (r->nzcv >> 28) & 1;
++    /* The guest line state is authoritative in the CPU interface, not here. */
++}
++
++static void xlt_load_regs(XltAccelState *s, CPUState *cs)
++{
++    ARMCPU *cpu = ARM_CPU(cs);
++    CPUARMState *env = &cpu->env;
++    xlt_cpu_regs *r = &s->vcpu[0].regs;
++    int i;
++
++    for (i = 0; i < 31; i++) {
++        r->x[i] = env->xregs[i];
++    }
++    r->pc = env->pc;
++    r->nzcv = ((env->NF & 1) << 31) | ((env->ZF & 1) << 30) |
++              ((env->CF & 1) << 29) | ((env->VF & 1) << 28);
++    r->halted = 0;
++    r->exit_code = 0;
++    /* SP: the engine starts the boot CPU in EL1h (reset_for_cpu_on), i.e. SP_EL1. */
++    r->sp = (env->pstate & 0x1f) == PSTATE_MODE_EL1t ? env->sp_el[0] : env->sp_el[1];
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Host callbacks                                                                        */
++/* ------------------------------------------------------------------------------------ */
++
++static void xlt_accel_fatal(void *opaque, const char *message, int exit_code)
++{
++    error_report("xlt: fatal: %s", message);
++    exit(exit_code == 0 ? 1 : exit_code);
++}
++
++static uint64_t xlt_accel_read_mem(void *opaque, uint64_t addr, unsigned size)
++{
++    XltAccelState *s = opaque;
++    uint64_t value = 0;
++    MemTxResult res;
++    bool took;
++
++    (void)s;
++
++    if (size != 1 && size != 2 && size != 4 && size != 8) {
++        size = 4;
++    }
++    xlt_bql_lock_if_needed(&took);
++    res = address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
++                           &value, size, false);
++    xlt_bql_unlock_if_needed(took);
++    if (res != MEMTX_OK) {
++        if (res != MEMTX_DECODE_ERROR) {
++            qemu_log_mask(LOG_GUEST_ERROR, "xlt: read %u@0x%" PRIx64 " failed (%d)\n",
++                          size, addr, res);
++        }
++        return 0;
++    }
++    return value;
++}
++
++static void xlt_accel_write_mem(void *opaque, uint64_t addr, uint64_t value,
++                                unsigned size)
++{
++    XltAccelState *s = opaque;
++    MemTxResult res;
++    bool took;
++
++    (void)s;
++
++    if (size != 1 && size != 2 && size != 4 && size != 8) {
++        size = 4;
++    }
++    xlt_bql_lock_if_needed(&took);
++    res = address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
++                           &value, size, true);
++    xlt_bql_unlock_if_needed(took);
++    if (res != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR, "xlt: write %u@0x%" PRIx64 " failed (%d)\n",
++                      size, addr, res);
++    }
++}
++
++static uint64_t xlt_accel_read_sysreg(void *opaque, uint32_t reg)
++{
++    XltAccelState *s = opaque;
++    CPUState *cs = current_cpu;
++    uint32_t key;
++    const ARMCPRegInfo *ri;
++    CPUARMState *env;
++    uint64_t value = 0;
++    bool took;
++
++    if (cs == NULL) {
++        return 0;
++    }
++    env = cpu_env(cs);
++    key = xlt_sysreg_key(reg);
++
++    xlt_bql_lock_if_needed(&took);
++    ri = ARMCPRegTable_cget(ARM_CPU(cs)->cp_regs, key);
++    if (ri != NULL) {
++        if (ri->type & ARM_CP_CONST) {
++            value = ri->resetvalue;
++        } else if (!cpreg_field_is_64bit(ri)) {
++            /* 32-bit guest accessor of a 64-bit field. */
++            value = (uint32_t)read_raw_cp_reg(env, ri);
++        } else {
++            value = read_raw_cp_reg(env, ri);
++        }
++    } else if (!s->warned_sysreg) {
++        s->warned_sysreg = true;
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xlt: unknown system register read 0x%04x (ignored)\n", reg);
++    }
++    xlt_bql_unlock_if_needed(took);
++    return value;
++}
++
++static void xlt_accel_write_sysreg(void *opaque, uint32_t reg, uint64_t value)
++{
++    XltAccelState *s = opaque;
++    CPUState *cs = current_cpu;
++    uint32_t key;
++    const ARMCPRegInfo *ri;
++    CPUARMState *env;
++    bool took;
++
++    if (cs == NULL) {
++        return;
++    }
++    env = cpu_env(cs);
++    key = xlt_sysreg_key(reg);
++
++    xlt_bql_lock_if_needed(&took);
++    ri = ARMCPRegTable_cget(ARM_CPU(cs)->cp_regs, key);
++    if (ri != NULL) {
++        if (!(ri->type & ARM_CP_CONST)) {
++            if (!cpreg_field_is_64bit(ri)) {
++                value = (uint32_t)value;
++            }
++            if (ri->raw_writefn) {
++                ri->raw_writefn(env, ri, value);
++            } else if (ri->writefn) {
++                ri->writefn(env, ri, value);
++            } else {
++                raw_write(env, ri, value);
++            }
++        }
++    } else if (!s->warned_sysreg) {
++        s->warned_sysreg = true;
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xlt: unknown system register write 0x%04x (ignored)\n", reg);
++    }
++    xlt_bql_unlock_if_needed(took);
++}
++
++static void xlt_accel_semihost(void *opaque, xlt_cpu_regs *regs)
++{
++    (void)opaque;
++    (void)regs;
++    /* HLT #0xf000: the CLI fixture uses it for output.  QEMU has real devices, so the
++     * call is a no-op and the guest carries on (P1 behaviour). */
++}
++
++static uint64_t xlt_accel_cntvct(void *opaque)
++{
++    XltAccelState *s = opaque;
++    struct timespec ts;
++    uint64_t now;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    now = (uint64_t)ts.tv_sec * NANOSECONDS_PER_SECOND + (uint64_t)ts.tv_nsec;
++    if (s->cntvct_base_ns == 0) {
++        s->cntvct_base_ns = now;
++    }
++    /* The engine's P2 timer model is CLOCK_MONOTONIC/16 (62.5 MHz) and answers CNTFRQ_EL0 =
++     * 62500000 itself, so the JIT's inline counter read must return ticks in that same
++     * domain: QEMU's virtual-clock ticks (gt_cntfrq, 24 MHz on vresearch101) would make the
++     * two paths disagree and the guest's timebase 2.6x wrong.  M1.5 replaces this with the
++     * machine timer + host IRQ injection. */
++    return (now - s->cntvct_base_ns) / 16u;
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* PSCI (HVC conduit)                                                                    */
++/* ------------------------------------------------------------------------------------ */
++
++#define PSCI_0_2_FN_BASE         0x84000000ULL
++#define PSCI_0_2_FN64_BASE       0xc4000000ULL
++#define PSCI_0_2_FN_VERSION      0x84000000ULL
++#define PSCI_0_2_FN_CPU_SUSPEND  0x84000001ULL
++#define PSCI_0_2_FN_CPU_OFF      0x84000002ULL
++#define PSCI_0_2_FN_CPU_ON       0x84000003ULL
++#define PSCI_0_2_FN_AFFINITY_INFO 0x84000004ULL
++#define PSCI_0_2_FN_MIGRATE_INFO_TYPE 0x84000006ULL
++#define PSCI_0_2_FN_SYSTEM_OFF   0x84000008ULL
++#define PSCI_0_2_FN_SYSTEM_RESET 0x84000009ULL
++#define PSCI_0_2_FN_FEATURES     0x8400000aULL
++#define PSCI_0_2_FN64_CPU_SUSPEND 0xc4000001ULL
++#define PSCI_0_2_FN64_CPU_ON     0xc4000003ULL
++#define PSCI_0_2_FN64_AFFINITY_INFO 0xc4000004ULL
++
++#define PSCI_RET_SUCCESS         0
++#define PSCI_RET_NOT_SUPPORTED   (-1)
++#define PSCI_RET_INVALID_PARAMS  (-2)
++#define PSCI_RET_ALREADY_ON      (-4)
++
++static void xlt_do_psci(XltAccelState *s, xlt_cpu_regs *regs)
++{
++    uint64_t fn = regs->x[0];
++    uint64_t ret = PSCI_RET_NOT_SUPPORTED;
++
++    switch (fn) {
++    case PSCI_0_2_FN_VERSION:
++        ret = 0x00010001ULL;
++        break;
++    case PSCI_0_2_FN_FEATURES:
++        switch (regs->x[1]) {
++        case PSCI_0_2_FN_CPU_SUSPEND:
++        case PSCI_0_2_FN64_CPU_SUSPEND:
++        case PSCI_0_2_FN_CPU_OFF:
++        case PSCI_0_2_FN_AFFINITY_INFO:
++        case PSCI_0_2_FN64_AFFINITY_INFO:
++        case PSCI_0_2_FN_MIGRATE_INFO_TYPE:
++        case PSCI_0_2_FN_SYSTEM_OFF:
++        case PSCI_0_2_FN_SYSTEM_RESET:
++            ret = PSCI_RET_SUCCESS;
++            break;
++        default:
++            ret = PSCI_RET_NOT_SUPPORTED;
++            break;
++        }
++        break;
++    case PSCI_0_2_FN_CPU_SUSPEND:
++    case PSCI_0_2_FN64_CPU_SUSPEND:
++        ret = PSCI_RET_SUCCESS;
++        break;
++    case PSCI_0_2_FN_CPU_OFF:
++        /* Park this vCPU; QEMU keeps the CPU stopped until a reset. */
++        info_report("xlt: PSCI CPU_OFF");
++        regs->halted = 1;
++        ret = PSCI_RET_SUCCESS;
++        break;
++    case PSCI_0_2_FN_CPU_ON:
++    case PSCI_0_2_FN64_CPU_ON:
++        /* M1.3 runs cpu0 only; secondary cores are not modelled yet. */
++        info_report("xlt: PSCI CPU_ON (target 0x%" PRIx64 ") not supported in M1.3",
++                    regs->x[1]);
++        ret = PSCI_RET_NOT_SUPPORTED;
++        break;
++    case PSCI_0_2_FN_AFFINITY_INFO:
++    case PSCI_0_2_FN64_AFFINITY_INFO:
++        ret = regs->x[1] == 0 ? 0 : PSCI_RET_INVALID_PARAMS;
++        break;
++    case PSCI_0_2_FN_MIGRATE_INFO_TYPE:
++        ret = 2; /* firmware is not trusted OS aware: no migration */
++        break;
++    case PSCI_0_2_FN_SYSTEM_OFF:
++        info_report("xlt: PSCI SYSTEM_OFF");
++        s->shutdown = true;
++        s->shutdown_cause = SHUTDOWN_CAUSE_GUEST_SHUTDOWN;
++        regs->halted = 1;
++        ret = PSCI_RET_SUCCESS;
++        break;
++    case PSCI_0_2_FN_SYSTEM_RESET:
++        info_report("xlt: PSCI SYSTEM_RESET");
++        s->shutdown = true;
++        s->shutdown_cause = SHUTDOWN_CAUSE_GUEST_RESET;
++        regs->halted = 1;
++        ret = PSCI_RET_SUCCESS;
++        break;
++    default:
++        break;
++    }
++    regs->x[0] = (uint64_t)(int64_t)ret;
++}
++
++static void xlt_accel_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
++{
++    XltAccelState *s = opaque;
++
++    if (imm == 0) {
++        /* PSCI conduit for vresearch101. */
++        xlt_do_psci(s, regs);
++        return;
++    }
++    info_report("xlt: unhandled HVC #%u (x0=0x%" PRIx64 ")", imm, regs->x[0]);
++    regs->x[0] = (uint64_t)(int64_t)PSCI_RET_NOT_SUPPORTED;
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Memory topology -> engine windows                                                     */
++/* ------------------------------------------------------------------------------------ */
++
++typedef struct XltWindowBuild {
++    XltAccelState *s;
++    uint64_t skip_base;
++    uint64_t skip_size;
++    unsigned dropped;
++} XltWindowBuild;
++
++static void xlt_window_push(XltWindowBuild *b, uint64_t base, uint64_t size)
++{
++    if (size == 0) {
++        return;
++    }
++    if (b->s->num_windows >= XLT_MAX_WINDOWS) {
++        b->dropped++;
++        return;
++    }
++    b->s->windows[b->s->num_windows].base = base;
++    b->s->windows[b->s->num_windows].size = size;
++    b->s->num_windows++;
++}
++
++static bool xlt_window_cb(Int128 start, Int128 len, const MemoryRegion *mr,
++                          hwaddr offset_in_region, void *opaque)
++{
++    XltWindowBuild *b = opaque;
++    uint64_t base = int128_getlo(start);
++    uint64_t size = int128_getlo(len);
++    uint64_t skip_end = b->skip_base + b->skip_size;
++
++    if (size == 0) {
++        return false;
++    }
++    if (base + size <= b->skip_base || base >= skip_end) {
++        xlt_window_push(b, base, size);
++        return false;
++    }
++    /* Clip the flat range around the engine's RAM window. */
++    if (base < b->skip_base) {
++        xlt_window_push(b, base, b->skip_base - base);
++    }
++    if (base + size > skip_end) {
++        xlt_window_push(b, skip_end, base + size - skip_end);
++    }
++    return false;
++}
++
++static void xlt_build_windows(XltAccelState *s, uint64_t skip_base, uint64_t skip_size)
++{
++    XltWindowBuild b = {
++        .s = s,
++        .skip_base = skip_base,
++        .skip_size = skip_size,
++    };
++    FlatView *fv;
++
++    s->num_windows = 0;
++    RCU_READ_LOCK_GUARD();
++    fv = address_space_to_flatview(&address_space_memory);
++    flatview_for_each_range(fv, xlt_window_cb, &b);
++    if (b.dropped) {
++        warn_report("xlt: %u memory windows dropped (limit %d); "
++                    "guest accesses there will fault", b.dropped, XLT_MAX_WINDOWS);
++    }
++}
++
++/* Locate the leaf RAM region containing @addr.  Returns false when the address is not
++ * backed by host RAM (ROM, flash, device). */
++static bool xlt_find_ram_window(uint64_t addr, uint64_t *base, uint64_t *size,
++                                uint8_t **host_ptr)
++{
++    FlatView *fv;
++    hwaddr xlat = 0;
++    hwaddr len = 0;
++    MemoryRegion *mr;
++
++    RCU_READ_LOCK_GUARD();
++    fv = address_space_to_flatview(&address_space_memory);
++    mr = flatview_translate(fv, addr, &xlat, &len, false, MEMTXATTRS_UNSPECIFIED);
++    if (mr == NULL || !memory_region_is_ram(mr) || memory_region_is_ram_device(mr)) {
++        return false;
++    }
++    *base = addr - xlat;
++    *size = memory_region_size(mr) - xlat;
++    *host_ptr = memory_region_get_ram_ptr(mr);
++    return true;
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Engine bring-up                                                                       */
++/* ------------------------------------------------------------------------------------ */
++
++static bool xlt_ensure_engine(XltAccelState *s, CPUState *cs, Error **errp)
++{
++    uint64_t base = 0, size = 0;
++    uint8_t *host_ptr = NULL;
++    char errbuf[512];
++    xlt_cpu_regs *regs;
++    uint64_t pc;
++    const char *env;
++
++    if (s->engine_ready) {
++        return true;
++    }
++    if (s->engine_failed) {
++        error_setg(errp, "xlt engine failed to initialise");
++        return false;
++    }
++
++    env = getenv("XLT_QEMU_SLICE");
++    s->slice_budget = env && g_ascii_strtoull(env, NULL, 0)
++                          ? g_ascii_strtoull(env, NULL, 0) : XLT_DEFAULT_SLICE;
++
++    pc = cpu_env(cs)->pc;
++    if (!xlt_find_ram_window(pc, &base, &size, &host_ptr)) {
++        s->engine_failed = true;
++        error_setg(errp, "xlt: reset PC 0x%" PRIx64 " is not backed by host RAM; the "
++                   "engine needs a flat RAM window to translate from", pc);
++        return false;
++    }
++    s->ram_base = base;
++    s->ram_size = size;
++    s->cntfrq_hz = ARM_CPU(cs)->gt_cntfrq_hz;
++    if (s->cntfrq_hz == 0) {
++        s->cntfrq_hz = 24000000;
++    }
++
++    xlt_build_windows(s, base, size);
++    if (getenv("XLT_QEMU_DEBUG") != NULL) {
++        unsigned wi;
++        for (wi = 0; wi < s->num_windows; wi++) {
++            fprintf(stderr, "xlt-debug: window[%u] 0x%" PRIx64 "+0x%" PRIx64 "\n",
++                    wi, s->windows[wi].base, s->windows[wi].size);
++        }
++    }
++
++    memset(&s->cops, 0, sizeof(s->cops));
++    s->cops.opaque = s;
++    s->cops.ram = host_ptr;
++    s->cops.ram_base = base;
++    s->cops.ram_size = size;
++    s->cops.mmio_regions = s->windows;
++    s->cops.mmio_region_count = s->num_windows;
++    s->cops.external_gic = 1;
++    s->cops.read_mem = xlt_accel_read_mem;
++    s->cops.write_mem = xlt_accel_write_mem;
++    s->cops.read_sysreg = xlt_accel_read_sysreg;
++    s->cops.write_sysreg = xlt_accel_write_sysreg;
++    s->cops.semihost = xlt_accel_semihost;
++    s->cops.hvc = xlt_accel_hvc;
++    s->cops.cntvct = xlt_accel_cntvct;
++    s->cops.fatal = xlt_accel_fatal;
++
++    s->engine = xlt_engine_create(&s->cops);
++    if (s->engine == NULL) {
++        s->engine_failed = true;
++        error_setg(errp, "xlt: could not allocate the translation engine");
++        return false;
++    }
++    memset(errbuf, 0, sizeof(errbuf));
++    if (xlt_engine_init(s->engine, errbuf, sizeof(errbuf)) != 0) {
++        s->engine_failed = true;
++        error_setg(errp, "xlt: engine init failed: %s", errbuf[0] ? errbuf : "unknown");
++        xlt_engine_destroy(s->engine);
++        s->engine = NULL;
++        return false;
++    }
++
++    s->vcpu[0].regs.pc = cpu_env(cs)->pc;
++    regs = &s->vcpu[0].regs;
++    if (xlt_engine_add_vcpu(s->engine, regs) != 0) {
++        s->engine_failed = true;
++        error_setg(errp, "xlt: could not register vCPU 0");
++        return false;
++    }
++    s->vcpu[0].added = true;
++    /* Reset also binds the engine's process-wide current-vCPU slot to this vCPU, which is
++     * what the IRQ-level ABI targets. */
++    if (xlt_engine_reset_vcpu(s->engine, 0) != 0) {
++        s->engine_failed = true;
++        error_setg(errp, "xlt: could not reset vCPU 0");
++        return false;
++    }
++    xlt_load_regs(s, cs);
++
++    s->engine_ready = true;
++    info_report("xlt: engine ready: ram window 0x%" PRIx64 "+0x%" PRIx64
++                " (%u MMIO windows), entry 0x%" PRIx64 ", gt_cntfrq %" PRIu64
++                " (engine timer 62.5 MHz)",
++                s->ram_base, s->ram_size, s->num_windows, regs->pc, s->cntfrq_hz);
++    return true;
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Interrupt lines                                                                       */
++/* ------------------------------------------------------------------------------------ */
++
++static void xlt_push_irq_lines(XltAccelState *s, CPUState *cs)
++{
++    CPUARMState *env = cpu_env(cs);
++    XltVcpuState *vc = &s->vcpu[0];
++    bool hard = (env->irq_line_state & CPU_INTERRUPT_HARD) != 0;
++    bool fiq = (env->irq_line_state & CPU_INTERRUPT_FIQ) != 0;
++
++    if (vc->line_valid && vc->irq_level == hard && vc->fiq_level == fiq) {
++        return;
++    }
++    vc->irq_level = hard;
++    vc->fiq_level = fiq;
++    vc->line_valid = true;
++    xlt_engine_set_irq_level(s->engine, 0, hard ? 1 : 0);
++    xlt_engine_set_irq_level(s->engine, 1, fiq ? 1 : 0);
++}
++
++static void xlt_accel_handle_interrupt(CPUState *cs, int mask)
++{
++    generic_handle_interrupt(cs, mask);
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* vCPU execution                                                                        */
++/* ------------------------------------------------------------------------------------ */
++
++static void xlt_cpu_exec(XltAccelState *s, CPUState *cs)
++{
++    Error *err = NULL;
++    char errbuf[512];
++    int reason = 0;
++    int rc;
++
++    if (s->shutdown) {
++        /* PSCI SYSTEM_OFF/RESET already scheduled this guest's exit; do not run the engine
++         * again while the main loop finishes stopping us. */
++        return;
++    }
++    if (!xlt_ensure_engine(s, cs, &err)) {
++        error_report_err(err);
++        exit(1);
++    }
++
++    if (s->need_reset) {
++        s->need_reset = false;
++        if (xlt_engine_reset_vcpu(s->engine, 0) != 0) {
++            error_report("xlt: could not reset vCPU 0");
++            exit(1);
++        }
++        xlt_load_regs(s, cs);
++        s->vcpu[0].line_valid = false;
++    }
++
++    s->started = true;
++    cs->halted = 0;
++
++    for (;;) {
++        if (cs->stop) {
++            break;
++        }
++        xlt_push_irq_lines(s, cs);
++
++        memset(errbuf, 0, sizeof(errbuf));
++        rc = xlt_engine_run_vcpu(s->engine, 0, s->slice_budget, &reason, errbuf,
++                                 sizeof(errbuf));
++        if (getenv("XLT_QEMU_DEBUG") != NULL) {
++            fprintf(stderr, "xlt-debug: slice rc=%d reason=%d pc=0x%" PRIx64
++                    " pstate=0x%x x0=0x%" PRIx64 " disp=%" PRIu64 "\n",
++                    rc, reason, s->vcpu[0].regs.pc, cpu_env(cs)->pstate,
++                    s->vcpu[0].regs.x[0], xlt_engine_dispatches(s->engine));
++        }
++        if (rc != 0) {
++            error_report("xlt: engine error: %s", errbuf[0] ? errbuf : "unknown");
++            exit(1);
++        }
++        xlt_save_regs(s, cs);
++
++        if (s->shutdown) {
++            break;
++        }
++        if (s->vcpu[0].regs.halted) {
++            cs->halted = 1;
++            break;
++        }
++        switch (reason) {
++        case 1: /* kSliceBudget */
++            break;
++        case 2: /* kSliceWfi */
++            cs->halted = 1;
++            break;
++        case 3: /* kSliceOff */
++            cs->halted = 1;
++            break;
++        default: /* 0 = halted */
++            cs->halted = 1;
++            break;
++        }
++        if (cs->halted == 1) {
++            break;
++        }
++    }
++
++    if (!s->boot_logged) {
++        s->boot_logged = true;
++        info_report("xlt: vCPU 0 first slice done (pc 0x%" PRIx64 ")", s->vcpu[0].regs.pc);
++    }
++    if (s->shutdown) {
++        ShutdownCause cause = s->shutdown_cause;
++
++        cs->halted = 1;
++        /* The flag stays set until the main loop stops the vCPU thread: re-entering
++         * xlt_cpu_exec() before qemu_system_shutdown_request() is serviced must be a
++         * no-op, not another engine slice on a powered-off guest. */
++        qemu_system_shutdown_request(cause);
++    }
++}
++
++static void *xlt_cpu_thread_fn(void *arg)
++{
++    CPUState *cs = arg;
++    XltAccelState *s = xlt_state();
++
++    rcu_register_thread();
++    bql_lock();
++    qemu_thread_get_self(cs->thread);
++    cs->thread_id = qemu_get_thread_id();
++    current_cpu = cs;
++#ifdef CONFIG_TCG
++    cs->neg.can_do_io = 1;
++#endif
++
++    cpu_thread_signal_created(cs);
++    qemu_guest_random_seed_thread_part2(cs->random_seed);
++
++    do {
++        qemu_process_cpu_events(cs);
++        if (cpu_can_run(cs)) {
++            xlt_cpu_exec(s, cs);
++        }
++    } while (!cs->unplug || cpu_can_run(cs));
++
++    cpu_thread_signal_destroyed(cs);
++    bql_unlock();
++    rcu_unregister_thread();
++    return NULL;
++}
++
++/* Secondary CPUs get a QEMU vCPU thread that never executes guest code (M1.3 scope). */
++static void *xlt_parked_thread_fn(void *arg)
++{
++    CPUState *cs = arg;
++
++    rcu_register_thread();
++    bql_lock();
++    qemu_thread_get_self(cs->thread);
++    cs->thread_id = qemu_get_thread_id();
++    current_cpu = cs;
++#ifdef CONFIG_TCG
++    cs->neg.can_do_io = 1;
++#endif
++    cs->halted = 1;
++
++    cpu_thread_signal_created(cs);
++    qemu_guest_random_seed_thread_part2(cs->random_seed);
++
++    do {
++        qemu_process_cpu_events(cs);
++        if (cpu_can_run(cs)) {
++            cs->halted = 1;
++        }
++    } while (!cs->unplug || cpu_can_run(cs));
++
++    cpu_thread_signal_destroyed(cs);
++    bql_unlock();
++    rcu_unregister_thread();
++    return NULL;
++}
++
++static void xlt_start_vcpu_thread(CPUState *cs)
++{
++    XltAccelState *s = xlt_state();
++    char name[32];
++
++    if (cs->cpu_index == 0) {
++        snprintf(name, sizeof(name), "xlt-vcpu0");
++        qemu_thread_create(cs->thread, name, xlt_cpu_thread_fn, cs,
++                           QEMU_THREAD_JOINABLE);
++    } else {
++        if (cs->cpu_index == 1) {
++            info_report("xlt: SMP is not implemented in M1.3; vCPUs 1..%u parked",
++                        s->max_cpus > 1 ? s->max_cpus - 1 : 1);
++        }
++        snprintf(name, sizeof(name), "xlt-park%u", cs->cpu_index);
++        qemu_thread_create(cs->thread, name, xlt_parked_thread_fn, cs,
++                           QEMU_THREAD_JOINABLE);
++    }
++}
++
++static void xlt_kick_vcpu_thread(CPUState *cs)
++{
++    /* Do NOT use cpus_kick_thread() here: it pthread_kill()s the vCPU thread with SIG_IPI,
++     * and SIG_IPI is SIGUSR1 on Linux.  The xlt engine installs its own SIGUSR1 halt handler
++     * for every slice (SignalHaltGuard), so a QEMU kick would be swallowed as "halt the
++     * guest".  Kicks exist to (a) wake the thread from halt_cond -- qemu_cpu_kick() already
++     * broadcasts that condition before calling us -- and (b) interrupt a running chunk.
++     * Our chunk is one bounded slice (default 100k instructions), and the loop re-checks
++     * halt/exit_request after every slice, so there is nothing to interrupt. */
++    qatomic_set(&cs->exit_request, true);
++}
++
++static void xlt_cpu_reset_hold(CPUState *cs)
++{
++    XltAccelState *s = xlt_state();
++
++    if (s == NULL || !s->started) {
++        return;
++    }
++    s->need_reset = true;
++    s->vcpu[0].line_valid = false;
++    s->boot_logged = false;
++}
++
++/* ------------------------------------------------------------------------------------ */
++/* Accel / AccelOps plumbing                                                             */
++/* ------------------------------------------------------------------------------------ */
++
++static bool xlt_cpu_common_realize(CPUState *cs, Error **errp)
++{
++    XltAccelState *s = xlt_state();
++
++    if (s == NULL) {
++        error_setg(errp, "xlt: accelerator state is missing");
++        return false;
++    }
++    if (cs->cpu_index >= s->max_cpus || cs->cpu_index >= XLT_MAX_VCPUS) {
++        error_setg(errp, "xlt: vCPU index %u out of range", cs->cpu_index);
++        return false;
++    }
++    cs->accel = NULL;
++    return true;
++}
++
++static void xlt_cpu_common_unrealize(CPUState *cs)
++{
++    cs->accel = NULL;
++}
++
++static int xlt_accel_init_machine(AccelState *as, MachineState *ms)
++{
++    XltAccelState *s = XLT_ACCEL(as);
++
++    xlt_accel_singleton = s;
++    s->max_cpus = ms->smp.max_cpus;
++    s->cntfrq_hz = 24000000;
++    s->slice_budget = XLT_DEFAULT_SLICE;
++    s->shutdown_cause = SHUTDOWN_CAUSE_NONE;
++
++    info_report("xlt: accelerator initialised for machine '%s' (%u vCPUs; "
++                "M1.3 executes cpu0 only)", MACHINE_GET_CLASS(ms)->name,
++                ms->smp.cpus);
++    return 0;
++}
++
++static void xlt_accel_class_init(ObjectClass *oc, const void *data)
++{
++    AccelClass *ac = ACCEL_CLASS(oc);
++
++    ac->name = "xlt";
++    ac->init_machine = xlt_accel_init_machine;
++    ac->cpu_common_realize = xlt_cpu_common_realize;
++    ac->cpu_common_unrealize = xlt_cpu_common_unrealize;
++    ac->allowed = &xlt_allowed;
++}
++
++static const TypeInfo xlt_accel_type = {
++    .name = TYPE_XLT_ACCEL,
++    .parent = TYPE_ACCEL,
++    .instance_size = sizeof(XltAccelState),
++    .class_init = xlt_accel_class_init,
++};
++
++static void xlt_accel_ops_init(AccelClass *ac)
++{
++    AccelOpsClass *ops = ac->ops;
++
++    ops->create_vcpu_thread = xlt_start_vcpu_thread;
++    ops->kick_vcpu_thread = xlt_kick_vcpu_thread;
++    ops->handle_interrupt = xlt_accel_handle_interrupt;
++    ops->cpu_reset_hold = xlt_cpu_reset_hold;
++}
++
++static void xlt_accel_ops_class_init(ObjectClass *oc, const void *data)
++{
++    AccelOpsClass *ops = ACCEL_OPS_CLASS(oc);
++
++    ops->ops_init = xlt_accel_ops_init;
++}
++
++static const TypeInfo xlt_accel_ops_type = {
++    .name = ACCEL_OPS_NAME("xlt"),
++    .parent = TYPE_ACCEL_OPS,
++    .class_init = xlt_accel_ops_class_init,
++    .abstract = true,
++};
++module_obj(ACCEL_OPS_NAME("xlt"));
++
++static void xlt_accel_register_types(void)
++{
++    type_register_static(&xlt_accel_type);
++    type_register_static(&xlt_accel_ops_type);
++}
++
++type_init(xlt_accel_register_types);

@@ -3833,8 +3833,18 @@ bool P2Engine::is_device_window(uint64_t addr, unsigned size)
     return xlt_device_window(addr, size);
 }
 
+bool P2Engine::device_window(uint64_t addr, unsigned size) const
+{
+    return impl_->is_device_window(addr, size);
+}
+
 bool p2_device_window(uint64_t addr, unsigned size)
 {
+    /* The flat (MMU-off) trampolines must use the same device map as the P2 slow path:
+     * a host that installed xlt_host_ops.mmio_regions replaces the built-in -M xlt map. */
+    if (g_engine != nullptr) {
+        return g_engine->device_window(addr, size);
+    }
     return xlt_device_window(addr, size);
 }
 

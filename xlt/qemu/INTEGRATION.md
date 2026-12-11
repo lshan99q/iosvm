@@ -307,3 +307,20 @@ byte-for-byte unchanged:
   H11 remain design-only, and no QEMU tree is vendored.
 - Exclusive/atomic instruction frequency and the cost of exiting on every exclusive sequence.
 - Behaviour of the P2 machine's GICv3 model against devices other than PL011 and virtio-blk.
+
+## M1.3: QEMU 10.2.2 `accel/xlt` (vphone `vresearch101`)
+
+The P1/P2 hooks above are now consumed by a real accelerator in the vphone QEMU 10.2.2 tree
+(`/data3/ios27/vphone-linux/qemu`, submodule `be35519`), not the 8.2.2 experiment:
+
+- `AccelClass`/`AccelOpsClass` registration with vCPU threads (cpu0 running), `generic_handle_interrupt`,
+  mmio window enumeration from the machine's flat view, `address_space_*` memory callbacks, ARM cpreg
+  sysreg fallback, HVC PSCI, `CNTVCT` in the engine's 62.5 MHz domain, and sticky
+  `SYSTEM_OFF`/`SYSTEM_RESET` handling.
+- Patch series: `xlt/qemu/patches/qemu-10.2/0001..0003` (build config, accelerator, cpu64 `xlt_enabled()`).
+  Engine prerequisite: `xlt/qemu/patches/xlt-engine/0001-host-mmio-windows-for-accel.patch`
+  (`p2_device_window()` now honours `xlt_host_ops.mmio_regions`).
+- Milestone: `xlt/qemu/smoke/run-smoke.sh xlt` boots a freestanding PL011/PSCI payload on
+  `-M vresearch101 -accel xlt` to `XLT-QEMU-BOOT-OK` and QEMU exit 0; `run-smoke.sh tcg` boots the
+  same payload for parity. Details, logs and the M1.3 limits (single live vCPU, engine-owned timer,
+  no EL2/EL3, no gdbstub) are in `reports/M1.3-qemu-accel-xlt.md`.

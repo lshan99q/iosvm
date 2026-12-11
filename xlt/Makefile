@@ -27,6 +27,8 @@ LDLIBS := -lLLVM-18 -lcapstone -lpthread -ldl -lz -ltinfo
 
 BUILD := build
 BIN   := $(BUILD)/xlt
+LIB   := $(BUILD)/libxlt.a
+AR    ?= ar
 
 SRCS := $(wildcard src/*.cpp)
 OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRCS))
@@ -39,9 +41,16 @@ TEST_SRCS := $(wildcard tests/*_test.cpp)
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD)/tests/%,$(TEST_SRCS))
 
 .DEFAULT_GOAL := all
-.PHONY: all test clean
+.PHONY: all test clean lib
 
-all: $(BIN)
+lib: $(LIB)
+
+all: $(BIN) $(LIB)
+
+# Static engine library consumed by the QEMU accelerator (qemu/patches/qemu-10.2).  Kept
+# separate from $(BIN) so a host that only embeds the engine does not need src/main.cpp.
+$(LIB): $(LIB_OBJS) | $(BUILD)
+	$(AR) rcs $@ $(LIB_OBJS)
 
 $(BIN): $(OBJS) | $(BUILD)
 	$(CXX) $(LLVM_LDFLAGS) -Wl,-rpath,$(LLVM_LIBDIR) -o $@ $(OBJS) $(LDLIBS)
