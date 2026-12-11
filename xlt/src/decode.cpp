@@ -1662,11 +1662,19 @@ Insn decode(uint64_t pc, uint32_t word)
      * from the raw word because capstone 4.0.2 mislabels the odd-cmode forms. */
     if (decode_vec_imm(word, &out))
         return out;
-    /* ARMv8.7 WFET/WFIT are timeout hint variants of WFE/WFI.  Capstone
-     * 4.0.2 predates them; treat both as the ordinary bounded WFE yield. */
-    if (word == 0xd50320ffu || word == 0xd50320dfu) {
+    /* WFIT (hint #6) is the ARMv8.7 timeout variant of WFE and keeps the bounded
+     * yield. XPACLRI (hint #7) strips the PAC from X30: under xlt's identity PAC
+     * model it is a no-op. Mapping hint #7 to WFE (as an earlier revision did)
+     * parked the vCPU on every xpaclri under the accelerator's slice mode. */
+    if (word == 0xd50320dfu) {
         out.opcode = Opcode::kWfe;
-        out.mnemonic = (word == 0xd50320ffu) ? "wfet" : "wfit";
+        out.mnemonic = "wfit";
+        out.operand_count = 0;
+        return out;
+    }
+    if (word == 0xd50320ffu) {
+        out.opcode = Opcode::kNop;
+        out.mnemonic = "xpaclri";
         out.operand_count = 0;
         return out;
     }
@@ -1687,6 +1695,71 @@ Insn decode(uint64_t pc, uint32_t word)
         out.operand_count = 1;
         out.trap = true;
         return out;
+    }
+    /* Pointer authentication, data-processing forms. Capstone 4.0.2 predates
+     * FEAT_PAuth, so the class has to come from the encoding. xlt runs without
+     * QARMA keys and models identity semantics: signing leaves the pointer
+     * untouched, authenticating always succeeds and stripping is a no-op, so a
+     * signing/authenticating pair inside one binary stays self-consistent.
+     * (Guest-visible PAC codes are only ever compared against PAC codes the
+     * same guest produced, so identity is invisible to it.) */
+    if ((word & 0xffff0000u) == 0xdac10000u) {
+        const unsigned auth_op = (word >> 10) & 0x3fu;
+        const char *mnemonic = nullptr;
+        switch (auth_op) {
+        case 0:
+            mnemonic = "pacia";
+            break;
+        case 1:
+            mnemonic = "pacib";
+            break;
+        case 2:
+            mnemonic = "autia";
+            break;
+        case 3:
+            mnemonic = "autib";
+            break;
+        case 8:
+            mnemonic = "paciza";
+            break;
+        case 9:
+            mnemonic = "pacizb";
+            break;
+        case 10:
+            mnemonic = "autiza";
+            break;
+        case 11:
+            mnemonic = "autizb";
+            break;
+        case 16:
+        case 17:
+            /* XPACI/XPACD take no modifier register: Rn is fixed to 11111. */
+            if (((word >> 5) & 0x1fu) == 0x1fu)
+                mnemonic = auth_op == 16 ? "xpaci" : "xpacd";
+            break;
+        default:
+            break;
+        }
+        if (mnemonic != nullptr) {
+            out.opcode = Opcode::kNop;
+            out.mnemonic = mnemonic;
+            out.operand_count = 0;
+            return out;
+        }
+    }
+    /* RETAA/RETAB and ERETAA/ERETAB authenticate the branch target before jumping:
+     * under identity auth they are plain RET/ERET (X30 / ELR unchanged). */
+    {
+        const uint32_t masked = word & 0xfffffbffu;
+        if (masked == 0xd65f0bffu || masked == 0xd69f0bffu) {
+            const bool eret = masked == 0xd69f0bffu;
+            const bool key_b = (word & 0x400u) != 0;
+            out.opcode = eret ? Opcode::kEret : Opcode::kRet;
+            out.mnemonic = eret ? (key_b ? "eretab" : "eretaa")
+                                : (key_b ? "retab" : "retaa");
+            out.operand_count = 0;
+            return out;
+        }
     }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),

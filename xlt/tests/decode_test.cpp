@@ -1341,8 +1341,10 @@ static void test_hint()
         CHECK(!i.unsupported);
         if (imm < 6)
             CHECK(i.opcode == low[imm]);
-        else if (imm == 6 || imm == 7)
-            CHECK(i.opcode == Opcode::kWfe); // WFIT/WFET timeout variants
+        else if (imm == 6)
+            CHECK(i.opcode == Opcode::kWfe); // WFIT timeout variant of WFE
+        else if (imm == 7)
+            CHECK(i.opcode == Opcode::kNop); // XPACLRI is a no-op without keys
         else {
             CHECK(i.opcode == Opcode::kNop);
             CHECK(i.operand_count == 0);
@@ -1356,11 +1358,52 @@ static void test_hint()
     CHECK(e.opcode == Opcode::kNop && !e.unsupported);
     Insn c = decode(0x40080000, 0xd503229fu); // csdb
     CHECK(c.opcode == Opcode::kNop && !c.unsupported);
-    // WFET/WFIT keep WFE semantics (imm 6 and 7).
+    // WFIT keeps the bounded WFE yield; XPACLRI must NOT park the vCPU.
     Insn w6 = decode(0x40080000, 0xd50320dfu);
     CHECK(w6.opcode == Opcode::kWfe);
     Insn w7 = decode(0x40080000, 0xd50320ffu);
-    CHECK(w7.opcode == Opcode::kWfe);
+    CHECK(w7.opcode == Opcode::kNop && !w7.unsupported);
+    CHECK(std::strcmp(w7.mnemonic, "xpaclri") == 0);
+}
+
+static void test_pauth()
+{
+    // Data-processing PAC: identity semantics, never an undefined instruction.
+    struct {
+        uint32_t raw;
+        const char *mnemonic;
+    } const words[] = {
+        {0xdac10020u, "pacia"},  // pacia x0, x1
+        {0xdac10420u, "pacib"},  // pacib x0, x1
+        {0xdac10820u, "autia"},  // autia x0, x1
+        {0xdac10c20u, "autib"},  // autib x0, x1
+        {0xdac123e0u, "paciza"}, // paciza x0 (AVPBooter +0x156298)
+        {0xdac127ffu, "pacizb"}, // pacizb x31
+        {0xdac12800u, "autiza"}, // autiza x0
+        {0xdac12c1fu, "autizb"}, // autizb x31
+        {0xdac143e0u, "xpaci"},  // xpaci x0
+        {0xdac147ffu, "xpacd"},  // xpacd x31
+    };
+    for (const auto &entry : words) {
+        Insn i = decode(0x40080000, entry.raw);
+        CHECK(!i.unsupported);
+        CHECK(i.opcode == Opcode::kNop);
+        CHECK(i.operand_count == 0);
+        CHECK(std::strcmp(i.mnemonic, entry.mnemonic) == 0);
+    }
+    // XPACI requires Rn == 11111; anything else is not the allocated encoding.
+    Insn bad = decode(0x40080000, 0xdac14001u); // XPACI-form with Rn=0
+    CHECK(bad.unsupported || bad.opcode != Opcode::kNop);
+
+    // Authenticated branches degrade to the plain branch under identity auth.
+    Insn retaa = decode(0x40080000, 0xd65f0bffu);
+    CHECK(!retaa.unsupported && retaa.opcode == Opcode::kRet);
+    Insn retab = decode(0x40080000, 0xd65f0fffu);
+    CHECK(!retab.unsupported && retab.opcode == Opcode::kRet);
+    Insn eretaa = decode(0x40080000, 0xd69f0bffu);
+    CHECK(!eretaa.unsupported && eretaa.opcode == Opcode::kEret);
+    Insn eretab = decode(0x40080000, 0xd69f0fffu);
+    CHECK(!eretab.unsupported && eretab.opcode == Opcode::kEret);
 }
 
 static void test_vecdup()
@@ -1653,6 +1696,7 @@ int main()
     test_vecmax();
     test_vecdup();
     test_hint();
+    test_pauth();
     test_adalp();
     test_pair_addl();
     test_undefined_encoding();

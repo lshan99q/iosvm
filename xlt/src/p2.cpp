@@ -4054,6 +4054,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
 
     switch (insn.opcode) {
     case Opcode::kNop:
+        /* HINT #0 (and unallocated HINTs) are true no-ops: they must not park the vCPU.
+         * Grouping them with WFI made every NOP a slice-terminating stall under the
+         * QEMU accel's cooperative slice mode (found in AVPBooter bring-up). */
+        return true;
     case Opcode::kWfi:
         wait_yield = true;
         return true;
