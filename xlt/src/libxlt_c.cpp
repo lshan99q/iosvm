@@ -233,6 +233,16 @@ extern "C" void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level
     }
 }
 
+extern "C" void xlt_engine_set_irq_level(xlt_engine *engine, int fiq, int level)
+{
+    /* External GIC only: with the embedded controller the lines belong to the GIC model, so
+     * a host-provided level would be a configuration error rather than an interrupt. */
+    if (engine == nullptr || engine->ops.external_gic == 0) {
+        return;
+    }
+    xlt::p2_set_irq_level(fiq != 0, level != 0);
+}
+
 extern "C" void xlt_request_halt(void)
 {
     xlt::request_halt();

@@ -416,6 +416,11 @@ struct P2Engine::Impl {
     uint64_t svc_trace_x0_in = 0;
     uint64_t svc_trace_ttbr0 = 0;
     unsigned in_exc_kind = 0; /* 1 = IRQ handler, 2 = synchronous handler */
+    /* M1.2 external GIC: when the host owns the interrupt controller the engine never
+     * inspects or mutates internal GIC/timer state; it only latches the two CPU lines and
+     * takes them at a block boundary (poll_irq) subject to PSTATE.DAIF. */
+    bool ext_irq_line = false;
+    bool ext_fiq_line = false;
     struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
     IrqRec irq_ring[8] = {};
     unsigned irq_ring_pos = 0;
@@ -1872,7 +1877,122 @@ struct P2Engine::Impl {
         take_exception(0x0e, 0, pc, 0, false);
     }
 
-    /* Asynchronous IRQ entry at the current-EL-with-SPx vector (+0x280). */
+    /* Vector offsets in the 2 KiB-aligned VBAR_EL1 table (ARMv8-A exception model): the
+     * four groups are "current EL with SP_EL0", "current EL with SP_ELx", "lower EL using
+     * AArch64" and "lower EL using AArch32", 0x200 apart; IRQ is 0x080 into a group and FIQ
+     * 0x100.  The engine executes the guest at EL0/EL1 only (no stage-2, HCR_EL2.VM == 0),
+     * so VBAR_EL1 is the single modelled vector base and an EL2/EL3 source cannot occur
+     * (it would be treated as EL1h). */
+    static constexpr uint32_t kVectorIrqOffset = 0x080;
+    static constexpr uint32_t kVectorFiqOffset = 0x100;
+    static constexpr uint32_t kVectorGroupSameElSp0 = 0x000;
+    static constexpr uint32_t kVectorGroupSameElSpx = 0x200;
+    static constexpr uint32_t kVectorGroupLowerA64 = 0x400;
+
+    uint64_t async_vector_pc(bool fiq, unsigned from_el, bool from_spx) const
+    {
+        const uint32_t base = fiq ? kVectorFiqOffset : kVectorIrqOffset;
+        uint32_t group = kVectorGroupSameElSpx;
+        if (from_el == 0)
+            group = kVectorGroupLowerA64;
+        else if (!from_spx)
+            group = kVectorGroupSameElSp0;
+        return (vbar & ~0x7ffULL) + base + group;
+    }
+
+    /* Shared IRQ/FIQ entry: park the interrupted PC/PSTATE in ELR_EL1/SPSR_EL1, enter EL1h
+     * with DAIF masked (PAN is inherited from the interrupted PSTATE unless
+     * SCTLR_EL1.SPAN clears it), mount the handler stack bank and return the vector to
+     * branch to.  The internal GIC and the external-line paths both use this so the two
+     * cannot drift apart. */
+    uint64_t enter_irq_exception(bool fiq, unsigned from_el)
+    {
+        spsr = pack_spsr();
+        elr = regs->pc;
+        const uint32_t old_pstate = pstate;
+        if (from_el == 0) {
+            save_active_sp();
+            pstate = 0x3c0u | 0x5u;
+            pstate |= old_pstate & kPstatePan;
+            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+                pstate |= kPstatePan;
+            load_active_sp();
+            return async_vector_pc(fiq, from_el, true);
+        }
+        /* Exception entry from EL1 selects the current-EL stack bank: an
+         * EL1t source must run the handler on SP_EL1, and ERET must restore
+         * SP_EL0 for the interrupted EL1t frame.  For EL1h the same bank is
+         * reused and the handler epilogue restores it. */
+        const bool from_spx = uses_sp_elx();
+        save_active_sp();
+        pstate = 0x3c5u;
+        pstate |= old_pstate & kPstatePan;
+        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+            pstate |= kPstatePan;
+        if (!from_spx)
+            load_active_sp();
+        return async_vector_pc(fiq, from_el, from_spx);
+    }
+
+    /* External GIC (M1.2): the host owns the controller and has already acknowledged the
+     * source, so delivery reuses the architectural entry above but reads/writes no internal
+     * GIC or timer state. */
+    void take_external_line(bool fiq)
+    {
+        const unsigned from_el = current_el();
+        if (exc_prints < 2) {
+            std::fprintf(stderr,
+                         "xlt: FIRST-%s(ext) cpu=%u elr=%llx spsr=%llx el=%u in_exc=%u\n",
+                         fiq ? "FIQ" : "IRQ", cpu_index, (unsigned long long)regs->pc,
+                         (unsigned long long)pack_spsr(), from_el,
+                         static_cast<unsigned>(in_exception));
+            exc_prints++;
+        }
+        in_exception = true;
+        in_exc_kind = 1; /* asynchronous handler */
+        irq_seq++;
+        regs->pc = enter_irq_exception(fiq, from_el);
+        has_exception = true;
+    }
+
+    /* M1.2: latch one CPU line level from the host.  The values are only consulted in
+     * external_gic mode; internal mode keeps driving its own embedded GIC. */
+    void set_irq_level(bool fiq, bool level)
+    {
+        if (fiq)
+            ext_fiq_line = level;
+        else
+            ext_irq_line = level;
+    }
+
+    /* Take the highest-priority pending interrupt at this block boundary.  FIQ wins over IRQ,
+     * as on a real core.  External mode consults only the host-driven lines; internal mode
+     * keeps polling the embedded GIC. */
+    bool take_pending_interrupt()
+    {
+        if (in_exception)
+            return false;
+        if (external_gic()) {
+            if (ext_fiq_line && (pstate & 0x40u) == 0) { /* PSTATE.F */
+                take_external_line(true);
+                return true;
+            }
+            if (ext_irq_line && (pstate & 0x80u) == 0) { /* PSTATE.I */
+                take_external_line(false);
+                return true;
+            }
+            return false;
+        }
+        if ((pstate & 0x80u) != 0)
+            return false;
+        uint32_t irq = 0;
+        if (gic_irq_pending(&irq)) {
+            take_irq(irq);
+            return true;
+        }
+        return false;
+    }
+
     void take_irq(uint32_t intid)
     {
         const unsigned from_el = current_el();
@@ -1906,32 +2026,7 @@ struct P2Engine::Impl {
                          (intid < kGicIntids && active[intid]) ? 1 : 0, timer_line(intid) ? 1 : 0,
                          (unsigned long long)elr, pstate, (unsigned long long)regs->sp);
         }
-        spsr = pack_spsr();
-        elr = regs->pc;
-        const uint32_t old_pstate = pstate;
-        if (from_el == 0) {
-            save_active_sp();
-            pstate = 0x3c0u | 0x5u;
-            pstate |= old_pstate & kPstatePan;
-            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
-                pstate |= kPstatePan;
-            load_active_sp();
-            regs->pc = (vbar & ~0x7ffULL) + 0x480;
-        } else {
-            /* Exception entry from EL1 selects the current-EL stack bank: an
-             * EL1t source must run the handler on SP_EL1, and ERET must restore
-             * SP_EL0 for the interrupted EL1t frame.  For EL1h the same bank is
-             * reused and the handler epilogue restores it. */
-            const bool from_spx = uses_sp_elx();
-            save_active_sp();
-            pstate = 0x3c5u;
-            pstate |= old_pstate & kPstatePan;
-            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
-                pstate |= kPstatePan;
-            if (!from_spx)
-                load_active_sp();
-            regs->pc = (vbar & ~0x7ffULL) + (from_spx ? 0x280 : 0x80);
-        }
+        regs->pc = enter_irq_exception(false, from_el);
         has_exception = true;
     }
 
@@ -2676,12 +2771,10 @@ struct P2Engine::Impl {
                 regs->exit_code = kDiagHaltExitCode;
                 break;
             }
-            timer_update();
-            uint32_t irq = 0;
-            if (at_block_start && (pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
-                take_irq(irq);
+            if (!external_gic())
+                timer_update();
+            if (at_block_start && take_pending_interrupt())
                 continue;
-            }
             uint32_t word = 0;
             if (!fetch(cur_pc, &word)) {
                 if (++fault_streak > 4) {
@@ -2751,10 +2844,9 @@ struct P2Engine::Impl {
                              insn.opcode == Opcode::kHlt || insn.opcode == Opcode::kBrk;
             if (wait_yield) {
                 wait_yield = false;
-                timer_update();
-                uint32_t irq = 0;
-                if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
-                    take_irq(irq);
+                if (!external_gic())
+                    timer_update();
+                if (take_pending_interrupt()) {
                     at_block_start = true;
                 } else if (slice_mode) {
                     /* Cooperative SMP: an idle vCPU must hand the host thread back to the
@@ -3024,16 +3116,13 @@ struct P2Engine::Impl {
 
     bool poll_irq(bool check_timer = true)
     {
-        if (check_timer)
+        /* Internal mode refreshes the embedded timer model before the mask check so a
+         * deadline that already elapsed shows up as an asserted GIC line.  External mode
+         * must not: the host owns CNT/P routing and internal GIC/timer state stays
+         * untouched (M1.2). */
+        if (check_timer && !external_gic())
             timer_update();
-        if ((pstate & 0x80u) != 0 || in_exception)
-            return false;
-        uint32_t irq = 0;
-        if (gic_irq_pending(&irq)) {
-            take_irq(irq);
-            return true;
-        }
-        return false;
+        return take_pending_interrupt();
     }
 
     int step_one(std::string *error)
@@ -3085,15 +3174,15 @@ struct P2Engine::Impl {
             regs->pc = cur_pc + 4;
         if (wait_yield) {
             wait_yield = false;
-            timer_update();
-            uint32_t irq = 0;
-            if ((pstate & 0x80u) == 0 && !in_exception && gic_irq_pending(&irq)) {
-                take_irq(irq);
-            } else if (slice_mode) {
-                wfi_stalled = true;
-            } else {
-                struct timespec delay = {0, 1000000};
-                nanosleep(&delay, nullptr);
+            if (!external_gic())
+                timer_update();
+            if (!take_pending_interrupt()) {
+                if (slice_mode) {
+                    wfi_stalled = true;
+                } else {
+                    struct timespec delay = {0, 1000000};
+                    nanosleep(&delay, nullptr);
+                }
             }
         }
         return 0;
@@ -3264,6 +3353,11 @@ bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool P2Engine::set_irq(unsigned intid, bool level)
 {
     return impl_->set_irq(intid, level);
+}
+
+void P2Engine::set_irq_level(bool fiq, bool level)
+{
+    impl_->set_irq_level(fiq, level);
 }
 
 void P2Engine::flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
@@ -3724,6 +3818,14 @@ bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value)
 bool p2_set_irq(unsigned intid, bool level)
 {
     return g_engine != nullptr && g_engine->set_irq(intid, level);
+}
+
+bool p2_set_irq_level(bool fiq, bool level)
+{
+    if (g_engine == nullptr)
+        return false;
+    g_engine->set_irq_level(fiq, level);
+    return true;
 }
 
 bool P2Engine::is_device_window(uint64_t addr, unsigned size)

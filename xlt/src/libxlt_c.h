@@ -78,6 +78,13 @@ int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index);
 int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index);
 
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
+/* M1.2 external GIC: drive one CPU's level-sensitive IRQ (fiq = 0) or FIQ (fiq = 1) line.
+ * QEMU owns the controller (xlt_host_ops.external_gic), so the engine only latches the
+ * level and takes the exception at the next block boundary, subject to PSTATE.DAIF.  No
+ * internal GIC or timer state is touched; in internal-GIC mode the call is a no-op.
+ * Cooperative SMP: the line belongs to the vCPU whose slice is current, so raise/lower it
+ * for the CPU that QEMU's arm_cpu_set_irq() targeted. */
+void xlt_engine_set_irq_level(xlt_engine *engine, int fiq, int level);
 void xlt_request_halt(void);
 uint64_t xlt_engine_dispatches(const xlt_engine *engine);
 uint64_t xlt_engine_translate_ns(const xlt_engine *engine);

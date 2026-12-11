@@ -206,6 +206,12 @@ class P2Engine
     /* Device IRQ input: level-sensitive INTID injection from the machine model. */
     bool set_irq(unsigned intid, bool level);
 
+    /* M1.2 external GIC: latch the host-driven CPU line level.  fiq selects FIQ (else IRQ);
+     * the exception is taken at the next block boundary when PSTATE.DAIF allows, through the
+     * same ELR/SPSR/vector entry as the internal GIC path.  Only external_gic engines consume
+     * these levels; internal mode keeps using its embedded controller. */
+    void set_irq_level(bool fiq, bool level);
+
     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
     static bool is_device_window(uint64_t addr, unsigned size);
     void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
@@ -241,6 +247,8 @@ bool p2_device_window(uint64_t addr, unsigned size);
 void p2_flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
 bool p2_has_pending_fault();
 bool p2_set_irq(unsigned intid, bool level);
+/* External GIC line injection (M1.2) on the current engine: fiq=1 drives the FIQ line. */
+bool p2_set_irq_level(bool fiq, bool level);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
 bool p2_read_phys_u32(uint64_t pa, uint32_t *word);
