@@ -95,7 +95,20 @@ bool xlt_device_window(uint64_t addr, unsigned size)
     return ok;
 }
 
+/* 4 KiB mask used only where the engine is deliberately 4 KiB-granular: the JIT Inline
+ * SoftTLB page index, the compiled-page (IC IVAU) index and the flat MMU-off path.
+ * Stage-1 translation derives its own mask from the granule selected by TCR_EL1. */
 constexpr uint32_t kPageMask = 0xfff;
+
+/* Stage-1 translation granules. TCR_EL1.TG0 (bits 15:14) selects the granule for TTBR0
+ * walks and TG1 (bits 31:30) for TTBR1: 0b00 = 4 KiB, 0b10 = 16 KiB. Every level indexes
+ * (granule shift - 3) VA bits, so the same walker covers both layouts. 64 KiB (0b01) and
+ * the reserved encoding are not modelled and keep the legacy 4 KiB behaviour. */
+constexpr unsigned kGranule4KShift = 12;
+constexpr unsigned kGranule16KShift = 14;
+/* TCR_EL1.DS (bit 59): 52-bit intermediate physical addresses, which is what enables a
+ * 16 KiB L1 block descriptor (64 GiB). L2 blocks (32 MiB) never need it. */
+constexpr uint64_t kTcrDs = 1ULL << 59;
 
 P2Engine *g_engine = nullptr;
 
@@ -222,6 +235,10 @@ struct P2Engine::Impl {
     struct TlbEntry {
         uint64_t va_page = 0;
         uint64_t pa_page = 0;
+        /* Granule shift this entry was filled for. Kept per entry so a TCR granule change
+         * can never alias a 4 KiB page slot onto a 16 KiB page slot (the epoch flush also
+         * covers it, but the tag comparison makes the invariant local). */
+        uint8_t page_shift = kGranule4KShift;
         bool af = false;
         bool ap_readonly = false;
         bool ap_user = false;
@@ -1207,8 +1224,11 @@ struct P2Engine::Impl {
     bool tlb_lookup(uint64_t va, bool write, bool execute, uint64_t *pa,
                     WalkExtra *extra = nullptr) const
     {
-        const TlbEntry &entry = tlb[(va >> 12) & 511];
-        if (!entry.valid || entry.generation != generation || entry.va_page != (va & ~0xfffULL) ||
+        const unsigned page_shift = granule_shift_for((va >> 63) != 0);
+        const uint64_t page_mask = mask_width(page_shift);
+        const TlbEntry &entry = tlb[(va >> page_shift) & 511];
+        if (!entry.valid || entry.page_shift != page_shift ||
+            entry.generation != generation || entry.va_page != (va & ~page_mask) ||
             entry.asid != asid_for_va(va))
             return false;
         const bool el0 = current_el() == 0;
@@ -1225,7 +1245,7 @@ struct P2Engine::Impl {
             return false;
         if (!write && !execute && !read_ok)
             return false;
-        *pa = entry.pa_page | (va & kPageMask);
+        *pa = entry.pa_page | (va & page_mask);
         if (extra != nullptr) {
             extra->read_ok = read_ok;
             extra->write_ok = write_ok;
@@ -1234,11 +1254,13 @@ struct P2Engine::Impl {
     }
 
     void tlb_store(uint64_t va, uint64_t pa, bool af, bool ap_readonly, bool ap_user, bool uxn,
-                   bool pxn)
+                   bool pxn, unsigned page_shift)
     {
-        TlbEntry &entry = tlb[(va >> 12) & 511];
-        entry.va_page = va & ~0xfffULL;
-        entry.pa_page = pa & ~0xfffULL;
+        const uint64_t page_mask = mask_width(page_shift);
+        TlbEntry &entry = tlb[(va >> page_shift) & 511];
+        entry.va_page = va & ~page_mask;
+        entry.pa_page = pa & ~page_mask;
+        entry.page_shift = static_cast<uint8_t>(page_shift);
         entry.af = af;
         entry.ap_readonly = ap_readonly;
         entry.ap_user = ap_user;
@@ -1464,15 +1486,36 @@ struct P2Engine::Impl {
         return 64 - tsz;
     }
 
-    static int start_level(unsigned va_bits)
+    /* TCR_EL1.TG0 selects the granule for TTBR0 walks and TG1 for TTBR1 walks. 0b00 is
+     * 4 KiB and 0b10 is 16 KiB; unsupported encodings keep the legacy 4 KiB geometry. */
+    unsigned granule_shift_for(bool use_ttbr1) const
     {
-        if (va_bits >= 40)
-            return 0;
-        if (va_bits >= 31)
-            return 1;
-        if (va_bits >= 22)
-            return 2;
-        return 3;
+        const unsigned tg = static_cast<unsigned>((tcr >> (use_ttbr1 ? 30 : 14)) & 3u);
+        return tg == 2u ? kGranule16KShift : kGranule4KShift;
+    }
+
+    static unsigned index_bits_for(unsigned page_shift)
+    {
+        return page_shift - 3u;
+    }
+
+    /* VA bits consumed by the index of `level` when the walk covers up to `index_bits`
+     * per level and level 3 maps one granule page: L3 covers [page_shift + index_bits),
+     * each earlier level adds index_bits. */
+    static unsigned level_shift(unsigned page_shift, unsigned index_bits, int level)
+    {
+        return page_shift + index_bits * static_cast<unsigned>(3 - level);
+    }
+
+    /* The starting level is the first level whose span covers the VA. In the Arm ARM this
+     * is level = 4 - RoundUp((va_bits - grainsize) / index_bits), which simplifies to
+     * 4 - (va_bits - 4) / index_bits for both granules (QEMU's ptw.c uses the same form). */
+    static int start_level(unsigned va_bits, unsigned index_bits)
+    {
+        if (va_bits <= 4u)
+            return 3;
+        const unsigned levels = (va_bits - 4u) / index_bits;
+        return levels >= 4u ? 0 : static_cast<int>(4u - levels);
     }
 
     /* Alignment of the *root* translation table.  The table only has enough
@@ -1482,16 +1525,32 @@ struct P2Engine::Impl {
      * entries (2 KiB), which is regularly placed at page offset 0x800; the
      * hardware (and TCG's ptw.c) masks the TTBR base with the table size,
      * not with the 4 KiB granule.  Rounding down to 4 KiB picks up the other
-     * half of the page and walks the wrong table. */
-    static uint64_t root_table_base(unsigned va_bits, int first)
+     * half of the page and walks the wrong table.  For the same reason a
+     * full 48-bit 16 KiB root only has two entries and is 16-byte aligned. */
+    static uint64_t root_table_base(unsigned va_bits, int first, unsigned index_bits)
     {
-        const unsigned bits = va_bits - 9u * static_cast<unsigned>(4 - first);
+        /* 8 bytes per entry: the table occupies index_bits * (4 - first) fewer VA bits
+         * than a full page table, so masking that many low address bits gives the
+         * table-size alignment (the same `va_bits - stride * (4 - level)` mask QEMU
+         * applies in get_phys_addr_lpae()). */
+        const unsigned first_bits = index_bits * static_cast<unsigned>(4 - first);
+        const unsigned bits = va_bits > first_bits ? va_bits - first_bits : 0;
         /* TTBR only holds a 48-bit base; clear the ASID and other high bits
          * before rounding down to the table alignment. */
         const uint64_t base_mask = 0x0000ffffffffffffULL;
         if (bits >= 48u)
             return base_mask;
         return base_mask & ~((1ULL << bits) - 1ULL);
+    }
+
+    /* A single device/MMIO access must not cross the translation granule of the VA it
+     * starts in: the wide path keeps a register access as one transaction, and a crossing
+     * access is split into per-byte translations. The granule is per VA half, so this
+     * cannot be a compile-time page size. */
+    bool access_span_ok(uint64_t address, unsigned size) const
+    {
+        const uint64_t page_mask = mask_width(granule_shift_for((address >> 63) != 0));
+        return size <= 8 && (address & page_mask) + size <= page_mask + 1;
     }
 
     bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc,
@@ -1516,10 +1575,13 @@ struct P2Engine::Impl {
             soft_tlb->ptw_walks++;
 
         const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned index_bits = index_bits_for(page_shift);
+        const uint64_t page_mask = mask_width(page_shift);
         const unsigned va_bits = va_bits_for(use_ttbr1);
-        const int first = start_level(va_bits);
+        const int first = start_level(va_bits, index_bits);
         uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
-        table &= root_table_base(va_bits, first);
+        table &= root_table_base(va_bits, first, index_bits);
         uint32_t fault = 0;
         bool valid = false;
         uint64_t result = 0;
@@ -1528,11 +1590,11 @@ struct P2Engine::Impl {
         bool exec_ok = true;
 
         for (int level = first; level <= 3; level++) {
-            const unsigned shift = 12 + 9 * (3 - level);
-            unsigned index_bits = 9;
-            if (level == first && va_bits < shift + 9)
-                index_bits = va_bits > shift ? va_bits - shift : 0;
-            const uint64_t index = (va >> shift) & mask_width(index_bits);
+            const unsigned shift = level_shift(page_shift, index_bits, level);
+            unsigned walk_index_bits = index_bits;
+            if (level == first && va_bits < shift + index_bits)
+                walk_index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(walk_index_bits);
             uint8_t raw[8];
             if (read_phys(table + index * 8, 8, raw) != 8) {
                 fault = 0x04 + static_cast<uint32_t>(level);
@@ -1548,17 +1610,24 @@ struct P2Engine::Impl {
             }
             const bool is_block = (desc & 3) == 1;
             const bool is_table = (desc & 3) == 3;
+            /* 16 KiB granule: only L2 blocks (32 MiB) are architecturally valid; an L1
+             * block (64 GiB) additionally requires TCR_EL1.DS for 52-bit output
+             * addresses. Reserved block levels are a translation fault, like QEMU's
+             * lpae_block_desc_valid(). The 4 KiB geometry keeps its legacy behaviour. */
+            const bool block_allowed =
+                page_shift != kGranule16KShift || level == 2 ||
+                (level == 1 && (tcr & kTcrDs) != 0);
             if (level == 3) {
                 if (!is_table) {
                     fault = 0x04 + static_cast<uint32_t>(level);
                     break;
                 }
-                result = (desc & 0x0000fffffffff000ULL) | (va & kPageMask);
+                result = (desc & 0x0000ffffffffffffULL & ~page_mask) | (va & page_mask);
                 valid = true;
-            } else if (is_block) {
-                const unsigned block_bits = 12 + 9 * (3 - level);
+            } else if (is_block && block_allowed) {
+                const unsigned block_bits = shift;
                 const uint64_t block_mask = mask_width(block_bits);
-                result = (desc & 0x0000fffffffff000ULL & ~block_mask) | (va & block_mask);
+                result = (desc & 0x0000ffffffffffffULL & ~block_mask) | (va & block_mask);
                 valid = true;
             } else if (!is_table) {
                 fault = 0x04 + static_cast<uint32_t>(level);
@@ -1596,7 +1665,7 @@ struct P2Engine::Impl {
                     valid = false;
                 }
                 if (valid) {
-                    tlb_store(va, result, af, ap_readonly, ap_user, uxn, pxn);
+                    tlb_store(va, result, af, ap_readonly, ap_user, uxn, pxn, page_shift);
                     if (extra != nullptr) {
                         const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
                         extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
@@ -1607,7 +1676,9 @@ struct P2Engine::Impl {
                 }
                 break;
             }
-            table = desc & 0x0000fffffffff000ULL;
+            /* Table descriptors carry the next level's base; low output-address
+             * bits below the granule are RES0 for the selected granule. */
+            table = desc & 0x0000ffffffffffffULL & ~page_mask;
         }
 
         if (!valid) {
@@ -1645,9 +1716,12 @@ struct P2Engine::Impl {
     void dump_fault_walk(uint64_t va)
     {
         const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned index_bits = index_bits_for(page_shift);
+        const uint64_t page_mask = mask_width(page_shift);
         const unsigned va_bits = va_bits_for(use_ttbr1);
-        const int first = start_level(va_bits);
-        uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first);
+        const int first = start_level(va_bits, index_bits);
+        uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first, index_bits);
         std::fprintf(stderr,
                      "xlt: walk cpu=%u va=%016llx ttbr0=%016llx ttbr1=%016llx tcr=%016llx "
                      "sctlr=%016llx el=%u level=%d table=%016llx\n",
@@ -1655,11 +1729,11 @@ struct P2Engine::Impl {
                      (unsigned long long)ttbr1, (unsigned long long)tcr,
                      (unsigned long long)sctlr, current_el(), first, (unsigned long long)table);
         for (int level = first; level <= 3; level++) {
-            const unsigned shift = 12 + 9 * (3 - level);
-            unsigned index_bits = 9;
-            if (level == first && va_bits < shift + 9)
-                index_bits = va_bits > shift ? va_bits - shift : 0;
-            const uint64_t index = (va >> shift) & mask_width(index_bits);
+            const unsigned shift = level_shift(page_shift, index_bits, level);
+            unsigned walk_index_bits = index_bits;
+            if (level == first && va_bits < shift + index_bits)
+                walk_index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(walk_index_bits);
             uint8_t raw[8];
             const size_t got = read_phys(table + index * 8, 8, raw);
             uint64_t desc = 0;
@@ -1672,7 +1746,7 @@ struct P2Engine::Impl {
                 break;
             if (level == 3 || (desc & 3u) == 1u)
                 break;
-            table = desc & 0x0000fffffffff000ULL;
+            table = desc & 0x0000ffffffffffffULL & ~page_mask;
         }
     }
 
@@ -1866,7 +1940,7 @@ struct P2Engine::Impl {
         uint64_t result = 0;
         /* Keep a device access as one transaction: splitting a 32-bit PL011 write into four
          * byte writes would enqueue three NUL characters after the real byte. */
-        if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
+        if (access_span_ok(address, size)) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
             WalkExtra extra;
@@ -1922,7 +1996,7 @@ struct P2Engine::Impl {
 
     bool write_data(uint64_t address, unsigned size, uint64_t value)
     {
-        if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
+        if (access_span_ok(address, size)) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
             WalkExtra extra;
@@ -2379,7 +2453,9 @@ struct P2Engine::Impl {
         case 0xc100: {
             /* A TTBR write that only changes the ASID leaves every entry valid: the new
              * ASID cannot match the old tags, so skip the full flush (Stage 2A-1). */
-            const uint64_t base_mask = 0x0000fffffffff000ULL;
+            /* Compare with the granule's output-address mask: bits below it are not
+             * part of the table base (16 KiB tables are 16 KiB aligned). */
+            const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(false));
             const bool base_changed = ((ttbr0 ^ value) & base_mask) != 0;
             ttbr0 = value;
             /* Only the low half can change with TTBR0; kernel (high-half) entries stay. */
@@ -2389,7 +2465,7 @@ struct P2Engine::Impl {
             return true;
         }
         case 0xc101: {
-            const uint64_t base_mask = 0x0000fffffffff000ULL;
+            const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(true));
             const bool base_changed = ((ttbr1 ^ value) & base_mask) != 0;
             ttbr1 = value;
             if (base_changed)
@@ -2708,17 +2784,20 @@ struct P2Engine::Impl {
         if ((sctlr & 1) == 0)
             return 0;
         const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned index_bits = index_bits_for(page_shift);
+        const uint64_t page_mask = mask_width(page_shift);
         const unsigned va_bits = va_bits_for(use_ttbr1);
-        const int first = start_level(va_bits);
+        const int first = start_level(va_bits, index_bits);
         uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
-        table &= root_table_base(va_bits, first);
+        table &= root_table_base(va_bits, first, index_bits);
         uint64_t desc = 0;
         for (int level = first; level <= 3; level++) {
-            const unsigned shift = 12 + 9 * (3 - level);
-            unsigned index_bits = 9;
-            if (level == first && va_bits < shift + 9)
-                index_bits = va_bits > shift ? va_bits - shift : 0;
-            const uint64_t index = (va >> shift) & mask_width(index_bits);
+            const unsigned shift = level_shift(page_shift, index_bits, level);
+            unsigned walk_index_bits = index_bits;
+            if (level == first && va_bits < shift + index_bits)
+                walk_index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(walk_index_bits);
             uint8_t raw[8];
             if (read_phys(table + index * 8, 8, raw) != 8)
                 return 0;
@@ -2729,7 +2808,7 @@ struct P2Engine::Impl {
                 return desc;
             if (level == 3 || (desc & 3) == 1)
                 return desc;
-            table = desc & 0x0000fffffffff000ULL;
+            table = desc & 0x0000ffffffffffffULL & ~page_mask;
         }
         return desc;
     }
@@ -2817,7 +2896,7 @@ struct P2Engine::Impl {
         uint64_t result = 0;
         const bool from_el0 = current_el() == 0;
         const uint32_t ec = from_el0 ? 0x24u : 0x25u;
-        if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
+        if (access_span_ok(address, size)) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
             WalkExtra extra;
@@ -2875,7 +2954,7 @@ struct P2Engine::Impl {
             soft_tlb->tlb_misses++;
         const bool from_el0 = current_el() == 0;
         const uint32_t ec = from_el0 ? 0x24u : 0x25u;
-        if (size <= 8 && (address & kPageMask) + size <= kPageSize) {
+        if (access_span_ok(address, size)) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
             WalkExtra extra;
