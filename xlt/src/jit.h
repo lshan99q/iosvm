@@ -55,6 +55,9 @@ class Jit
         uint64_t translate_ns = 0; /* IR construction */
         uint64_t pass_ns = 0;      /* LLVM optimization pipeline */
         uint64_t codegen_ns = 0;   /* object emission + symbol resolution */
+        uint64_t codegen_obj_ns = 0; /* object emission only */
+        uint64_t load_ns = 0;        /* ORC addObjectFile + symbol lookup */
+        uint64_t diskput_ns = 0;     /* disk cache key/store */
         uint64_t opt_jit_ns = 0;   /* pass_ns + codegen_ns (kept as one total) */
     };
     const Timing &timing() const;

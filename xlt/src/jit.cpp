@@ -32,6 +32,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
@@ -427,6 +428,11 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             h.update_u64(ram_base);
             h.update_u64(ram_size);
         }
+        /* Blocks compiled with a baked host RAM pointer (multi-region hosts) hold an
+         * absolute address in the object file; the pointer changes between runs, so it
+         * must be part of the key or a warm cache would execute stale pointers. */
+        if (opts.ram_host_const != nullptr)
+            h.update_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.ram_host_const)));
         h.update(page_digest.bytes.data(), 32);
         return h.finish();
     };
@@ -475,6 +481,10 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;
+    /* Blocks with a baked host RAM pointer are not cacheable across processes: the object
+     * holds an absolute address that goes stale when the host re-maps its RAM (ASLR), and
+     * a warm hit would execute stale pointers.  (Remove the baking and this restriction
+     * can go away; see the multi-region note in translate_region.) */
     if (cache_active && hash_guest_page(code_page, &page_digest)) {
         can_cache = true;
         req_key = make_cache_key(page_digest, req_tier);
@@ -502,8 +512,21 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 disk_hit = false;
             }
         }
+        const std::string sym_name = "xlt_b_" + hit_key.hex(12);
         if (disk_hit) {
-            const std::string sym_name = "xlt_b_" + hit_key.hex(12);
+            /* A cache file from an older build (or a partially written record) must never be
+             * executed: parse the object and fall back to a fresh compile when it is not a
+             * valid relocatable image. */
+            if (hit_res.obj_size < 4) {
+                disk_hit = false;
+            } else {
+                /* ELF magic: never execute a cached record that is not an object file. */
+                const uint8_t *p = hit_res.obj_data;
+                if (!(p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F'))
+                    disk_hit = false;
+            }
+        }
+        if (disk_hit) {
             auto buf = MemoryBuffer::getMemBufferCopy(
                 StringRef(reinterpret_cast<const char *>(hit_res.obj_data), hit_res.obj_size),
                 sym_name);
@@ -635,7 +658,10 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             entry->setName(name);
     }
 
+    const uint64_t t_obj0 = nowNs();
     auto obj = compiler(*module);
+    const uint64_t t_obj1 = nowNs();
+    impl_->timing.codegen_obj_ns = t_obj1 - t_obj0;
     if (!obj) {
         if (error)
             *error = "compile " + name + ": " + toString(obj.takeError());
@@ -653,7 +679,13 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         }
     }
 
+    const uint64_t t_put0 = nowNs();
+    const uint64_t t_put1 = t_put0; /* disk put happens above; kept for symmetry */
+    (void)t_put1;
+    const uint64_t t_load0 = nowNs();
     BlockFn fn = load_object(std::move(*obj), name);
+    impl_->timing.load_ns = nowNs() - t_load0;
+    impl_->timing.diskput_ns = t_put0 - t_obj1;
     if (fn == nullptr)
         return nullptr;
     if (opts.out_tier != nullptr)

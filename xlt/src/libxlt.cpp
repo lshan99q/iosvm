@@ -552,6 +552,9 @@ struct LibXlt::Impl {
     uint64_t translate_ns_value = 0;
     uint64_t pass_ns_value = 0;
     uint64_t codegen_ns_value = 0;
+    uint64_t codegen_obj_ns_value = 0;
+    uint64_t load_ns_value = 0;
+    uint64_t diskput_ns_value = 0;
     uint64_t opt_jit_ns_value = 0;
     uint64_t dispatch_count = 0;
     uint64_t last_pc = 0;
@@ -652,7 +655,7 @@ struct LibXlt::Impl {
             impl->stats_fp,
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
-            "translate_ns=%llu pass_ns=%llu codegen_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
+            "translate_ns=%llu pass_ns=%llu codegen_ns=%llu obj_ns=%llu load_ns=%llu diskput_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
             "chain_gen=%llu chain_flushes=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f%s\n",
@@ -668,6 +671,9 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(impl->translate_ns_value),
             static_cast<unsigned long long>(impl->pass_ns_value),
             static_cast<unsigned long long>(impl->codegen_ns_value),
+            static_cast<unsigned long long>(impl->codegen_obj_ns_value),
+            static_cast<unsigned long long>(impl->load_ns_value),
+            static_cast<unsigned long long>(impl->diskput_ns_value),
             static_cast<unsigned long long>(impl->opt_jit_ns_value),
             static_cast<unsigned long long>(stlb_hits),
             static_cast<unsigned long long>(stlb_misses),
@@ -805,6 +811,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         impl_->translate_ns_value = 0;
         impl_->pass_ns_value = 0;
         impl_->codegen_ns_value = 0;
+        impl_->codegen_obj_ns_value = 0;
+        impl_->load_ns_value = 0;
+        impl_->diskput_ns_value = 0;
         impl_->opt_jit_ns_value = 0;
         impl_->dispatch_count = 0;
     }
@@ -1462,6 +1471,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                     impl_->pass_ns_value += impl_->jit->timing().pass_ns;
                     impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
+                    impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
+                    impl_->load_ns_value += impl_->jit->timing().load_ns;
+                    impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
                     if (hot_fn != nullptr) {
@@ -1601,6 +1613,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                     impl_->pass_ns_value += impl_->jit->timing().pass_ns;
                     impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
+                    impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
+                    impl_->load_ns_value += impl_->jit->timing().load_ns;
+                    impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns =
                         impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
