@@ -167,6 +167,8 @@ class P2Engine
      * make_current() rebinds the process-wide trampoline target (g_engine) before a slice
      * executes; the constructor only claims it when no other engine owns it. */
     void make_current();
+    /* Slice end: release this thread's binding to the engine (M1.6 thread-local slot). */
+    void clear_current();
     void set_cpu(unsigned index, unsigned count);
     unsigned cpu_index() const;
     unsigned cpu_count() const;
@@ -279,6 +281,11 @@ void p2_set_gic_mirror(P2GicMirror mirror, void *opaque);
 using P2PsciCpuOn = int (*)(unsigned cpu, uint64_t entry, uint64_t context, void *opaque);
 using P2PsciAffinity = int (*)(unsigned cpu, void *opaque);
 void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque);
+
+/* M1.6: run every engine in its own registry domain (no cross-CPU SEV/TLBI-IS/IC IALLU).  Call
+ * before the first engine is created. */
+void p2_set_isolated_engines(bool isolated);
+bool p2_isolated_engines();
 
 /* JIT trampoline entry: dispatch an HVC/SMC to the currently bound engine (g_engine).
  * 1 = the engine consumed the trap and set regs->pc; 0 = not the engine's business (the host

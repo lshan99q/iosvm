@@ -33,7 +33,10 @@ namespace xlt
 namespace
 {
 
-const HostOps *g_host = nullptr;
+/* M1.6: the host ops belong to the engine, and one host thread executes one engine's slice at a
+ * time, so this slot is thread-local exactly like p2's g_engine.  Two vCPUs running on two host
+ * threads would otherwise overwrite each other's MMIO/fatal handlers. */
+thread_local const HostOps *g_host = nullptr;
 
 /* M1.5a: process-wide diagnostic halt. Only the standalone CLI (SIGTERM/SIGINT handler) and
  * tests reach it. The QEMU accelerator never installs a handler and never calls
@@ -799,7 +802,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         uint64_t insns;
         bool mmu;
     };
-    static DCacheEntry dc[1u << 13];
+    /* M1.6: per-thread dispatch cache — run_impl can execute on two host threads at once. */
+    static thread_local DCacheEntry dc[1u << 13];
     for (auto &entry : dc) {
         entry.pc = std::numeric_limits<uint64_t>::max();
         entry.fn = nullptr;
@@ -838,6 +842,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         vc.p2->set_slice_mode(slice_reason != nullptr);
     }
     impl_->p2 = vc.p2.get();
+    /* M1.6: release this thread's engine binding on every exit path from the slice. */
+    struct EngineSlotGuard {
+        P2Engine *engine;
+        ~EngineSlotGuard()
+        {
+            if (engine != nullptr)
+                engine->clear_current();
+        }
+    } engine_slot_guard{impl_->p2};
     impl_->p2->make_current();
     if (slice_reason != nullptr) {
         impl_->slice_end = budget_instructions == 0

@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -183,21 +184,65 @@ constexpr unsigned kGranule64KShift = 16;
  * 16 KiB L1 block descriptor (64 GiB). L2 blocks (32 MiB) never need it. */
 constexpr uint64_t kTcrDs = 1ULL << 59;
 
-P2Engine *g_engine = nullptr;
+/* The engine that owns the executing slice.  Thread-local (M1.6): the JIT trampolines in this
+ * file resolve their host through this slot, so two vCPUs running concurrently on different
+ * host threads must never see each other's engine.  It is set by make_current() on the thread
+ * that is about to execute the slice and cleared again when the slice ends. */
+thread_local P2Engine *g_engine = nullptr;
 
 /* The vCPU that owns the GICv3 distributor programming (cpu0 = the first engine).  A new
  * vCPU's private copy of the distributor state is seeded from it on PSCI CPU_ON so that
  * GICD_CTLR/IGROUPR/priority — programmed once by the boot CPU — are visible to every core. */
-P2Engine *g_boot_engine = nullptr;
+/* The vCPU that seeds GIC distributor state into newly created engines.  Written by the
+ * constructor (possibly from another host thread) and read by reset paths, so access is
+ * atomic. */
+std::atomic<P2Engine *> g_boot_engine{nullptr};
 
-/* Registered vCPUs, in PSCI index order. SEV has to reach all of them; the cooperative
- * scheduler runs on one host thread, so the registry needs no locking. */
+/* Registered vCPUs, in PSCI index order.  SEV, TLBI-IS and IC IALLU have to reach all of them;
+ * the cooperative scheduler runs on one host thread, the accel path may not, so the registry is
+ * guarded by a mutex and every broadcast iterates over a snapshot taken under that lock. */
 std::vector<P2Engine *> g_engines;
+std::mutex g_engines_mutex;
 
-/* Monotonic source of Inline-SoftTLB epochs. Never reuse a value: an epoch is namespaced by
- * vCPU index and published into the shared JitTlbState, so a TLB entry filled by one vCPU can
- * never match another vCPU's current epoch. */
-uint64_t g_tlb_epoch_seq = 1;
+/* M1.6 opt-in: an isolated engine is not put into g_engines at all, so SEV/TLBI-IS/IC IALLU stay
+ * private to it.  That is what lets an accel host run every vCPU on its own thread without a
+ * global lock; it is only valid when the guest does not use SGI/SEV for cross-CPU coordination. */
+bool g_isolated_engines = false;
+
+std::vector<P2Engine *> snapshot_engines()
+{
+    std::lock_guard<std::mutex> lock(g_engines_mutex);
+    return g_engines;
+}
+
+/* Broadcast helper (M1.6): the registry lock is held while the snapshot is taken *and* used.
+ * A snapshot alone cannot make concurrent create/destroy safe — an engine could be destroyed
+ * between the copy and the call — so the collection and every call happen under the lock.
+ * No callback re-enters the registry (they only touch the target engine's own state), so this
+ * cannot deadlock; the lock is not held on the normal execution path. */
+template <typename Fn> void for_each_engine(Fn fn)
+{
+    std::lock_guard<std::mutex> lock(g_engines_mutex);
+    const std::vector<P2Engine *> snapshot = g_engines;
+    for (P2Engine *engine : snapshot)
+        fn(engine);
+}
+
+bool isolated_engines_enabled()
+{
+    return g_isolated_engines;
+}
+
+/* Monotonic source of Inline-SoftTLB epochs.  Never reuse a value, not even under concurrency:
+ * an epoch is namespaced by vCPU index and published into the shared JitTlbState, so a TLB entry
+ * filled by one vCPU can never match another vCPU's current epoch — that only holds if every
+ * vCPU takes a distinct value. */
+std::atomic<uint64_t> g_tlb_epoch_seq{1};
+
+uint64_t next_tlb_epoch()
+{
+    return g_tlb_epoch_seq.fetch_add(1, std::memory_order_relaxed);
+}
 
 /* Cooperative SMP: IC invalidation and the compiled-page index are process-wide because the
  * translated block cache is shared by every vCPU.  Any CPU's IC IVAU/IALLU must therefore
@@ -1643,7 +1688,7 @@ struct P2Engine::Impl {
         if (soft_tlb == nullptr)
             return;
         if (tlb_epoch_local == 0)
-            tlb_epoch_local = g_tlb_epoch_seq++;
+            tlb_epoch_local = next_tlb_epoch();
         soft_tlb->tlb_epoch =
             (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
         /* Entries are tagged with their ASID so an address-space switch only has to
@@ -1654,7 +1699,7 @@ struct P2Engine::Impl {
 
     void bump_tlb_epoch()
     {
-        tlb_epoch_local = g_tlb_epoch_seq++;
+        tlb_epoch_local = next_tlb_epoch();
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
@@ -1766,28 +1811,23 @@ struct P2Engine::Impl {
             return;
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
-            for (P2Engine *e : g_engines)
-                e->tlbi_va(operand, asid, false);
+            for_each_engine([&](P2Engine *e) { e->tlbi_va(operand, asid, false); });
             return;
         case 0xd5088360: /* tlbi vaae1is */
-            for (P2Engine *e : g_engines)
-                e->tlbi_va(operand, 0, true);
+            for_each_engine([&](P2Engine *e) { e->tlbi_va(operand, 0, true); });
             return;
         case 0xd5088340: /* tlbi aside1is */
-            for (P2Engine *e : g_engines)
-                e->tlbi_asid((operand >> 48) & 0xffffULL);
+            for_each_engine([&](P2Engine *e) { e->tlbi_asid((operand >> 48) & 0xffffULL); });
             return;
         case 0xd5088700: /* tlbi vmalle1 */
             invalidate_tlb();
             return;
         case 0xd5088300: /* tlbi vmalle1is */
-            for (P2Engine *e : g_engines)
-                e->tlbi();
+            for_each_engine([](P2Engine *e) { e->tlbi(); });
             return;
         default:
             /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
-            for (P2Engine *e : g_engines)
-                e->tlbi();
+            for_each_engine([](P2Engine *e) { e->tlbi(); });
             return;
         }
     }
@@ -3846,23 +3886,37 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     }
     impl_->force_flat = std::getenv("XLT_P2_FORCE") != nullptr;
     impl_->legacy_mmu_jit = legacy != nullptr;
-    g_engines.push_back(this);
-    g_engine = this;
-    if (g_boot_engine == nullptr)
-        g_boot_engine = this;
+    /* M1.6: isolated engines stay out of the process-wide registry so SEV/TLBI-IS/IC IALLU do
+     * not have to reach a vCPU that another host thread is executing right now.  The default
+     * (cooperative) mode registers every engine, as before. */
+    if (!g_isolated_engines) {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        g_engines.push_back(this);
+    }
+    /* No slot writes here: g_engine is thread-local and belongs to whichever thread is about to
+     * run a slice (make_current), not to the thread that happened to construct the engine. */
+    {
+        P2Engine *expected = nullptr;
+        g_boot_engine.compare_exchange_strong(expected, this);
+    }
 }
 
 P2Engine::~P2Engine()
 {
     impl_->excl.clear();
-    for (auto it = g_engines.begin(); it != g_engines.end(); ++it) {
-        if (*it == this) {
-            g_engines.erase(it);
-            break;
+    {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (auto it = g_engines.begin(); it != g_engines.end(); ++it) {
+            if (*it == this) {
+                g_engines.erase(it);
+                break;
+            }
         }
     }
-    if (g_engine == this)
-        g_engine = nullptr;
+    {
+        P2Engine *expected = this;
+        g_boot_engine.compare_exchange_strong(expected, nullptr);
+    }
 }
 
 bool P2Engine::enabled() const
@@ -3947,19 +4001,28 @@ bool P2Engine::has_pending_fault() const
 
 void P2Engine::make_current()
 {
+    /* M1.6: the slot is thread-local, so this binds only the calling thread's slice. */
     g_engine = this;
     /* A slice always starts with its own TLB epoch published, so a block that was linked
      * against the shared JitTlbState cannot hit an entry filled by another vCPU. */
     impl_->publish_tlb_epoch();
     /* Trace one line per vCPU switch: enough to prove every vCPU runs its own slice without
      * perturbing the schedule. */
-    static unsigned trace_cpu = ~0u;
+    thread_local unsigned trace_cpu = ~0u;
     if (std::getenv("XLT_SMP_TRACE") != nullptr && impl_->cpu_index != trace_cpu) {
         trace_cpu = impl_->cpu_index;
         std::fprintf(stderr, "XLTSMP cpu=%u tlb_epoch=%llx excl=%d event=%d\n", impl_->cpu_index,
                      static_cast<unsigned long long>(impl_->tlb_epoch_local),
                      impl_->excl.valid() ? 1 : 0, impl_->event_flag ? 1 : 0);
     }
+}
+
+void P2Engine::clear_current()
+{
+    /* Slice end (M1.6): drop this thread's binding so a later trampoline call cannot resolve a
+     * torn-down engine.  Only the owning thread can observe the slot, hence the comparison. */
+    if (g_engine == this)
+        g_engine = nullptr;
 }
 
 ExclusiveMonitor &P2Engine::excl()
@@ -3983,8 +4046,7 @@ bool P2Engine::consume_event()
  * other vCPU watching this physical block must drop its reservation too. */
 static void excl_invalidate_peers(uint64_t addr, uint32_t size)
 {
-    for (P2Engine *engine : g_engines)
-        engine->excl().invalidate(addr, size);
+    for_each_engine([&](P2Engine *engine) { engine->excl().invalidate(addr, size); });
 }
 
 void P2Engine::request_halt()
@@ -4007,8 +4069,18 @@ void P2Engine::clear_wfi_stall()
 
 void P2Engine::broadcast_event()
 {
-    for (P2Engine *engine : g_engines)
-        engine->impl_->event_flag = true;
+    /* SEV is local-only for an isolated engine: the registry snapshot is empty in that mode, so
+     * the flag below never leaves this vCPU.  Trace it when asked so bring-up can prove the
+     * guest never relies on a cross-CPU SEV (XLT_SEV_TRACE=1). */
+    if (std::getenv("XLT_SEV_TRACE") != nullptr) {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::fprintf(stderr, "xlt: SEV isolated=%d peers=%zu\n", g_isolated_engines ? 1 : 0,
+                     g_engines.size());
+    }
+    /* The broadcasting engine is not in its own snapshot, so it always receives the event. */
+    if (g_engine != nullptr)
+        g_engine->impl_->event_flag = true;
+    for_each_engine([](P2Engine *engine) { engine->impl_->event_flag = true; });
 }
 
 void P2Engine::set_cpu(unsigned index, unsigned count)
@@ -4457,9 +4529,9 @@ void P2Engine::reset_for_cpu_on()
      * interrupt before programming its vectors would branch to 0 and fault in
      * the empty vector table.  Seed the boot vCPU's vector base as a safety
      * net; the guest overwrites it during bring-up. */
-    s.vbar = (getenv("XLT_NO_SEED_VBAR") == nullptr && g_boot_engine != nullptr &&
-              g_boot_engine != this)
-                 ? g_boot_engine->impl_->vbar
+    P2Engine *boot = g_boot_engine.load(std::memory_order_acquire);
+    s.vbar = (getenv("XLT_NO_SEED_VBAR") == nullptr && boot != nullptr && boot != this)
+                 ? boot->impl_->vbar
                  : 0;
     s.esr = 0;
     s.far = 0;
@@ -4513,8 +4585,9 @@ void P2Engine::reset_for_cpu_on()
      * model is register-granular), but the distributor is programmed once by cpu0; without
      * this a secondary core starts with GICD_CTLR reset (Group 1 disabled) and never takes
      * an interrupt. */
-    if (g_boot_engine != nullptr && g_boot_engine != this) {
-        const Impl &boot = *g_boot_engine->impl_;
+    P2Engine *boot_engine = g_boot_engine.load(std::memory_order_acquire);
+    if (boot_engine != nullptr && boot_engine != this) {
+        const Impl &boot = *boot_engine->impl_;
         s.gicd_ctlr = boot.gicd_ctlr;
         s.gic_active = boot.gic_active;
         std::memcpy(s.gicd_igroupr, boot.gicd_igroupr, sizeof(s.gicd_igroupr));
@@ -4772,6 +4845,20 @@ void p2_set_sgi_router(P2SgiRouter router, void *opaque)
     g_sgi_opaque = opaque;
 }
 
+/* M1.6: opt-in isolated registry.  Must be called before any engine is created (LibXlt's
+ * constructor, or an accel host before its first engine).  Isolated engines are not published
+ * in g_engines, so cross-CPU broadcasts (SEV, TLBI-IS, IC IALLU) never touch an engine that
+ * another host thread may be executing. */
+void p2_set_isolated_engines(bool isolated)
+{
+    g_isolated_engines = isolated;
+}
+
+bool p2_isolated_engines()
+{
+    return g_isolated_engines;
+}
+
 void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque)
 {
     g_psci_cpu_on = cpu_on;
@@ -4929,8 +5016,7 @@ void p2_tlbi()
     /* TLBI is system-wide.  Each vCPU owns a private SoftTLB epoch namespace
      * (cpu_index << 40 | counter) so a translation cached by one vCPU survives a
      * flush performed by another; every engine must therefore advance. */
-    for (P2Engine *engine : g_engines)
-        engine->tlbi();
+    for_each_engine([](P2Engine *engine) { engine->tlbi(); });
 }
 
 void p2_ic_invalidate()
@@ -4938,8 +5024,7 @@ void p2_ic_invalidate()
     /* Instruction-cache invalidation is system-wide too: translated blocks are
      * shared through LibXlt's cache, so every vCPU's compiled-page digest has to
      * be dropped, not just the caller's. */
-    for (P2Engine *engine : g_engines)
-        (void)engine->ic_iallu();
+    for_each_engine([](P2Engine *engine) { (void)engine->ic_iallu(); });
 }
 
 uint32_t p2_ic_ivau(uint64_t va)
