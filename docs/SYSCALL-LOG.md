@@ -50,7 +50,6 @@ R=/data3/xlt-logs/tcg-syscall
 ASSETS=/data2/xlt-work/canon-assets/boot          # images/ + esp/
 TPL=/data2/xlt-work/canon-assets/ram-template-12g.img
 QEMU=/home/lshan/xlt/qemu-8.2.2-build/qemu-system-aarch64
-QEMU_WORK?=# unused
 
 mkdir -p "$R"
 cp --sparse=always "$TPL" "$R/ram12g.img"
@@ -71,7 +70,7 @@ number of exceptions.
 ## Comparing
 
 ```bash
-tools/launchd-syscall-compare.py --xlt "$R_xlt/syscalls.csv" --tcg "$R/tcg-int.log"
+tools/launchd-syscall-compare.py --xlt "$R/syscalls.csv" --tcg "$R/tcg-int.log"
 ```
 
 It aligns both streams by `svc_pc` and prints `tcg+xlt` / `xlt-only` /
