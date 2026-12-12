@@ -120,6 +120,12 @@ class P2Engine
     bool enabled() const;
     bool p2_forced() const;
     void activate();
+    /* M1.17 diagnostics (off by default): XLT_P2_AFTER_PC_OFF switches execution to the
+     * interpreter at VBAR + offset; XLT_WATCH_REG=<n> traces every write to x[n] while the
+     * interpreter runs (ring-free: the first writes are the interesting ones). */
+    void set_p2_forced(bool forced);
+    void set_watch_reg(int reg);
+    int watch_reg() const;
     bool mmu_on() const;
     bool jit_mmu_enabled() const;
     uint8_t mmu_mode() const;

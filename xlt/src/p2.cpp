@@ -537,6 +537,7 @@ struct P2Engine::Impl {
     /* Deliveries seen while in_exception is still set; see take_exception(). */
     unsigned nested_exceptions = 0;
     bool force_active = false;
+    int watch_reg = -1;
     bool jit_mmu = false;
     bool force_flat = false;
     bool legacy_mmu_jit = false;
@@ -3649,6 +3650,7 @@ struct P2Engine::Impl {
             const uint32_t fp_flags = xlt_fp_take_flags();
             if (fp_flags != 0)
                 fpsr |= fp_flags;
+            const uint64_t watch_old = watch_reg >= 0 ? regs->x[watch_reg] : 0;
             if (!execute(insn, &pc_written)) {
                 if (error != nullptr) {
                     char buf[96];
@@ -3658,6 +3660,7 @@ struct P2Engine::Impl {
                 }
                 return -1;
             }
+            watch_report(cur_pc, word, watch_old);
             if (!pc_written && regs->halted == 0)
                 regs->pc = cur_pc + 4;
             count++;
@@ -4011,6 +4014,7 @@ struct P2Engine::Impl {
         const uint32_t fp_flags = xlt_fp_take_flags();
         if (fp_flags != 0)
             fpsr |= fp_flags;
+        const uint64_t watch_old = watch_reg >= 0 ? regs->x[watch_reg] : 0;
         if (!execute(insn, &pc_written)) {
             if (error != nullptr) {
                 char buf[96];
@@ -4020,6 +4024,7 @@ struct P2Engine::Impl {
             }
             return -1;
         }
+        watch_report(cur_pc, word, watch_old);
         if (!pc_written && regs->halted == 0)
             regs->pc = cur_pc + 4;
         if (wait_yield) {
@@ -4084,6 +4089,20 @@ struct P2Engine::Impl {
     bool p2_forced() const
     {
         return force_active || force_flat;
+    }
+
+    /* M1.17: XLT_WATCH_REG=<n> — report every interpreter instruction that changes x[n]. */
+    void watch_report(uint64_t pc, uint32_t word, uint64_t oldv)
+    {
+        if (watch_reg < 0)
+            return;
+        const uint64_t newv = regs->x[watch_reg];
+        if (newv == oldv)
+            return;
+        std::fprintf(stderr,
+                     "xlt: WATCH x%d pc=0x%llx insn=%08x old=0x%llx new=0x%llx sp=0x%llx\n",
+                     watch_reg, (unsigned long long)pc, word, (unsigned long long)oldv,
+                     (unsigned long long)newv, (unsigned long long)regs->sp);
     }
 
     bool enabled() const
@@ -4173,6 +4192,21 @@ bool P2Engine::p2_forced() const
 void P2Engine::activate()
 {
     impl_->force_active = true;
+}
+
+void P2Engine::set_p2_forced(bool forced)
+{
+    impl_->force_active = forced;
+}
+
+void P2Engine::set_watch_reg(int reg)
+{
+    impl_->watch_reg = (reg >= 0 && reg <= 30) ? reg : -1;
+}
+
+int P2Engine::watch_reg() const
+{
+    return impl_->watch_reg;
 }
 
 int P2Engine::run(uint64_t max_instructions, uint64_t *executed, std::string *error)

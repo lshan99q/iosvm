@@ -892,6 +892,88 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                                    : std::numeric_limits<uint64_t>::max();
     bool after_hit = false;
 
+    /* M1.17: XLT_P2_AFTER_PC_OFF=<offset from VBAR> switches to the interpreter once the guest
+     * reaches VBAR+offset (the iBoot image base is randomised, VBAR+offset is not), and
+     * XLT_WATCH_REG=<n> then reports every interpreter instruction that changes x[n]. */
+    const char *watch_env = std::getenv("XLT_WATCH_REG");
+    if (watch_env != nullptr && watch_env[0] != '\0') {
+        impl_->p2->set_watch_reg(std::atoi(watch_env));
+    }
+    const char *watch_arm_env = std::getenv("XLT_WATCH_ARM_OFF");
+    const uint64_t watch_arm_off = watch_arm_env != nullptr && watch_arm_env[0] != '\0'
+                                       ? std::strtoull(watch_arm_env, nullptr, 0)
+                                       : std::numeric_limits<uint64_t>::max();
+    const char *watch_arm_pc_env = std::getenv("XLT_WATCH_ARM_PC");
+    const uint64_t watch_arm_pc = watch_arm_pc_env != nullptr && watch_arm_pc_env[0] != '\0'
+                                      ? std::strtoull(watch_arm_pc_env, nullptr, 0)
+                                      : std::numeric_limits<uint64_t>::max();
+    const char *watch_skip_env = std::getenv("XLT_WATCH_ARM_SKIP");
+    const uint64_t watch_skip = watch_skip_env != nullptr ? std::strtoull(watch_skip_env, nullptr, 0)
+                                                          : 0ULL;
+    bool watch_armed = watch_arm_off == std::numeric_limits<uint64_t>::max() &&
+                       watch_arm_pc == std::numeric_limits<uint64_t>::max();
+    uint64_t watch_arms = 0;
+    /* M1.17: JIT block-level watch — compares x[watch_reg] before/after every compiled block and
+     * prints the block that changed it (no interpreter switch, so the guest keeps its rate).
+     * Arming (optional): XLT_WATCH_ARM_PC=<abs pc> or XLT_WATCH_ARM_OFF=<pc-vbar offset> with
+     * XLT_WATCH_ARM_SKIP=<n> to skip earlier images that share the same offset. */
+    auto watch_block_report = [&](uint64_t blk, uint64_t oldv, uint64_t newv, uint64_t vbar) {
+        std::fprintf(stderr,
+                     "xlt: WATCHBLK x%d blk=0x%llx off=0x%llx old=0x%llx new=0x%llx sp=0x%llx\n",
+                     impl_->p2->watch_reg(), (unsigned long long)blk,
+                     (unsigned long long)(blk - vbar), (unsigned long long)oldv,
+                     (unsigned long long)newv, (unsigned long long)regs->sp);
+        for (int i = 0; i < 24; i++) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (impl_->p2->mmu_on()) {
+                if (!impl_->p2->mmu_translate_fetch(blk + 4ULL * (uint64_t)i, &pa, &fsc))
+                    break;
+            } else {
+                pa = blk + 4ULL * (uint64_t)i;
+            }
+            if (impl_->host.read_mem == nullptr)
+                break;
+            const uint32_t word = static_cast<uint32_t>(
+                impl_->host.read_mem(impl_->host.opaque, pa, sizeof(word)));
+            std::fprintf(stderr, "xlt:   +0x%02x %08x\n", i * 4u, word);
+        }
+    };
+    auto watch_block = [&](uint64_t blk, uint64_t oldv, bool after) {
+        if (!after || impl_->p2->watch_reg() < 0 || !watch_armed)
+            return;
+        const uint64_t newv = regs->x[impl_->p2->watch_reg()];
+        if (newv == oldv)
+            return;
+        uint64_t vb = 0;
+        impl_->p2->sysreg_read(0xc600, &vb);
+        watch_block_report(blk, oldv, newv, vb);
+    };
+    auto watch_arm_check = [&](uint64_t blk) {
+        if (watch_armed)
+            return;
+        uint64_t vb = 0;
+        impl_->p2->sysreg_read(0xc600, &vb);
+        if (vb < 0xff00000000000000ULL)
+            return;
+        bool hit = false;
+        if (watch_arm_pc != std::numeric_limits<uint64_t>::max())
+            hit = blk >= watch_arm_pc;
+        else if (watch_arm_off != std::numeric_limits<uint64_t>::max())
+            hit = blk >= vb + watch_arm_off;
+        if (hit && watch_arms++ >= watch_skip) {
+            watch_armed = true;
+            std::fprintf(stderr, "xlt: WATCH-ARMED blk=0x%llx vbar=0x%llx skip=%llu\n",
+                         (unsigned long long)blk, (unsigned long long)vb,
+                         (unsigned long long)watch_skip);
+        }
+    };
+    const char *after_off_env = std::getenv("XLT_P2_AFTER_PC_OFF");
+    const uint64_t after_off = after_off_env != nullptr && after_off_env[0] != '\0'
+                                  ? std::strtoull(after_off_env, nullptr, 0)
+                                  : std::numeric_limits<uint64_t>::max();
+    const bool has_after_off = after_off != std::numeric_limits<uint64_t>::max();
+
     auto dump_gprs = [&](const char *tag, uint64_t at, uint64_t prev, CpuRegs *r) {
         std::fprintf(stderr, "xlt: %s at=%016llx prev=%016llx sp=%016llx nzcv=%08x\n", tag,
                      (unsigned long long)at, (unsigned long long)prev,
@@ -1204,6 +1286,18 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 continue;
             }
 
+            if (has_after_off && !impl_->p2->p2_forced()) {
+                uint64_t vb = 0;
+                impl_->p2->sysreg_read(0xc600, &vb);
+                /* Only the high (kernel/iBoot) mapping is interesting here: the bootROM
+                 * installs VBAR at 0x100800 early in boot and would otherwise trip the
+                 * offset before the image under study has even been mapped. */
+                if (vb >= 0xff00000000000000ULL && pc >= vb + after_off) {
+                    std::fprintf(stderr, "xlt: P2-AFTER-OFF pc=%016llx vbar=%016llx\n",
+                                 (unsigned long long)pc, (unsigned long long)vb);
+                    impl_->p2->set_p2_forced(true);
+                }
+            }
             const bool mmu_now = impl_->p2->mmu_on();
             uint64_t pa = pc;
             if (mmu_now) {
@@ -1573,10 +1667,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->chain_state->pending_patch_edge = nullptr;
             impl_->p2->note_block_pc(pc);
             impl_->p2->clear_exit_reason();
+            watch_arm_check(pc);
+            const uint64_t watch_before = impl_->p2->watch_reg() >= 0 ? regs->x[impl_->p2->watch_reg()] : 0;
             const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
             if (disp_prof && prof_loop_ts != 0)
                 prof_pre += prof_t_call - prof_loop_ts;
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            watch_block(pc, watch_before, true);
             const uint64_t prof_t_post = disp_prof ? now_ns() : 0;
             if (disp_prof)
                 prof_call += prof_t_post - prof_t_call;
