@@ -140,6 +140,11 @@ void xlt_engine_request_halt(xlt_engine *engine);
 int xlt_engine_halt_requested(const xlt_engine *engine);
 /* M1.5a: wake a vCPU whose slice ended on WFI/WFE. A kick never halts the guest. */
 void xlt_engine_kick(xlt_engine *engine, unsigned index);
+/* M1.6: isolate this process's engines from each other (no shared registry, SEV/TLBI-IS/
+ * IC IALLU stay local).  Process-wide and only consulted when an engine is created, so it
+ * must be called before the first xlt_engine_create(); a later call is ignored.  This is
+ * what lets a host run one engine per vCPU thread under per-vCPU locks. */
+void xlt_engine_set_isolated_engines(int isolated);
 /* Legacy process-wide halt (CLI SIGTERM/SIGINT and tests); the accelerator never calls it. */
 void xlt_request_halt(void);
 uint64_t xlt_engine_dispatches(const xlt_engine *engine);

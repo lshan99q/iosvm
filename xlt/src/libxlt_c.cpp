@@ -326,6 +326,20 @@ extern "C" void xlt_engine_kick(xlt_engine *engine, unsigned index)
     }
 }
 
+extern "C" void xlt_engine_set_isolated_engines(int isolated)
+{
+    /* Process-wide switch read by the engine constructor.  Set it before creating engines:
+     * an engine already in the registry keeps its cooperative behaviour. */
+    static bool latched = false;
+    if (latched) {
+        return;
+    }
+    if (isolated) {
+        xlt::p2_set_isolated_engines(true);
+        latched = true;
+    }
+}
+
 extern "C" void xlt_request_halt(void)
 {
     xlt::request_halt();

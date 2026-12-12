@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..95768a1
+index 0000000..fc849ca
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1736 @@
+@@ -0,0 +1,1803 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -120,6 +120,17 @@ index 0000000..95768a1
 +     * not sit between the mailbox doorbell and the SEP's reply. */
 +    uint64_t slice_budget;
 +
++    /* M1.7: one recursive lock per vCPU.  Engine creation, reset and slice execution take
++     * this lock instead of the old process-wide one, so a long AP slice cannot sit between
++     * the mailbox doorbell and the SEP's reply.  Lock order stays engine_lock -> BQL. */
++    QemuRecMutex engine_lock;
++    /* XLT_STATS: slice count, lock wait and slice duration in nanoseconds. */
++    uint64_t st_slices;
++    uint64_t st_lock_ns;
++    uint64_t st_slice_ns;
++    int64_t st_start_ns;
++    int64_t st_last_report_ns;
++
 +    bool warned_sysreg;
 +    /* PSCI CPU_ON state: secondary APs start parked, then run from the entry the
 +     * guest handed us. */
@@ -161,7 +172,6 @@ index 0000000..95768a1
 +    uint64_t guest_page_size;   /* 16K when the machine runs with VPHONE_TARGET_PAGE_BITS=14 */
 +    uint64_t cntfrq_hz;
 +    uint64_t cntvct_base_ns;
-+    QemuRecMutex engine_lock;
 +
 +    bool started;
 +    bool shutdown;
@@ -1025,7 +1035,35 @@ index 0000000..95768a1
 +/* Engine bring-up (per vCPU)                                                            */
 +/* ------------------------------------------------------------------------------------ */
 +
-+/* Called with the engine lock held. */
++static bool xlt_stats_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        enabled = getenv("XLT_STATS") != NULL;
++    }
++    return enabled;
++}
++
++/* Per-vCPU throughput and lock-wait sample.  Printed from the vCPU thread every 256
++ * slices (or once a second), so a storm run killed by an external timeout still leaves
++ * its numbers in the log. */
++static void xlt_stats_report(XltVcpuState *vc, int64_t now_ns)
++{
++    double elapsed = (double)(now_ns - vc->st_start_ns) / 1e9;
++    uint64_t slices = vc->st_slices;
++    double rate = elapsed > 0.0 ? (double)slices / elapsed : 0.0;
++
++    info_report("xlt-stats: vCPU %u slices=%" PRIu64 " slices_per_s=%.1f "
++                "lock_avg_us=%" PRIu64 " slice_avg_us=%" PRIu64 " disp=%" PRIu64
++                " pc=0x%" PRIx64 " irq=%d fiq=%d",
++                vc->index, slices, rate,
++                slices ? vc->st_lock_ns / slices / 1000 : 0,
++                slices ? vc->st_slice_ns / slices / 1000 : 0,
++                xlt_engine_dispatches(vc->engine), vc->regs.pc,
++                vc->irq_level, vc->fiq_level);
++}
++
++/* Called with the per-vCPU engine lock held. */
 +static void xlt_apply_lines(XltVcpuState *vc)
 +{
 +    if (vc->engine == NULL) {
@@ -1112,18 +1150,17 @@ index 0000000..95768a1
 +
 +    vc->regs.pc = cpu_env(cs)->pc;
 +    regs = &vc->regs;
-+    /* Engine creation touches the process-wide engine registry that a running slice may
-+     * walk (SEV, IC invalidation), so serialise it.  Release the BQL first: a slice holds
-+     * engine_lock and its host callbacks take the BQL, so BQL-then-engine_lock here could
-+     * deadlock with engine_lock-then-BQL there. */
++    /* M1.7: engines run in isolated-registry mode, so creating one does not touch state a
++     * running slice can observe.  The per-vCPU lock still protects the vc->engine slot
++     * against this vCPU's own reset path; creation of different vCPUs now proceeds in
++     * parallel instead of serialising eight pack.bin crc32 scans behind one mutex.
++     * Release the BQL first: a slice holds engine_lock and its host callbacks take the
++     * BQL, so BQL-then-engine_lock here could deadlock with engine_lock-then-BQL there. */
 +    had_bql = bql_locked();
 +    if (had_bql) {
 +        bql_unlock();
 +    }
-+    if (getenv("XLT_QEMU_DEBUG")) {
-+        info_report("xlt: vCPU %u ensure: waiting engine_lock", vc->index);
-+    }
-+    qemu_rec_mutex_lock(&s->engine_lock);
++    qemu_rec_mutex_lock(&vc->engine_lock);
 +    if (getenv("XLT_QEMU_DEBUG")) {
 +        info_report("xlt: vCPU %u ensure: creating engine", vc->index);
 +    }
@@ -1131,7 +1168,7 @@ index 0000000..95768a1
 +    vc->engine = xlt_engine_create(&vc->cops);
 +    if (vc->engine == NULL) {
 +        vc->engine_failed = true;
-+        qemu_rec_mutex_unlock(&s->engine_lock);
++        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) { bql_lock(); }
 +        error_setg(errp, "xlt: could not allocate the translation engine for vCPU %u",
 +                   vc->index);
@@ -1147,13 +1184,13 @@ index 0000000..95768a1
 +                   errbuf[0] ? errbuf : "unknown");
 +        xlt_engine_destroy(vc->engine);
 +        vc->engine = NULL;
-+        qemu_rec_mutex_unlock(&s->engine_lock);
++        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) { bql_lock(); }
 +        return false;
 +    }
 +    if (xlt_engine_add_vcpu(vc->engine, regs) != 0) {
 +        vc->engine_failed = true;
-+        qemu_rec_mutex_unlock(&s->engine_lock);
++        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) { bql_lock(); }
 +        error_setg(errp, "xlt: could not register vCPU %u", vc->index);
 +        return false;
@@ -1163,13 +1200,13 @@ index 0000000..95768a1
 +     * what the IRQ-level ABI targets. */
 +    if (xlt_engine_reset_vcpu(vc->engine, 0) != 0) {
 +        vc->engine_failed = true;
-+        qemu_rec_mutex_unlock(&s->engine_lock);
++        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) { bql_lock(); }
 +        error_setg(errp, "xlt: could not reset vCPU %u", vc->index);
 +        return false;
 +    }
 +    xlt_apply_lines(vc);
-+    qemu_rec_mutex_unlock(&s->engine_lock);
++    qemu_rec_mutex_unlock(&vc->engine_lock);
 +    if (getenv("XLT_QEMU_DEBUG")) {
 +        info_report("xlt: vCPU %u ensure: engine ready, reacquiring BQL", vc->index);
 +    }
@@ -1320,9 +1357,9 @@ index 0000000..95768a1
 +        if (had_bql) {
 +            bql_unlock();
 +        }
-+        qemu_rec_mutex_lock(&s->engine_lock);
++        qemu_rec_mutex_lock(&vc->engine_lock);
 +        if (xlt_engine_reset_vcpu(vc->engine, 0) != 0) {
-+            qemu_rec_mutex_unlock(&s->engine_lock);
++            qemu_rec_mutex_unlock(&vc->engine_lock);
 +            if (had_bql) {
 +                bql_lock();
 +            }
@@ -1332,7 +1369,7 @@ index 0000000..95768a1
 +            return;
 +        }
 +        xlt_apply_lines(vc);
-+        qemu_rec_mutex_unlock(&s->engine_lock);
++        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) {
 +            bql_lock();
 +        }
@@ -1351,6 +1388,9 @@ index 0000000..95768a1
 +    cs->halted = 0;
 +
 +    for (;;) {
++        bool stats = xlt_stats_enabled();
++        int64_t lock0 = 0, lock1 = 0;
++
 +        if (cs->stop || qatomic_read(&cs->exit_request)) {
 +            break;
 +        }
@@ -1363,11 +1403,32 @@ index 0000000..95768a1
 +         * take the BQL themselves around device/sysreg accesses.
 +         */
 +        bql_unlock();
-+        qemu_rec_mutex_lock(&s->engine_lock);
++        if (stats) {
++            lock0 = qemu_clock_get_ns(QEMU_CLOCK_HOST);
++        }
++        qemu_rec_mutex_lock(&vc->engine_lock);
++        if (stats) {
++            lock1 = qemu_clock_get_ns(QEMU_CLOCK_HOST);
++        }
 +        xlt_apply_lines(vc);
 +        rc = xlt_engine_run_vcpu(vc->engine, 0, vc->slice_budget, &reason, errbuf,
 +                                 sizeof(errbuf));
-+        qemu_rec_mutex_unlock(&s->engine_lock);
++        qemu_rec_mutex_unlock(&vc->engine_lock);
++        if (stats) {
++            int64_t done = qemu_clock_get_ns(QEMU_CLOCK_HOST);
++
++            if (vc->st_start_ns == 0) {
++                vc->st_start_ns = lock0;
++            }
++            vc->st_slices++;
++            vc->st_lock_ns += (uint64_t)(lock1 - lock0);
++            vc->st_slice_ns += (uint64_t)(done - lock1);
++            if ((vc->st_slices % 256) == 0 ||
++                done - vc->st_last_report_ns >= 1000000000LL) {
++                vc->st_last_report_ns = done;
++                xlt_stats_report(vc, done);
++            }
++        }
 +        /*
 +         * The engine lock serialises every vCPU (the engine's host trampolines are bound to a
 +         * process-wide current engine).  pthread mutex hand-off is unfair, and the AP's poll
@@ -1681,10 +1742,16 @@ index 0000000..95768a1
 +            warn_report("xlt: VPHONE_TARGET_PAGE_BITS=%s ignored (12..16)", env);
 +        }
 +    }
++    /* M1.7: run one isolated engine per vCPU, so the per-vCPU engine locks are safe
++     * without cross-engine broadcasts (SEV/TLBI-IS/IC IALLU stay local to the engine).
++     * This is process-wide and must happen before the first engine is created. */
++    xlt_engine_set_isolated_engines(1);
 +    s->shutdown_cause = SHUTDOWN_CAUSE_NONE;
 +    s->sep_exec = getenv("XLT_QEMU_NO_SEP") == NULL;
 +    xlt_allowed = true;
-+    qemu_rec_mutex_init(&s->engine_lock);
++    for (unsigned i = 0; i < XLT_MAX_VCPUS; i++) {
++        qemu_rec_mutex_init(&s->vcpu[i].engine_lock);
++    }
 +
 +    env = getenv("XLT_QEMU_SLICE");
 +    if (env != NULL && g_ascii_strtoull(env, NULL, 0) != 0) {
