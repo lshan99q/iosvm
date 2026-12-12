@@ -427,6 +427,10 @@ struct P2Engine::Impl {
     bool legacy_mmu_jit = false;
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
+    /* Last block PC noted by the JIT dispatcher. The interpreter updates cur_pc per
+     * instruction; compiled blocks call into the sysreg helpers with no PC argument, so the
+     * trace reports the block PC instead (stage-1 bring-up diffing only needs the address). */
+    uint64_t block_pc_hint = 0;
     uint64_t epoch = 0;
     unsigned exc_prints = 0;
     /* XLT_SVC_TRACE: record the next EL0->EL1 SVC for syscall 294/536 so the
@@ -498,6 +502,9 @@ struct P2Engine::Impl {
     bool apple_hvc(uint32_t imm);
     void gxf_enter(unsigned syndrome);
     void gxf_exit();
+    /* Guest-driven exception return from the guarded world (GXF_ERET / IRQ_LOWER /
+     * LOWER_ENTRY). Returns false when the guest handed over an impossible target. */
+    bool gxf_eret(uint32_t imm, bool require_el0);
     void report_hypercall(uint32_t imm, const char *what);
 
     void register_compiled_page(uint64_t va_page, uint64_t pa_page)
@@ -2471,7 +2478,68 @@ struct P2Engine::Impl {
         in_exception = false;
     }
 
+    /* XLT_SYSREG_TRACE_PC_START/END: dump (pc, reg, value) for MRS/MSR inside a PC window.
+     * A bring-up run can then be diffed against the TCG reference (which has no sysreg
+     * trace of its own) without a guest gdbstub. The interpreter reports the instruction
+     * PC; compiled blocks report the PC noted by the JIT dispatcher. */
+    static bool sysreg_trace_window(uint64_t *start, uint64_t *end)
+    {
+        static const bool enabled = std::getenv("XLT_SYSREG_TRACE_PC_START") != nullptr ||
+                                    std::getenv("XLT_SYSREG_TRACE_PC_END") != nullptr;
+        if (!enabled)
+            return false;
+        static const uint64_t win_start = [] {
+            const char *s = std::getenv("XLT_SYSREG_TRACE_PC_START");
+            return s != nullptr ? std::strtoull(s, nullptr, 0) : 0ULL;
+        }();
+        static const uint64_t win_end = [] {
+            const char *e = std::getenv("XLT_SYSREG_TRACE_PC_END");
+            return e != nullptr ? std::strtoull(e, nullptr, 0) : ~0ULL;
+        }();
+        *start = win_start;
+        *end = win_end;
+        return true;
+    }
+
+    void sysreg_trace(bool write, uint32_t reg, uint64_t value) const
+    {
+        uint64_t win_start = 0;
+        uint64_t win_end = 0;
+        if (!sysreg_trace_window(&win_start, &win_end))
+            return;
+        const uint64_t pc = cur_pc != 0 ? cur_pc : block_pc_hint;
+        if (pc < win_start || pc >= win_end)
+            return;
+        static uint64_t traced = 0;
+        if (++traced > 500000u)
+            return;
+        std::fprintf(stderr, "xlt: SYSREG %s pc=%016llx reg=0x%04x val=%016llx\n",
+                     write ? "MSR" : "MRS", (unsigned long long)pc, reg,
+                     (unsigned long long)value);
+    }
+
+    void note_block_pc(uint64_t pc)
+    {
+        block_pc_hint = pc;
+        /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
+         * execution here, and faults/traces in that block should name its start. */
+        cur_pc = pc;
+    }
+
     bool sysreg_read(uint32_t reg, uint64_t *value) const
+    {
+        const bool ok = sysreg_read_raw(reg, value);
+        sysreg_trace(false, reg, ok ? *value : 0);
+        return ok;
+    }
+
+    bool sysreg_write(uint32_t reg, uint64_t value)
+    {
+        sysreg_trace(true, reg, value);
+        return sysreg_write_raw(reg, value);
+    }
+
+    bool sysreg_read_raw(uint32_t reg, uint64_t *value) const
     {
         /* External GIC: the host owns ICC_* state; returning false routes MRS through the
          * host read_sysreg callback (see the kMrs handler). */
@@ -2690,7 +2758,7 @@ struct P2Engine::Impl {
         }
     }
 
-    bool sysreg_write(uint32_t reg, uint64_t value)
+    bool sysreg_write_raw(uint32_t reg, uint64_t value)
     {
         if (host != nullptr && host->write_sysreg != nullptr) {
             host->write_sysreg(host->opaque, reg, value);
@@ -3838,28 +3906,41 @@ bool P2Engine::Impl::apple_hvc(uint32_t imm)
         return true;
     }
 
-    switch (imm & kAppleHvcGxfMask) {
-    case kAppleHvcGenter:
+    /* The control immediates are exact: under the GXF mask (0xffe0) 0x1341/0x1342/0x1343
+     * all collapse onto 0x1340, so they must be matched before the masked families. */
+    switch (imm) {
+    case kAppleHvcResume:
+        report_hypercall(imm, "RESUME (no parked vCPU context)");
+        return false;
+    case kAppleHvcEret:
+        return gxf_eret(kAppleHvcEret, false);
+    case kAppleHvcLowerEntry:
+        return gxf_eret(kAppleHvcLowerEntry, true);
+    case kAppleHvcIrqEntry:
+    case kAppleHvcIrqLower:
+        /* QEMU's fast path answers a lower-EL IRQ entry with "already taken": the `hvc`
+         * is the vector's first instruction, so the guest simply continues after it.  The
+         * engine has no pacemaker that could deliver the interrupt from here, and making
+         * this an exception entry would re-enter a vector the guest is already running. */
+        return true;
+    default:
+        break;
+    }
+    if ((imm & kAppleHvcGxfMask) == kAppleHvcGenter) {
         gxf_enter(imm & 0x1fu);
         return true;
-    case kAppleHvcGexit:
+    }
+    if ((imm & kAppleHvcGxfMask) == kAppleHvcGexit) {
         gxf_exit();
         return true;
-    case kAppleHvcTlbiAsid:
+    }
+    if ((imm & kAppleHvcGxfMask) == kAppleHvcTlbiAsid) {
         /* TLBI ASIDE1: the engine has one TLB per vCPU, so an ASID-wide flush is the
          * conservative correct answer (and always at least as strong as the request). */
         invalidate_tlb();
         return true;
-    case kAppleHvcResume:
-    case kAppleHvcLowerEntry:
-    case kAppleHvcEret:
-    case kAppleHvcIrqEntry:
-    case kAppleHvcIrqLower:
-        report_hypercall(imm, "control operation");
-        return false;
-    default:
-        return false;
     }
+    return false;
 }
 
 void P2Engine::Impl::gxf_enter(unsigned syndrome)
@@ -3926,6 +4007,48 @@ void P2Engine::Impl::gxf_exit()
     generation++;
     regs->pc = gxf_regs[kVregElrGl11] + 4;
 }
+
+bool P2Engine::Impl::gxf_eret(uint32_t imm, bool require_el0)
+{
+    if (!guarded) {
+        report_hypercall(imm, "ERET while unguarded");
+        return false;
+    }
+    const uint64_t target_pc = gxf_regs[kVregElrGl11];
+    const uint32_t target_spsr = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
+    const uint32_t target_el = (target_spsr >> 2) & 3u;
+    if (target_el > 1u) {
+        report_hypercall(imm, "ERET to EL2/EL3");
+        return false;
+    }
+    if (require_el0 && target_el != 0u) {
+        report_hypercall(imm, "LOWER_ENTRY with a non-EL0 SPSR");
+        return false;
+    }
+    if (target_pc == 0) {
+        report_hypercall(imm, "ERET with ELR_GL11==0");
+        return false;
+    }
+
+    /* Leave the guarded world, then take the return.  The exception return restores the
+     * unguarded translation state -- that is the world the target EL runs in. */
+    guarded = false;
+    gxf_regs[kVregGxfStatus] &= ~1ull;
+    sctlr = gxf_saved.sctlr;
+    tcr = gxf_saved.tcr;
+    ttbr0 = gxf_saved.ttbr0;
+    ttbr1 = gxf_saved.ttbr1;
+    vbar = gxf_saved.vbar;
+    sp_el1 = gxf_saved.sp_el1;
+    tpidr_el1 = gxf_saved.tpidr_el1;
+    pstate = target_spsr & kPstateMask;
+    elr = target_pc;
+    pc_override = true;
+    generation++;
+    regs->pc = target_pc;
+    return true;
+}
+
 
 bool P2Engine::psci_call(uint64_t function)
 {
@@ -4236,6 +4359,11 @@ void P2Engine::deliver_insn_abort(uint64_t pc, uint32_t fsc)
 JitExitReason P2Engine::exit_reason() const
 {
     return impl_->exit_reason;
+}
+
+void P2Engine::note_block_pc(uint64_t pc)
+{
+    impl_->note_block_pc(pc);
 }
 
 void P2Engine::clear_exit_reason()

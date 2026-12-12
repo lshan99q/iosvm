@@ -1489,6 +1489,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->last_pc = pc;
             const uint64_t cinsns_before = impl_->chain_state->chained_insns;
             impl_->chain_state->pending_patch_edge = nullptr;
+            impl_->p2->note_block_pc(pc);
             impl_->p2->clear_exit_reason();
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
             impl_->lost_pc.note(pc, next);
@@ -1691,6 +1692,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
 
         const BlockFn fn = slot.fn;
         const uint64_t insns = slot.insns;
+        impl_->p2->note_block_pc(pc);
         impl_->p2->clear_exit_reason();
         const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
         if (g_hvc_failed) {

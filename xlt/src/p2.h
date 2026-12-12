@@ -150,6 +150,9 @@ class P2Engine
 
     JitExitReason exit_reason() const;
     void clear_exit_reason();
+    /* XLT_SYSREG_TRACE_PC_START/END: the JIT dispatcher notes the block PC so MRS/MSR
+     * tracing can report a useful address for compiled code too. */
+    void note_block_pc(uint64_t pc);
     void request_p2_step();
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
     void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);

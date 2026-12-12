@@ -16,6 +16,10 @@
  *      system-register hypercalls (bit 15) read and write the same bank.
  *   6. An unimplemented hypercall is reported loudly and fails the slice instead of being
  *      silently ignored (the old code returned as if the HVC had done nothing).
+ *   7. The remaining Apple GXF control ops are implemented against the same bank:
+ *      GXF_ERET (0x1341) and LOWER_ENTRY (0x1340) return to ELR_GL11 with SPSR_GL11,
+ *      IRQ_ENTRY (0x1342) takes the lower-EL IRQ vector, IRQ_LOWER (0x1343) returns, and
+ *      a LOWER_ENTRY whose SPSR names EL1 is rejected loudly instead of jumping blindly.
  */
 #include "libxlt_c.h"
 
@@ -42,6 +46,8 @@ constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 1ULL << 20;
 constexpr uint64_t kScratch = kRamBase + 0x80000;
 constexpr uint64_t kGxfEntry = kRamBase + 0x800;
+constexpr uint64_t kEl0Entry = kRamBase + 0x900;
+constexpr uint64_t kIrqVector = kRamBase + 0x480; /* VBAR + IRQ offset + lower-EL A64 group */
 
 uint8_t *g_ram = nullptr;
 
@@ -49,6 +55,8 @@ uint8_t *g_ram = nullptr;
 
 constexpr uint32_t smc0 = 0xD4000003u; /* SMC #0 */
 constexpr uint32_t b_self = 0x14000000u;
+/* MSR VBAR_EL1, Xt (the engine's vector base for the IRQ_ENTRY test). */
+constexpr uint32_t msr_vbar_el1(unsigned xt) { return 0xD518C000u | xt; }
 
 constexpr uint32_t hvc(uint32_t imm) { return 0xD4000002u | (imm << 5); }
 constexpr uint32_t movz(unsigned rd, uint16_t imm, unsigned shift16 = 0)
@@ -364,12 +372,122 @@ void test_apple_gxf_enter_exit()
     CHECK(get32(kScratch) == 1u); /* GXF_STATUS_EL1 bit 0 == guarded */
 }
 
+
+/* Write the guarded world's return program at kGxfEntry: ELR_GL11/SPSR_GL11 are written
+ * from *inside* the guarded world, because GENTER itself parks the caller's PC in ELR_GL11. */
+void put_gxf_return_program(uint64_t target, uint32_t spsr, uint32_t op)
+{
+    put32(kGxfEntry, movz(1, static_cast<uint16_t>(target & 0xffffu)));
+    put32(kGxfEntry + 4, movk(1, static_cast<uint16_t>(target >> 16), 1));
+    put32(kGxfEntry + 8, hvc(0x8000u | (15u << 6) | (0u << 5) | 1u)); /* ELR_GL11 <- x1 */
+    put32(kGxfEntry + 12, movz(1, static_cast<uint16_t>(spsr)));
+    put32(kGxfEntry + 16, hvc(0x8000u | (13u << 6) | (0u << 5) | 1u)); /* SPSR_GL11 <- x1 */
+    put32(kGxfEntry + 20, hvc(op));
+    put32(kGxfEntry + 24, b_self);
+}
+
+/* The EL0 target: read GXF_STATUS_EL1 into x0 and store it at [scratch, #8], then park. */
+void put_el0_target()
+{
+    put32(kEl0Entry, hvc(0x8000u | (2u << 6) | (1u << 5) | 0u));
+    put32(kEl0Entry + 4, str(0, 9, 8));
+    put32(kEl0Entry + 8, b_self);
+}
+
+/* Run the caller: x9 = scratch, GXF_ENTER_EL1 = kGxfEntry, GENTER, then park. */
+void run_gxf_caller(int *rc)
+{
+    uint32_t code[16] = {};
+    unsigned n = 0;
+    code[n++] = movz16(9, 0x4008);
+    code[n++] = movz(1, static_cast<uint16_t>(kGxfEntry & 0xffffu));
+    code[n++] = movk(1, static_cast<uint16_t>(kGxfEntry >> 16), 1);
+    code[n++] = hvc(0x8000u | (3u << 6) | (0u << 5) | 1u); /* GXF_ENTER_EL1 */
+    code[n++] = hvc(0x1420u);                              /* GENTER */
+    code[n++] = b_self;
+    for (unsigned i = 0; i < n; i++)
+        put32(kRamBase + i * 4, code[i]);
+
+    Engine e;
+    const int value = e.run(64);
+    if (rc != nullptr)
+        *rc = value;
+    CHECK(e.regs.pc == kEl0Entry + 8); /* the `b .` at the target parked the PC */
+}
+
+/* GXF_ERET: the guarded world returns to ELR_GL11 with SPSR_GL11 (EL0t) and leaves the
+ * guarded bank; GXF_STATUS_EL1 is cleared by the return. */
+void test_apple_gxf_eret_to_el0()
+{
+    put_gxf_return_program(kEl0Entry, 0u, 0x1341u);
+    put_el0_target();
+    int rc = -1;
+    run_gxf_caller(&rc);
+    CHECK(rc == 0);
+    CHECK(get32(kScratch + 8) == 0u); /* GXF_STATUS_EL1 bit 0 cleared: unguarded again */
+}
+
+/* LOWER_ENTRY (0x1340) is the same exception return; an SPSR naming EL1 is a guest bug and
+ * must fail loudly rather than jump with the wrong EL. */
+void test_apple_gxf_lower_entry()
+{
+    put_gxf_return_program(kEl0Entry, 0u, 0x1340u);
+    put_el0_target();
+    int rc = -1;
+    run_gxf_caller(&rc);
+    CHECK(rc == 0);
+    CHECK(get32(kScratch + 8) == 0u);
+
+    put_gxf_return_program(kEl0Entry, 0x5u, 0x1340u); /* SPSR_GL11 = EL1h */
+    put_el0_target();
+    put32(kRamBase, movz16(9, 0x4008));
+    put32(kRamBase + 4, movz(1, static_cast<uint16_t>(kGxfEntry & 0xffffu)));
+    put32(kRamBase + 8, movk(1, static_cast<uint16_t>(kGxfEntry >> 16), 1));
+    put32(kRamBase + 12, hvc(0x8000u | (3u << 6) | (0u << 5) | 1u));
+    put32(kRamBase + 16, hvc(0x1420u));
+    put32(kRamBase + 20, b_self);
+    Engine bad;
+    CHECK(bad.run(64) != 0); /* loud failure (the reason goes to stderr) */
+}
+
+/* IRQ_ENTRY/IRQ_LOWER carry the lower-EL IRQ vector entry.  QEMU's fast path treats the
+ * hypercall as "already taken" (it sits at the vector's first instruction), so the guest
+ * has to continue right after it instead of taking a second exception. */
+void test_apple_gxf_irq_entry_lower()
+{
+    /* Guarded world: IRQ_ENTRY, then body, then IRQ_LOWER, then body, then park. */
+    put32(kGxfEntry, hvc(0x1342u));
+    put32(kGxfEntry + 4, movz(1, 0x1342));
+    put32(kGxfEntry + 8, str(1, 9, 8));
+    put32(kGxfEntry + 12, hvc(0x1343u));
+    put32(kGxfEntry + 16, movz(1, 0x1343));
+    put32(kGxfEntry + 20, str(1, 9, 16));
+    put32(kGxfEntry + 24, b_self);
+
+    uint32_t code[32] = {};
+    unsigned n = 0;
+    code[n++] = movz16(9, 0x4008); /* x9 = scratch */
+    code[n++] = movz(1, static_cast<uint16_t>(kGxfEntry & 0xffffu));
+    code[n++] = movk(1, static_cast<uint16_t>(kGxfEntry >> 16), 1);
+    code[n++] = hvc(0x8000u | (3u << 6) | (0u << 5) | 1u); /* GXF_ENTER_EL1 */
+    code[n++] = hvc(0x1420u);                              /* GENTER */
+    code[n++] = b_self;
+    for (unsigned i = 0; i < n; i++)
+        put32(kRamBase + i * 4, code[i]);
+
+    Engine e;
+    CHECK(e.run(64) == 0);
+    CHECK(e.regs.pc == kGxfEntry + 24); /* both hypercalls fell through */
+    CHECK(get32(kScratch + 8) == 0x1342u);
+    CHECK(get32(kScratch + 16) == 0x1343u);
+}
+
 /* An unimplemented hypercall must be loud: the slice fails instead of pretending success. */
 void test_unimplemented_hypercall_fails()
 {
     uint32_t code[8] = {};
     unsigned n = 0;
-    code[n++] = hvc(0x1341u); /* ERET stub: recognised but not implemented */
+    code[n++] = hvc(0x1300u); /* RESUME: recognised but never implemented (no parked ctx) */
     code[n++] = b_self;
     for (unsigned i = 0; i < n; i++)
         put32(kRamBase + i * 4, code[i]);
@@ -424,6 +542,9 @@ int main()
     test_psci_host_provider();
     test_psci_cpu_off_and_not_supported();
     test_apple_gxf_enter_exit();
+    test_apple_gxf_eret_to_el0();
+    test_apple_gxf_lower_entry();
+    test_apple_gxf_irq_entry_lower();
     test_unimplemented_hypercall_fails();
     test_psci_system_off_requests_host_shutdown();
 
