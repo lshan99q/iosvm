@@ -1185,8 +1185,14 @@ struct P2Engine::Impl {
      * the parent IRQ), so the local state must not shadow it. false = not handled. */
     bool delegate_icc_read(uint32_t reg, uint64_t *value) const
     {
-        if (host == nullptr || host->icc_read == nullptr || !is_icc_sysreg(reg))
+        if (!is_icc_sysreg(reg))
             return false;
+        if (host == nullptr || host->icc_read == nullptr) {
+            if (icc_trace())
+                std::fprintf(stderr, "xlt: ICC read reg=0x%04x delegated=0 (no host callback)\n",
+                             reg);
+            return false;
+        }
         const bool handled = host->icc_read(host->opaque, reg, value);
         if (icc_trace())
             std::fprintf(stderr, "xlt: ICC read reg=0x%04x value=0x%llx delegated=%d\n", reg,
@@ -1196,8 +1202,15 @@ struct P2Engine::Impl {
 
     bool delegate_icc_write(uint32_t reg, uint64_t value) const
     {
-        if (host == nullptr || host->icc_write == nullptr || !is_icc_sysreg(reg))
+        if (!is_icc_sysreg(reg))
             return false;
+        if (host == nullptr || host->icc_write == nullptr) {
+            if (icc_trace())
+                std::fprintf(stderr,
+                             "xlt: ICC write reg=0x%04x value=0x%llx delegated=0 (no host callback)\n",
+                             reg, (unsigned long long)value);
+            return false;
+        }
         const bool handled = host->icc_write(host->opaque, reg, value);
         if (icc_trace())
             std::fprintf(stderr, "xlt: ICC write reg=0x%04x value=0x%llx delegated=%d\n", reg,
