@@ -2416,6 +2416,14 @@ struct P2Engine::Impl {
         const uint32_t saved = static_cast<uint32_t>(spsr);
         const unsigned cur_el = current_el();
         const unsigned target_el = (saved >> 2) & 3u;
+        if (std::getenv("XLT_ERET_LOG") != nullptr) {
+            static unsigned long long eret_no = 0;
+            std::fprintf(stderr,
+                         "xlt: ERET #%llu elr=%016llx spsr=%08x cur_el=%u target_el=%u "
+                         "sp_el0=%016llx sp_el1=%016llx pstate=%03x\n",
+                         eret_no++, (unsigned long long)elr, saved, cur_el, target_el,
+                         (unsigned long long)sp_el0, (unsigned long long)sp_el1, (unsigned)pstate);
+        }
         const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
                              (saved & 0xfu) == 1u;
         if (illegal) {
