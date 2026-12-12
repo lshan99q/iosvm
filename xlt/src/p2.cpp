@@ -1789,6 +1789,59 @@ struct P2Engine::Impl {
         }
     }
 
+    /* FEAT_TLBIRANGE: invalidate the window carried by a TLBI range descriptor.
+     * TG[47:46] is 1/2/3 for 4K/16K/64K (0 reserved), SCALE[45:44] and NUM[43:39]
+     * encode a length of (NUM+1) << (5*SCALE+1) granules, base[36:0] is shifted by
+     * the encoded granule, and bit 36 says the base is a TTBR1 (negative) VA.  A
+     * reserved granule has no architectural window, so fall back to the full flush
+     * (a safe upper bound, like the other unrecognised TLBI forms). */
+    void invalidate_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
+    {
+        const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
+        const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
+        if (shift == 0u) {
+            invalidate_tlb();
+            return;
+        }
+        const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
+        const unsigned num = static_cast<unsigned>((range_descriptor >> 39) & 0x1fu);
+        const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
+        uint64_t base = range_descriptor & 0x1fffffffffULL; /* bits 36:0 */
+        if (high_half)
+            base = static_cast<uint64_t>(static_cast<int64_t>(base << 27) >> 27); /* sext 36 */
+        base <<= shift;
+        const uint64_t length = static_cast<uint64_t>(num + 1u) << (5u * scale + 1u + shift);
+        const uint64_t end = length > ~base ? ~0ULL : base + length; /* saturate */
+        for (auto &entry : tlb) {
+            if (!entry.valid)
+                continue;
+            if (!all_asids && entry.asid != static_cast<uint16_t>(asid))
+                continue;
+            const uint64_t page = 1ULL << entry.page_shift;
+            if (entry.va_page < end && base < entry.va_page + page)
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid)
+                        return;
+                    const uint64_t va_page = tag & 0x000fffffffff000ULL;
+                    if (va_page < base || va_page >= end)
+                        return;
+                    if (!all_asids && (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
     /* Decode a TLBI instruction. Only the single-VA/single-ASID forms are selective;
      * anything else (VMALLE1/ALLE1/VAAE1-IS/OS variants, unknown encodings) keeps the
      * conservative full flush. */
@@ -1818,6 +1871,25 @@ struct P2Engine::Impl {
             return;
         case 0xd5088340: /* tlbi aside1is */
             for_each_engine([&](P2Engine *e) { e->tlbi_asid((operand >> 48) & 0xffffULL); });
+            return;
+        /* FEAT_TLBIRANGE: range by VA.  The register holds a range descriptor, not
+         * an address.  QEMU handles RVAE1/RVAAE1/RVALE1/RVAALE1 identically ("we
+         * don't support flush-for-specific-ASID-only or flush-last-level-only"),
+         * so all four use the ASID-agnostic window; the *IS forms broadcast by
+         * replaying the non-shareable encoding (bit 10) on every peer. */
+        case 0xd5088620: /* tlbi rvae1, Xt */
+        case 0xd5088660: /* tlbi rvaae1, Xt */
+        case 0xd50886a0: /* tlbi rvale1, Xt */
+        case 0xd50886e0: /* tlbi rvaale1, Xt */
+            invalidate_tlb_range(operand, 0, true);
+            return;
+        case 0xd5088220: /* tlbi rvae1is, Xt */
+        case 0xd5088260: /* tlbi rvaae1is, Xt */
+        case 0xd50882a0: /* tlbi rvale1is, Xt */
+        case 0xd50882e0: /* tlbi rvaale1is, Xt */
+            /* CRm 2 (inner shareable) -> CRm 6 (not shareable): bit 10.  Replaying the
+             * non-shareable encoding avoids recursing back into this broadcast case. */
+            for_each_engine([&](P2Engine *e) { e->tlbi_op(raw | 0x400u); });
             return;
         case 0xd5088700: /* tlbi vmalle1 */
             invalidate_tlb();

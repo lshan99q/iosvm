@@ -1744,6 +1744,34 @@ Insn decode(uint64_t pc, uint32_t word)
         out.operands[1].base = RegRef{rn_num == 31 ? Gpr::kSp : static_cast<Gpr>(rn_num), 64};
         return out;
     }
+    /* FEAT_TLBIRANGE (ARMv8.4): the range-by-VA TLBI forms.  Their single
+     * register operand holds a 64-bit range descriptor (TG in bits 47:46,
+     * SCALE 45:44, NUM 43:39, select 36, base 36:0) instead of a plain VA, but
+     * the engine only needs the resulting window, so they share Opcode::kTlbi
+     * with the single-VA forms (tlbi_op() tells them apart by the encoding).
+     * capstone 4.0.2 predates the extension and reports these encodings as
+     * undefined, so decode from the encoding: CRm 6 = not shareable (RVAE1/
+     * RVAAE1/RVALE1/RVAALE1), CRm 2 = inner shareable (the *IS forms), op2 =
+     * 1/3/5/7 for E1/AAE1/LE1/AALE1 (ARM ARM C6.2.148..C6.2.155). */
+    switch (word & 0xffffffe0u) {
+    case 0xd5088620u: /* tlbi rvae1, Xt */
+    case 0xd5088660u: /* tlbi rvaae1, Xt */
+    case 0xd50886a0u: /* tlbi rvale1, Xt */
+    case 0xd50886e0u: /* tlbi rvaale1, Xt */
+    case 0xd5088220u: /* tlbi rvae1is, Xt */
+    case 0xd5088260u: /* tlbi rvaae1is, Xt */
+    case 0xd50882a0u: /* tlbi rvale1is, Xt */
+    case 0xd50882e0u: /* tlbi rvaale1is, Xt */
+        out.opcode = Opcode::kTlbi;
+        out.mnemonic = "tlbi";
+        out.operand_count = 1;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg =
+            RegRef{(word & 0x1fu) == 31u ? Gpr::kZr : static_cast<Gpr>(word & 0x1fu), 64};
+        return out;
+    default:
+        break;
+    }
     /* Pointer authentication, data-processing forms. Capstone 4.0.2 predates
      * FEAT_PAuth, so the class has to come from the encoding. xlt runs without QARMA
      * keys and models identity semantics: signing leaves the pointer value alone,
