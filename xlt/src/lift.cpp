@@ -4151,6 +4151,12 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
             // Bound straight-line runs; huge single MMU blocks inflate SoftTLB BB counts
             // and make LLVM's register allocator superlinear. With musttail block chaining,
             // 96-insn MMU regions chain across splits with negligible runtime overhead.
+            if (!ended && opts.stop_split_pc != ~0ULL && p == opts.stop_split_pc) {
+                /* Debug split: leave the PC at a block boundary so the dispatcher's
+                 * XLT_STOP_PC / XLT_P2_AFTER_PC checks can see it. */
+                emitExit(r, c64(r, p), true);
+                ended = true;
+            }
             const uint64_t run_cap_bytes = r.mmu_on ? (96ULL * 4ULL) : (256ULL * 4ULL);
             if (!ended && p - pc > run_cap_bytes) {
                 emitExit(r, c64(r, p), true);

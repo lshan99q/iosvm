@@ -51,6 +51,11 @@ struct TranslateOptions {
      * is then baked into the block as an immediate (a JIT can bind xlt_sym_ram only once), so
      * blocks compiled against different regions never alias each other's memory. */
     uint8_t *ram_host_const = nullptr;
+    /* Debug: end the region *at* this guest PC (before executing it) so the dispatcher
+     * sees the PC.  XLT_STOP_PC / XLT_P2_AFTER_PC otherwise only match block starts, and
+     * the JIT's straight-line runs (up to 96/256 instructions) would skip a PC inside a
+     * block.  Default: no split (~0ULL). */
+    uint64_t stop_split_pc = ~0ULL;
 };
 
 /* Translate the region starting at entry_pc. On success returns a module containing the

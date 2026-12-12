@@ -550,6 +550,8 @@ struct LibXlt::Impl {
     CodeCacheStats cache_stats;
     uint64_t wall_ns_value = 0;
     uint64_t translate_ns_value = 0;
+    uint64_t pass_ns_value = 0;
+    uint64_t codegen_ns_value = 0;
     uint64_t opt_jit_ns_value = 0;
     uint64_t dispatch_count = 0;
     uint64_t last_pc = 0;
@@ -650,7 +652,7 @@ struct LibXlt::Impl {
             impl->stats_fp,
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
-            "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
+            "translate_ns=%llu pass_ns=%llu codegen_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
             "chain_gen=%llu chain_flushes=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f%s\n",
@@ -664,6 +666,8 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(cs.epoch_flushes),
             static_cast<unsigned long long>(live), static_cast<unsigned long long>(reclaimed),
             static_cast<unsigned long long>(impl->translate_ns_value),
+            static_cast<unsigned long long>(impl->pass_ns_value),
+            static_cast<unsigned long long>(impl->codegen_ns_value),
             static_cast<unsigned long long>(impl->opt_jit_ns_value),
             static_cast<unsigned long long>(stlb_hits),
             static_cast<unsigned long long>(stlb_misses),
@@ -799,6 +803,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         impl_->stats = Stats{};
         impl_->cache_stats = CodeCacheStats{};
         impl_->translate_ns_value = 0;
+        impl_->pass_ns_value = 0;
+        impl_->codegen_ns_value = 0;
         impl_->opt_jit_ns_value = 0;
         impl_->dispatch_count = 0;
     }
@@ -1161,6 +1167,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 opts.chain_state = impl_->chain_state.get();
             }
             opts.page_splits = &impl_->cache_stats.page_splits;
+            /* Debug PC hook: split the region at XLT_STOP_PC / XLT_P2_AFTER_PC so those PCs
+             * are block boundaries even inside a straight-line JIT run. */
+            if (has_stop_pc)
+                opts.stop_split_pc = stop_pc;
+            else if (after_pc != std::numeric_limits<uint64_t>::max())
+                opts.stop_split_pc = after_pc;
             return opts;
         };
 
@@ -1432,6 +1444,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
                                         &hot_insns, error, hot_opts, hot_map.baked);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                    impl_->pass_ns_value += impl_->jit->timing().pass_ns;
+                    impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
                     if (hot_fn != nullptr) {
@@ -1569,6 +1583,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
                                          map.baked);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                    impl_->pass_ns_value += impl_->jit->timing().pass_ns;
+                    impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns =
                         impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;

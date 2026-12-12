@@ -617,6 +617,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         }
     }
 
+    const uint64_t t_pass = nowNs();
+    impl_->timing.pass_ns = t_pass - t1;
     if (const char *dump = std::getenv("XLT_DUMP_IR")) {
         if (!dump[0] || std::atoll(dump) == (long long)pc || !std::strcmp(dump, "all"))
             module->print(errs(), nullptr);
@@ -659,7 +661,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     uint64_t t2 = nowNs();
     impl_->timing.translate_ns = t1 - t0;
-    impl_->timing.opt_jit_ns = t2 - t1;
+    impl_->timing.codegen_ns = t2 - t_pass;
+    impl_->timing.opt_jit_ns = impl_->timing.pass_ns + impl_->timing.codegen_ns;
     return fn;
 }
 

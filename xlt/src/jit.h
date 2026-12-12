@@ -52,8 +52,10 @@ class Jit
 
     /* Timings of the most recent get(), in nanoseconds. */
     struct Timing {
-        uint64_t translate_ns = 0;
-        uint64_t opt_jit_ns = 0;
+        uint64_t translate_ns = 0; /* IR construction */
+        uint64_t pass_ns = 0;      /* LLVM optimization pipeline */
+        uint64_t codegen_ns = 0;   /* object emission + symbol resolution */
+        uint64_t opt_jit_ns = 0;   /* pass_ns + codegen_ns (kept as one total) */
     };
     const Timing &timing() const;
 

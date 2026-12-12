@@ -1585,6 +1585,40 @@ void test_diag_stop_pc_and_halt()
     unsetenv("XLT_STOP_PC");
 }
 
+/* t45: XLT_STOP_PC inside a straight-line JIT run must split the region at the PC (before
+ * this, only block starts were reachable and the stop PC was silently skipped). */
+void test_diag_stop_pc_inside_block()
+{
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+
+    GuestFixture f;
+    const uint64_t target_pc = GuestFixture::kCodeAddr + 0x40ULL;
+    std::vector<uint32_t> c;
+    for (int i = 0; i < 16; i++)
+        c.push_back(0xd503201fu); /* 16 nops: the target sits inside the first region */
+    c.push_back(enc_movz(0, 0x99, 0)); /* target: must not execute */
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(target_pc));
+    setenv("XLT_STOP_PC", buf, 1);
+
+    CpuRegs regs{};
+    Stats stats{};
+    std::string err;
+    CHECK(f.run(&regs, &stats, &err, nullptr, 10000) == 0);
+    CHECK(regs.halted == 1);
+    CHECK(regs.pc == target_pc);
+    CHECK(regs.x[0] == 0); /* the target instruction never ran */
+    unsetenv("XLT_STOP_PC");
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
+}
+
 /* P3.4: Direct block chaining via musttail table — verifies multi-block MMU call/return
  * speedup (>40x lookup drop) plus IC IVAU and TLBI invalidation safety while chained. */
 void test_direct_block_chaining_and_invalidation()
@@ -2420,6 +2454,7 @@ int main()
     test_ic_ivau_selective_and_smc();
     test_timer_rearm_past_deadline();
     test_diag_stop_pc_and_halt();
+    test_diag_stop_pc_inside_block();
     test_direct_block_chaining_and_invalidation();
     test_tier0_cold_filter_and_boot_storm();
     test_p35_stlb_dedup_and_vec_coalesce();
