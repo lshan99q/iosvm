@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 
 #include "sampling.h"
+#include "syscall_log.h"
 #include "p2.h"
 
 #include "fp.h"
@@ -1966,6 +1967,12 @@ struct P2Engine::Impl {
                         bool set_far, bool /*resume_at_vector*/ = false)
     {
         el0_exc_log(ec, iss, trap_pc, set_far ? fault_addr : 0);
+        /* XLT_SYSCALL_LOG: an EL0 svc is the guest syscall instruction. kSvc records the return
+         * PC as trap_pc, so the instruction itself is one word earlier. */
+        if (ec == 0x15u && current_el() == 0 && SyscallLog::instance().enabled()) {
+            const uint64_t svc_pc = trap_pc >= 4 ? trap_pc - 4 : trap_pc;
+            SyscallLog::instance().entry(cpu_index, svc_pc, trap_pc, iss & 0xffffu, regs->x);
+        }
         if (std::getenv("XLT_EXC_DUMP") != nullptr && current_el() == 0 && exc_dump_count < 40) {
             std::fprintf(stderr,
                          "xlt: EXC-DUMP n=%u cpu=%u el=%u ec=0x%x iss=0x%x pc=0x%llx "
@@ -2569,6 +2576,9 @@ struct P2Engine::Impl {
         regs->pc = elr;
         in_exception = false;
         nested_repeats = 0;
+        /* XLT_SYSCALL_LOG: pair the syscall that entered EL1 with the x0 this ERET returns. */
+        if (target_el == 0 && SyscallLog::instance().enabled())
+            SyscallLog::instance().ret_to_el0(cpu_index, regs->x[0], elr);
         el_note("eret", saved, elr, cur_el, target_el);
         if (target_el != 0)
             el_note("eret-to-el1", saved, elr, cur_el, 0);
