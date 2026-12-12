@@ -47,6 +47,9 @@ struct HostOps {
         uint64_t size = 0;
         uint8_t *host = nullptr;
         bool exec = true;
+        /* M1.17: read-only window (ROM).  Guest stores go to write_mem() instead of the
+         * host bytes, and the inline SoftTLB never publishes a writable entry for it. */
+        bool readonly = false;
     };
     const RamRegion *ram_regions = nullptr;
     unsigned ram_region_count = 0;

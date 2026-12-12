@@ -43,6 +43,11 @@ typedef struct xlt_ram_region {
     uint64_t size;
     uint8_t *host;
     int exec;
+    /* M1.17: 1 = the window is read-only (ROM/pflash).  Guest stores do not touch `host`
+     * bytes; they are forwarded to write_mem() so the host can model the device (pflash
+     * command interface), and the JIT never emits a direct store into the window.
+     * 0 keeps the old behaviour (host bytes are written in place). */
+    int readonly;
 } xlt_ram_region;
 
 typedef struct xlt_host_ops {

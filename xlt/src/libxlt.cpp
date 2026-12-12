@@ -872,10 +872,40 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     const uint64_t stop_pc = stop_env != nullptr ? std::strtoull(stop_env, nullptr, 0)
                                                  : std::numeric_limits<uint64_t>::max();
     const bool has_stop_pc = stop_env != nullptr && stop_env[0] != '\0';
+    /* M1.17 diagnostics for the iBoot 0xe4fe abort:
+     *  - XLT_STOP_BEFORE_PC=<pc>: print the full register file when the guest is about to
+     *    execute that PC, then stop (pre-state, unlike XLT_STOP_PC which stops on arrival).
+     *  - XLT_BR_TRACE=1: log any control transfer whose target is below 0x10000 (a low
+     *    branch target is never legitimate code) with prev PC and x0..x30.  Frequency is
+     *    low by construction, so it is safe on a 76k-exception boot. */
+    const char *stop_before_env = std::getenv("XLT_STOP_BEFORE_PC");
+    const uint64_t stop_before_pc =
+        stop_before_env != nullptr && stop_before_env[0] != '\0'
+            ? std::strtoull(stop_before_env, nullptr, 0)
+            : std::numeric_limits<uint64_t>::max();
+    const bool has_stop_before = stop_before_pc != std::numeric_limits<uint64_t>::max();
+    const char *br_env = std::getenv("XLT_BR_TRACE");
+    const bool br_trace = br_env != nullptr && br_env[0] != '\0' && br_env[0] != '0';
+
     const char *after_env = std::getenv("XLT_P2_AFTER_PC");
     const uint64_t after_pc = after_env != nullptr ? std::strtoull(after_env, nullptr, 0)
                                                    : std::numeric_limits<uint64_t>::max();
     bool after_hit = false;
+
+    auto dump_gprs = [&](const char *tag, uint64_t at, uint64_t prev, CpuRegs *r) {
+        std::fprintf(stderr, "xlt: %s at=%016llx prev=%016llx sp=%016llx nzcv=%08x\n", tag,
+                     (unsigned long long)at, (unsigned long long)prev,
+                     (unsigned long long)r->sp, r->nzcv);
+        for (unsigned base = 0; base < 31; base += 8) {
+            char line[512];
+            size_t off = 0;
+            for (unsigned i = base; i < base + 8 && i < 31; i++)
+                off += static_cast<size_t>(std::snprintf(line + off, sizeof(line) - off,
+                                                         "x%u=%016llx ", i,
+                                                         (unsigned long long)r->x[i]));
+            std::fprintf(stderr, "xlt: %s   %s\n", tag, line);
+        }
+    };
 
     const char *cache_stats_env = std::getenv("XLT_CACHE_STATS");
     const bool cache_stats_en = cache_stats_env != nullptr && cache_stats_env[0] != '\0' &&
@@ -1094,6 +1124,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 pc = regs->pc;
                 patch_edge = nullptr;
                 continue;
+            }
+            if (has_stop_before && pc == stop_before_pc) {
+                dump_gprs("STOP-BEFORE", pc, impl_->last_pc, regs);
+                regs->pc = pc;
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                diag_halted = true;
+                break;
             }
             if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
                 if (has_stop_pc && pc == stop_pc)
@@ -1610,6 +1648,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 diag_halted = true;
                 break;
             }
+            if (br_trace && next < 0x10000ULL) {
+                dump_gprs("BRTRACE", next, pc, regs);
+            }
             impl_->dispatch_count++;
             pc = next;
             regs->pc = pc;
@@ -1685,6 +1726,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         if (impl_->vcpus[vcpu_index]->kick_pending.exchange(0, std::memory_order_relaxed) != 0) {
             pc = regs->pc;
             continue;
+        }
+        if (has_stop_before && pc == stop_before_pc) {
+            dump_gprs("STOP-BEFORE", pc, impl_->last_pc, regs);
+            regs->pc = pc;
+            regs->halted = 1;
+            regs->exit_code = kDiagHaltExitCode;
+            legacy_diag_halted = true;
+            break;
         }
         if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
             if (has_stop_pc && pc == stop_pc)
@@ -1803,6 +1852,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                              (unsigned long long)regs->pc, (int)regs->exit_code);
             legacy_diag_halted = true;
             break;
+        }
+        if (br_trace && next < 0x10000ULL) {
+            dump_gprs("BRTRACE", next, pc, regs);
         }
         impl_->dispatch_count++;
         pc = next;

@@ -1256,6 +1256,25 @@ struct P2Engine::Impl {
         return ram_lookup(addr, size, nullptr);
     }
 
+    /* M1.17: is the RAM window backing [addr, addr+size) read-only?  ROM/pflash windows are
+     * never written in place; their stores are forwarded to host->write_mem so the device
+     * (pflash command interface) sees them. */
+    bool ram_readonly(uint64_t addr, unsigned size) const
+    {
+        if (host == nullptr)
+            return false;
+        if (host->ram_regions != nullptr) {
+            for (unsigned i = 0; i < host->ram_region_count; i++) {
+                const HostOps::RamRegion &r = host->ram_regions[i];
+                if (r.host == nullptr || !window_contains(addr, size, r.base, r.size))
+                    continue;
+                return r.readonly;
+            }
+            return false;
+        }
+        return false;
+    }
+
     /* Region-aware helpers used by the JIT's slow paths and by the lift-time decoder, so a
      * guest can reach RAM outside the block's own region without a host callback. */
     bool ram_read(uint64_t addr, unsigned size, uint64_t *value) const
@@ -1275,6 +1294,12 @@ struct P2Engine::Impl {
         uint8_t *bytes = nullptr;
         if (!ram_lookup(addr, size, &bytes))
             return false;
+        if (ram_readonly(addr, size)) {
+            if (host->write_mem == nullptr)
+                return false;
+            host->write_mem(host->opaque, addr, value, size);
+            return true;
+        }
         for (unsigned i = 0; i < size; i++)
             bytes[i] = static_cast<uint8_t>(value >> (8 * i));
         return true;
@@ -1451,6 +1476,14 @@ struct P2Engine::Impl {
             return;
         uint8_t *host_bytes = nullptr;
         if (ram_lookup(addr, size, &host_bytes)) {
+            if (ram_readonly(addr, size)) {
+                /* ROM: the store is a device access (pflash command/offset registers). */
+                if (host != nullptr && host->write_mem != nullptr)
+                    host->write_mem(host->opaque, addr, value, size);
+                else
+                    note_bad_phys(addr, size, true);
+                return;
+            }
             for (unsigned i = 0; i < size; i++)
                 host_bytes[i] = static_cast<uint8_t>(value >> (8 * i));
             return;
@@ -1953,8 +1986,11 @@ struct P2Engine::Impl {
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
         const uint64_t va_tag = va_page & kSoftTlbVaMask;
+        /* M1.17: a read-only window must never publish a writable SoftTLB entry, otherwise
+         * the JIT's fast path would store straight into ROM bytes and bypass the device. */
+        const bool writable = can_w && !ram_readonly(pa_page, static_cast<unsigned>(kPageSize));
         e.tag_r = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
-        e.tag_w = can_w ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        e.tag_w = writable ? (va_tag | asid_bits) : kSoftTlbInvalid;
         e.addend = static_cast<int64_t>(addend);
         e.gen = soft_tlb->tlb_epoch;
         soft_tlb->tlb_fills++;
@@ -3520,8 +3556,23 @@ struct P2Engine::Impl {
         const uint64_t stop_pc = stop_env != nullptr ? strtoull(stop_env, nullptr, 0)
                                                      : (~static_cast<uint64_t>(0));
         bool at_block_start = true;
+        /* M1.17: XLT_P2_BR_TRACE logs a landing below 0x10000 from inside a P2 block run
+         * (the dispatcher-level XLT_BR_TRACE cannot see branches taken inside P2::run).
+         * A low target is never legitimate code, so this is low frequency by construction. */
+        const bool p2_br_trace = getenv("XLT_P2_BR_TRACE") != nullptr;
+        uint64_t p2_prev_pc = 0;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
+            if (p2_br_trace && cur_pc < 0x10000ULL) {
+                std::fprintf(stderr,
+                             "xlt: P2LOW pc=%016llx prev=%016llx x3=%016llx x17=%016llx "
+                             "x22=%016llx x30=%016llx sp=%016llx nzcv=%08x\n",
+                             (unsigned long long)cur_pc, (unsigned long long)p2_prev_pc,
+                             (unsigned long long)regs->x[3], (unsigned long long)regs->x[17],
+                             (unsigned long long)regs->x[22], (unsigned long long)regs->x[30],
+                             (unsigned long long)regs->sp, regs->nzcv);
+            }
+            p2_prev_pc = cur_pc;
             if (halt_flag.load(std::memory_order_relaxed) != 0 || xlt::halt_requested() ||
                 (stop_env != nullptr && cur_pc == stop_pc)) {
                 if (halt_diag()) {
