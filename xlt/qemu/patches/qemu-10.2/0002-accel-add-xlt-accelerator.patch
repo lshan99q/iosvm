@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..d9c645d
+index 0000000..0b29b38
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1242 @@
+@@ -0,0 +1,1482 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -109,13 +109,35 @@ index 0000000..d9c645d
 +    bool engine_failed;
 +    bool need_reset;
 +    bool boot_logged;
++
 +    bool warned_sysreg;
++    /* PSCI CPU_ON state: secondary APs start parked, then run from the entry the
++     * guest handed us. */
++    bool powered_on;
++    bool pending_start;
++    uint64_t start_entry;
++    uint64_t start_context;
 +
 +    /* Level of the QEMU GIC output lines, latched before the engine exists. */
 +    int irq_level;
 +    int fiq_level;
 +    bool line_valid;
++        /* Debug counters (XLT_QEMU_DEBUG>=2). */
++    uint64_t dbg_irq_events;
++    uint64_t dbg_mmio_reads;
++    uint64_t dbg_mmio_writes;
++    uint64_t dbg_bql_wait_ns;
++    uint64_t dbg_slice_ns;
 +    qemu_irq irq_sink[2];
++    /* Ring of the last few guest accesses, dumped when the vCPU parks. */
++    struct xlt_dbg_acc {
++        uint32_t reg;
++        uint32_t size;
++        uint64_t value;
++        bool write;
++    } dbg_ring[24];
++    unsigned dbg_ring_head;
++    uint64_t dbg_reads, dbg_writes;
 +} XltVcpuState;
 +
 +struct XltAccelState {
@@ -138,6 +160,44 @@ index 0000000..d9c645d
 +    bool psci_on_warned;
 +    ShutdownCause shutdown_cause;
 +};
++
++static int xlt_debug_level(void)
++{
++    static int level = -1;
++    if (level < 0) {
++        const char *env = getenv("XLT_QEMU_DEBUG");
++        level = env ? atoi(env) : 0;
++    }
++    return level;
++}
++
++
++static void xlt_dbg_push(XltVcpuState *vc, bool write, uint32_t reg, unsigned size,
++                         uint64_t value)
++{
++    struct xlt_dbg_acc *e = &vc->dbg_ring[vc->dbg_ring_head % 24];
++
++    e->write = write;
++    e->reg = reg;
++    e->size = size;
++    e->value = value;
++    vc->dbg_ring_head++;
++}
++
++static void xlt_dbg_dump(XltVcpuState *vc, const char *why)
++{
++    unsigned n = vc->dbg_ring_head < 24 ? vc->dbg_ring_head : 24;
++    unsigned i;
++
++    info_report("xlt-dbg: vCPU %u park (%s) last %u accesses:", vc->index, why, n);
++    for (i = 0; i < n; i++) {
++        const struct xlt_dbg_acc *e =
++            &vc->dbg_ring[(vc->dbg_ring_head - n + i) % 24];
++
++        info_report("xlt-dbg:   #%u %s 0x%08x size %u value 0x%016" PRIx64,
++                    i, e->write ? "W" : "R", e->reg, e->size, e->value);
++    }
++}
 +
 +#define TYPE_XLT_ACCEL "xlt-accel"
 +OBJECT_DECLARE_SIMPLE_TYPE(XltAccelState, XLT_ACCEL)
@@ -267,6 +327,13 @@ index 0000000..d9c645d
 +    if (size != 1 && size != 2 && size != 4 && size != 8) {
 +        size = 4;
 +    }
++    vc->dbg_mmio_reads++;
++    xlt_dbg_push(vc, false, (uint32_t)addr, size, 0);
++    if (xlt_debug_level() >= 2 &&
++        (vc->dbg_mmio_reads <= 40 || (vc->dbg_mmio_reads % 20000) == 0)) {
++        info_report("xlt-dbg: vCPU %u MMIO read  %u@0x%" PRIx64 " (#%" PRIu64 ")",
++                    vc->index, size, addr, vc->dbg_mmio_reads);
++    }
 +    xlt_bql_lock_if_needed(&took);
 +    res = address_space_rw(&vc->as, addr, MEMTXATTRS_UNSPECIFIED,
 +                           (uint8_t *)&value, size, false);
@@ -290,6 +357,13 @@ index 0000000..d9c645d
 +
 +    if (size != 1 && size != 2 && size != 4 && size != 8) {
 +        size = 4;
++    }
++    vc->dbg_mmio_writes++;
++    xlt_dbg_push(vc, true, (uint32_t)addr, size, value);
++    if (xlt_debug_level() >= 2 &&
++        (vc->dbg_mmio_writes <= 40 || (vc->dbg_mmio_writes % 20000) == 0)) {
++        info_report("xlt-dbg: vCPU %u MMIO write %u@0x%" PRIx64 " = 0x%" PRIx64 " (#%" PRIu64 ")",
++                    vc->index, size, addr, value, vc->dbg_mmio_writes);
 +    }
 +    xlt_bql_lock_if_needed(&took);
 +    res = address_space_rw(&vc->as, addr, MEMTXATTRS_UNSPECIFIED,
@@ -317,6 +391,7 @@ index 0000000..d9c645d
 +    env = cpu_env(cs);
 +    key = xlt_sysreg_key(reg);
 +
++    xlt_dbg_push(vc, false, reg | 0x80000000u, 0, 0);
 +    xlt_bql_lock_if_needed(&took);
 +    if (current_cpu != cs) {
 +        current_cpu = cs;
@@ -344,6 +419,14 @@ index 0000000..d9c645d
 +static void xlt_accel_write_sysreg(void *opaque, uint32_t reg, uint64_t value)
 +{
 +    XltVcpuState *vc = opaque;
++
++    if (xlt_debug_level() >= 2 && reg >= 0xdf00 && reg <= 0xdf30) {
++        static unsigned long long n;
++        if (++n <= 80 || (n % 200) == 0) {
++            info_report("xlt-dbg: vCPU %u sysreg write 0x%04x = 0x%" PRIx64 " (#%llu)",
++                        vc->index, reg, value, n);
++        }
++    }
 +    CPUState *cs = vc->cs;
 +    uint32_t key;
 +    const ARMCPRegInfo *ri;
@@ -356,6 +439,7 @@ index 0000000..d9c645d
 +    env = cpu_env(cs);
 +    key = xlt_sysreg_key(reg);
 +
++    xlt_dbg_push(vc, true, reg | 0x80000000u, 0, value);
 +    xlt_bql_lock_if_needed(&took);
 +    if (current_cpu != cs) {
 +        current_cpu = cs;
@@ -383,6 +467,7 @@ index 0000000..d9c645d
 +    xlt_bql_unlock_if_needed(took);
 +}
 +
++
 +static void xlt_accel_semihost(void *opaque, xlt_cpu_regs *regs)
 +{
 +    (void)opaque;
@@ -391,20 +476,19 @@ index 0000000..d9c645d
 +     * call is a no-op and the guest carries on (P1 behaviour). */
 +}
 +
++static uint64_t xlt_accel_cntfrq(void *opaque)
++{
++    return xlt_state()->cntfrq_hz;
++}
++
 +static uint64_t xlt_accel_cntvct(void *opaque)
 +{
 +    XltAccelState *s = xlt_state();
-+    struct timespec ts;
-+    uint64_t now;
-+
-+    clock_gettime(CLOCK_MONOTONIC, &ts);
-+    now = (uint64_t)ts.tv_sec * NANOSECONDS_PER_SECOND + (uint64_t)ts.tv_nsec;
-+    if (s->cntvct_base_ns == 0) {
-+        s->cntvct_base_ns = now;
-+    }
-+    /* The engine's P2 timer model is CLOCK_MONOTONIC/16 (62.5 MHz) and answers
-+     * CNTFRQ_EL0 = 62500000 itself.  Keep the JIT's inline counter in that domain. */
-+    return (now - s->cntvct_base_ns) / 16u;
++    /* Exactly the host counter the GIC's arch timer uses (gt_get_countervalue()):
++     * virtual clock converted to cntfrq ticks.  With the same CNTFRQ and counter on
++     * both sides, a guest deadline and the host timer that raises the PPI agree. */
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), s->cntfrq_hz,
++                    NANOSECONDS_PER_SECOND);
 +}
 +
 +/* ------------------------------------------------------------------------------------ */
@@ -463,28 +547,90 @@ index 0000000..d9c645d
 +        ret = PSCI_RET_SUCCESS;
 +        break;
 +    case PSCI_0_2_FN_CPU_OFF:
-+        /* Park this vCPU; QEMU keeps the CPU stopped until a reset. */
++        /* Park this vCPU; a later CPU_ON may start it again from a new entry. */
 +        info_report("xlt: vCPU %u PSCI CPU_OFF", vc->index);
++        if (vc->index != 0) {
++            vc->powered_on = false;
++            vc->need_reset = true;
++            ARM_CPU(vc->cs)->power_state = PSCI_OFF;
++        }
 +        regs->halted = 1;
 +        ret = PSCI_RET_SUCCESS;
 +        break;
 +    case PSCI_0_2_FN_CPU_ON:
-+    case PSCI_0_2_FN64_CPU_ON:
-+        /*
-+         * M1.4 still executes one AP vCPU.  Be explicit rather than silently
-+         * accepting an online request the scheduler cannot honour.
-+         */
-+        if (!s->psci_on_warned) {
-+            s->psci_on_warned = true;
-+            warn_report("xlt: PSCI CPU_ON(target 0x%" PRIx64 ") not supported; "
-+                        "%u AP vCPUs are parked", regs->x[1], s->boot_cpus - 1);
++    case PSCI_0_2_FN64_CPU_ON: {
++        uint64_t target_id = regs->x[1];
++        uint64_t entry = regs->x[2];
++        uint64_t context_id = regs->x[3];
++        CPUState *tcs = NULL;
++        XltVcpuState *tvc;
++        CPUState *it;
++
++        CPU_FOREACH(it) {
++            if (ARM_CPU(it)->mp_affinity == target_id) {
++                tcs = it;
++                break;
++            }
 +        }
-+        ret = PSCI_RET_NOT_SUPPORTED;
++        if (tcs == NULL || tcs->cpu_index >= s->boot_cpus) {
++            info_report("xlt: PSCI CPU_ON for unknown/non-AP target 0x%" PRIx64,
++                        target_id);
++            ret = PSCI_RET_INVALID_PARAMS;
++            break;
++        }
++        if (tcs == vc->cs) {
++            ret = PSCI_RET_ALREADY_ON;
++            break;
++        }
++        tvc = &s->vcpu[tcs->cpu_index];
++        if (tvc->powered_on) {
++            ret = PSCI_RET_ALREADY_ON;
++            break;
++        }
++        /* The target's own thread owns the engine reset: it runs from the entry point
++         * once its thread observes powered_on and gets past need_reset. */
++        tvc->start_entry = entry;
++        tvc->start_context = context_id;
++        tvc->pending_start = true;
++        tvc->need_reset = true;
++        tvc->line_valid = false;
++        tvc->irq_level = 0;
++        tvc->fiq_level = 0;
++        tvc->powered_on = true;
++        ARM_CPU(tcs)->power_state = PSCI_ON;
++        tcs->halted = 0;
++        qemu_cpu_kick(tcs);
++        info_report("xlt: PSCI CPU_ON -> vCPU %u entry 0x%" PRIx64
++                    " ctx 0x%" PRIx64, tcs->cpu_index, entry, context_id);
++        ret = PSCI_RET_SUCCESS;
 +        break;
++    }
 +    case PSCI_0_2_FN_AFFINITY_INFO:
-+    case PSCI_0_2_FN64_AFFINITY_INFO:
-+        ret = regs->x[1] == 0 ? 0 : PSCI_RET_INVALID_PARAMS;
++    case PSCI_0_2_FN64_AFFINITY_INFO: {
++        uint64_t target_id = regs->x[1];
++        CPUState *it, *found = NULL;
++        long state = 1; /* OFF */
++
++        if (regs->x[2] != 0) {
++            ret = PSCI_RET_INVALID_PARAMS;
++            break;
++        }
++        CPU_FOREACH(it) {
++            if (ARM_CPU(it)->mp_affinity == target_id) {
++                found = it;
++                break;
++            }
++        }
++        if (found == NULL) {
++            ret = PSCI_RET_INVALID_PARAMS;
++            break;
++        }
++        if (found->cpu_index == 0 || s->vcpu[found->cpu_index].powered_on) {
++            state = 0; /* ON */
++        }
++        ret = (uint64_t)state;
 +        break;
++    }
 +    case PSCI_0_2_FN_MIGRATE_INFO_TYPE:
 +        ret = 2; /* firmware is not trusted OS aware: no migration */
 +        break;
@@ -493,6 +639,11 @@ index 0000000..d9c645d
 +        s->shutdown = true;
 +        s->shutdown_cause = SHUTDOWN_CAUSE_GUEST_SHUTDOWN;
 +        regs->halted = 1;
++        /* Ask for the shutdown from the callback that observed it.  Relying on the
++         * post-slice path alone lost the request when the vCPU thread went straight back to
++         * sleep on the halted flag (the smoke payload's WFI after HVC), which left QEMU
++         * running with a powered-off guest. */
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
 +        ret = PSCI_RET_SUCCESS;
 +        break;
 +    case PSCI_0_2_FN_SYSTEM_RESET:
@@ -500,6 +651,7 @@ index 0000000..d9c645d
 +        s->shutdown = true;
 +        s->shutdown_cause = SHUTDOWN_CAUSE_GUEST_RESET;
 +        regs->halted = 1;
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_RESET);
 +        ret = PSCI_RET_SUCCESS;
 +        break;
 +    default:
@@ -511,6 +663,7 @@ index 0000000..d9c645d
 +static void xlt_accel_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
 +{
 +    XltVcpuState *vc = opaque;
++
 +
 +    if (imm == 0) {
 +        /* PSCI conduit for vresearch101. */
@@ -714,6 +867,7 @@ index 0000000..d9c645d
 +    xlt_cpu_regs *regs;
 +    unsigned boot_idx = 0;
 +    const char *env;
++    bool had_bql;
 +
 +    if (vc->engine_ready) {
 +        return true;
@@ -770,14 +924,38 @@ index 0000000..d9c645d
 +    vc->cops.semihost = xlt_accel_semihost;
 +    vc->cops.hvc = xlt_accel_hvc;
 +    vc->cops.cntvct = xlt_accel_cntvct;
++    vc->cops.cntfrq = xlt_accel_cntfrq;
 +    vc->cops.fatal = xlt_accel_fatal;
++
++    vc->regs.pc = cpu_env(cs)->pc;
++    regs = &vc->regs;
++    /* Engine creation touches the process-wide engine registry that a running slice may
++     * walk (SEV, IC invalidation), so serialise it.  Release the BQL first: a slice holds
++     * engine_lock and its host callbacks take the BQL, so BQL-then-engine_lock here could
++     * deadlock with engine_lock-then-BQL there. */
++    had_bql = bql_locked();
++    if (had_bql) {
++        bql_unlock();
++    }
++    if (getenv("XLT_QEMU_DEBUG")) {
++        info_report("xlt: vCPU %u ensure: waiting engine_lock", vc->index);
++    }
++    qemu_rec_mutex_lock(&s->engine_lock);
++    if (getenv("XLT_QEMU_DEBUG")) {
++        info_report("xlt: vCPU %u ensure: creating engine", vc->index);
++    }
 +
 +    vc->engine = xlt_engine_create(&vc->cops);
 +    if (vc->engine == NULL) {
 +        vc->engine_failed = true;
++        qemu_rec_mutex_unlock(&s->engine_lock);
++        if (had_bql) { bql_lock(); }
 +        error_setg(errp, "xlt: could not allocate the translation engine for vCPU %u",
 +                   vc->index);
 +        return false;
++    }
++    if (getenv("XLT_QEMU_DEBUG")) {
++        info_report("xlt: vCPU %u ensure: engine created, init", vc->index);
 +    }
 +    memset(errbuf, 0, sizeof(errbuf));
 +    if (xlt_engine_init(vc->engine, errbuf, sizeof(errbuf)) != 0) {
@@ -786,13 +964,14 @@ index 0000000..d9c645d
 +                   errbuf[0] ? errbuf : "unknown");
 +        xlt_engine_destroy(vc->engine);
 +        vc->engine = NULL;
++        qemu_rec_mutex_unlock(&s->engine_lock);
++        if (had_bql) { bql_lock(); }
 +        return false;
 +    }
-+
-+    vc->regs.pc = cpu_env(cs)->pc;
-+    regs = &vc->regs;
 +    if (xlt_engine_add_vcpu(vc->engine, regs) != 0) {
 +        vc->engine_failed = true;
++        qemu_rec_mutex_unlock(&s->engine_lock);
++        if (had_bql) { bql_lock(); }
 +        error_setg(errp, "xlt: could not register vCPU %u", vc->index);
 +        return false;
 +    }
@@ -801,14 +980,18 @@ index 0000000..d9c645d
 +     * what the IRQ-level ABI targets. */
 +    if (xlt_engine_reset_vcpu(vc->engine, 0) != 0) {
 +        vc->engine_failed = true;
++        qemu_rec_mutex_unlock(&s->engine_lock);
++        if (had_bql) { bql_lock(); }
 +        error_setg(errp, "xlt: could not reset vCPU %u", vc->index);
 +        return false;
 +    }
-+    xlt_load_regs(vc);
-+
-+    qemu_rec_mutex_lock(&s->engine_lock);
 +    xlt_apply_lines(vc);
 +    qemu_rec_mutex_unlock(&s->engine_lock);
++    if (getenv("XLT_QEMU_DEBUG")) {
++        info_report("xlt: vCPU %u ensure: engine ready, reacquiring BQL", vc->index);
++    }
++    if (had_bql) { bql_lock(); }
++    xlt_load_regs(vc);
 +
 +    vc->engine_ready = true;
 +    info_report("xlt: vCPU %u engine ready%s: %u RAM region(s), %u MMIO window(s), "
@@ -825,8 +1008,8 @@ index 0000000..d9c645d
 +static void xlt_irq_sink_handler(void *opaque, int n, int level)
 +{
 +    XltVcpuState *vc = opaque;
-+    XltAccelState *s = xlt_state();
 +    bool fiq = (n == 1);
++
 +
 +    if (fiq) {
 +        vc->fiq_level = level;
@@ -835,14 +1018,30 @@ index 0000000..d9c645d
 +    }
 +    vc->line_valid = true;
 +
-+    qemu_rec_mutex_lock(&s->engine_lock);
++    /*
++     * Publish the level to the engine immediately.  Waiting for the next slice boundary
++     * loses interrupts: a guest that spins in a poll loop (the AP's mailbox OUTBOX wait,
++     * the SEP's boot loops) can run a whole slice and only then sample the line, so the
++     * 40 s run saw 554 sink events but not one level=1 delivery.  The C ABI only latches
++     * the level into atomics, so publishing from this (device/BQL) context is lock-free and
++     * does not invert the engine_lock/BQL order; the slice-boundary apply stays as the
++     * fallback for engines created before the sink is connected.
++     */
 +    if (vc->engine != NULL) {
-+        xlt_engine_set_irq_level(vc->engine, fiq ? 1 : 0, level);
++        xlt_engine_set_irq_level(vc->engine, 0, vc->irq_level ? 1 : 0);
++        xlt_engine_set_irq_level(vc->engine, 1, vc->fiq_level ? 1 : 0);
 +    }
-+    qemu_rec_mutex_unlock(&s->engine_lock);
++
++    if (xlt_debug_level() >= 2) {
++        vc->dbg_irq_events++;
++        if (vc->dbg_irq_events <= 64 || (vc->dbg_irq_events % 1000) == 0) {
++            info_report("xlt-dbg: vCPU %u %s line %d (event %" PRIu64 ")",
++                        vc->index, fiq ? "FIQ" : "IRQ", level, vc->dbg_irq_events);
++        }
++    }
 +
 +    /*
-+     * The engine only samples the lines at block boundaries, so wake a halted vCPU.
++     * Wake a halted vCPU.  The engine only samples the lines at block boundaries.
 +     * With the BQL held (device models) this goes through the accel handle_interrupt
 +     * hook; otherwise set the pending bit and kick the thread directly.
 +     */
@@ -896,6 +1095,11 @@ index 0000000..d9c645d
 +         * again while the main loop finishes stopping us. */
 +        return;
 +    }
++    if (!vc->powered_on) {
++        /* Secondary AP waiting for PSCI CPU_ON. */
++        cs->halted = 1;
++        return;
++    }
 +    if (!xlt_ensure_engine(vc, &err)) {
 +        error_report_err(err);
 +        vc->engine_failed = true;
@@ -907,10 +1111,19 @@ index 0000000..d9c645d
 +    }
 +
 +    if (vc->need_reset) {
++        bool had_bql = bql_locked();
++
 +        vc->need_reset = false;
++        /* Same lock order as a slice: engine_lock then BQL, never the reverse. */
++        if (had_bql) {
++            bql_unlock();
++        }
 +        qemu_rec_mutex_lock(&s->engine_lock);
 +        if (xlt_engine_reset_vcpu(vc->engine, 0) != 0) {
 +            qemu_rec_mutex_unlock(&s->engine_lock);
++            if (had_bql) {
++                bql_lock();
++            }
 +            error_report("xlt: could not reset vCPU %u", vc->index);
 +            vc->engine_failed = true;
 +            cs->halted = 1;
@@ -918,7 +1131,17 @@ index 0000000..d9c645d
 +        }
 +        xlt_apply_lines(vc);
 +        qemu_rec_mutex_unlock(&s->engine_lock);
++        if (had_bql) {
++            bql_lock();
++        }
 +        xlt_load_regs(vc);
++        if (vc->pending_start) {
++            vc->pending_start = false;
++            vc->regs.pc = vc->start_entry;
++            vc->regs.x[0] = vc->start_context;
++            cpu_env(cs)->pc = vc->start_entry;
++            cpu_env(cs)->xregs[0] = vc->start_context;
++        }
 +        vc->line_valid = false;
 +    }
 +
@@ -931,11 +1154,19 @@ index 0000000..d9c645d
 +        }
 +
 +        memset(errbuf, 0, sizeof(errbuf));
++        /*
++         * Run the slice without the BQL, exactly as MTTCG does: a guest that polls a device
++         * for minutes must not starve the I/O thread or the other vCPUs (the SEP engine's
++         * thread used to wait for the BQL until the whole boot timed out).  Host callbacks
++         * take the BQL themselves around device/sysreg accesses.
++         */
++        bql_unlock();
 +        qemu_rec_mutex_lock(&s->engine_lock);
 +        xlt_apply_lines(vc);
 +        rc = xlt_engine_run_vcpu(vc->engine, 0, s->slice_budget, &reason, errbuf,
 +                                 sizeof(errbuf));
 +        qemu_rec_mutex_unlock(&s->engine_lock);
++        bql_lock();
 +        if (getenv("XLT_QEMU_DEBUG") != NULL) {
 +            fprintf(stderr, "xlt-debug: vCPU %u slice rc=%d reason=%d pc=0x%" PRIx64
 +                    " pstate=0x%x x0=0x%" PRIx64 " disp=%" PRIu64 "\n",
@@ -953,11 +1184,13 @@ index 0000000..d9c645d
 +            break;
 +        }
 +        xlt_save_regs(vc);
-+
 +        if (s->shutdown) {
 +            break;
 +        }
 +        if (vc->regs.halted) {
++            if (xlt_debug_level() >= 2) {
++                xlt_dbg_dump(vc, "halted");
++            }
 +            cs->halted = 1;
 +            break;
 +        }
@@ -969,6 +1202,9 @@ index 0000000..d9c645d
 +            cs->halted = 1;
 +            break;
 +        default: /* 0 = halted */
++            if (xlt_debug_level() >= 2) {
++                xlt_dbg_dump(vc, "reason0");
++            }
 +            cs->halted = 1;
 +            break;
 +        }
@@ -1097,12 +1333,14 @@ index 0000000..d9c645d
 +        return;
 +    }
 +
-+    if (cs->cpu_index == 1) {
-+        info_report("xlt: SMP is not implemented yet; vCPUs 1..%u parked",
-+                    s->boot_cpus > 1 ? s->boot_cpus - 1 : 1);
++    /* Secondary APs get a real vCPU thread; they stay parked in cpu_thread_is_idle()
++     * until PSCI CPU_ON hands them an entry point. */
++    if (cs->cpu_index == 1 && s->boot_cpus > 1) {
++        info_report("xlt: starting %u secondary AP vCPUs (PSCI CPU_ON capable)",
++                    s->boot_cpus - 1);
 +    }
-+    snprintf(name, sizeof(name), "xlt-park%u", cs->cpu_index);
-+    qemu_thread_create(cs->thread, name, xlt_parked_thread_fn, cs,
++    snprintf(name, sizeof(name), "xlt-vcpu%u", cs->cpu_index);
++    qemu_thread_create(cs->thread, name, xlt_cpu_thread_fn, cs,
 +                       QEMU_THREAD_JOINABLE);
 +}
 +
@@ -1132,6 +1370,8 @@ index 0000000..d9c645d
 +        vc->index = cs->cpu_index;
 +    }
 +    vc->need_reset = true;
++    vc->powered_on = (cs->cpu_index == 0 || cs->cpu_index >= s->boot_cpus);
++    vc->pending_start = false;
 +    vc->line_valid = false;
 +    vc->irq_level = 0;
 +    vc->fiq_level = 0;
