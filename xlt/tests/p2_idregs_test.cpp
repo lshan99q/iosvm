@@ -77,7 +77,11 @@ int main()
     check(read_reg(engine, 0xc807) == 0, "AIDR_EL1");
     check(engine.sysreg_write(0xc681, 0xabc), "CONTEXTIDR_EL1 write");
     check(read_reg(engine, 0xc681) == 0xabc, "CONTEXTIDR_EL1 round-trip");
-    check(read_reg(engine, 0xde83) == 0, "TPIDRRO_EL0");
+    check(read_reg(engine, 0xde83) == 0, "TPIDRRO_EL0 reset");
+    /* TPIDRRO_EL0 is PL0_RO but writable from EL1 (QEMU: .access = PL0_RW, plain field).
+     * iBoot stores its per-CPU thread pointer here and asserts when it reads back zero. */
+    check(engine.sysreg_write(0xde83, 0x000000007040fda0ull), "TPIDRRO_EL0 write");
+    check(read_reg(engine, 0xde83) == 0x000000007040fda0ull, "TPIDRRO_EL0 round-trip");
     check(read_reg(engine, 0xc663) == 7, "ICC_BPR1 reset");
 
     if (failures != 0) {

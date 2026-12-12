@@ -921,6 +921,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     const char *debug_miss_env = std::getenv("XLT_JIT_DEBUG_MISS");
     const uint64_t debug_miss_limit =
         debug_miss_env != nullptr ? std::strtoull(debug_miss_env, nullptr, 0) : 0ULL;
+    const char *dbg_pc_start_env = std::getenv("XLT_JIT_DEBUG_PC_START");
+    const uint64_t dbg_pc_start =
+        dbg_pc_start_env != nullptr ? std::strtoull(dbg_pc_start_env, nullptr, 0) : 0ULL;
+    const char *dbg_pc_end_env = std::getenv("XLT_JIT_DEBUG_PC_END");
+    const uint64_t dbg_pc_end = dbg_pc_end_env != nullptr
+                                    ? std::strtoull(dbg_pc_end_env, nullptr, 0)
+                                    : ~0ULL;
     uint64_t debug_dispatches = 0;
 
     if (impl_->p2->jit_mmu_enabled()) {
@@ -1219,7 +1226,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->cache_stats.lookups++;
             BlockFn fn = nullptr;
             uint64_t insns = 0;
-            const bool log_dispatch = debug_dispatches < debug_miss_limit;
+            const bool log_dispatch =
+                debug_dispatches < debug_miss_limit && pc >= dbg_pc_start && pc < dbg_pc_end;
             const char *dbg_level = "l1hit";
             uint64_t dbg_compile_ns = 0;
             const bool had_evict = log_dispatch && slot.fn != nullptr && !(slot.key == key);

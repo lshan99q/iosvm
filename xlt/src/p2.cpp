@@ -229,6 +229,7 @@ struct P2Engine::Impl {
     uint64_t sp_el0 = 0;
     uint64_t sp_el1 = 0;
     uint64_t tpidr_el0 = 0;
+    uint64_t tpidrro_el0 = 0;
     uint64_t mdscr = 0;
     uint64_t cpacr_el1 = 0;
     uint64_t tpidr_el1 = 0;
@@ -2551,7 +2552,7 @@ struct P2Engine::Impl {
             *value = contextidr_el1;
             return true;
         case 0xde83: /* TPIDRRO_EL0 */
-            *value = 0;
+            *value = tpidrro_el0;
             return true;
         /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
         case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31 */
@@ -2751,6 +2752,9 @@ struct P2Engine::Impl {
         case 0xde82:
             tpidr_el0 = value;
             return true;
+        case 0xde83: /* TPIDRRO_EL0: PL0_RO, EL1 may write (QEMU: PL0_RW cpreg) */
+            tpidrro_el0 = value;
+            return true;
         case 0xe208:
             sp_el1 = value;
             if (uses_sp_elx())
@@ -2787,7 +2791,6 @@ struct P2Engine::Impl {
         case 0xc081:
         case 0xc608:
         case 0xc807:
-        case 0xde83:
             return true;
         case 0xc020:
         case 0xc021:
@@ -4004,6 +4007,7 @@ void P2Engine::reset_for_cpu_on()
     s.sp_el0 = 0;
     s.sp_el1 = 0;
     s.tpidr_el0 = 0;
+    s.tpidrro_el0 = 0;
     s.tpidr_el1 = 0;
     s.mdscr = 0;
     s.cpacr_el1 = 0;
