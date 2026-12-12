@@ -46,10 +46,14 @@ struct HostOps {
         uint64_t base = 0;
         uint64_t size = 0;
         uint8_t *host = nullptr;
-        bool exec = true;
+        /* M1.21: the C ABI view (xlt_ram_region) uses `int` for these two flags, so this
+         * struct must too: a `bool` here left `readonly` at offset 25 while the C caller
+         * stored it at offset 28 (beside `int`), so every read-only window was silently
+         * treated as read/write.  ABI-compatible layout is asserted in libxlt_c.cpp. */
+        int exec = 1;
         /* M1.17: read-only window (ROM).  Guest stores go to write_mem() instead of the
          * host bytes, and the inline SoftTLB never publishes a writable entry for it. */
-        bool readonly = false;
+        int readonly = 0;
     };
     const RamRegion *ram_regions = nullptr;
     unsigned ram_region_count = 0;

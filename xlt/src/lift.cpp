@@ -1867,6 +1867,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         }
         return false;
     }
+    case Opcode::kGxfEnter:
+    case Opcode::kGxfExit:
+        /* M1.22: in-band GXF switches the exception world; let the tier-0 interpreter do it
+         * (it is a handful of times per boot) instead of emitting a world switch. */
+        return false;
     case Opcode::kHvc:
     case Opcode::kSmc: {
         for (int i = 0; i < 31; i++) {

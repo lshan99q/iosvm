@@ -189,6 +189,13 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
                   "xlt_ram_region must match xlt::HostOps::RamRegion");
     static_assert(offsetof(xlt_ram_region, exec) == offsetof(xlt::HostOps::RamRegion, exec),
                   "xlt_ram_region layout must match xlt::HostOps::RamRegion");
+    static_assert(offsetof(xlt_ram_region, readonly) ==
+                      offsetof(xlt::HostOps::RamRegion, readonly),
+                  "xlt_ram_region.readonly must sit at the same offset in both layouts");
+    static_assert(offsetof(xlt_ram_region, readonly) == 28,
+                  "xlt_ram_region.readonly is the 32-bit flag at byte 28 of the C ABI struct");
+    /* M1.21: the C and C++ structs are layout-identical (asserted above), so the pointer can
+     * be reinterpreted; copy is not possible (the engine keeps the host's region list). */
     engine->ops.ram_regions = reinterpret_cast<const xlt::HostOps::RamRegion *>(ops->ram_regions);
     engine->ops.ram_region_count = ops->ram_regions != nullptr ? ops->ram_region_count : 0;
     return engine;

@@ -126,6 +126,8 @@ class P2Engine
     void set_p2_forced(bool forced);
     void set_watch_reg(int reg);
     int watch_reg() const;
+    /* Guest PSTATE (M1.22): EL/DAIF as the engine models them; useful to assert world switches. */
+    uint32_t pstate() const;
     bool mmu_on() const;
     bool jit_mmu_enabled() const;
     uint8_t mmu_mode() const;

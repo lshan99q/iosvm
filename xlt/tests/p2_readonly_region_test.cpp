@@ -136,13 +136,98 @@ uint64_t tcr_16k(uint64_t t1sz, uint64_t t0sz)
     return (t0sz & 0x3fULL) | (2ULL << 14) | ((t1sz & 0x3fULL) << 16) | (1ULL << 30);
 }
 
-/* ABI shape: the field is appended, so an old initializer keeps working (readonly = 0). */
+/* ABI shape: the C struct stores both flags as `int` (exec @24, readonly @28), so the C++
+ * mirror must use ints as well: a `bool readonly` sat at offset 25 and the C caller's value
+ * at 28 was never seen (every read-only window behaved read/write). */
 void test_abi_shape()
 {
     CHECK(offsetof(xlt_ram_region, readonly) == sizeof(xlt_ram_region) - sizeof(int));
+    CHECK(offsetof(xlt_ram_region, readonly) == 28);
+    CHECK(offsetof(xlt_ram_region, exec) == 24);
+    CHECK(offsetof(HostOps::RamRegion, exec) == offsetof(xlt_ram_region, exec));
+    CHECK(offsetof(HostOps::RamRegion, readonly) == offsetof(xlt_ram_region, readonly));
+    CHECK(sizeof(xlt_ram_region) == sizeof(HostOps::RamRegion));
     xlt_ram_region zero{};
     CHECK(zero.readonly == 0);
-    CHECK(sizeof(xlt_ram_region) == sizeof(HostOps::RamRegion));
+}
+
+/* ------------------------------------------------------------------ */
+/* End-to-end through the C ABI: the engine must honour the `readonly` flag that a C host
+ * (the QEMU accelerator) stores into xlt_ram_region at offset 28. */
+
+void emit_mov64(std::vector<uint32_t> &c, unsigned rd, uint64_t v);
+
+uint64_t e2e_read(void *, uint64_t, unsigned) { return 0; }
+void e2e_fatal(void *, const char *msg, int code)
+{
+    std::fprintf(stderr, "e2e fatal (%d): %s\n", code, msg);
+    std::exit(71);
+}
+void e2e_halt(void *, xlt_cpu_regs *regs) { regs->halted = 1; }
+
+void test_c_abi_readonly_window()
+{
+    static std::vector<uint8_t> ram(kRamSize, 0);
+
+    xlt_ram_region regions[2]{};
+    regions[0].base = kRamBase;
+    regions[0].size = kRomBase - kRamBase;
+    regions[0].host = ram.data();
+    regions[0].exec = 1;
+    regions[0].readonly = 0;
+    regions[1].base = kRomBase;
+    regions[1].size = kRomSize;
+    regions[1].host = ram.data() + (kRomBase - kRamBase);
+    regions[1].exec = 1;
+    regions[1].readonly = 1; /* C caller writes the flag at byte offset 28 */
+
+    /* MMU-off guest: plain physical stores go through write_phys, which consults
+     * ram_readonly() — exactly the flag the C ABI hands over. */
+    std::vector<uint32_t> code;
+    emit_mov64(code, 0, kRomPage);
+    emit_mov64(code, 1, 0x1122334455667788ULL);
+    code.push_back(0xf9000001u); /* str x1, [x0] -> ROM window */
+    emit_mov64(code, 2, kRwPage + 0x200);
+    emit_mov64(code, 3, 0xaabbccddeeff0011ULL);
+    code.push_back(0xf9000043u); /* str x3, [x2] -> writable window */
+    code.push_back(0xd45e0000u); /* hlt #0xf000: semihost halt */
+    std::memcpy(ram.data() + (kCode - kRamBase), code.data(), code.size() * 4);
+
+    g_writes.clear();
+    xlt_host_ops ops{};
+    ops.ram_regions = regions;
+    ops.ram_region_count = 2;
+    ops.read_mem = e2e_read;
+    ops.write_mem = count_write;
+    ops.fatal = e2e_fatal;
+    ops.semihost = e2e_halt;
+    ops.install_signal_handlers = 0;
+
+    xlt_engine *engine = xlt_engine_create(&ops);
+    CHECK(engine != nullptr);
+    char buf[256] = {};
+    CHECK(xlt_engine_init(engine, buf, sizeof(buf)) == 0);
+    xlt_cpu_regs regs{};
+    regs.pc = kCode;
+    CHECK(xlt_engine_add_vcpu(engine, &regs) == 0);
+    int reason = -1;
+    const int rc = xlt_engine_run_vcpu(engine, 0, 200, &reason, buf, sizeof(buf));
+    std::fprintf(stderr, "e2e rc=%d reason=%d err=%s writes=%zu\n", rc, reason, buf,
+                 g_writes.size());
+    CHECK(rc == 0);
+    CHECK(regs.halted != 0);
+    CHECK(g_writes.size() == 1);
+    CHECK(g_writes[0].addr == kRomPage);
+    CHECK(g_writes[0].value == 0x1122334455667788ULL);
+    CHECK(g_writes[0].size == 8);
+    {
+        uint64_t rom = 0, rw = 0;
+        std::memcpy(&rom, ram.data() + (kRomPage - kRamBase), 8);
+        std::memcpy(&rw, ram.data() + (kRwPage + 0x200 - kRamBase), 8);
+        CHECK(rom == 0);                    /* device bytes untouched */
+        CHECK(rw == 0xaabbccddeeff0011ULL); /* writable window in place */
+    }
+    xlt_engine_destroy(engine);
 }
 
 /* P2 path: a store into the ROM window must call write_mem and leave the ROM bytes alone. */
@@ -317,6 +402,7 @@ void test_jit_store_to_rom_goes_to_device()
 int main()
 {
     test_abi_shape();
+    test_c_abi_readonly_window();
     test_p2_store_to_rom_goes_to_device();
     test_softtlb_never_publishes_writable_rom();
     test_jit_store_to_rom_goes_to_device();

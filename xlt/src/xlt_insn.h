@@ -385,6 +385,8 @@ enum class Opcode : uint16_t {
     kSvc,
     kHvc,
     kSmc,
+    kGxfEnter, /* M1.22 Apple in-band GXF: 0x00201420|tag (TCG semantics) */
+    kGxfExit,  /* M1.22 Apple in-band GXF: 0x00201400 */
     kEret,
     kPacga, /* pointer authentication code, generic key: Xd = PACGA(Xn, Xm)<63:32>:0 */
     kTlbi,

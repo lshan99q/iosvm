@@ -1710,6 +1710,21 @@ Insn decode(uint64_t pc, uint32_t word)
         out.trap = true;
         return out;
     }
+    /* M1.22: Apple in-band GXF (what TCG executes; the HVC 0x14xx form is the KVM/patcher
+     * ABI).  0x00201400|(rn<<5)|rd: rn==1 -> GENTER with the tag in rd, rn==0 -> GEXIT.
+     * capstone predates the encoding and reports it as undefined, so decode it here. */
+    if ((word & 0xffffffc0u) == 0x00201400u) {
+        const unsigned rn = (word >> 5) & 0x1fu;
+        if (rn == 1u || rn == 0u) {
+            out.opcode = rn == 1u ? Opcode::kGxfEnter : Opcode::kGxfExit;
+            out.mnemonic = opcode_name(out.opcode);
+            out.operands[0].kind = OperandKind::kImm;
+            out.operands[0].imm = rn == 1u ? (word & 0x1fu) : 0u;
+            out.operand_count = 1;
+            out.trap = true;
+            return out;
+        }
+    }
     /* FEAT_LRCPC load-acquire RCpc: LDAPRB (size 0), LDAPRH (size 1) and LDAPR
      * (size 2 = 32-bit, size 3 = 64-bit destination).  capstone 4.0.2 predates
      * the feature and reports the encodings as undefined, so decode from the
@@ -3452,6 +3467,10 @@ const char *opcode_name(Opcode opcode)
         return "hvc";
     case Opcode::kSmc:
         return "smc";
+    case Opcode::kGxfEnter:
+        return "genter";
+    case Opcode::kGxfExit:
+        return "gexit";
     case Opcode::kEret:
         return "eret";
     case Opcode::kTlbi:

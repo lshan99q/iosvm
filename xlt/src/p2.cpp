@@ -318,6 +318,8 @@ uint64_t sext(uint64_t value, unsigned bits)
 
 static void excl_invalidate_peers(uint64_t addr, uint32_t size);
 
+static int gxf_msr_vreg(uint32_t reg, bool *read_only);
+
 struct P2Engine::Impl {
     const HostOps *host = nullptr;
     /* Back-pointer to the public object, so interpreter trampolines can bind the process-wide
@@ -620,6 +622,8 @@ struct P2Engine::Impl {
     /* M1.5c PSCI 0.2/1.0 and Apple HVC dispatch (implemented after the class helpers). */
     bool psci_call(uint64_t function);
     bool apple_hvc(uint32_t imm);
+    bool gxf_genter_inband(uint32_t tag);
+    bool gxf_gexit_inband();
     void gxf_enter(unsigned syndrome);
     void gxf_exit();
     /* Guest-driven exception return from the guarded world (GXF_ERET / IRQ_LOWER /
@@ -3059,6 +3063,14 @@ struct P2Engine::Impl {
 
     bool sysreg_read_raw(uint32_t reg, uint64_t *value) const
     {
+        {
+            bool read_only = false;
+            const int vreg = gxf_msr_vreg(reg, &read_only);
+            if (vreg >= 0) {
+                *value = gxf_regs[static_cast<unsigned>(vreg)];
+                return true;
+            }
+        }
         /* External GIC: the host owns ICC_* state; returning false routes MRS through the
          * host read_sysreg callback (see the kMrs handler). */
         /* M1.5f: the ICC callbacks win over both the local model and the generic host
@@ -3306,6 +3318,15 @@ struct P2Engine::Impl {
 
     bool sysreg_write_raw(uint32_t reg, uint64_t value)
     {
+        {
+            bool read_only = false;
+            const int vreg = gxf_msr_vreg(reg, &read_only);
+            if (vreg >= 0) {
+                if (!read_only)
+                    gxf_regs[static_cast<unsigned>(vreg)] = value;
+                return true;
+            }
+        }
         /* M1.5f: a delegated ICC write must not reach the local GIC model; the generic
          * write_sysreg trace callback would only double-report it. */
         if (delegate_icc_write(reg, value))
@@ -4444,6 +4465,8 @@ enum : uint32_t {
 enum : unsigned {
     kVregSprrConfig = 0,
     kVregGxfConfig = 1,
+    kVregSprrMask = 5, /* S3_6_C15_C3_1: SPRR mask, MSR-programmed on the in-band path */
+    kVregSprrStatus = 6,
     kVregGxfStatus = 2,
     kVregGxfEnter = 3,
     kVregGxfAbort = 4,
@@ -4464,6 +4487,44 @@ enum : unsigned {
 };
 
 } // namespace
+
+/* M1.22: the guest programs the guarded world with Apple impdef MSRs (S3_6_C15_*), not with
+ * the HVC vreg ABI.  Observed iBoot2 sequence: C1_0=1, MRS C1_6, C1_5=SPRR table, C3_1 mask,
+ * C1_0=0xfb, C1_2=1, C8_2=abort pointer, C8_1=entry pointer, then GENTER. */
+static int gxf_msr_vreg(uint32_t reg, bool *read_only)
+{
+    *read_only = false;
+    switch (reg) {
+    case 0xf788: /* S3_6_C15_C1_0: GXF_STATUS_EL1 */
+        return kVregGxfStatus;
+    case 0xf78a: /* S3_6_C15_C1_2: GXF config */
+        return kVregGxfConfig;
+    case 0xf78d: /* S3_6_C15_C1_5: SPRR EL0 table */
+        return kVregSprrConfig;
+    case 0xf78e: /* S3_6_C15_C1_6: SPRR status (read-only) */
+        *read_only = true;
+        return kVregSprrStatus;
+    case 0xf189: /* S3_6_C15_C3_1: SPRR mask */
+        return kVregSprrMask;
+    case 0xf7c0: /* S3_6_C15_C8_0: read-only GXF status mirror */
+        *read_only = true;
+        return kVregGxfStatus;
+    case 0xf7c1: /* S3_6_C15_C8_1: GXF_ENTER_EL1 */
+        return kVregGxfEnter;
+    case 0xf7c2: /* S3_6_C15_C8_2: GXF_ABORT_EL1 */
+        return kVregGxfAbort;
+    default:
+        break;
+    }
+    /* S3_6_C15_C10_0..C10_7: guarded-world bank (SP/TPIDR/VBAR/ASPSR/SPSR/ESR/ELR/FAR). */
+    if (reg >= 0xf500u && reg <= 0xf507u) {
+        static const unsigned kVregs[8] = {kVregSpGl11, kVregTpidrGl11, kVregVbarGl11,
+                                           kVregAspsrGl11, kVregSpsrGl11, kVregEsrGl11,
+                                           kVregElrGl11, kVregFarGl11};
+        return static_cast<int>(kVregs[reg - 0xf500u]);
+    }
+    return -1;
+}
 
 void P2Engine::Impl::report_hypercall(uint32_t imm, const char *what)
 {
@@ -4663,6 +4724,38 @@ void P2Engine::Impl::gxf_enter(unsigned syndrome)
     regs->pc = gxf_regs[kVregGxfEnter];
     if (gxf_regs[kVregGxfEnter] == 0)
         report_hypercall(genter_imm, "GENTER with GXF_ENTER_EL1==0");
+}
+
+/* M1.22: in-band GENTER/GEXIT, TCG semantics (target/arm/helper.c gxf_genter/gxf_gexit).
+ * The guarded world shares SCTLR/TCR/TTBR/VBAR with EL1 -- SPRR only restricts the lower
+ * EL -- so unlike the apple-virt HVC path nothing is swapped here. */
+bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
+{
+    if (guarded || ((pstate >> 2) & 3u) != 1u)
+        return false; /* UNDEF: GENTER is only valid at EL1 in the unguarded world */
+    gxf_regs[kVregSpGl11] = regs->sp;
+    gxf_regs[kVregElrGl11] = regs->pc + 4;
+    gxf_regs[kVregSpsrGl11] = pstate;
+    gxf_regs[kVregEsrGl11] = 0xfe010000ull | tag;
+    gxf_regs[kVregGxfStatus] |= 1ull;
+    pstate = 0x3c5u; /* EL1h, DAIF masked */
+    guarded = true;
+    generation++;
+    regs->pc = gxf_regs[kVregGxfEnter]; /* TCG does not check for zero: PC becomes 0 */
+    return true;
+}
+
+bool P2Engine::Impl::gxf_gexit_inband()
+{
+    if (!guarded)
+        return false; /* UNDEF: GEXIT is only valid in the guarded world */
+    gxf_regs[kVregGxfStatus] =
+        (gxf_regs[kVregGxfStatus] & ~1ull) | (gxf_regs[kVregAspsrGl11] & 1ull);
+    pstate = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
+    regs->pc = gxf_regs[kVregElrGl11];
+    guarded = (gxf_regs[kVregGxfStatus] & 1ull) != 0;
+    generation++;
+    return true;
 }
 
 void P2Engine::Impl::gxf_exit()
@@ -4887,6 +4980,11 @@ void P2Engine::reset_for_cpu_on()
         std::memcpy(s.gicd_irouter, boot.gicd_irouter, sizeof(s.gicd_irouter));
         std::memcpy(s.gic_priority, boot.gic_priority, sizeof(s.gic_priority));
     }
+}
+
+uint32_t P2Engine::pstate() const
+{
+    return impl_->pstate;
 }
 
 bool P2Engine::mmu_on() const
@@ -7039,6 +7137,26 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         write(0, xlt_pacga(read(1), read(2)));
         return true;
     }
+    case Opcode::kGxfEnter: {
+        const uint32_t tag = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0);
+        if (!gxf_genter_inband(tag)) {
+            if (exc_trace())
+                std::fprintf(stderr, "xlt: UNDEFINED genter tag=%u pc=%016llx el=%u\n", tag,
+                             (unsigned long long)insn.pc, current_el());
+            take_exception(0x00, 0, insn.pc, 0, false);
+        }
+        *pc_written = true;
+        return true;
+    }
+    case Opcode::kGxfExit:
+        if (!gxf_gexit_inband()) {
+            if (exc_trace())
+                std::fprintf(stderr, "xlt: UNDEFINED gexit pc=%016llx el=%u\n",
+                             (unsigned long long)insn.pc, current_el());
+            take_exception(0x00, 0, insn.pc, 0, false);
+        }
+        *pc_written = true;
+        return true;
     case Opcode::kEret:
         eret();
         *pc_written = true;
