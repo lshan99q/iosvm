@@ -293,11 +293,58 @@ struct P2Engine::Impl {
         return latch || (gic_line[id] != 0 && gic_line_armed[id] != 0);
     }
 
+    static bool timer_log_enabled()
+    {
+        static const bool enabled = std::getenv("XLT_TIMER_LOG") != nullptr;
+        return enabled;
+    }
+
+    /* XLT_TIMER_LOG: record every 0->1 edge of the EL1 virtual/physical timer
+     * output lines with the full timer state.  A guest timer interrupt that
+     * arrives while the guest is still between "jumping to <kernel entry>" and
+     * "vector table mapped by the kernel's own TTBR1" shows up here as a line-27
+     * edge whose cval is already in the past. */
+    void timer_line_log(unsigned id)
+    {
+        if (!timer_log_enabled() || (id != 27 && id != 30))
+            return;
+        const uint64_t now = monotonic_ticks();
+        const uint64_t cval = id == 27 ? cntv_cval : cntp_cval;
+        const uint32_t ctl = id == 27 ? cntv_ctl : cntp_ctl;
+        std::fprintf(stderr,
+                     "xlt: TIMER-EDGE id=%u ctl=%08x cval=%llu now=%llu diff=%lld "
+                     "pc=%016llx elr=%016llx pstate=%016llx el=%u daif=%02x\n",
+                     id, ctl, (unsigned long long)cval, (unsigned long long)now,
+                     (long long)(now - cval), (unsigned long long)(regs ? regs->pc : 0),
+                     (unsigned long long)elr, (unsigned long long)pstate, current_el(),
+                     (unsigned)((pstate >> 6) & 0xfu));
+    }
+
+    /* Guest writes to the EL1 virtual timer, first 64 only: the write that
+     * leaves cval in the past is the one that arms an immediate interrupt. */
+    void timer_write_log(const char *what, uint64_t value, uint64_t cval_after)
+    {
+        if (!timer_log_enabled() || timer_wr_log >= 64)
+            return;
+        const uint64_t now = monotonic_ticks();
+        timer_wr_log++;
+        std::fprintf(stderr,
+                     "xlt: TIMER-WR n=%u %s=%016llx cval=%llu now=%llu diff=%lld "
+                     "pc=%016llx elr=%016llx el=%u\n",
+                     timer_wr_log, what, (unsigned long long)value,
+                     (unsigned long long)cval_after, (unsigned long long)now,
+                     (long long)(now - cval_after),
+                     (unsigned long long)(regs ? regs->pc : 0),
+                     (unsigned long long)elr, current_el());
+    }
+
     void gic_set_line(unsigned id, bool level)
     {
         if (id < kGicIntids) {
-            if (level && gic_line[id] == 0)
+            if (level && gic_line[id] == 0) {
                 gic_line_armed[id] = 1;
+                timer_line_log(id);
+            }
             gic_line[id] = level ? 1 : 0;
             const unsigned w = id / 32;
             const uint32_t bit = 1u << (id % 32);
@@ -381,6 +428,7 @@ struct P2Engine::Impl {
     uint32_t cntv_ctl = 0;
     uint64_t cntv_cval = 0;
     uint64_t cntkctl = 0;
+    unsigned timer_wr_log = 0;
 
     bool has_exception = false;
     bool in_exception = false;
@@ -408,6 +456,7 @@ struct P2Engine::Impl {
     unsigned el_ring_pos = 0;
     unsigned el_dumps = 0;
     unsigned udef_dumps = 0;
+    unsigned el0_exc_dumps = 0;
     void el_note(const char *ev, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0)
     {
         if (!el_trace_enabled())
@@ -672,7 +721,10 @@ struct P2Engine::Impl {
         static const bool no_irq = getenv("XLT_NO_IRQ") != nullptr;
         if (no_irq || (gicd_ctlr & 0x10u) == 0 || (icc_igrpen1 & 1u) == 0)
             return false;
-        const uint32_t best = gic_highest_pending();
+        uint32_t best = gic_highest_pending();
+        static const bool no_vtimer = getenv("XLT_NO_VTIMER") != nullptr;
+        if (no_vtimer && best == 27)
+            best = 1023;
         static const bool no_spi = getenv("XLT_NO_SPI") != nullptr;
         if (best == 1023 || (no_spi && best >= 32))
             return false;
@@ -942,6 +994,18 @@ struct P2Engine::Impl {
                 } else if (sgi == 0x0180) {
                     gicr_ienabler0 &= ~v;
                 } else if (sgi == 0x0200) {
+                    /* Architecture: GICR_ISPENDR0[31:16] (PPIs) is read-only --
+                     * PPI pending state comes from the interrupt lines (the EL1
+                     * timers drive 27/30), so a guest write must not latch a
+                     * phantom PPI.  Honouring it delivered a permanent timer IRQ
+                     * that hit the kernel's vector table before XNU mapped it. */
+                    /* Architecture says GICR_ISPENDR0[31:16] (PPIs) is read-only
+                     * because PPI pending comes from the interrupt lines, so a
+                     * PPI bit written here is a phantom interrupt.  Log it under
+                     * XLT_TIMER_LOG rather than masking: the guest fixtures
+                     * themselves inject PPIs through this register. */
+                    if (timer_log_enabled() && (v & 0xfffe0000u) != 0)
+                        timer_write_log("gir_ispendr0_ppi", v, 0);
                     gicr_ispendr0 |= v;
                 } else if (sgi == 0x0280) {
                     gicr_ispendr0 &= ~v;
@@ -1809,9 +1873,37 @@ struct P2Engine::Impl {
         }
     }
 
+    /* XLT_EL0_EXC: every synchronous exception delivered to EL0 shows the fault
+     * PC and the four bytes the guest page tables give for it.  A SIGILL that
+     * TCG considers legal is either a decode gap (word is a real instruction)
+     * or a wrong/zero page (word is 0 or garbage). */
+    void el0_exc_log(uint32_t ec, uint32_t iss, uint64_t trap_pc)
+    {
+        if (std::getenv("XLT_EL0_EXC") == nullptr || current_el() != 0 || el0_exc_dumps >= 32)
+            return;
+        el0_exc_dumps++;
+        uint64_t pa = 0;
+        uint32_t fsc = 0;
+        const bool ok = translate(trap_pc, false, true, &pa, &fsc);
+        uint8_t raw[4] = {0, 0, 0, 0};
+        size_t got = 0;
+        if (ok)
+            got = read_phys(pa, 4, raw);
+        const uint32_t w = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                           ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+        std::fprintf(stderr,
+                     "xlt: EL0-EXC n=%u ec=0x%x iss=0x%x pc=%016llx spsr=%016llx "
+                     "xlate_ok=%d pa=%016llx fsc=%x got=%u word=%08x elr=%016llx\n",
+                     el0_exc_dumps, ec, iss, (unsigned long long)trap_pc,
+                     (unsigned long long)spsr, ok ? 1 : 0, (unsigned long long)pa, fsc,
+                     (unsigned)got, w, (unsigned long long)elr);
+        std::fflush(stderr);
+    }
+
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        el0_exc_log(ec, iss, trap_pc);
         if (std::getenv("XLT_EXC_DUMP") != nullptr && current_el() == 0 && exc_dump_count < 40) {
             std::fprintf(stderr,
                          "xlt: EXC-DUMP n=%u cpu=%u el=%u ec=0x%x iss=0x%x pc=0x%llx "
@@ -2724,15 +2816,18 @@ struct P2Engine::Impl {
             return true;
         case 0xdf19: /* CNTV_CTL_EL0 */
             cntv_ctl = static_cast<uint32_t>(value) & 7u;
+            timer_write_log("cntv_ctl", value, cntv_cval);
             timer_rearm(27);
             return true;
         case 0xdf18: /* CNTV_TVAL_EL0 */
             cntv_cval = monotonic_ticks() +
                         static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
+            timer_write_log("cntv_tval", value, cntv_cval);
             timer_rearm(27);
             return true;
         case 0xdf1a: /* CNTV_CVAL_EL0 */
             cntv_cval = value;
+            timer_write_log("cntv_cval", value, cntv_cval);
             timer_rearm(27);
             return true;
         case 0xc708: /* CNTKCTL_EL1 */

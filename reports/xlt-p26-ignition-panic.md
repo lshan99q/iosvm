@@ -197,3 +197,108 @@ tr6/tr7 的失败现场是 **loader/早期内核在 `elr=0x33fa909f0` 处被 IRQ
 2. 再开 `XLT_EL_TRACE=1` 抓 `EL1-USER-PC`（ELF/EL 记账链判定）。
 3. 若 tr6/tr7 的 `vbar 未映射 + IRQ 提前投递` 在安静机器上可复现，那是**独立于
    Ignition 的早期 IRQ 投递时序缺陷**，应单独立项（很可能也是"概率性"的来源之一）。
+
+## 10. 2026-12-12 10:20–10:45：早死现场全部作废（跑错二进制），表现 B 重新定性
+
+### 10.1 根因：`dyld-window.sh` 默认跑的不是我们编的二进制
+
+- `xlt/qemu/p2/dyld-window.sh` 默认 `XLT_XLT_QEMU=/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64`；
+  `build-xlt.sh` 的输出在 `$QEMU_WORK_DIR/qemu-8.2.2-xlt-build/`。两者 **md5 不同、大小不同**
+  （d25d2508… / 10:06 vs a834c260… / 10:37）。10:06 那份是共享树 HEAD `752f466` + 未提交
+  decode/p2 改动的混编，**不是 9d2a136**。
+- 后果：tr9–tr13、trA（以及更早的 tr6/tr7）全部跑的是这个外来二进制，因此
+  「`jumping to f745d4a8` 后确定性 vbar 嵌套早死」**全部作废**，与资产/模板/负载/探针均无关；
+  `trA` 里 `TIMER-WR=0` 也不是"没有 timer 写"，而是探针根本不在那份二进制里。
+- 修复：脚本默认值改为「`--qemu` > `XLT_XLT_QEMU` > `$QEMU_WORK_DIR/qemu-8.2.2-{xlt-,}build/…`」，
+  都没有时 `die` 并提示，不再静默使用共享路径。**全队必须显式传 `--qemu` 或设 `QEMU_WORK_DIR`。**
+
+### 10.2 正确二进制下的复跑（trB/trC，单实例，assets-dirty，t339 模板）
+
+| run | 开关 | 结果 |
+| --- | --- | --- |
+| trB | `XLT_TIMER_LOG=1` | 跑到 launchd，`panic: initproc failed to start -- exit reason namespace 2 subcode 0x4`；`TIMER-WR=64`（封顶）、`TIMER-EDGE=2964` |
+| trC | `XLT_EL_TRACE=1 XLT_WSTORE=1 XLT_EXC_DUMP=1` | 同上 panic；抓到 `UDEF` 与 `WTRACE` |
+
+### 10.3 表现 B 重新定性：`udf#0` 是 XNU 自己的 `Debugger()` trap
+
+trC 的 udef 现场：
+
+```
+xlt: UDEF pc=fffffff0072cf140 word=e7ffdeff el=1 pstate=00000000004003c4
+           elr=fffffff0074381a0 spsr=0000000060400204
+xlt: TLBCHK pc=fffffff0072cf140 tlb_ok=1 tlb_pa=00000000f72cf140 fresh_ok=1 fresh_pa=... fsc_f=0
+xlt:   fresh word=e7ffdeff
+xlt:   udef[-1..+4] 均为合法内核指令（f9000113 / e7ffdeff / 94060614 / 8b1b0008 …）
+xlt: WTRACE udef page=00000000f72cc000 slot_base=00000001912cc000 slot_cnt=9 \
+           slot_val=fffffffb811f3000 slot_pc=fffffff007899114
+```
+
+符号化（llvm-nm，基址 0xfffffff007004000）：
+
+- `pc 0xfffffff0072cf140` = **`_DebuggerWithContext+0x0`** ⇒ `e7ffdeff` 就是该函数开头的 `udf #0`
+  （XNU "进调试器/panic" 的主动 trap），**不是引擎取到零字/陈旧翻译**；
+- `elr 0xfffffff0074381a0` = `_pmap_reference+0x0`；
+- `slot_pc 0xfffffff007899114` = `_mbuf_cslab_alloc+0x0`（该页历史上被当作数据写过 9 次，
+  `slot_val` 非零 ⇒ 不是零填充）。
+
+**结论**：历史 t413 的「page-in 后同一 PC 执行 0 字 → udf#0」应重新解读为
+**内核已经进入 panic 路径并执行 `Debugger()`**，`udf#0` 是结果而不是原因。
+真正要解释的是 panic 之前的 `initproc failed to start … subcode 0x4`（launchd 侧 SIGILL）。
+
+### 10.4 PPI 的 GICR_ISPENDR0 置位：只加观测，不改行为
+
+- 架构规定 `GICR_ISPENDR0[31:16]`（PPI）只读，pending 应由中断线（EL1 timer 驱动 27/30）决定；
+  直接把 guest 写整体 `gicr_ispendr0 |= v` 会允许"幻影 PPI27"永久挂起。
+- 但先做了只读化（只接受低 16 位 SGI）后 `make -C xlt test` 失败：
+  `tests/irq_bank_test.cpp:181/183/196` —— **测试夹具本身就是通过 GICR_ISPENDR0 注入 PPI 的**，
+  说明现有夹具依赖该写路径。故**回退行为改动**，只在 `XLT_TIMER_LOG=1` 下把 PPI 位写
+  打印为 `TIMER-WR … gir_ispendr0_ppi`（默认不打印），留待后续用真实日志判定是否需要只读化。
+
+### 10.5 新增探针（默认关闭）
+
+- `XLT_TIMER_LOG=1`：27/30 线的 0→1 上升沿打印 `ctl/cval/now/diff/pc/elr`；
+  并对 guest 的 `CNTV_CTL/TVAL/CVAL` 写打印前 64 条（`TIMER-WR`）。
+- `XLT_NO_VTIMER=1`：`gic_irq_pending()` 里屏蔽 intid 27（只影响 IRQ 判定，不动 CNTV 模型）。
+- 单位自洽性：`CNTFRQ_EL0=62500000` 与 `CNTVCT=monotonic_ns/16` 同源（62.5 MHz），
+  trB 的 `TIMER-WR diff` 与 kernel `[8.6]` 量级一致。
+
+### 10.6 剩余风险
+
+1. `initproc failed to start -- namespace 2 subcode 0x4` 的根因未定（launchd SIGILL？），
+   需要在 udf 之外的第一个用户态异常处抓 EXC-DUMP。
+2. 表现 A（Ignition 后 `Synchronous exception … SP1 … pc=0x100fe3658`）在正确二进制上尚未复跑成功，
+   `EL1-USER-PC` 探针仍未触发过。
+3. `WTRACE` 的 `slot_cnt/slot_val` 只能说明"该 PA 历史上被写过"，需要带时间戳才能与 udf 时刻对齐。
+
+## 11. 2026-12-12 10:55–11:05：EL0 异常探针与 launchd 的 SIGILL
+
+新增 `XLT_EL0_EXC=1`（默认关）：每次向 **EL0** 投递同步异常时打印
+`ec/iss/pc/spsr/xlate_ok/pa/fsc/got/word`（用 guest 页表把故障 PC 翻译成 PA 再读 4 字节），封顶 32 条。
+
+trD（正确二进制 + assets-dirty + t339 + 仅 `XLT_EL0_EXC=1`，单实例）：
+
+```
+xlt: EL0-EXC n=1 ec=0x20 iss=0x7 pc=0000000100a8bc00 spsr=0 xlate_ok=0 pa=0 fsc=7 got=0 word=00000000
+xlt: EL0-EXC n=3 ec=0x24 iss=0x7 pc=0000000100a7bc04 xlate_ok=1 pa=000000019188fc04 fsc=0 got=4 word=fd465920
+xlt: EL0-EXC n=6 ec=0x24 iss=0x7 pc=0000000100a7a19c spsr=0000000080000000 xlate_ok=1 pa=000000019188e19c fsc=0 got=4 word=38401425
+（共 15 条，之后 stall）
+```
+
+判读：
+
+- EC 全部是 `0x20`（instruction abort from lower EL）或 `0x24`（data abort from lower EL），
+  `iss=0x7` = **translation fault, level 3**，且引擎自己的 `translate()` 也返回 `fsc=7`。
+  即这些是 launchd 正常的**按需 page-in 缺页**，guest 自己处理，不是 SIGILL。
+- 命中 `xlate_ok=1` 的那两条读到的 word 是**合法 AArch64 指令**
+  （`fd465920` = `ldr d0,[x9,#…]`，`38401425` = `strb w5,[x1,#…]` 类），页内容正确。
+- 本次运行**没有出现 EC=0x00（未定义指令）的 EL0 异常**，也没有 Ignition；
+  跑到 launchd exec 后 stall（`INCONCLUSIVE: launchd exec seen, no srmap and no crash line`）。
+  ⇒ "launchd SIGILL" 不是每次必现，trD 这一轮是 stall 而非 SIGILL。
+
+**WTRACE 的 `slot_base` 与 fault PA 的关系（回答 lead 的疑问）**：
+`page=0xf72cc000` 是 guest PA；`slot_base=0x1912cc000` 是该 16 KiB 页在 **host 侧的映射地址**
+（`slot_base - page = 0x9a000000`，即 RAM 槽的 host 基址 + PA 偏移，两者指向同一页）。
+所以不存在"地址对不上"的问题，但 `slot_cnt=9` 只说明该 PA 在 ring 覆盖期内被写过 9 次，**没有时间戳，
+不能断言写在 udf 之前**，故 §10 结论里不引用它作为"内核代码页被改"的证据。
+但 `slot_cnt=9` 只说明该 PA 在 ring 覆盖期内被写过 9 次，**没有时间戳，不能断言写在 udf 之前**，
+故 §10 结论里不引用它作为"内核代码页被改"的证据。

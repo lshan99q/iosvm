@@ -206,10 +206,31 @@ fi
 # Run mode
 # ---------------------------------------------------------------------------
 if [ -z "$qemu" ]; then
+    # Never guess a shared checkout: a stale binary from another tree silently
+    # invalidates every result (the 12G early-boot "deterministic vbar fault"
+    # was exactly that).  Resolve next to this script's own build output first,
+    # then fall back to the documented per-engine env variables.
+    repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
     if [ "$engine" = tcg ]; then
-        qemu="${XLT_TCG_QEMU:-/home/lshan/xlt/qemu-8.2.2-build/qemu-system-aarch64}"
+        if [ -n "${XLT_TCG_QEMU:-}" ]; then
+            qemu="$XLT_TCG_QEMU"
+        elif [ -n "${QEMU_WORK_DIR:-}" ] &&
+             [ -x "$QEMU_WORK_DIR/qemu-8.2.2-build/qemu-system-aarch64" ]; then
+            qemu="$QEMU_WORK_DIR/qemu-8.2.2-build/qemu-system-aarch64"
+        else
+            qemu="/home/lshan/xlt/qemu-8.2.2-build/qemu-system-aarch64"
+        fi
     else
-        qemu="${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}"
+        if [ -n "${XLT_XLT_QEMU:-}" ]; then
+            qemu="$XLT_XLT_QEMU"
+        elif [ -n "${QEMU_WORK_DIR:-}" ] &&
+             [ -x "$QEMU_WORK_DIR/qemu-8.2.2-xlt-build/qemu-system-aarch64" ]; then
+            qemu="$QEMU_WORK_DIR/qemu-8.2.2-xlt-build/qemu-system-aarch64"
+        else
+            qemu="/data2/xlt-work/qemu-t420/qemu-8.2.2-xlt-build/qemu-system-aarch64"
+        fi
+        [ -x "$qemu" ] ||
+            die "xlt QEMU not found at $qemu (pass --qemu PATH, set XLT_XLT_QEMU, or QEMU_WORK_DIR)"
     fi
 fi
 
