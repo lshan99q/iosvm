@@ -166,3 +166,34 @@ dyld cache '(null)' not loaded
 - `payload.bin` 与 BOOT-BASELINE 不一致，所有 12 GiB 数字都带这个前提。
 - 表现 B 的"零页"来源未定：可能是 RAM 镜像本身有零洞（资产），也可能是引擎/loader
   写路径丢数据（引擎）。二者必须用同口径镜像对比来分离。
+
+## 9. 补记：写落地探针与 12 GiB 复跑环境问题（2026-12-12 09:50–10:03）
+
+新增 `XLT_WSTORE=1`（`290fad2`，默认关闭）：在 `write_phys` 记录最近 256 次 guest 写以及
+每个 16 KiB 页的最后一次写（直接映射槽位），在 undefined-instruction 处理点按故障页 PA
+dump。口径说明：设备 DMA 直接写 host RAM、不经过 `write_phys`，所以
+
+- 该页**无记录** ⇒ 页内容不是 CPU 写进去的（DMA，或根本没写）；
+- 记录 `val=0` ⇒ guest 写的就是零；
+- 记录 `val!=0` 但 RAM 内容为零 ⇒ 我们的 store 路径错。
+
+三轮复跑（canonical 三件：`/data3/xlt-logs/t420/assets-dirty`，efi64 d37119b2 /
+payload 74a987b8 / vars-base 4e51be77）没有一次到达 userland：
+
+| run | 配置 | 结果 |
+| --- | --- | --- |
+| tr6 | fixtures 资产 + `XLT_EL_TRACE/XLT_EXC_DUMP/XLT_TLBCHK` | `jumping to f745d4a8` 后立即 `nested exception ec=21 iss=5 pc=vbar=0xfffffff007459000 far=同pc`，8 次嵌套后引擎 halt；TTBR1 `0xf71b3000` L1 index 3 desc=0 |
+| tr7 | canonical 资产 + 同上 | **逐字相同**的失败现场（同 pc/elr/ttbr），说明与资产无关 |
+| tr8 | canonical 资产 + 仅 `XLT_WSTORE` | 更早：EDK2 自己打印 `Synchronous Exception at 0x000000033F845F80` |
+
+tr6/tr7 的失败现场是 **loader/早期内核在 `elr=0x33fa909f0` 处被 IRQ 27 打断**，
+投递到 `VBAR+0x280`，而当时 TTBR1 的 L1 表没有映射该向量；tr8 连固件都没过。
+同期宿主 load average 10.66（多组 12G 实验并发），宿主变慢会直接改变计时器 IRQ 的
+到达相位。结论：**当前 12 GiB 复跑在该负载下不可用作对照**，必须等机器安静后单实例重跑，
+否则会把时序抖动当成引擎缺陷。
+
+下一步（机器安静后）：
+1. 单实例、`XLT_WSTORE=1` 跑到 udf，读 `WTRACE` 回答"写没写、写的是不是零"。
+2. 再开 `XLT_EL_TRACE=1` 抓 `EL1-USER-PC`（ELF/EL 记账链判定）。
+3. 若 tr6/tr7 的 `vbar 未映射 + IRQ 提前投递` 在安静机器上可复现，那是**独立于
+   Ignition 的早期 IRQ 投递时序缺陷**，应单独立项（很可能也是"概率性"的来源之一）。
