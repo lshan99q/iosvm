@@ -964,6 +964,21 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     return {r.B.CreateICmpEQ(diff, c64(r, 0)), ent, va_page};
 }
 
+/* Runtime test for "some vCPU has a reservation armed".
+ *
+ * The uncached write probe folds xlt_excl_active into its tag comparison so that any store while
+ * armed misses to xlt_mmu_slow_st, which invalidates the monitor. The intra-BB probe cache skips
+ * the probe entirely, so it has to re-check the flag itself: a reservation can be armed between
+ * the store that populated the cache and a later store to the same page (another block on this
+ * vCPU, or another vCPU now that the GIC/IRQ path is thread-safe). Without the check a cached
+ * store would land without invalidating the monitor and a following STXR would report success. */
+Value *emitExclArmedTest(Region &r)
+{
+    GlobalVariable *active = externSym(r, "xlt_excl_active", i32T(r));
+    Value *armed = r.B.CreateAlignedLoad(i32T(r), active, Align(4));
+    return r.B.CreateICmpNE(armed, c32(r, 0));
+}
+
 Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr)
 {
     if (r.mmu_on) {
@@ -1088,7 +1103,8 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             Value *va_page = nullptr;
             if (cached != nullptr) {
                 Value *cmp_tag = buildCmpTag(r, addr, size);
-                hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+                Value *same_page = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+                hit = r.B.CreateAnd(same_page, r.B.CreateNot(emitExclArmedTest(r)));
             } else {
                 std::tie(hit, ent, va_page) =
                     emitSoftTlbProbe(r, addr, size, true, notify_exclusive);
@@ -1284,7 +1300,8 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
         Value *va_page = nullptr;
         if (cached != nullptr) {
             Value *cmp_tag = buildCmpTag(r, addr, size * 2);
-            hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+            Value *same_page = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+            hit = r.B.CreateAnd(same_page, r.B.CreateNot(emitExclArmedTest(r)));
         } else {
             std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size * 2, true, true);
         }

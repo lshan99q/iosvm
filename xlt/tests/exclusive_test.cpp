@@ -63,6 +63,75 @@ void test_exclusive_monitor()
     CHECK(!m.valid());          // a failed exclusive store consumes the monitor
 }
 
+/* Find-A regression: an intra-block cached SoftTLB write probe skips the tag probe, so it must
+ * still fold xlt_excl_active into its hit test. A reservation armed before the block must be
+ * invalidated by the plain stores and the following STXR must fail (value 1, memory untouched
+ * by the exclusive store). The second STR reuses the first STR's cached probe entry, which is
+ * the path that used to store with stale permissions. */
+void run_block(Jit &jit, uint8_t *ram, uint64_t pc, CpuRegs &regs)
+{
+    std::string error;
+    uint64_t translated = 0;
+    BlockFn fn = jit.get(pc, ram, xlt::kRamBase, 0x1000, &translated, &error);
+    CHECK(fn != nullptr);
+    if (!fn) {
+        std::fprintf(stderr, "jit get 0x%llx: %s\n", (unsigned long long)pc, error.c_str());
+        return;
+    }
+    regs.pc = pc;
+    fn(&regs, regs.sp, regs.x[0], regs.x[1], regs.x[2], regs.x[3]);
+}
+
+void test_cached_store_invalidates_monitor()
+{
+    auto *ram = static_cast<uint8_t *>(std::aligned_alloc(4096, 0x1000));
+    CHECK(ram != nullptr);
+    if (!ram)
+        return;
+    static const uint32_t arm_code[] = {0xc85f7c01u, 0xd65f03c0u}; /* ldaxr x1,[x0]; ret */
+    static const uint32_t store_code[] = {0xf9000007u, 0xf9000008u, 0xd65f03c0u};
+    static const uint32_t stxr_code[] = {0xc8027c03u, 0xd65f03c0u}; /* stxr w2,x3,[x0]; ret */
+    const uint64_t arm_pc = xlt::kRamBase + 0x100;
+    const uint64_t store_pc = xlt::kRamBase + 0x180;
+    const uint64_t stxr_pc = xlt::kRamBase + 0x200;
+
+    Jit jit;
+    std::string error;
+    CHECK(jit.init(&error));
+    if (!error.empty())
+        std::fprintf(stderr, "jit init: %s\n", error.c_str());
+
+    std::memset(ram, 0, 0x1000);
+    auto put = [&](uint64_t pc, const uint32_t *words, std::size_t n) {
+        std::memcpy(ram + (pc - xlt::kRamBase), words, n * sizeof(uint32_t));
+    };
+    put(arm_pc, arm_code, 2);
+    put(store_pc, store_code, 3);
+    put(stxr_pc, stxr_code, 2);
+    const uint64_t data = xlt::kRamBase + 0x400;
+    *reinterpret_cast<uint64_t *>(ram + 0x400) = 0x1111222233334444ull;
+
+    CpuRegs regs = {};
+    regs.x[0] = data;
+    regs.x[7] = 0xaaaa0000aaaa0000ull;
+    regs.x[8] = 0xbbbb0000bbbb0000ull;
+    regs.x[3] = 0xcccc0000cccc0000ull;
+
+    run_block(jit, ram, arm_pc, regs);   /* reservation armed on the data page */
+    run_block(jit, ram, store_pc, regs); /* two plain stores: must invalidate the monitor */
+    CHECK(*reinterpret_cast<uint64_t *>(ram + 0x400) == 0xbbbb0000bbbb0000ull);
+    run_block(jit, ram, stxr_pc, regs);
+    CHECK(regs.x[2] == 1); /* STXR failed: the plain stores consumed the reservation */
+    CHECK(*reinterpret_cast<uint64_t *>(ram + 0x400) == 0xbbbb0000bbbb0000ull);
+
+    /* Positive control: with no store in between, the same STXR must succeed. */
+    run_block(jit, ram, arm_pc, regs);
+    run_block(jit, ram, stxr_pc, regs);
+    CHECK(regs.x[2] == 0);
+    CHECK(*reinterpret_cast<uint64_t *>(ram + 0x400) == 0xcccc0000cccc0000ull);
+    std::free(ram);
+}
+
 void test_exclusive_jit()
 {
     static const uint32_t code[] = {
@@ -257,6 +326,7 @@ int main()
     test_clrex_and_c_api();
     test_pa_keying_and_aliases();
     test_stlxr_lands_the_store();
+    test_cached_store_invalidates_monitor();
     test_exclusive_jit();
     if (g_failures != 0) {
         std::fprintf(stderr, "exclusive_test: %d of %d checks failed\n", g_failures, g_checks);
