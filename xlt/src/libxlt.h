@@ -101,6 +101,15 @@ struct HostOps {
      * the process (the QEMU accelerator) must request the shutdown from inside this callback.
      * NULL keeps the historical behaviour of halting the vCPU. */
     void (*psci_shutdown)(void *opaque, int reset) = nullptr;
+
+    /* M1.5f: GICv3 CPU-interface delegation. A host that owns the controller (QEMU's gicv3)
+     * must own the ICC_* state too: its cpreg write handlers are what let gicv3 assert the
+     * parent IRQ line. `icc_read` writes the value and returns true when it handled the
+     * access; `icc_write` returns true when it consumed it. A false return keeps the
+     * engine's local model, so a partial delegation still works and standalone hosts (the
+     * CLI, the P1 fixture, the unit tests) keep the bit-identical internal GIC. */
+    bool (*icc_read)(void *opaque, uint32_t reg, uint64_t *value) = nullptr;
+    bool (*icc_write)(void *opaque, uint32_t reg, uint64_t value) = nullptr;
 };
 
 /* Install the process-wide callback table used by JIT-generated code. The table must outlive

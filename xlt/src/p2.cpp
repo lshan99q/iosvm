@@ -94,7 +94,39 @@ bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
  * these are owned by the host: the engine must not touch its local ICC state. */
 bool is_icc_sysreg(uint32_t reg)
 {
-    return reg == 0xc230u || (reg >= 0xc65bu && reg <= 0xc667u);
+    /* PMR lives in C4_C6; the group-0/1 interface words are C8, C9 (AP0R/AP1R) and
+     * C11..C12 (DIR, RPR, the SGI requests, IAR, EOIR, HPPIR, BPR, CTLR, SRE, IGRPEN). */
+    return reg == 0xc230u || (reg >= 0xc640u && reg <= 0xc64bu) ||
+           (reg >= 0xc659u && reg <= 0xc667u);
+}
+
+bool icc_trace()
+{
+    static const bool enabled = std::getenv("XLT_ICC_TRACE") != nullptr;
+    return enabled;
+}
+
+/* Arch timer registers.  In external-GIC (accelerator) mode the host QEMU owns the arch
+ * timer as well: its gt_timer raises the virtual-timer PPI, which re-enters the engine as an
+ * external interrupt line.  If the engine kept these reads/writes to itself the host timer
+ * would never see a guest deadline and never fire (the guest then spins on CNTVCT). */
+bool is_timer_sysreg(uint32_t reg)
+{
+    switch (reg) {
+    case 0xdf00: /* CNTFRQ_EL0 */
+    case 0xdf01: /* CNTPCT_EL0 */
+    case 0xdf02: /* CNTVCT_EL0 */
+    case 0xdf10: /* CNTP_TVAL_EL0 */
+    case 0xdf11: /* CNTP_CTL_EL0 */
+    case 0xdf12: /* CNTP_CVAL_EL0 */
+    case 0xdf18: /* CNTV_TVAL_EL0 */
+    case 0xdf19: /* CNTV_CTL_EL0 */
+    case 0xdf1a: /* CNTV_CVAL_EL0 */
+    case 0xc708: /* CNTKCTL_EL1 */
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool xlt_device_window(uint64_t addr, unsigned size)
@@ -1146,6 +1178,31 @@ struct P2Engine::Impl {
     bool external_gic() const
     {
         return host != nullptr && host->external_gic;
+    }
+
+    /* M1.5f: hand a GICv3 CPU-interface access to the host before the local model. A host
+     * that owns the controller owns ICC_* too (its cpreg handlers are what let gicv3 assert
+     * the parent IRQ), so the local state must not shadow it. false = not handled. */
+    bool delegate_icc_read(uint32_t reg, uint64_t *value) const
+    {
+        if (host == nullptr || host->icc_read == nullptr || !is_icc_sysreg(reg))
+            return false;
+        const bool handled = host->icc_read(host->opaque, reg, value);
+        if (icc_trace())
+            std::fprintf(stderr, "xlt: ICC read reg=0x%04x value=0x%llx delegated=%d\n", reg,
+                         (unsigned long long)*value, handled ? 1 : 0);
+        return handled;
+    }
+
+    bool delegate_icc_write(uint32_t reg, uint64_t value) const
+    {
+        if (host == nullptr || host->icc_write == nullptr || !is_icc_sysreg(reg))
+            return false;
+        const bool handled = host->icc_write(host->opaque, reg, value);
+        if (icc_trace())
+            std::fprintf(stderr, "xlt: ICC write reg=0x%04x value=0x%llx delegated=%d\n", reg,
+                         (unsigned long long)value, handled ? 1 : 0);
+        return handled;
     }
 
     bool is_device_window(uint64_t addr, unsigned size) const
@@ -2636,7 +2693,11 @@ struct P2Engine::Impl {
     {
         /* External GIC: the host owns ICC_* state; returning false routes MRS through the
          * host read_sysreg callback (see the kMrs handler). */
-        if (external_gic() && is_icc_sysreg(reg))
+        /* M1.5f: the ICC callbacks win over both the local model and the generic host
+         * read_sysreg route. */
+        if (delegate_icc_read(reg, value))
+            return true;
+        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg)))
             return false;
         switch (reg) {
         case 0xc080:
@@ -2853,10 +2914,14 @@ struct P2Engine::Impl {
 
     bool sysreg_write_raw(uint32_t reg, uint64_t value)
     {
+        /* M1.5f: a delegated ICC write must not reach the local GIC model; the generic
+         * write_sysreg trace callback would only double-report it. */
+        if (delegate_icc_write(reg, value))
+            return true;
         if (host != nullptr && host->write_sysreg != nullptr) {
             host->write_sysreg(host->opaque, reg, value);
         }
-        if (external_gic() && is_icc_sysreg(reg))
+        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg)))
             return true;
         switch (reg) {
         case 0xc3a0: /* PAR_EL1 is software-visible and writable */

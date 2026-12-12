@@ -89,6 +89,12 @@ typedef struct xlt_host_ops {
      * A QEMU accelerator must translate this into qemu_system_shutdown_request(), because
      * halting the vCPU alone leaves the process running. NULL = halt the vCPU. */
     void (*psci_shutdown)(void *opaque, int reset);
+    /* M1.5f: GICv3 CPU-interface (ICC_*) delegation for a host that owns the controller.
+     * Both return 1 when the host handled the access (icc_read stores the value); 0 lets the
+     * engine's local GIC model answer, which is what standalone hosts and the unit tests do.
+     * Appended after psci_shutdown so existing initialisers keep their layout. */
+    int (*icc_read)(void *opaque, uint32_t reg, uint64_t *value);
+    int (*icc_write)(void *opaque, uint32_t reg, uint64_t value);
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,
