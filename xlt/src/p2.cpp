@@ -122,11 +122,26 @@ bool is_timer_sysreg(uint32_t reg)
     case 0xdf18: /* CNTV_TVAL_EL0 */
     case 0xdf19: /* CNTV_CTL_EL0 */
     case 0xdf1a: /* CNTV_CVAL_EL0 */
+    case 0xe700: /* CNTVOFF_EL2 */
     case 0xc708: /* CNTKCTL_EL1 */
         return true;
     default:
         return false;
     }
+}
+
+/* M1.5f: the hypervisor physical timer (CNTHP_*) is not modelled. Delegation covers it when a
+ * host publishes the timer callbacks; without one the access is reported once and left to the
+ * host's generic fallback instead of silently reading zero every time. */
+bool is_cnthp_sysreg(uint32_t reg)
+{
+    return reg == 0xf710u || reg == 0xf711u || reg == 0xf712u; /* CNTHP_TVAL/CTL/CVAL_EL2 */
+}
+
+bool timer_trace()
+{
+    static const bool enabled = std::getenv("XLT_TIMER_TRACE") != nullptr;
+    return enabled;
 }
 
 bool xlt_device_window(uint64_t addr, unsigned size)
@@ -467,6 +482,9 @@ struct P2Engine::Impl {
     uint64_t cntp_cval = 0;
     uint32_t cntv_ctl = 0;
     uint64_t cntv_cval = 0;
+    /* CNTVOFF_EL2: architectural offset applied to the virtual counter (CNTVCT = CNTPCT -
+     * CNTVOFF). Zero by default, so the standalone/16K/P1 paths stay bit-identical. */
+    uint64_t cntv_off = 0;
     uint64_t cntkctl = 0;
 
     bool has_exception = false;
@@ -664,22 +682,65 @@ struct P2Engine::Impl {
      * baseline is process-wide so every vCPU shares one time base. */
     uint64_t monotonic_ticks() const
     {
+        uint64_t ticks = 0;
         if (host != nullptr && host->cntvct != nullptr) {
             const uint64_t now = host->cntvct(host->opaque);
             if (!host_tick_base_set) {
                 host_tick_base_set = true;
                 host_tick_base = now;
             }
-            return now - host_tick_base;
+            ticks = now - host_tick_base;
+        } else {
+            static const uint64_t base = monotonic_ticks_raw();
+            ticks = monotonic_ticks_raw() - base;
         }
-        static const uint64_t base = monotonic_ticks_raw();
-        return monotonic_ticks_raw() - base;
+        if (timer_trace()) {
+            /* One sample per 1000 counter reads: ticks/second of guest time against the wall
+             * clock. A bring-up run that stalls in a CNTVCT timeout loop (iBoot's
+             * elapsed_at_least) shows up here as a rate far below timer_hz(). */
+            static uint64_t samples = 0;
+            static uint64_t first_wall = 0;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint64_t wall = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+                                  static_cast<uint64_t>(ts.tv_nsec);
+            if (samples++ % 1000u == 0) {
+                if (first_wall == 0)
+                    first_wall = wall;
+                const uint64_t wall_ns = wall - first_wall;
+                std::fprintf(stderr,
+                             "xlt: TIMER sample ticks=0x%llx wall_ms=%llu hz=%llu "
+                             "ticks_per_s=%llu\n",
+                             (unsigned long long)ticks, (unsigned long long)(wall_ns / 1000000ull),
+                             (unsigned long long)timer_hz(),
+                             (unsigned long long)(wall_ns != 0 ? ticks * 1000000000ull / wall_ns
+                                                               : 0));
+            }
+        }
+        return ticks;
+    }
+
+    /* The virtual counter is the physical counter minus CNTVOFF_EL2. Every CNTV_* consumer
+     * (counter read, deadline comparison, TVAL delta, PPI27 line) goes through this one
+     * helper; with CNTVOFF == 0 it is exactly monotonic_ticks().
+     *
+     * M1.5f note on time bases: when the host publishes timer_read/timer_write, none of this
+     * runs. The guest then reads the host's counter directly (delegate_timer_read() runs
+     * before this model) and a CVAL the guest writes is compared by the host against that
+     * same counter, so a delegated engine never mixes its zero-based clock with the host's
+     * absolute 24 MHz one. Do not add a local CVAL bias to make the two agree: that is the
+     * constant offset this delegation exists to remove. */
+    uint64_t virtual_ticks() const
+    {
+        return monotonic_ticks() - cntv_off;
     }
 
     void timer_update()
     {
-        /* External GIC: the host's generic timer owns both the counter and the interrupt. */
-        if (external_gic())
+        /* External GIC or delegated timer: the host's generic timer owns both the counter
+         * and the interrupt (its gt_timer raises PPI27, which re-enters us as an external
+         * line). Touching the local lines here would fight that model. */
+        if (external_gic() || timer_delegated())
             return;
         const bool p_en = (cntp_ctl & 3u) == 1u;
         const bool v_en = (cntv_ctl & 3u) == 1u;
@@ -690,9 +751,8 @@ struct P2Engine::Impl {
                 gic_set_line(27, false);
             return;
         }
-        const uint64_t now = monotonic_ticks();
-        gic_set_line(30, p_en && now >= cntp_cval);
-        gic_set_line(27, v_en && now >= cntv_cval);
+        gic_set_line(30, p_en && monotonic_ticks() >= cntp_cval);
+        gic_set_line(27, v_en && virtual_ticks() >= cntv_cval);
     }
 
     /* A level source is deasserted when its deadline is moved into the future
@@ -712,11 +772,17 @@ struct P2Engine::Impl {
 
     bool timer_line(unsigned intid) const
     {
-        const uint64_t now = monotonic_ticks();
-        if (intid == 27)
+        /* Delegated timers belong to the host: the local model has no line to report. */
+        if (timer_delegated())
+            return false;
+        if (intid == 27) {
+            const uint64_t now = virtual_ticks();
             return (cntv_ctl & 1u) != 0 && (cntv_ctl & 2u) == 0 && now >= cntv_cval;
-        if (intid == 30)
+        }
+        if (intid == 30) {
+            const uint64_t now = monotonic_ticks();
             return (cntp_ctl & 1u) != 0 && (cntp_ctl & 2u) == 0 && now >= cntp_cval;
+        }
         return gic_pending(intid);
     }
 
@@ -1216,6 +1282,56 @@ struct P2Engine::Impl {
             std::fprintf(stderr, "xlt: ICC write reg=0x%04x value=0x%llx delegated=%d\n", reg,
                          (unsigned long long)value, handled ? 1 : 0);
         return handled;
+    }
+
+    /* M1.5f: architected-timer delegation, same shape as the ICC contract. A handled access
+     * never reaches the local CNT* model, so the host's gt_timer is the only state and the
+     * engine cannot double-write or shadow a deadline. TVAL is passed through as the raw
+     * signed tick delta: the host converts it against its own counter (gt_virt_tval_write),
+     * which is what keeps a delegated CVAL free of a constant bias. */
+    bool delegate_timer_read(uint32_t reg, uint64_t *value) const
+    {
+        if (!is_timer_sysreg(reg))
+            return false;
+        if (host == nullptr || host->timer_read == nullptr) {
+            if (timer_trace())
+                std::fprintf(stderr,
+                             "xlt: TIMER read reg=0x%04x delegated=0 (no host callback)\n", reg);
+            return false;
+        }
+        const bool handled = host->timer_read(host->opaque, reg, value);
+        if (timer_trace())
+            std::fprintf(stderr, "xlt: TIMER read reg=0x%04x value=0x%llx delegated=%d\n", reg,
+                         (unsigned long long)*value, handled ? 1 : 0);
+        return handled;
+    }
+
+    bool delegate_timer_write(uint32_t reg, uint64_t value) const
+    {
+        if (!is_timer_sysreg(reg))
+            return false;
+        if (host == nullptr || host->timer_write == nullptr) {
+            if (timer_trace())
+                std::fprintf(stderr,
+                             "xlt: TIMER write reg=0x%04x delegated=0 (no host callback)\n",
+                             reg);
+            return false;
+        }
+        const bool handled = host->timer_write(host->opaque, reg, value);
+        if (timer_trace())
+            std::fprintf(stderr,
+                         "xlt: TIMER write reg=0x%04x value=0x%llx delegated=%d pc=0x%llx\n",
+                         reg, (unsigned long long)value, handled ? 1 : 0,
+                         (unsigned long long)(cur_pc != 0 ? cur_pc : block_pc_hint));
+        return handled;
+    }
+
+    /* True when a host owns the architected timer: the local CNT* model must stay out of the
+     * way (counter reads, deadline comparisons and PPI27/30 lines). */
+    bool timer_delegated() const
+    {
+        return host != nullptr &&
+               (host->timer_read != nullptr || host->timer_write != nullptr);
     }
 
     bool is_device_window(uint64_t addr, unsigned size) const
@@ -2710,8 +2826,30 @@ struct P2Engine::Impl {
          * read_sysreg route. */
         if (delegate_icc_read(reg, value))
             return true;
-        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg)))
+        if (delegate_timer_read(reg, value))
+            return true;
+        if (is_cnthp_sysreg(reg)) {
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr,
+                             "xlt: CNTHP_* is not modelled by the engine (reg=0x%04x), leaving "
+                             "it to the host\n",
+                             reg);
+            }
             return false;
+        }
+        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg))) {
+            if (timer_trace() && is_timer_sysreg(reg)) {
+                /* No timer callbacks: the host's generic sysreg fallback owns the counter,
+                 * which is how QEMU's gt counter (and its time base) reaches the guest. */
+                std::fprintf(stderr,
+                             "xlt: TIMER read reg=0x%04x via host generic read_sysreg (local "
+                             "model bypassed)\n",
+                             reg);
+            }
+            return false;
+        }
         switch (reg) {
         case 0xc080:
             *value = sctlr;
@@ -2877,11 +3015,13 @@ struct P2Engine::Impl {
             *value = timer_hz();
             return true;
         case 0xdf01: /* CNTPCT_EL0 */
-        case 0xdf02: /* CNTVCT_EL0 */
-            /* Physical and virtual counters share one timebase (host ticks when the accel
-             * publishes them, otherwise the standalone 62.5 MHz clock); firmware timer
-             * waits poll CNTPCT. */
             *value = monotonic_ticks();
+            return true;
+        case 0xdf02: /* CNTVCT_EL0: physical counter minus CNTVOFF_EL2 */
+            *value = virtual_ticks();
+            return true;
+        case 0xe700: /* CNTVOFF_EL2 */
+            *value = cntv_off;
             return true;
         case 0xdf11: { /* CNTP_CTL_EL0 */
             uint64_t ctl = cntp_ctl;
@@ -2902,7 +3042,7 @@ struct P2Engine::Impl {
             return true;
         case 0xdf19: { /* CNTV_CTL_EL0 */
             uint64_t ctl = cntv_ctl;
-            if ((ctl & 1u) != 0 && (ctl & 2u) == 0 && monotonic_ticks() >= cntv_cval)
+            if ((ctl & 1u) != 0 && (ctl & 2u) == 0 && virtual_ticks() >= cntv_cval)
                 ctl |= 4u;
             else
                 ctl &= ~4u;
@@ -2910,7 +3050,7 @@ struct P2Engine::Impl {
             return true;
         }
         case 0xdf18: { /* CNTV_TVAL_EL0 */
-            const uint64_t now = monotonic_ticks();
+            const uint64_t now = virtual_ticks();
             *value = static_cast<uint32_t>(static_cast<int32_t>(cntv_cval - now));
             return true;
         }
@@ -2931,11 +3071,20 @@ struct P2Engine::Impl {
          * write_sysreg trace callback would only double-report it. */
         if (delegate_icc_write(reg, value))
             return true;
+        if (delegate_timer_write(reg, value))
+            return true;
         if (host != nullptr && host->write_sysreg != nullptr) {
             host->write_sysreg(host->opaque, reg, value);
         }
-        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg)))
+        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg))) {
+            if (timer_trace() && is_timer_sysreg(reg)) {
+                std::fprintf(stderr,
+                             "xlt: TIMER write reg=0x%04x via host generic write_sysreg (local "
+                             "model bypassed)\n",
+                             reg);
+            }
             return true;
+        }
         switch (reg) {
         case 0xc3a0: /* PAR_EL1 is software-visible and writable */
             par_el1 = value;
@@ -3096,8 +3245,12 @@ struct P2Engine::Impl {
             timer_rearm(27);
             return true;
         case 0xdf18: /* CNTV_TVAL_EL0 */
-            cntv_cval = monotonic_ticks() +
+            cntv_cval = virtual_ticks() +
                         static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
+            timer_rearm(27);
+            return true;
+        case 0xe700: /* CNTVOFF_EL2 */
+            cntv_off = value;
             timer_rearm(27);
             return true;
         case 0xdf1a: /* CNTV_CVAL_EL0 */

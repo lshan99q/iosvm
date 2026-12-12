@@ -110,6 +110,20 @@ struct HostOps {
      * CLI, the P1 fixture, the unit tests) keep the bit-identical internal GIC. */
     bool (*icc_read)(void *opaque, uint32_t reg, uint64_t *value) = nullptr;
     bool (*icc_write)(void *opaque, uint32_t reg, uint64_t value) = nullptr;
+
+    /* M1.5f: architected generic-timer delegation. A host that owns QEMU's ARM gt_timer must
+     * own the timer registers too, or its cpreg write handlers never see the guest deadline
+     * and PPI27 is never raised. Both callbacks receive the engine's sysreg key and the raw
+     * register value (TVAL stays a signed tick delta for the host to convert), and return
+     * true when they consumed the access; false keeps the engine's local CNT* model, so
+     * standalone hosts (CLI, P1 fixture, unit tests) stay bit-identical.
+     *
+     * Time base contract: CNTFRQ_EL0 / CNTPCT_EL0 / CNTVCT_EL0 / CNTVOFF_EL2 must all be
+     * answered from the same counter the host's gt_timer compares deadlines against. The
+     * engine then never applies its zero-based clock to a delegated read, so a CVAL the
+     * guest writes means the same instant to both sides (no constant offset). */
+    bool (*timer_read)(void *opaque, uint32_t reg, uint64_t *value) = nullptr;
+    bool (*timer_write)(void *opaque, uint32_t reg, uint64_t value) = nullptr;
 };
 
 /* Install the process-wide callback table used by JIT-generated code. The table must outlive

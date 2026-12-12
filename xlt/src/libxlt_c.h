@@ -95,6 +95,14 @@ typedef struct xlt_host_ops {
      * Appended after psci_shutdown so existing initialisers keep their layout. */
     int (*icc_read)(void *opaque, uint32_t reg, uint64_t *value);
     int (*icc_write)(void *opaque, uint32_t reg, uint64_t value);
+    /* M1.5f: architected generic-timer delegation (QEMU ARM gt_timer). Return 1 when the
+     * host consumed the access; 0 hands it back to the engine's local CNT* model. CNTFRQ /
+     * CNTPCT / CNTVCT / CNTVOFF and CNTV_ and CNTP_ all go through here; CNTHP_* is not
+     * modelled by the engine and is left to the host's generic sysreg fallback. As with
+     * ICC, a delegated access is never mirrored locally, so the host is the single writer.
+     * All counters the host answers must share one time base with its gt_timer. */
+    int (*timer_read)(void *opaque, uint32_t reg, uint64_t *value);
+    int (*timer_write)(void *opaque, uint32_t reg, uint64_t value);
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,
