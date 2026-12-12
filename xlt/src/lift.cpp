@@ -90,6 +90,8 @@ struct Region {
     /* M1.4a: non-null when the host supplied a RAM region table: the block's region host
      * pointer is baked as an immediate (a JIT can only bind xlt_sym_ram once). */
     uint8_t *ram_host_const = nullptr;
+    int ram_region_index = -1;
+    uint64_t ram_region_base = 0;
     uint64_t ram_base_addr = kRamBase;
     uint64_t ram_size_addr = kRamSize;
     bool jit_mmu = false;
@@ -3992,14 +3994,20 @@ void buildEntry(Region &r, uint64_t entry_pc)
     r.unlikely_md = MDNode::get(r.C, {MDString::get(r.C, "branch_weights"),
                                       ConstantAsMetadata::get(w_lo),
                                       ConstantAsMetadata::get(w_hi)});
-    r.ram_base =
-        r.ram_host_const != nullptr
-            ? ConstantExpr::getIntToPtr(
-                  ConstantInt::get(i64T(r),
-                                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                                       r.ram_host_const))),
-                  ptrT(r))
-            : externSym(r, "xlt_sym_ram", i8T(r));
+    if (r.ram_host_const != nullptr) {
+        r.ram_base = ConstantExpr::getIntToPtr(
+            ConstantInt::get(i64T(r),
+                             static_cast<uint64_t>(
+                                 reinterpret_cast<uintptr_t>(r.ram_host_const))),
+            ptrT(r));
+    } else if (r.ram_region_index >= 0) {
+        /* relocatable: host pointer is read from the runtime region table */
+        Value *tbl = externSym(r, "xlt_sym_ram_regions", ptrT(r));
+        Value *slot = r.B.CreateGEP(ptrT(r), tbl, c64(r, static_cast<uint64_t>(r.ram_region_index)));
+        r.ram_base = r.B.CreateAlignedLoad(ptrT(r), slot, Align(8));
+    } else {
+        r.ram_base = externSym(r, "xlt_sym_ram", i8T(r));
+    }
     if (r.soft_tlb && r.has_tlb_state && r.mmu_mode >= 1 && r.mmu_mode <= 3) {
         Value *ts = externSym(r, "xlt_sym_tlb_state", i8T(r));
         const size_t tbl_off = offsetof(JitTlbState, tables) +
@@ -4054,6 +4062,8 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.ram = ram;
     r.ram_host_const = opts.ram_host_const;
     r.ram_base_addr = ram_base;
+    r.ram_region_index = opts.ram_region_index;
+    r.ram_region_base = opts.ram_region_base;
     r.ram_size_addr = ram_size;
     r.jit_mmu = opts.jit_mmu;
     r.mmu_on = opts.jit_mmu && opts.mmu_on;
@@ -4157,7 +4167,13 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 emitExit(r, c64(r, p), true);
                 ended = true;
             }
-            const uint64_t run_cap_bytes = r.mmu_on ? (96ULL * 4ULL) : (256ULL * 4ULL);
+            static const uint64_t run_cap_env =
+                std::getenv("XLT_RUN_CAP") != nullptr
+                    ? std::strtoull(std::getenv("XLT_RUN_CAP"), nullptr, 0) * 4ULL
+                    : 0ULL;
+            const uint64_t run_cap_bytes =
+                run_cap_env != 0 ? run_cap_env
+                                 : (r.mmu_on ? (96ULL * 4ULL) : (256ULL * 4ULL));
             if (!ended && p - pc > run_cap_bytes) {
                 emitExit(r, c64(r, p), true);
                 ended = true;

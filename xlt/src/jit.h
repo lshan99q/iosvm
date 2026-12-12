@@ -27,15 +27,19 @@ class Jit
     Jit(const Jit &) = delete;
     Jit &operator=(const Jit &) = delete;
 
+    /* Host RAM region table (pointer array) published to translated code through the
+     * xlt_sym_ram_regions symbol. Must be called before init(). */
+    void set_ram_region_table(void *const *table, size_t count);
+
     /* Initialise LLJIT and register the host helper symbols. */
     bool init(std::string *error);
 
     /* Translate, optimise and JIT the region at pc. Returns nullptr on failure. */
-    /* `ram_baked`: the host RAM pointer is one entry of the host's region table (M1.4a), so
-     * generated code bakes it as an immediate instead of reading xlt_sym_ram. */
+    /* `ram_region_index`: >= 0 selects a host RAM region table entry; generated code loads
+     * the host pointer from the table, which keeps objects relocatable across processes. */
     BlockFn get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
                 uint64_t *instruction_count, std::string *error,
-                const TranslateOptions &opts = TranslateOptions{}, bool ram_baked = false);
+                const TranslateOptions &opts = TranslateOptions{}, int ram_region_index = -1);
 
     /* Reclaim all ORC JIT modules bound to code_epoch < min_live_epoch via ResourceTracker.
      * Must only be called when no translated block from those epochs is on the call stack. */

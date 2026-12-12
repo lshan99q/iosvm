@@ -481,7 +481,8 @@ struct LibXlt::Impl {
         uint8_t *host = nullptr;
         uint64_t base = 0;
         uint64_t size = 0;
-        bool baked = false;
+        /* >= 0: index into the published region table (host pointer loaded at run time). */
+        int index = -1;
     };
     RamMap ram_map_for(uint64_t pc) const
     {
@@ -489,12 +490,13 @@ struct LibXlt::Impl {
             for (unsigned i = 0; i < host.ram_region_count; i++) {
                 const HostOps::RamRegion &r = host.ram_regions[i];
                 if (r.host != nullptr && pc - r.base < r.size) {
-                    return {r.host, r.base, r.size, true};
+                    return {r.host, r.base, r.size, static_cast<int>(i)};
                 }
             }
         }
-        return {host.ram, host.ram_base, host.ram_size, false};
+        return {host.ram, host.ram_base, host.ram_size, -1};
     }
+    std::vector<void *> ram_region_hosts;
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
     std::unique_ptr<JitChainState> chain_state;
@@ -744,6 +746,17 @@ bool LibXlt::init(std::string *error)
         impl_->jit = std::make_unique<Jit>();
     }
     if (!impl_->jit_ready) {
+        /* Publish the region host pointers before init(): translated code reads them through
+         * the xlt_sym_ram_regions symbol, which keeps cached objects relocatable. */
+        if (impl_->host.ram_regions != nullptr && impl_->host.ram_region_count != 0 &&
+            impl_->ram_region_hosts.empty()) {
+            impl_->ram_region_hosts.reserve(impl_->host.ram_region_count);
+            for (unsigned i = 0; i < impl_->host.ram_region_count; i++) {
+                impl_->ram_region_hosts.push_back(impl_->host.ram_regions[i].host);
+            }
+            impl_->jit->set_ram_region_table(impl_->ram_region_hosts.data(),
+                                             impl_->ram_region_hosts.size());
+        }
         if (!impl_->jit->init(error)) {
             return false;
         }
@@ -756,7 +769,7 @@ BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error
 {
     const Impl::RamMap map = impl_->ram_map_for(pc);
     return impl_->jit->get(pc, map.host, map.base, map.size, instruction_count, error,
-                           TranslateOptions{}, map.baked);
+                           TranslateOptions{}, map.index);
 }
 
 int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
@@ -1467,7 +1480,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     const Impl::RamMap hot_map = impl_->ram_map_for(pc);
                     BlockFn hot_fn =
                         impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
-                                        &hot_insns, error, hot_opts, hot_map.baked);
+                                        &hot_insns, error, hot_opts, hot_map.index);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                     impl_->pass_ns_value += impl_->jit->timing().pass_ns;
                     impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
@@ -1512,7 +1525,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         const Impl::RamMap hot_map = impl_->ram_map_for(pc);
                         BlockFn hot_fn =
                             impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
-                                            &hot_insns, error, hot_opts, hot_map.baked);
+                                            &hot_insns, error, hot_opts, hot_map.index);
                         impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                         impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                         dbg_compile_ns =
@@ -1609,7 +1622,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;
                     fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
-                                         map.baked);
+                                         map.index);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                     impl_->pass_ns_value += impl_->jit->timing().pass_ns;
                     impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;

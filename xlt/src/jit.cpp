@@ -112,6 +112,8 @@ struct Jit::Impl {
     std::unordered_map<std::string, uint64_t> loaded_syms;
     std::unordered_map<uint64_t, Sha256Digest> page_digests;
     DiskCodeCache disk_cache;
+    void *const *ram_region_table = nullptr;
+    size_t ram_region_count = 0;
     void *sym_ram = nullptr;
     void *sym_tlb_state = nullptr;
     void *sym_chain_state = nullptr;
@@ -211,6 +213,12 @@ bool Jit::init(std::string *error)
             symbols[target.mangleAndIntern(name)] =
                 ExecutorSymbolDef(ExecutorAddr::fromPtr(fn), JITSymbolFlags::Exported);
         };
+        /* Published lazily: the region table address is stable for the JIT's lifetime. */
+        if (impl_->ram_region_table != nullptr) {
+            symbols[target.mangleAndIntern("xlt_sym_ram_regions")] = ExecutorSymbolDef(
+                ExecutorAddr::fromPtr(const_cast<void *const *>(impl_->ram_region_table)),
+                JITSymbolFlags::Exported);
+        }
         add_symbol("xlt_bad_mem", &xlt_bad_mem);
         add_symbol("xlt_unsupported", &xlt_unsupported);
         add_symbol("xlt_at_unsupported", &xlt_at_unsupported);
@@ -311,13 +319,21 @@ bool Jit::init(std::string *error)
     return true;
 }
 
+void Jit::set_ram_region_table(void *const *table, size_t count)
+{
+    impl_->ram_region_table = table;
+    impl_->ram_region_count = count;
+}
+
 BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
                  uint64_t *instruction_count, std::string *error,
-                 const TranslateOptions &opts_in, bool ram_baked)
+                 const TranslateOptions &opts_in, int ram_region_index)
 {
     TranslateOptions t_opts = opts_in;
-    if (ram_baked)
-        t_opts.ram_host_const = ram;
+    if (ram_region_index >= 0) {
+        t_opts.ram_region_index = ram_region_index;
+        t_opts.ram_region_base = ram_base;
+    }
     const TranslateOptions &opts = t_opts;
     auto define_rt_sym = [&](const char *sym_name, void *addr, void *&cached_slot) -> bool {
         if (addr == nullptr || cached_slot == addr)
@@ -340,7 +356,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     };
     /* Region-table blocks bake their host pointer as an immediate (M1.4a), so they must not
      * bind xlt_sym_ram: the symbol can only ever name one buffer per JIT. */
-    if ((!ram_baked && !define_rt_sym("xlt_sym_ram", ram, impl_->sym_ram)) ||
+    if ((ram_region_index < 0 && !define_rt_sym("xlt_sym_ram", ram, impl_->sym_ram)) ||
         !define_rt_sym("xlt_sym_tlb_state", opts.tlb_state, impl_->sym_tlb_state) ||
         !define_rt_sym("xlt_sym_chain_state", opts.chain_state, impl_->sym_chain_state)) {
         return nullptr;
@@ -431,6 +447,10 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         /* Blocks compiled with a baked host RAM pointer (multi-region hosts) hold an
          * absolute address in the object file; the pointer changes between runs, so it
          * must be part of the key or a warm cache would execute stale pointers. */
+        if (opts.ram_region_index >= 0) {
+            h.update_u64(opts.ram_region_base);
+            h.update_u32(static_cast<uint32_t>(opts.ram_region_index));
+        }
         if (opts.ram_host_const != nullptr)
             h.update_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.ram_host_const)));
         h.update(page_digest.bytes.data(), 32);

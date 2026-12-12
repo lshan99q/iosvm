@@ -51,6 +51,11 @@ struct TranslateOptions {
      * is then baked into the block as an immediate (a JIT can bind xlt_sym_ram only once), so
      * blocks compiled against different regions never alias each other's memory. */
     uint8_t *ram_host_const = nullptr;
+    /* Multi-region host RAM (QEMU accel): index into the host region table symbol and the
+     * region's guest base.  Generated code loads the current host pointer from the table, so
+     * the object stays relocatable across processes (and therefore cacheable). */
+    int ram_region_index = -1;
+    uint64_t ram_region_base = 0;
     /* Debug: end the region *at* this guest PC (before executing it) so the dispatcher
      * sees the PC.  XLT_STOP_PC / XLT_P2_AFTER_PC otherwise only match block starts, and
      * the JIT's straight-line runs (up to 96/256 instructions) would skip a PC inside a
