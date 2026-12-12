@@ -108,6 +108,22 @@ struct Fixture {
 
     /* Map `va` -> `pa` through four tables starting at `root`.  An 11-bit index covers
      * 2048 entries, so every level table is 16 KiB and the chain spans 64 KiB. */
+    HostOps::RamRegion region{};
+    /* M1.4a embedding shape: the legacy single window covers only a small firmware region
+     * while the RAM region table holds the real memory, as QEMU's accel does. */
+    void use_region_table()
+    {
+        region.base = kRamBase;
+        region.size = kRamSize;
+        region.host = ram.data();
+        region.exec = true;
+        ops.ram = nullptr;
+        ops.ram_base = 0;
+        ops.ram_size = 0;
+        ops.ram_regions = &region;
+        ops.ram_region_count = 1;
+    }
+
     void map(uint64_t root, uint64_t va, uint64_t pa)
     {
         uint64_t tables[4] = {root, root + 0x4000ULL, root + 0x8000ULL, root + 0xc000ULL};
@@ -364,10 +380,47 @@ void test_jit_kernel_va_hits()
 
 } // namespace
 
+/* The SoftTLB must cache pages from the RAM region table: an accel embedding boots from a
+ * small firmware window, so the legacy ram/ram_base/ram_size pair does not cover DRAM and a
+ * window-only test would silently refuse every kernel data fill. */
+static void test_region_table_kernel_va()
+{
+    Fixture f;
+    f.use_region_table();
+    const uint64_t root1 = kRamBase + 0x10000ULL;
+    f.map(root1, kKernelVa, kDataPa);
+    uint64_t value = 0x1122334455667788ULL;
+    uint64_t tail = 0x99aabbccddeeff00ULL;
+    std::memcpy(f.ram.data() + (kDataPa - kRamBase), &value, 8);
+    std::memcpy(f.ram.data() + (kDataPa - kRamBase) + 8, &tail, 8);
+
+    CpuRegs regs{};
+    JitTlbState st;
+    P2Engine engine(&f.ops, &regs, &st);
+    CHECK(engine.sysreg_write(0xc102, tcr_16k(16, 16)));
+    CHECK(engine.sysreg_write(0xc101, (5ULL << 48) | root1));
+    CHECK(engine.sysreg_write(0xc080, 1));
+
+    uint64_t got = 0;
+    CHECK(engine.mmu_read(kKernelVa, 8, kKernelVa, &got));
+    CHECK(got == value);
+    CHECK(st.tlb_fills == 1);
+    const JitTlbEntry first = st.tables[0][(kKernelVa >> 12) & kSoftTlbMask];
+    /* The interpreter's data path warms the SoftTLB after every translation (idempotent), so a
+     * second access to the same page re-fills the same entry instead of counting as a miss. */
+    CHECK(engine.mmu_read(kKernelVa + 8, 8, kKernelVa + 8, &got));
+    CHECK(got == tail);
+    CHECK(st.tlb_fills == 2);
+    const JitTlbEntry again = st.tables[0][(kKernelVa >> 12) & kSoftTlbMask];
+    CHECK(again.tag_r == first.tag_r);
+    CHECK(again.gen == first.gen);
+}
+
 int main()
 {
     test_kernel_va_fills_softtlb();
     test_low_half_still_tagged();
+    test_region_table_kernel_va();
     test_52bit_va_not_tagged();
     test_jit_kernel_va_hits();
     std::printf("p2_softtlb_va_test: %s (%d checks, %d failures)\n",

@@ -1925,23 +1925,27 @@ struct P2Engine::Impl {
 
     void soft_tlb_fill(uint64_t va, uint64_t pa, bool can_r, bool can_w)
     {
-        if (soft_tlb == nullptr || host == nullptr || host->ram == nullptr)
+        /* RAM may be described by the region table alone (ram == nullptr). */
+        if (soft_tlb == nullptr || host == nullptr)
             return;
         const uint8_t mode = mmu_mode();
         if (mode < 1 || mode > 3)
             return;
         const uint64_t pa_page = pa & ~0xfffULL;
-        /* Only cache flat RAM pages in the Inline SoftTLB; MMIO/GIC/pflash always take
-         * the slow path so device side-effects are preserved. */
-        if (pa_page < host->ram_base || pa_page - host->ram_base + kPageSize > host->ram_size)
+        /* Only cache pages that live in a host-backed RAM region; MMIO/GIC/pflash always
+         * take the slow path so device side-effects are preserved.  The region table (M1.4a)
+         * must be consulted, not just the legacy single window: an accel embedding typically
+         * boots from a small firmware region while DRAM sits elsewhere, and the legacy window
+         * then only covers firmware addresses. */
+        const uint8_t *pa_host = nullptr;
+        if (!ram_window_ptr(pa_page, static_cast<unsigned>(kPageSize), &pa_host))
             return;
         const uint64_t va_page = va & ~0xfffULL;
         /* A 52-bit-VA (LVA) guest leaves no room for the ASID above the page number. */
         if (va_bits_for((va >> 63) != 0) > kSoftTlbVaBits)
             return;
         const uint64_t asid_bits = (asid_for_va(va_page) & 0xffffULL) << kSoftTlbAsidShift;
-        const intptr_t addend = reinterpret_cast<intptr_t>(host->ram) +
-                                static_cast<intptr_t>(pa_page - host->ram_base) -
+        const intptr_t addend = reinterpret_cast<intptr_t>(pa_host) -
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
         const uint64_t va_tag = va_page & kSoftTlbVaMask;
