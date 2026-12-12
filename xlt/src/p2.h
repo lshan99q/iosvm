@@ -197,6 +197,27 @@ class P2Engine
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);
     uint64_t ptw_walks() const;
 
+    /* M1.5c PSCI 0.2/1.0 conduit: SMC #0 (or HVC #0) with x0 = function id.  The engine
+     * decodes the call, performs the local state transitions (CPU_OFF, SYSTEM_OFF,
+     * AFFINITY_INFO of the calling CPU) and asks the host only for cross-CPU actions through
+     * HostOps::psci_cpu_on / psci_affinity_info.  x0 is left holding the PSCI return value. */
+    bool psci_call(uint64_t function);
+
+    /* M1.5c Apple hypervisor HVC ABI (apple-virt): GENTER/GEXIT, SPRR/GXF system-register
+     * access and TLBI, decoded from the 16-bit HVC immediate.  Returns true when the call was
+     * consumed.  Unsupported operations print a diagnostic instead of silently doing nothing. */
+    bool apple_hvc(uint32_t imm);
+
+    /* True while the vCPU runs in the Apple guarded world (GENTER entered, GEXIT not yet). */
+    bool guarded() const;
+
+    /* JIT-path entry point: xlt_hvc() must decode the trap whichever engine produced the call.
+     * Handles Apple HVC immediates and PSCI, leaves regs->pc at the next instruction (or at
+     * the GENTER/GEXIT target) and returns 1 when consumed, 0 when the host conduit owns the
+     * trap and -1 when nothing can implement it (already reported).  `is_smc` selects the SMC
+     * encoding: Apple HVC immediates never travel on SMC. */
+    int handle_hypercall(CpuRegs *regs, uint32_t imm, uint64_t pc, bool is_smc = false);
+
     /* Execute until halted or until SCTLR_EL1.M is cleared. Returns 0, or -1 with error set. */
     int run(uint64_t max_instructions, uint64_t *executed, std::string *error);
 
@@ -248,6 +269,18 @@ void p2_set_sgi_router(P2SgiRouter router, void *opaque);
  * hook lets LibXlt replay cpu0's GICD_* programming into every other engine. */
 using P2GicMirror = void (*)(unsigned cpu, uint64_t addr, unsigned size, uint32_t value, void *opaque);
 void p2_set_gic_mirror(P2GicMirror mirror, void *opaque);
+
+/* M1.5c: LibXlt registers the cooperative PSCI hooks so an engine without a host provider can
+ * still bring CPUs up (the standalone xlt CLI and the engine tests).  A host-installed
+ * HostOps::psci_cpu_on takes precedence. */
+using P2PsciCpuOn = int (*)(unsigned cpu, uint64_t entry, uint64_t context, void *opaque);
+using P2PsciAffinity = int (*)(unsigned cpu, void *opaque);
+void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque);
+
+/* JIT trampoline entry: dispatch an HVC/SMC to the currently bound engine (g_engine).
+ * 1 = the engine consumed the trap and set regs->pc; 0 = not the engine's business (the host
+ * conduit owns it); -1 = the engine saw a hypercall it cannot implement (reported loudly). */
+int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc);
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);

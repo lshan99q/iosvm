@@ -248,13 +248,36 @@ extern "C" void xlt_sp_write(uint64_t value)
     xlt::p2_sp_write(value);
 }
 
-extern "C" void xlt_hvc(xlt::CpuRegs *regs, uint64_t imm)
+namespace {
+/* A JIT block cannot fail its slice through a return value, so the trampoline parks the error
+ * here and LibXlt::run_vcpu turns it into the slice error. */
+bool g_hvc_failed = false;
+std::string g_hvc_error;
+} // namespace
+
+extern "C" uint64_t xlt_hvc(xlt::CpuRegs *regs, uint64_t imm, uint64_t pc)
 {
+    /* M1.5c: the JIT path calls this trampoline directly, so it must be able to consume the
+     * same traps as the interpreter: Apple HVC immediates and PSCI first, then the host. */
+    const int verdict = xlt::p2_hvc_dispatch(regs, static_cast<uint32_t>(imm), pc);
+    if (verdict > 0) {
+        return regs->pc;
+    }
+    if (verdict < 0) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "xlt: unimplemented hypercall imm=0x%x at pc=0x%llx",
+                      static_cast<unsigned>(imm), static_cast<unsigned long long>(pc));
+        g_hvc_error = buf;
+        g_hvc_failed = true;
+        return pc + 4;
+    }
     const xlt::HostOps *ops = xlt::host_ops();
     if (ops == nullptr || ops->hvc == nullptr) {
-        xlt::host_fatal("xlt: unsupported HVC/SMC at pc " + xlt::hex_value(regs->pc), 71);
+        xlt::host_fatal("xlt: unsupported HVC/SMC at pc " + xlt::hex_value(pc), 71);
     }
     ops->hvc(ops->opaque, regs, static_cast<uint32_t>(imm));
+    /* A host handler that moved the PC owns the return; otherwise execution falls through. */
+    return regs->pc != pc ? regs->pc : pc + 4;
 }
 
 extern "C" void xlt_semihost(xlt::CpuRegs *regs)
@@ -477,8 +500,42 @@ struct LibXlt::Impl {
         std::unique_ptr<P2Engine> p2;
         /* M1.5a: a host kick wakes this vCPU from a WFI/WFE slice end. Never a halt. */
         std::atomic<int> kick_pending{0};
+        /* M1.5c: PSCI power state. The boot CPU is ON; the others are OFF until CPU_ON. */
+        bool on = false;
     };
     std::vector<std::unique_ptr<Vcpu>> vcpus;
+
+    /* M1.5c: cooperative PSCI hooks. A host that does not provide its own callbacks (the CLI
+     * and the engine tests) gets real CPU_ON semantics inside the process: the target vCPU is
+     * reset to the PSCI entry state and marked on, and its next run_vcpu() slice starts at
+     * the entry point with x0 = context_id. */
+    static int psci_cpu_on_hook(unsigned cpu, uint64_t entry, uint64_t context, void *opaque)
+    {
+        auto *impl = static_cast<Impl *>(opaque);
+        if (impl == nullptr || cpu >= impl->vcpus.size())
+            return -6; /* PSCI_NOT_PRESENT */
+        Vcpu &vc = *impl->vcpus[cpu];
+        if (vc.on)
+            return -3; /* PSCI_ALREADY_ON */
+        if (vc.p2 != nullptr) {
+            vc.p2->reset_for_cpu_on();
+            vc.p2->set_slice_mode(true);
+        }
+        vc.regs->pc = entry;
+        vc.regs->x[0] = context;
+        vc.regs->halted = 0;
+        vc.regs->exit_code = 0;
+        vc.on = true;
+        return 0;
+    }
+
+    static int psci_affinity_hook(unsigned cpu, void *opaque)
+    {
+        auto *impl = static_cast<Impl *>(opaque);
+        if (impl == nullptr || cpu >= impl->vcpus.size())
+            return 1; /* OFF */
+        return impl->vcpus[cpu]->on ? 0 : 1;
+    }
     P2Engine *p2 = nullptr; /* current vCPU's engine (non-owning) */
     /* Per-engine halt flag: AP and SEP live in one process and must not stop each other. */
     std::atomic<int> halt_requested{0};
@@ -1427,6 +1484,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->p2->clear_exit_reason();
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
             impl_->lost_pc.note(pc, next);
+            if (g_hvc_failed) {
+                g_hvc_failed = false;
+                if (error != nullptr) {
+                    *error = g_hvc_error;
+                }
+                return -1;
+            }
             const uint64_t b_after = impl_->chain_state->budget;
             const uint64_t hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;
             impl_->chain_state->chained_hops += hops_done;
@@ -1494,6 +1558,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             (void)trace;
         }
 
+        /* A CPU_OFF executed inside a block halts the vCPU; report the slice reason the
+         * caller keys on, not a plain halt. */
+        if (regs->halted != 0 && slice_reason != nullptr && impl_->p2->take_off_request()) {
+            *slice_reason = kSliceOff;
+        }
         reclaim_stale_epochs(impl_->p2->code_epoch());
         impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
         impl_->cache_stats.live_modules = impl_->jit->live_modules();
@@ -1616,6 +1685,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const uint64_t insns = slot.insns;
         impl_->p2->clear_exit_reason();
         const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+        if (g_hvc_failed) {
+            /* The block called xlt_hvc() and the engine could not implement the hypercall. */
+            g_hvc_failed = false;
+            if (error != nullptr) {
+                *error = g_hvc_error;
+            }
+            return -1;
+        }
         impl_->lost_pc.note(pc, next);
         if (impl_->p2->exit_reason() == JitExitReason::kSyncFault) {
             impl_->p2->commit_pending_fault();
@@ -1651,6 +1728,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         regs->pc = pc;
     }
 
+    if (regs->halted != 0 && slice_reason != nullptr && impl_->p2->take_off_request()) {
+        *slice_reason = kSliceOff;
+    }
     impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
     const uint64_t end_ns = now_ns();
     impl_->wall_ns_value = end_ns - begin;
@@ -1678,6 +1758,8 @@ int LibXlt::add_vcpu(CpuRegs *regs)
     }
     auto vc = std::make_unique<Impl::Vcpu>();
     vc->regs = regs;
+    /* M1.5c: the first registered vCPU is the boot CPU and starts powered on. */
+    vc->on = impl_->vcpus.empty();
     impl_->vcpus.push_back(std::move(vc));
     return static_cast<int>(impl_->vcpus.size() - 1);
 }
@@ -1800,6 +1882,10 @@ void LibXlt::set_irq_all(unsigned intid, bool level)
 
 int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error)
 {
+    /* M1.5c: make this engine's cooperative PSCI hooks current (the p2 hook table is
+     * process-wide like the SGI router; the engine being run owns the answer). A host that
+     * installed HostOps::psci_cpu_on keeps precedence inside P2Engine. */
+    p2_set_psci_hooks(&Impl::psci_cpu_on_hook, &Impl::psci_affinity_hook, impl_.get());
     if (impl_->vcpus.size() > 1) {
         /* The distributor is one piece of hardware: replay cpu0's GICD_* programming into
          * every other vCPU's register copy so the secondary cores see the same groups,

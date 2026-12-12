@@ -86,6 +86,21 @@ struct HostOps {
 
     /* Last-resort failure hook. Must not return. */
     void (*fatal)(void *opaque, const char *message, int exit_code) = nullptr;
+
+    /* PSCI 0.2/1.0 (SMC/HVC conduit, M1.5c). The engine decodes the function ID itself and
+     * asks the host only for the cross-CPU actions it cannot perform alone:
+     *   psci_cpu_on      -> PSCI status (0 = success, else a negative PSCI error code);
+     *   psci_affinity_info -> 0 = ON, 1 = OFF, 2 = ON_PENDING.
+     * When both are NULL the engine falls back to the LibXlt cooperative vCPU table (standalone
+     * hosts and tests); a host that returns NULL for cpu_on still gets a proper NOT_SUPPORTED
+     * answer for CPUs the engine cannot start itself. */
+    int (*psci_cpu_on)(void *opaque, unsigned cpu, uint64_t entry, uint64_t context) = nullptr;
+    int (*psci_affinity_info)(void *opaque, unsigned cpu) = nullptr;
+    /* PSCI SYSTEM_OFF (reset == 0) / SYSTEM_RESET (reset != 0) answered by the engine's own
+     * decoder.  The engine cannot power a machine down by halting the vCPU: a host that owns
+     * the process (the QEMU accelerator) must request the shutdown from inside this callback.
+     * NULL keeps the historical behaviour of halting the vCPU. */
+    void (*psci_shutdown)(void *opaque, int reset) = nullptr;
 };
 
 /* Install the process-wide callback table used by JIT-generated code. The table must outlive
@@ -115,7 +130,9 @@ uint64_t xlt_sysreg_read(uint32_t reg);
 void xlt_sysreg_write(uint32_t reg, uint64_t value);
 void xlt_fpsr_or(uint32_t value);
 void xlt_pstate_write(uint32_t pstate, uint64_t immediate);
-void xlt_hvc(CpuRegs *regs, uint64_t imm);
+/* Returns the guest PC to resume at: pc+4 for a consumed trap, or the GENTER/GEXIT
+ * target for Apple hypercalls. */
+uint64_t xlt_hvc(CpuRegs *regs, uint64_t imm, uint64_t pc);
 void xlt_semihost(CpuRegs *regs);
 uint64_t xlt_cntvct();
 void xlt_bad_mem(uint64_t addr, uint64_t size);

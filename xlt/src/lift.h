@@ -76,7 +76,9 @@ uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t p
 uint64_t xlt_host_probe_read(uint64_t addr, uint64_t size);
 uint64_t xlt_sysreg_read(uint32_t reg);
 void xlt_sysreg_write(uint32_t reg, uint64_t value);
-void xlt_hvc(CpuRegs *regs, uint64_t imm);
+/* Returns the guest PC to resume at: pc+4 for a consumed trap, or the GENTER/GEXIT
+ * target for Apple hypercalls. */
+uint64_t xlt_hvc(CpuRegs *regs, uint64_t imm, uint64_t pc);
 uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, uint64_t *out_val);
 uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc);
 void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, uint32_t set_far);

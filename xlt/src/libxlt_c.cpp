@@ -97,6 +97,24 @@ uint64_t bridge_cntvct(void *opaque)
     return engine->cops.cntvct(engine->cops.opaque);
 }
 
+void bridge_psci_shutdown(void *opaque, int reset)
+{
+    auto *engine = static_cast<xlt_engine *>(opaque);
+    engine->cops.psci_shutdown(engine->cops.opaque, reset);
+}
+
+int bridge_psci_cpu_on(void *opaque, unsigned cpu, uint64_t entry, uint64_t context)
+{
+    auto *engine = static_cast<xlt_engine *>(opaque);
+    return engine->cops.psci_cpu_on(engine->cops.opaque, cpu, entry, context);
+}
+
+int bridge_psci_affinity_info(void *opaque, unsigned cpu)
+{
+    auto *engine = static_cast<xlt_engine *>(opaque);
+    return engine->cops.psci_affinity_info(engine->cops.opaque, cpu);
+}
+
 void bridge_fatal(void *opaque, const char *message, int exit_code)
 {
     auto *engine = static_cast<xlt_engine *>(opaque);
@@ -127,6 +145,10 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
     engine->ops.hvc = ops->hvc != nullptr ? bridge_hvc : nullptr;
     engine->ops.cntvct = ops->cntvct != nullptr ? bridge_cntvct : nullptr;
     engine->ops.cntfrq = ops->cntfrq != nullptr ? bridge_cntfrq : nullptr;
+    engine->ops.psci_cpu_on = ops->psci_cpu_on != nullptr ? bridge_psci_cpu_on : nullptr;
+    engine->ops.psci_affinity_info =
+        ops->psci_affinity_info != nullptr ? bridge_psci_affinity_info : nullptr;
+    engine->ops.psci_shutdown = ops->psci_shutdown != nullptr ? bridge_psci_shutdown : nullptr;
     engine->ops.host_owns_signals = ops->install_signal_handlers == 0;
     engine->ops.fatal = bridge_fatal;
     static_assert(sizeof(xlt_mmio_region) == sizeof(xlt::HostOps::MmioRegion),

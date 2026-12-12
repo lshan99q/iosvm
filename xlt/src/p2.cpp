@@ -85,16 +85,6 @@ bool is_icc_sysreg(uint32_t reg)
     return reg == 0xc230u || (reg >= 0xc65bu && reg <= 0xc667u);
 }
 
-/* M1.5b: with an external GIC the host also owns the generic timer.  Forwarding the
- * guest's CNTV/CNTP programming (and the counter reads) is what actually makes host timer
- * interrupts happen: the engine's private timer can only raise its own PPI, so the host's
- * arch timer was never armed and every timer IRQ was lost. */
-bool is_host_timer_sysreg(uint32_t reg)
-{
-    return reg == 0xdf00u || reg == 0xdf01u || reg == 0xdf02u ||
-           (reg >= 0xdf10u && reg <= 0xdf12u) || (reg >= 0xdf18u && reg <= 0xdf1au);
-}
-
 bool xlt_device_window(uint64_t addr, unsigned size)
 {
     const bool ok = window_contains(addr, size, kDevGicdBase, kDevGicdSize) ||
@@ -158,6 +148,10 @@ P2IcState g_ic;
 
 /* SGI delivery across vCPUs; installed by LibXlt when more than one engine exists. */
 P2SgiRouter g_sgi_router = nullptr;
+/* M1.5c: cooperative PSCI hooks installed by LibXlt (see p2_set_psci_hooks). */
+P2PsciCpuOn g_psci_cpu_on = nullptr;
+P2PsciAffinity g_psci_affinity = nullptr;
+void *g_psci_opaque = nullptr;
 P2GicMirror g_gic_mirror = nullptr;
 void *g_gic_mirror_opaque = nullptr;
 bool g_gic_mirror_active = false;
@@ -477,6 +471,33 @@ struct P2Engine::Impl {
     uint64_t tlb_epoch_local = 0;
     bool wfi_stalled = false;
     bool off_requested = false;
+
+    /* M1.5c Apple guarded world (apple-virt HVC ABI). gxf_regs mirrors the AppleVirtVReg
+     * numbering from include/hw/arm/apple_virt_hvc.h; guarded is the world the vCPU is in and
+     * gxf_saved keeps the unguarded EL1 state while a GENTER is active. pc_override tells
+     * execute() that a hypercall moved the PC and the decode increment must not undo it. */
+    uint64_t gxf_regs[32] = {};
+    bool guarded = false;
+    bool pc_override = false;
+    uint8_t hypercall_seen[512] = {};
+    struct GxfSaved {
+        uint64_t sctlr = 0;
+        uint64_t tcr = 0;
+        uint64_t ttbr0 = 0;
+        uint64_t ttbr1 = 0;
+        uint64_t vbar = 0;
+        uint64_t sp_el1 = 0;
+        uint64_t tpidr_el1 = 0;
+        uint64_t pstate = 0;
+        uint64_t pmask = 0;
+    } gxf_saved;
+
+    /* M1.5c PSCI 0.2/1.0 and Apple HVC dispatch (implemented after the class helpers). */
+    bool psci_call(uint64_t function);
+    bool apple_hvc(uint32_t imm);
+    void gxf_enter(unsigned syndrome);
+    void gxf_exit();
+    void report_hypercall(uint32_t imm, const char *what);
 
     void register_compiled_page(uint64_t va_page, uint64_t pa_page)
     {
@@ -2445,7 +2466,7 @@ struct P2Engine::Impl {
     {
         /* External GIC: the host owns ICC_* state; returning false routes MRS through the
          * host read_sysreg callback (see the kMrs handler). */
-        if (external_gic() && (is_icc_sysreg(reg) || is_host_timer_sysreg(reg)))
+        if (external_gic() && is_icc_sysreg(reg))
             return false;
         switch (reg) {
         case 0xc080:
@@ -2665,7 +2686,7 @@ struct P2Engine::Impl {
         if (host != nullptr && host->write_sysreg != nullptr) {
             host->write_sysreg(host->opaque, reg, value);
         }
-        if (external_gic() && (is_icc_sysreg(reg) || is_host_timer_sysreg(reg)))
+        if (external_gic() && is_icc_sysreg(reg))
             return true;
         switch (reg) {
         case 0xc3a0: /* PAR_EL1 is software-visible and writable */
@@ -3616,6 +3637,336 @@ bool P2Engine::take_off_request()
     return true;
 }
 
+/* ---- M1.5c: PSCI 0.2/1.0 conduit and the Apple hypervisor HVC ABI ---------------------- */
+
+namespace
+{
+
+/* PSCI return values (PSCI 1.0, table 6): errors are negative 32-bit values in W0. */
+constexpr uint64_t kPsciSuccess = 0;
+constexpr uint64_t kPsciInvalidParams = ~0ull;      /* -1 */
+constexpr uint64_t kPsciNotSupported = ~1ull;       /* -2 */
+constexpr uint64_t kPsciAlreadyOn = ~2ull;          /* -3 */
+constexpr uint64_t kPsciInternalFailure = ~4ull;    /* -5 */
+constexpr uint64_t kPsciNotPresent = ~5ull;         /* -6 */
+constexpr uint64_t kPsciVersionValue = 0x00010001ull;
+
+uint64_t psci_status(int status)
+{
+    if (status == 0)
+        return kPsciSuccess;
+    return static_cast<uint64_t>(static_cast<int64_t>(status));
+}
+
+/* Function IDs are 0x8400_00xx (SMC32) or 0xC400_00xx (SMC64); the low 16 bits carry the
+ * function number in both forms.  Anything else is not PSCI and belongs to the host. */
+bool psci_function_number(uint64_t function, uint32_t *number)
+{
+    const uint64_t id = function & 0xffff0000ull;
+    if (id != 0x84000000ull && id != 0xc4000000ull)
+        return false;
+    *number = static_cast<uint32_t>(function & 0xffffu);
+    return true;
+}
+
+/* Apple hypervisor HVC immediates (include/hw/arm/apple_virt_hvc.h). */
+enum : uint32_t {
+    kAppleHvcSysreg = 1u << 15,
+    kAppleHvcGxfMask = 0xffe0u,
+    kAppleHvcGenter = 0x1420u,
+    kAppleHvcGexit = 0x1400u,
+    kAppleHvcResume = 0x1300u,
+    kAppleHvcTlbiAsid = 0x1320u,
+    kAppleHvcLowerEntry = 0x1340u,
+    kAppleHvcEret = 0x1341u,
+    kAppleHvcIrqEntry = 0x1342u,
+    kAppleHvcIrqLower = 0x1343u,
+};
+
+/* AppleVirtVReg positions the engine models, in apple_virt_hvc.h enum order. */
+enum : unsigned {
+    kVregSprrConfig = 0,
+    kVregGxfConfig = 1,
+    kVregGxfStatus = 2,
+    kVregGxfEnter = 3,
+    kVregGxfAbort = 4,
+    kVregAspsrGl11 = 9,
+    kVregSpGl11 = 10,
+    kVregTpidrGl11 = 11,
+    kVregVbarGl11 = 12,
+    kVregSpsrGl11 = 13,
+    kVregEsrGl11 = 14,
+    kVregElrGl11 = 15,
+    kVregFarGl11 = 16,
+    kVregTtbr0El1 = 17,
+    kVregTtbr1El1 = 18,
+    kVregTcrEl1 = 19,
+    kVregSctlrEl1 = 20,
+    kVregSpEl1 = 21,
+    kVregLimit = 32,
+};
+
+} // namespace
+
+void P2Engine::Impl::report_hypercall(uint32_t imm, const char *what)
+{
+    const unsigned slot = imm & 511u;
+    if (hypercall_seen[slot] != 0)
+        return;
+    hypercall_seen[slot] = 1;
+    std::fprintf(stderr, "xlt: unimplemented hypercall imm=0x%04x (%s) at pc=0x%llx\n", imm, what,
+                 static_cast<unsigned long long>(regs->pc));
+}
+
+bool P2Engine::Impl::psci_call(uint64_t function)
+{
+    uint32_t number = 0;
+    if (!psci_function_number(function, &number))
+        return false;
+
+    uint64_t result = kPsciNotSupported;
+    switch (number) {
+    case 0x00: /* PSCI_VERSION */
+        result = kPsciVersionValue;
+        break;
+    case 0x01: /* CPU_SUSPEND: no retention states exist; standby behaves as a WFI yield. */
+        result = kPsciSuccess;
+        break;
+    case 0x02: /* CPU_OFF */
+        off_requested = true;
+        regs->halted = 1;
+        return true;
+    case 0x03: { /* CPU_ON(target_cpu, entry_point_address, context_id) */
+        const unsigned target = static_cast<unsigned>(regs->x[1] & 0xffffffu);
+        const uint64_t entry = regs->x[2];
+        const uint64_t context = regs->x[3];
+        if ((regs->x[1] & ~0xffffffull) != 0 || entry == 0) {
+            result = kPsciInvalidParams;
+            break;
+        }
+        if (target == cpu_index) {
+            result = kPsciAlreadyOn;
+            break;
+        }
+        /* A host provider owns the real topology (one engine per vCPU under QEMU accel, where
+         * our own cpu_count is 1), so it is asked without the local presence check. */
+        int status = -1;
+        if (host != nullptr && host->psci_cpu_on != nullptr) {
+            status = host->psci_cpu_on(host->opaque, target, entry, context);
+        } else {
+            if (target >= cpu_count) {
+                result = kPsciNotPresent;
+                break;
+            }
+            if (g_psci_cpu_on != nullptr)
+                status = g_psci_cpu_on(target, entry, context, g_psci_opaque);
+        }
+        result = psci_status(status);
+        break;
+    }
+    case 0x04: { /* AFFINITY_INFO(target_affinity, lowest_affinity_level) */
+        const unsigned level = static_cast<unsigned>(regs->x[2]);
+        const unsigned target = static_cast<unsigned>(regs->x[1] & 0xffffffu);
+        if (level != 0) {
+            result = kPsciInvalidParams;
+            break;
+        }
+        if (target == cpu_index) {
+            result = 0; /* ON */
+            break;
+        }
+        int state = 1; /* OFF */
+        if (host != nullptr && host->psci_affinity_info != nullptr)
+            state = host->psci_affinity_info(host->opaque, target);
+        else if (g_psci_affinity != nullptr)
+            state = g_psci_affinity(target, g_psci_opaque);
+        result = state == 0 ? 0ull : state == 2 ? 2ull : 1ull;
+        break;
+    }
+    case 0x08: /* SYSTEM_OFF */
+    case 0x09: /* SYSTEM_RESET */
+        /* Halting the vCPU is not a power transition: the host owns the machine and has to
+         * request the shutdown from inside the callback (M1.5b: a halt-only answer used to
+         * leave QEMU waiting for a shutdown that never came). */
+        if (host != nullptr && host->psci_shutdown != nullptr)
+            host->psci_shutdown(host->opaque, number == 0x09 ? 1 : 0);
+        regs->halted = 1;
+        regs->exit_code = 0;
+        result = kPsciSuccess;
+        break;
+    case 0x0a: { /* PSCI_FEATURES(function_id) */
+        uint32_t queried = 0;
+        const bool known = psci_function_number(regs->x[1], &queried) && queried <= 0x0bull;
+        result = known ? kPsciSuccess : kPsciNotSupported;
+        break;
+    }
+    default: /* MIGRATE*, SUSPEND_MODE, NODE_HW_STATE, STAT_*: not modelled. */
+        break;
+    }
+    regs->x[0] = result;
+    return true;
+}
+
+bool P2Engine::Impl::apple_hvc(uint32_t imm)
+{
+    if ((imm & kAppleHvcSysreg) != 0) {
+        /* SPRR/GXF system register: [14:6] vreg, [5] 1 = MRS / 0 = MSR, [4:0] Xt. */
+        const unsigned vreg = (imm >> 6) & 0x1ffu;
+        const bool is_read = ((imm >> 5) & 1u) != 0;
+        const unsigned rt = imm & 0x1fu;
+        if (vreg >= kVregLimit) {
+            report_hypercall(imm, "SPRR/GXF system register");
+            return true;
+        }
+        if (is_read) {
+            if (rt != 31)
+                regs->x[rt] = gxf_regs[vreg];
+        } else {
+            gxf_regs[vreg] = rt == 31 ? 0 : regs->x[rt];
+        }
+        return true;
+    }
+
+    switch (imm & kAppleHvcGxfMask) {
+    case kAppleHvcGenter:
+        gxf_enter(imm & 0x1fu);
+        return true;
+    case kAppleHvcGexit:
+        gxf_exit();
+        return true;
+    case kAppleHvcTlbiAsid:
+        /* TLBI ASIDE1: the engine has one TLB per vCPU, so an ASID-wide flush is the
+         * conservative correct answer (and always at least as strong as the request). */
+        invalidate_tlb();
+        return true;
+    case kAppleHvcResume:
+    case kAppleHvcLowerEntry:
+    case kAppleHvcEret:
+    case kAppleHvcIrqEntry:
+    case kAppleHvcIrqLower:
+        report_hypercall(imm, "control operation");
+        return false;
+    default:
+        return false;
+    }
+}
+
+void P2Engine::Impl::gxf_enter(unsigned syndrome)
+{
+    const uint32_t genter_imm = kAppleHvcGenter | syndrome;
+    if (guarded) {
+        report_hypercall(genter_imm, "GENTER while guarded");
+        return;
+    }
+    if (((pstate >> 2) & 3u) != 1u) {
+        report_hypercall(genter_imm, "GENTER from EL0");
+        return;
+    }
+
+    /* Keep the unguarded EL1 world in gxf_saved; the guarded world's copies are whatever the
+     * guest programmed into the SPRR/GXF bank through the MRS/MSR hypercalls. */
+    gxf_saved.sctlr = sctlr;
+    gxf_saved.tcr = tcr;
+    gxf_saved.ttbr0 = ttbr0;
+    gxf_saved.ttbr1 = ttbr1;
+    gxf_saved.vbar = vbar;
+    gxf_saved.sp_el1 = sp_el1;
+    gxf_saved.tpidr_el1 = tpidr_el1;
+    gxf_saved.pstate = pstate;
+    gxf_regs[kVregElrGl11] = regs->pc; /* GEXIT returns to the instruction after GENTER */
+    gxf_regs[kVregSpsrGl11] = pstate;
+    gxf_regs[kVregEsrGl11] = syndrome;
+    gxf_regs[kVregGxfStatus] |= 1ull;
+
+    sctlr = gxf_regs[kVregSctlrEl1];
+    tcr = gxf_regs[kVregTcrEl1];
+    ttbr0 = gxf_regs[kVregTtbr0El1];
+    ttbr1 = gxf_regs[kVregTtbr1El1];
+    vbar = gxf_regs[kVregVbarGl11];
+    sp_el1 = gxf_regs[kVregSpGl11];
+    tpidr_el1 = gxf_regs[kVregTpidrGl11];
+    /* PSTATE: EL1h with DAIF masked (gxf_genter_fast() in apple-virt.c). */
+    pstate = 0x3c5u;
+    guarded = true;
+    pc_override = true;
+    generation++;
+    regs->pc = gxf_regs[kVregGxfEnter];
+    if (gxf_regs[kVregGxfEnter] == 0)
+        report_hypercall(genter_imm, "GENTER with GXF_ENTER_EL1==0");
+}
+
+void P2Engine::Impl::gxf_exit()
+{
+    if (!guarded) {
+        report_hypercall(kAppleHvcGexit, "GEXIT while unguarded");
+        return;
+    }
+    guarded = false;
+    pc_override = true;
+    gxf_regs[kVregGxfStatus] &= ~1ull;
+    sctlr = gxf_saved.sctlr;
+    tcr = gxf_saved.tcr;
+    ttbr0 = gxf_saved.ttbr0;
+    ttbr1 = gxf_saved.ttbr1;
+    vbar = gxf_saved.vbar;
+    sp_el1 = gxf_saved.sp_el1;
+    tpidr_el1 = gxf_saved.tpidr_el1;
+    pstate = static_cast<uint32_t>(gxf_saved.pstate);
+    generation++;
+    regs->pc = gxf_regs[kVregElrGl11] + 4;
+}
+
+bool P2Engine::psci_call(uint64_t function)
+{
+    return impl_->psci_call(function);
+}
+
+bool P2Engine::apple_hvc(uint32_t imm)
+{
+    return impl_->apple_hvc(imm);
+}
+
+bool P2Engine::guarded() const
+{
+    return impl_->guarded;
+}
+int P2Engine::handle_hypercall(CpuRegs *regs, uint32_t imm, uint64_t pc, bool is_smc)
+{
+    if (regs == nullptr) {
+        return 0;
+    }
+    /* The JIT hands us the block's register file; make it the one the helpers see. */
+    impl_->regs = regs;
+    regs->pc = pc;
+    /* Apple GXF/GENTER travels on HVC immediates and belongs to the engine even when a host
+     * conduit exists: a host cannot model the guarded world. */
+    if (!is_smc && imm != 0 && impl_->apple_hvc(imm)) {
+        /* GENTER/GEXIT already stored the resume PC and raised pc_override. */
+        if (!impl_->pc_override) {
+            regs->pc = pc + 4;
+        }
+        impl_->pc_override = false;
+        return 1;
+    }
+    /* A host conduit owns the architectural conduit (QEMU's accelerator answers PSCI SMC #0
+     * with its real vCPU topology); the engine decodes PSCI itself only when there is none. */
+    if (impl_->host != nullptr && impl_->host->hvc != nullptr) {
+        impl_->host->hvc(impl_->host->opaque, regs, imm);
+        if (regs->pc == pc) {
+            regs->pc = pc + 4;
+        }
+        return 1;
+    }
+    /* PSCI 0.2/1.0 conduit: SMC #0 or HVC #0 with x0 = function id. */
+    if (imm == 0 && impl_->psci_call(regs->x[0])) {
+        regs->pc = pc + 4;
+        return 1;
+    }
+    /* Nothing can consume it: report the operation instead of pretending it did nothing. */
+    impl_->report_hypercall(imm, is_smc ? "SMC" : "HVC");
+    return -1;
+}
+
 bool P2Engine::take_wfi_yield()
 {
     const bool stalled = impl_->wfi_stalled;
@@ -3949,6 +4300,18 @@ void p2_set_sgi_router(P2SgiRouter router, void *opaque)
 {
     g_sgi_router = router;
     g_sgi_opaque = opaque;
+}
+
+void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque)
+{
+    g_psci_cpu_on = cpu_on;
+    g_psci_affinity = affinity;
+    g_psci_opaque = opaque;
+}
+
+int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc)
+{
+    return g_engine != nullptr ? g_engine->handle_hypercall(regs, imm, pc, false) : 0;
 }
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value)
@@ -5715,11 +6078,18 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             host->semihost(host->opaque, regs);
         return true;
     case Opcode::kHvc:
-    case Opcode::kSmc:
-        if (host != nullptr && host->hvc != nullptr)
-            host->hvc(host->opaque, regs,
-                      static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0));
+    case Opcode::kSmc: {
+        const uint32_t hv_imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0);
+        /* M1.5c: one decoder for the JIT and the interpreter: Apple GXF/GENTER immediates,
+         * the host conduit and the engine's own PSCI implementation. */
+        const int verdict = owner->handle_hypercall(regs, hv_imm, insn.pc,
+                                                    insn.opcode == Opcode::kSmc);
+        if (verdict < 0) {
+            return false;
+        }
+        *pc_written = true;
         return true;
+    }
     case Opcode::kEret:
         eret();
         *pc_written = true;

@@ -1845,15 +1845,17 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                                  Align(8));
         }
         b.CreateAlignedStore(getSPV(r), cpuField(r, (unsigned)offsetof(CpuRegs, sp)), Align(8));
-        Function *f = declFn(r, "xlt_hvc", b.getVoidTy(), {ptrT(r), i64T(r)});
-        b.CreateCall(f, {r.cpu_arg, c64(r, is_imm(0) ? op(0).imm : 0)});
+        Function *f = declFn(r, "xlt_hvc", i64T(r), {ptrT(r), i64T(r), i64T(r)});
+        /* M1.5c: the engine returns the resume PC (pc+4 for a consumed trap, the GENTER or
+         * GEXIT target for an Apple hypercall) and the block exits to it. */
+        Value *npc = b.CreateCall(f, {r.cpu_arg, c64(r, is_imm(0) ? op(0).imm : 0), c64(r, pc)});
         Value *v0 =
             b.CreateAlignedLoad(i64T(r), cpuField(r, (unsigned)offsetof(CpuRegs, x)), Align(8));
         storeX(r, 0, v0);
         r.rv[0] = v0;
         r.rvalid[0] = true;
         r.written.insert(0);
-        emitExit(r, c64(r, pc + 4));
+        emitExit(r, npc);
         return true;
     }
 

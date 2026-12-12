@@ -78,6 +78,17 @@ typedef struct xlt_host_ops {
      * and it kicks every vCPU thread with it, so a handler here used to halt every engine in
      * the process. */
     int install_signal_handlers;
+    /* M1.5c: PSCI CPU_ON/AFFINITY_INFO providers for a host that runs the other vCPUs
+     * itself (the QEMU accelerator owns vCPU threads). psci_cpu_on returns a PSCI status
+     * (0 = success, negative = PSCI error); psci_affinity_info returns 0 = ON, 1 = OFF,
+     * 2 = ON_PENDING. NULL leaves the decision to the engine's cooperative vCPU table
+     * (LibXlt::add_vcpu/reset_vcpu), which is how the standalone CLI and tests get SMP. */
+    int (*psci_cpu_on)(void *opaque, unsigned cpu, uint64_t entry, uint64_t context);
+    int (*psci_affinity_info)(void *opaque, unsigned cpu);
+    /* PSCI SYSTEM_OFF (reset == 0) / SYSTEM_RESET (reset != 0) from the engine's own decode.
+     * A QEMU accelerator must translate this into qemu_system_shutdown_request(), because
+     * halting the vCPU alone leaves the process running. NULL = halt the vCPU. */
+    void (*psci_shutdown)(void *opaque, int reset);
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,
