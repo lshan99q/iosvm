@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lshan99q <lshan99q@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:35:00 +0800
+Subject: [PATCH] hw/block: trace virtio-blk read destinations for XLT_WSTORE
+
+virtio-blk completes a read by DMA-writing the backing file's bytes into
+guest RAM.  Those writes bypass the translator's store path, so the
+XLT_WSTORE page-fill map cannot tell "the block was never written" from
+"the block was written by the device".  Report the destination PA, the
+length and the source file offset of every read segment through
+xlt_wstore_dma_seg(); the engine only records them when XLT_DMA_LOG=1,
+and a run without the trace pays a single predictable branch per segment.
+
+This is the device-side half of the launchd page-fill diagnosis: with it
+a 4 KiB block that holds zeroes has a last_writer of either none (never
+covered by a DMA request, i.e. a length/offset bug) or device-dma (the
+device wrote it, so the payload or the file offset is wrong).
+
+Signed-off-by: lshan99q <lshan99q@users.noreply.github.com>
+---
+ hw/block/virtio-blk.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+--- a/hw/block/virtio-blk.c
++++ b/hw/block/virtio-blk.c
+@@ -26,6 +26,7 @@
+ #include "sysemu/block-ram-registrar.h"
+ #include "sysemu/sysemu.h"
+ #include "sysemu/runstate.h"
++#include "libxlt_c.h"
+ #include "hw/virtio/virtio-blk.h"
+ #include "dataplane/virtio-blk.h"
+ #include "scsi/constants.h"
+@@ -948,6 +949,18 @@
+     return err_status;
+ }
+ 
++/* XLT_DMA_LOG: report the destination of a virtio-blk read to the translator's write tracer.
++ * A read completes by DMA-writing the file contents into guest RAM; attributing those bytes to
++ * "device-dma" (with the source file offset) tells a page-fill that was lost on the DMA path
++ * apart from one the guest really stored. xlt_wstore_dma_seg() is a no-op unless the trace and
++ * XLT_DMA_LOG are enabled. */
++static void xlt_wstore_dma_log(struct iovec *iov, unsigned num, uint64_t sector)
++{
++    for (unsigned i = 0; i < num; i++) {
++        xlt_wstore_dma_seg(sector * 512, (uint64_t)(uintptr_t)iov[i].iov_base, iov[i].iov_len);
++    }
++}
++
+ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
+ {
+     uint32_t type;
+@@ -1005,6 +1018,7 @@
+             qemu_iovec_init_external(&req->qiov, in_iov, in_num);
+             trace_virtio_blk_handle_read(vdev, req, req->sector_num,
+                                          req->qiov.size / BDRV_SECTOR_SIZE);
++            xlt_wstore_dma_log(in_iov, in_num, req->sector_num);
+         }
+ 
+         if (!virtio_blk_sect_range_ok(s, req->sector_num, req->qiov.size)) {

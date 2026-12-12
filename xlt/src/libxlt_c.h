@@ -74,6 +74,11 @@ uint64_t xlt_engine_translate_ns(const xlt_engine *engine);
 uint64_t xlt_engine_opt_jit_ns(const xlt_engine *engine);
 uint64_t xlt_engine_wall_ns(const xlt_engine *engine);
 
+/* XLT_DMA_LOG: record one device DMA segment that lands in guest RAM (target PA, length and the
+ * source offset inside the backing file) so the XLT_WSTORE page-fill map can attribute the
+ * bytes to the device instead of the guest. A no-op unless tracing is enabled. */
+void xlt_wstore_dma_seg(uint64_t file_off, uint64_t gpa, uint64_t len);
+
 #ifdef __cplusplus
 }
 #endif

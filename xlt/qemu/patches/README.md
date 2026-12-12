@@ -25,6 +25,12 @@ done
   `xlt/qemu/p2/MACHINE-SPEC.md` §3/§10.3-10.4 and
   `reports/xlt-p25-framebuffer.md`.
 
+- `0005-xlt-dma-wstore.patch`: reports every virtio-blk read segment
+  (destination PA, length and source file offset) through
+  `xlt_wstore_dma_seg()`, so `XLT_WSTORE`/`XLT_DMA_LOG` can tell a page whose
+  bytes came from the device apart from one the guest stored itself. See
+  `reports/xlt-memory-consistency-audit.md` and `src/wstore.h`.
+
 `xlt/qemu/build-xlt.sh` performs this sequence on a disposable copy in
 `$QEMU_WORK_DIR/qemu-8.2.2-xlt`, so the pristine tree stays untouched. On a
 host where `git apply` is run from a parent repository that also contains the

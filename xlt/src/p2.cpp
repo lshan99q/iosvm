@@ -12,6 +12,7 @@
 
 #include "fp.h"
 #include "vec.h"
+#include "wstore.h"
 
 #include "decode.h"
 #include "exclusive.h"
@@ -1138,80 +1139,24 @@ struct P2Engine::Impl {
         return 0;
     }
 
-    /* Guest store tracer: XLT_WSTORE=1 keeps the last 256 guest stores plus the
-     * last store seen for each 16 KiB page (direct-mapped).  It is dumped when
-     * the engine hits an undefined instruction, which is how an instruction
-     * abort that pages in successfully and then executes zeroes presents: if
-     * that page has no entry, the page-in never wrote it through the CPU (DMA
-     * or the guest read source is wrong); a zero-valued entry means the guest
-     * wrote zeroes; a nonzero entry with zero RAM content is a store-path bug.
-     * Device DMA writes host RAM directly and never shows up here. */
-    struct WRec {
-        uint64_t pa;
-        uint64_t val;
-        uint64_t pc;
-        uint32_t size;
-    };
-    struct WPage {
-        uint64_t base;
-        uint64_t val;
-        uint64_t pc;
-        uint32_t count;
-    };
-    static constexpr unsigned kWStoreRing = 256;
-    static constexpr unsigned kWPageSlots = 1024;
-    WRec wstore_ring[kWStoreRing] = {};
-    unsigned wstore_pos = 0;
-    WPage wpage[kWPageSlots] = {};
-
+    /* Guest store tracer (XLT_WSTORE): every store that lands in guest RAM is
+     * recorded by WStoreLog with its writer class and a host monotonic stamp.
+     * The dump runs when the engine hits an undefined instruction: a 4 KiB
+     * block with last_writer=none was never written through any observed path
+     * (DMA or store), which points at the data source (file offset / length),
+     * while a zero-valued last writer means the guest wrote zeroes and a
+     * nonzero writer over zero RAM means the store path lost the bytes.
+     * Device DMA is recorded by xlt_wstore_dma_seg() from the machine's
+     * virtio-blk read path; JIT fast stores call xlt_wstore_fast(). */
     bool wstore_enabled()
     {
-        static const bool enabled = std::getenv("XLT_WSTORE") != nullptr;
-        return enabled;
+        return WStoreLog::instance().enabled();
     }
 
-    void wstore_note(uint64_t pa, unsigned size, uint64_t value)
-    {
-        const uint64_t pc = cur_pc != 0 ? cur_pc : regs->pc;
-        wstore_ring[wstore_pos % kWStoreRing] = WRec{pa, value, pc, size};
-        wstore_pos++;
-        WPage &p = wpage[(pa >> 14) & (kWPageSlots - 1)];
-        const uint64_t base = pa & ~0x3fffULL;
-        if (p.base == base) {
-            p.val = value;
-            p.pc = pc;
-            p.count++;
-        } else {
-            p = WPage{base, value, pc, 1};
-        }
-    }
-
-    /* Dump what the store tracer knows about one page: the per-page slot and
-     * the ring entries that landed inside it. */
     void wstore_dump_page(const char *why, uint64_t page_pa)
     {
-        if (!wstore_enabled() || page_pa == 0)
-            return;
-        const uint64_t base = page_pa & ~0x3fffULL;
-        const WPage &p = wpage[(page_pa >> 14) & (kWPageSlots - 1)];
-        std::fprintf(stderr,
-                     "xlt: WTRACE %s page=%016llx slot_base=%016llx slot_cnt=%u "
-                     "slot_val=%016llx slot_pc=%016llx ring_pos=%u\n",
-                     why, (unsigned long long)base, (unsigned long long)p.base, p.count,
-                     (unsigned long long)p.val, (unsigned long long)p.pc, wstore_pos);
-        unsigned hits = 0;
-        for (unsigned i = 0; i < kWStoreRing; i++) {
-            const WRec &r = wstore_ring[(wstore_pos + kWStoreRing - 1 - i) % kWStoreRing];
-            if (r.pa >= base && r.pa < base + 0x4000 && hits < 8) {
-                hits++;
-                std::fprintf(stderr,
-                             "xlt:   wring[-%u] pa=%016llx size=%u val=%016llx pc=%016llx\n", i,
-                             (unsigned long long)r.pa, r.size, (unsigned long long)r.val,
-                             (unsigned long long)r.pc);
-            }
-        }
-        std::fprintf(stderr, "xlt:   wring_hits=%u\n", hits);
-        std::fflush(stderr);
+        WStoreLog::instance().dump_page(why, page_pa, host != nullptr ? host->ram : nullptr,
+                                        ram_base(), ram_size());
     }
 
     void write_phys(uint64_t addr, unsigned size, uint64_t value)
@@ -1223,7 +1168,8 @@ struct P2Engine::Impl {
             for (unsigned i = 0; i < size; i++)
                 host->ram[off + i] = static_cast<uint8_t>(value >> (8 * i));
             if (wstore_enabled())
-                wstore_note(addr, size, value);
+                WStoreLog::instance().note(addr, size, value, wstore_current_writer(),
+                                           cur_pc != 0 ? cur_pc : regs->pc);
             return;
         }
         if (host != nullptr && host->write_mem != nullptr && is_device_window(addr, size)) {
@@ -3443,6 +3389,24 @@ P2Engine::~P2Engine()
         g_engine = nullptr;
 }
 
+bool P2Engine::wstore_fast(const void *host_addr, uint32_t size, uint64_t value)
+{
+    WStoreLog &log = WStoreLog::instance();
+    if (!log.enabled() || impl_->host == nullptr || impl_->host->ram == nullptr)
+        return false;
+    const auto *host_ptr = static_cast<const uint8_t *>(host_addr);
+    const uint8_t *ram = impl_->host->ram;
+    const uint64_t ram_size = impl_->host->ram_size != 0 ? impl_->host->ram_size : kRamSize;
+    if (host_ptr < ram || host_ptr >= ram + ram_size)
+        return false;
+    const uint64_t ram_base = impl_->host->ram_base != 0 ? impl_->host->ram_base : kRamBase;
+    const uint64_t pa = static_cast<uint64_t>(host_ptr - ram) + ram_base;
+    if (size < 8)
+        value &= (1ULL << (size * 8)) - 1;
+    log.note(pa, size, value, WStoreWriter::kJitFast, 0);
+    return true;
+}
+
 bool P2Engine::enabled() const
 {
     return impl_->enabled();
@@ -4023,6 +3987,7 @@ bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)
 
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value)
 {
+    WStoreWriterScope scope(WStoreWriter::kJitSlow);
     return g_engine != nullptr && g_engine->mmu_slow_write(addr, size, pc, value);
 }
 
@@ -5817,3 +5782,9 @@ extern "C" void xlt_pte_site_probe(uint64_t pc, uint64_t x22, uint64_t x8, uint6
 }
 
 } // namespace xlt
+
+extern "C" void xlt_wstore_fast(const void *host_addr, uint32_t size, uint64_t value)
+{
+    if (xlt::g_engine != nullptr)
+        xlt::g_engine->wstore_fast(host_addr, size, value);
+}

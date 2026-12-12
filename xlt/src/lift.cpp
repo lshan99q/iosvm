@@ -13,6 +13,7 @@
 
 #include "decode.h"
 #include "exclusive.h"
+#include "wstore.h"
 #include "p2.h"
 #include "xlt_insn.h"
 
@@ -82,6 +83,9 @@ struct Region {
     bool jit_mmu = false;
     bool mmu_on = false;
     bool soft_tlb = false;
+    /* XLT_WSTORE: emit the xlt_wstore_fast trampoline after every RAM store. Off
+     * in production runs so the fast path stays a bare store. */
+    bool wstore_on = false;
     uint8_t mmu_mode = 0;
     bool has_tlb_state = false;
     uint64_t page_base = 0;
@@ -409,6 +413,18 @@ Value *readRegRef(Region &r, RegRef reg)
 
 Function *declFn(Region &r, const char *name, Type *ret, std::vector<Type *> params,
                  bool noreturn_fn = false);
+
+/* XLT_WSTORE: report one fast-path RAM store to the tracer. hp is the host pointer
+ * the generated code is about to write through, so the engine can map it back to a
+ * guest PA without recomputing the address translation here. */
+void emitWstoreHook(Region &r, Value *hp, unsigned size, Value *val)
+{
+    if (!r.wstore_on)
+        return;
+    Function *wt =
+        declFn(r, "xlt_wstore_fast", Type::getVoidTy(r.C), {ptrT(r), i32T(r), i64T(r)});
+    r.B.CreateCall(wt, {hp, c32(r, size), val});
+}
 
 void writeRegRef(Region &r, RegRef reg, Value *v)
 {
@@ -1130,6 +1146,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             Value *hp = r.B.CreateIntToPtr(r.B.CreateAdd(addr, addend), ptrT(r));
             Value *v = size == 8 ? val : r.B.CreateTrunc(val, intT(r, size * 8));
             r.B.CreateAlignedStore(v, hp, Align(1));
+            emitWstoreHook(r, hp, size, val);
             r.B.CreateBr(donebb);
 
             r.B.SetInsertPoint(slowbb);
@@ -1189,6 +1206,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
     Value *p = r.B.CreateGEP(i8T(r), r.ram_base, off);
     Value *v = size == 8 ? val : r.B.CreateTrunc(val, intT(r, size * 8));
     r.B.CreateAlignedStore(v, p, Align(1));
+    emitWstoreHook(r, p, size, val);
     r.B.CreateBr(donebb);
     r.B.SetInsertPoint(mmiobb);
     Function *host = declFn(r, "xlt_host_write", i64T(r), {i64T(r), i64T(r), i64T(r), i64T(r)});
@@ -1329,6 +1347,8 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
         Type *ty = intT(r, size * 8);
         r.B.CreateAlignedStore(size == 8 ? v0 : r.B.CreateTrunc(v0, ty), hp0, Align(1));
         r.B.CreateAlignedStore(size == 8 ? v1 : r.B.CreateTrunc(v1, ty), hp1, Align(1));
+        emitWstoreHook(r, hp0, size, v0);
+        emitWstoreHook(r, hp1, size, v1);
         r.B.CreateBr(donebb);
 
         r.B.SetInsertPoint(slowbb);
@@ -1647,6 +1667,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                         Value *p = off == 0 ? hp : r.B.CreateGEP(i8T(r), hp, c64(r, off));
                         r.B.CreateAlignedStore(z64, p, Align(1));
                     }
+                    emitWstoreHook(r, hp, 64, z64);
                     r.B.CreateBr(donebb);
 
                     r.B.SetInsertPoint(slowbb);
@@ -3979,6 +4000,7 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
     r.jit_mmu = opts.jit_mmu;
     r.mmu_on = opts.jit_mmu && opts.mmu_on;
     r.soft_tlb = r.mmu_on && opts.soft_tlb;
+    r.wstore_on = WStoreLog::instance().enabled();
     r.mmu_mode = opts.mmu_mode;
     r.has_tlb_state = (opts.tlb_state != nullptr);
     r.tlb_table_addr = opts.tlb_table;

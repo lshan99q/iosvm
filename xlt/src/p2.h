@@ -138,6 +138,10 @@ class P2Engine
 
     /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */
+    /* XLT_WSTORE: record one JIT fast-path store. host_addr is the host pointer
+     * the generated code just stored through; the engine maps it back to a
+     * guest PA. A no-op unless the tracer is enabled. */
+    bool wstore_fast(const void *host_addr, uint32_t size, uint64_t value);
     bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
     bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
     bool mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc);
