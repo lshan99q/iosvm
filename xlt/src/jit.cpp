@@ -10,6 +10,8 @@
  */
 #include "jit.h"
 
+#include <mutex>
+
 #include "code_cache.h"
 #include "fp.h"
 
@@ -124,8 +126,13 @@ Jit::~Jit() = default;
 
 bool Jit::init(std::string *error)
 {
-    static bool targets_initialized = false;
-    if (!targets_initialized) {
+    /* Called from every engine's init, and engines are created on their own vCPU threads
+     * concurrently (AP and SEP come up in parallel), so a plain bool check raced and the
+     * second thread called ParseCommandLineOptions again -- LLVM then aborts with
+     * "Option 'h' registered more than once". std::call_once serialises it. */
+    static std::once_flag targets_once;
+    bool targets_initialized = false;
+    std::call_once(targets_once, [&]() {
         InitializeNativeTarget();
         InitializeNativeTargetAsmPrinter();
         InitializeNativeTargetAsmParser();
@@ -137,7 +144,7 @@ bool Jit::init(std::string *error)
         cl::ParseCommandLineOptions(2, cl_args, "", nullptr, nullptr,
                                     /*LongOptionsUseDoubleDash=*/false);
         targets_initialized = true;
-    }
+    });
 
     auto jtmb = JITTargetMachineBuilder::detectHost();
     if (!jtmb) {

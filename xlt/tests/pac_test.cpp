@@ -144,7 +144,11 @@ int main()
         };
         CpuRegs regs{};
         regs.x[0] = 0x0000000f00000001ULL;
+        regs.x[1] = 0x0000000f00000011ULL; /* pacia x1, x2: Xd=x1 stays */
         regs.x[2] = 0x0000000f00000002ULL;
+        regs.x[3] = 0x0000000f00000013ULL; /* pacda x3, x4: Xd=x3 stays */
+        regs.x[5] = 0x0000000f00000015ULL; /* autia x5, x6: Xd=x5 stays */
+        regs.x[7] = 0x0000000f00000017ULL; /* autdb x7, x8: Xd=x7 stays */
         regs.x[4] = 0x0000000f00000004ULL;
         regs.x[6] = 0x0000000f00000006ULL;
         regs.x[8] = 0x0000000f00000008ULL;
@@ -161,10 +165,14 @@ int main()
         CHECK(regs.halted == 1);
         CHECK(run.hvc_calls == 1);
         CHECK(!run.yielded); /* nothing in the block may park the vCPU */
-        CHECK(regs.x[1] == regs.x[2]);  /* pacia  x1, x2 */
-        CHECK(regs.x[3] == regs.x[4]);  /* pacda  x3, x4 */
-        CHECK(regs.x[5] == regs.x[6]);  /* autia  x5, x6 */
-        CHECK(regs.x[7] == regs.x[8]);  /* autdb  x7, x8 */
+        /* Two-register PACIA/PACDA/AUTIA/AUTDB take Xn as the *modifier*: the
+         * pseudocode signs/authenticates Xd itself, so under identity PAC Xd is
+         * unchanged and the modifier must not be copied into it (M1.19: that copy
+         * put iBoot2's 0xe4fe salt into a code pointer). */
+        CHECK(regs.x[1] == 0x0000000f00000011ULL); /* pacia  x1, x2 keeps Xd */
+        CHECK(regs.x[3] == 0x0000000f00000013ULL); /* pacda  x3, x4 keeps Xd */
+        CHECK(regs.x[5] == 0x0000000f00000015ULL); /* autia  x5, x6 keeps Xd */
+        CHECK(regs.x[7] == 0x0000000f00000017ULL); /* autdb  x7, x8 keeps Xd */
         CHECK(regs.x[0] == 0x0000000f00000001ULL);  /* paciza x0 keeps Xd  */
         CHECK(regs.x[9] == 0x0000000f00000009ULL);  /* pacdza x9 keeps Xd  */
         CHECK(regs.x[17] == 0x0000000f00000011ULL); /* autiza x17 keeps Xd  */

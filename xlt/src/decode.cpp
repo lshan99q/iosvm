@@ -1797,15 +1797,20 @@ Insn decode(uint64_t pc, uint32_t word)
             return RegRef{num == 31 ? Gpr::kZr : static_cast<Gpr>(num), 64};
         };
         if (auth_op < 8) {
-            /* Modifier form: the signed/authenticated result lands in Xd, which under
-             * identity signing is simply the input pointer. */
+            /* Modifier form (PACIA Xd, Xn): the ARM pseudocode signs/authenticates
+             * X[d] itself and takes X[n] as the *modifier*, i.e. X[d] = PACIA(X[d],
+             * X[n]).  Under identity PAC the pointer bits are left alone, so Xd is
+             * unchanged.  (Reading Xn into Xd instead propagated the modifier salt
+             * into the pointer; iBoot2 signs a code pointer with `movz x17,#0xe4fe;
+             * pacia x16, x17` and then calls through it, which turned x16 into
+             * 0xe4fe and branched there.) */
             out.opcode = Opcode::kMov;
             out.mnemonic = kAuthNames[auth_op];
             out.operand_count = 2;
             out.operands[0].kind = OperandKind::kReg;
             out.operands[0].reg = gpr_ref(rd_num);
             out.operands[1].kind = OperandKind::kReg;
-            out.operands[1].reg = gpr_ref(rn_num);
+            out.operands[1].reg = gpr_ref(rd_num);
             return out;
         }
         if (auth_op <= 17 && rn_num == 31) {

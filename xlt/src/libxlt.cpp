@@ -910,9 +910,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     const char *watch_skip_env = std::getenv("XLT_WATCH_ARM_SKIP");
     const uint64_t watch_skip = watch_skip_env != nullptr ? std::strtoull(watch_skip_env, nullptr, 0)
                                                           : 0ULL;
-    bool watch_armed = watch_arm_off == std::numeric_limits<uint64_t>::max() &&
-                       watch_arm_pc == std::numeric_limits<uint64_t>::max();
-    uint64_t watch_arms = 0;
+    /* Process-static: a run slice is a short function call, so arming state must survive
+     * across slices (otherwise every slice re-arms and SKIP loses its meaning). */
+    static bool watch_armed = watch_arm_off == std::numeric_limits<uint64_t>::max() &&
+                              watch_arm_pc == std::numeric_limits<uint64_t>::max();
+    static uint64_t watch_arms = 0;
     /* M1.17: JIT block-level watch — compares x[watch_reg] before/after every compiled block and
      * prints the block that changed it (no interpreter switch, so the guest keeps its rate).
      * Arming (optional): XLT_WATCH_ARM_PC=<abs pc> or XLT_WATCH_ARM_OFF=<pc-vbar offset> with
