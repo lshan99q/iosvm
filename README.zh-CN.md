@@ -36,7 +36,7 @@ iOS 界面。不需要 macOS、不需要越狱、不需要改内核。
 | 网络（slirp / DNS / 代理） | ✅ `net-check` L1–L5 |
 | 一键生命周期（`iosvm-ctl`） | ✅ fetch / create / build / start / stop / snapshot |
 | 越狱 + Sileo（`bootstrap-jb`） | 🚧 Phase 1.5，未端到端验证 |
-| xlt 加速器 | 🚧 M1.5 bring-up（间歇跑到 `launchd`） |
+| xlt 加速器 | 🚧 M1.5 bring-up（iBoot/LLB 可执行，尚未到 `launchd`） |
 
 已端到端验证：**iOS 26.6.2 (23G90)** + cloudOS 26.4 (`23E5207q`)。iOS 27.x 同流水线。
 
