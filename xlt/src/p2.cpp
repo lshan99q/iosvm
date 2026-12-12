@@ -1061,6 +1061,82 @@ struct P2Engine::Impl {
         return 0;
     }
 
+    /* Guest store tracer: XLT_WSTORE=1 keeps the last 256 guest stores plus the
+     * last store seen for each 16 KiB page (direct-mapped).  It is dumped when
+     * the engine hits an undefined instruction, which is how an instruction
+     * abort that pages in successfully and then executes zeroes presents: if
+     * that page has no entry, the page-in never wrote it through the CPU (DMA
+     * or the guest read source is wrong); a zero-valued entry means the guest
+     * wrote zeroes; a nonzero entry with zero RAM content is a store-path bug.
+     * Device DMA writes host RAM directly and never shows up here. */
+    struct WRec {
+        uint64_t pa;
+        uint64_t val;
+        uint64_t pc;
+        uint32_t size;
+    };
+    struct WPage {
+        uint64_t base;
+        uint64_t val;
+        uint64_t pc;
+        uint32_t count;
+    };
+    static constexpr unsigned kWStoreRing = 256;
+    static constexpr unsigned kWPageSlots = 1024;
+    WRec wstore_ring[kWStoreRing] = {};
+    unsigned wstore_pos = 0;
+    WPage wpage[kWPageSlots] = {};
+
+    bool wstore_enabled()
+    {
+        static const bool enabled = std::getenv("XLT_WSTORE") != nullptr;
+        return enabled;
+    }
+
+    void wstore_note(uint64_t pa, unsigned size, uint64_t value)
+    {
+        const uint64_t pc = cur_pc != 0 ? cur_pc : regs->pc;
+        wstore_ring[wstore_pos % kWStoreRing] = WRec{pa, value, pc, size};
+        wstore_pos++;
+        WPage &p = wpage[(pa >> 14) & (kWPageSlots - 1)];
+        const uint64_t base = pa & ~0x3fffULL;
+        if (p.base == base) {
+            p.val = value;
+            p.pc = pc;
+            p.count++;
+        } else {
+            p = WPage{base, value, pc, 1};
+        }
+    }
+
+    /* Dump what the store tracer knows about one page: the per-page slot and
+     * the ring entries that landed inside it. */
+    void wstore_dump_page(const char *why, uint64_t page_pa)
+    {
+        if (!wstore_enabled() || page_pa == 0)
+            return;
+        const uint64_t base = page_pa & ~0x3fffULL;
+        const WPage &p = wpage[(page_pa >> 14) & (kWPageSlots - 1)];
+        std::fprintf(stderr,
+                     "xlt: WTRACE %s page=%016llx slot_base=%016llx slot_cnt=%u "
+                     "slot_val=%016llx slot_pc=%016llx ring_pos=%u\n",
+                     why, (unsigned long long)base, (unsigned long long)p.base, p.count,
+                     (unsigned long long)p.val, (unsigned long long)p.pc, wstore_pos);
+        unsigned hits = 0;
+        for (unsigned i = 0; i < kWStoreRing; i++) {
+            const WRec &r = wstore_ring[(wstore_pos + kWStoreRing - 1 - i) % kWStoreRing];
+            if (r.pa >= base && r.pa < base + 0x4000 && hits < 8) {
+                hits++;
+                std::fprintf(stderr,
+                             "xlt:   wring[-%u] pa=%016llx size=%u val=%016llx pc=%016llx\n", i,
+                             (unsigned long long)r.pa, r.size, (unsigned long long)r.val,
+                             (unsigned long long)r.pc);
+            }
+        }
+        std::fprintf(stderr, "xlt:   wring_hits=%u\n", hits);
+        std::fflush(stderr);
+    }
+
     void write_phys(uint64_t addr, unsigned size, uint64_t value)
     {
         if (gic_write(addr, size, value))
@@ -1069,6 +1145,8 @@ struct P2Engine::Impl {
             const uint64_t off = addr - ram_base();
             for (unsigned i = 0; i < size; i++)
                 host->ram[off + i] = static_cast<uint8_t>(value >> (8 * i));
+            if (wstore_enabled())
+                wstore_note(addr, size, value);
             return;
         }
         if (host != nullptr && host->write_mem != nullptr && is_device_window(addr, size)) {
@@ -3104,6 +3182,7 @@ struct P2Engine::Impl {
                                      k, (unsigned long long)va, (unsigned long long)pa,
                                      (unsigned)got, w);
                     }
+                    wstore_dump_page("udef", pa_f != 0 ? pa_f : pa_t);
                     udef_dumps++;
                     }
                     el_dump("udef", cur_pc);
