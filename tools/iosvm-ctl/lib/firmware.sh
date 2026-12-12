@@ -110,8 +110,8 @@ downloaded_ok() { # file size sha
   return 0
 }
 
-download_verified() { # url dest want_size want_sha
-  local url=$1 dest=$2 want_size=${3:-} want_sha=${4:-} have
+download_verified() { # url dest want_size want_sha [retries]
+  local url=$1 dest=$2 want_size=${3:-} want_sha=${4:-} retries=${5:-5} have
   mkdir -p "$(dirname "$dest")"
   [[ -n $want_size ]] || want_size=$(http_size "$url" || true)
 
@@ -135,7 +135,7 @@ download_verified() { # url dest want_size want_sha
   (( fg >= need_gb )) || die "磁盘空间不足：$(dirname "$dest") 剩 ${fg}G，需要约 ${need_gb}G"
 
   say "下载 $(basename "$dest")${want_size:+ （$(numfmt --to=iec "$want_size")）}"
-  local curl_opts=(-L --fail --retry 5 --retry-all-errors -C - --connect-timeout 20)
+  local curl_opts=(-L --fail --retry "$retries" --retry-all-errors -C - --connect-timeout 20)
   tty_ok && curl_opts+=(--progress-bar) || curl_opts+=(-sS)
   until curl "${curl_opts[@]}" -o "$dest.part" "$url"; do
     if [[ -n $want_size && $(stat -c %s "$dest.part" 2>/dev/null || echo 0) -ge $want_size ]]; then break; fi
@@ -178,13 +178,15 @@ fw_pair() { # device ios -> "ios_file<TAB>ios_url<TAB>ios_size\ncloud_file<TAB>c
 }
 
 cmd_fetch() {
-  local dev='' ios='' cloud_arg='' force=0 list=0 sha_arg=''
+  local dev='' ios='' cloud_arg='' force=0 list=0 sha_arg='' retries=5 dry=0
   while [[ $# -gt 0 ]]; do
     case $1 in
       --device) dev=$2; shift ;;
       --ios|--version) ios=$2; shift ;;
       --cloudos) cloud_arg=$2; shift ;;       # URL 或本地路径
       --sha256) sha_arg=$2; shift ;;
+      --retries) retries=$2; shift ;;
+      --dry-run) dry=1 ;;
       --force) force=1 ;;
       --list) list=1 ;;
       -h|--help) usage; exit 0 ;;
@@ -236,7 +238,23 @@ cmd_fetch() {
 
   local ios_dest=$CACHE/$ios_file
   if (( force )); then rm -f "$ios_dest" "$ios_dest.sha256-ok"; fi
-  download_verified "$ios_url" "$ios_dest" "$ios_size" "$ios_sha"
+  if (( dry )); then
+    say "dry-run：只解析计划，不下载"
+    info "IPSW ：$ios_file"
+    info "URL  ：$ios_url"
+    [[ -n $ios_sha ]] && info "sha256：$ios_sha"
+    info "目标 ：$ios_dest"
+    if [[ -s $ios_dest ]]; then info "状态 ：已缓存"; else info "状态 ：需下载（${ios_size:-未知大小}）"; fi
+    if [[ -n $cloud_arg ]]; then
+      info "cloudOS：$CACHE/$(basename "$cloud_arg")（本地/URL：$cloud_arg）"
+    elif [[ -n $cloud_url ]]; then
+      info "cloudOS：$CACHE/$cloud_file  $cloud_url"
+    else
+      info "cloudOS：由缓存决定（create 时复用）"
+    fi
+    return 0
+  fi
+  download_verified "$ios_url" "$ios_dest" "$ios_size" "$ios_sha" "$retries"
 
   # cloudOS
   local cloud_dest=''
