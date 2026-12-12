@@ -1693,8 +1693,8 @@ struct P2Engine::Impl {
             (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
         /* Entries are tagged with their ASID so an address-space switch only has to
          * change this word instead of flushing the whole table. */
-        soft_tlb->asid_shift = (asid_for_va(0) << 52);
-        soft_tlb->asid_shift_hi = (asid_for_va(~0ULL) << 52);
+        soft_tlb->asid_shift = ((asid_for_va(0) & 0xffffULL) << kSoftTlbAsidShift);
+        soft_tlb->asid_shift_hi = ((asid_for_va(~0ULL) & 0xffffULL) << kSoftTlbAsidShift);
     }
 
     void bump_tlb_epoch()
@@ -1703,6 +1703,14 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
+    }
+
+    /* Rebuild the full VA a SoftTLB tag stands for: the bits above the 48-bit VA space are
+     * sign extension, so a tag whose bit 47 is set denotes a kernel (negative) address. */
+    static uint64_t soft_tlb_tag_va(uint64_t tag)
+    {
+        const uint64_t page = tag & kSoftTlbVaMask;
+        return (page & (1ULL << (kSoftTlbVaBits - 1))) != 0 ? (page | ~kSoftTlbVaMask) : page;
     }
 
     /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
@@ -1717,16 +1725,15 @@ struct P2Engine::Impl {
         }
         if (soft_tlb == nullptr)
             return;
-        const uint64_t half_mask = high_half ? (1ULL << 51) : 0ULL;
         for (unsigned m = 0; m < 3; m++) {
             for (auto &e : soft_tlb->tables[m]) {
                 auto drop = [&](uint64_t &tag) {
                     if (tag == kSoftTlbInvalid)
                         return;
-                    const uint64_t va_page = tag & 0x000fffffffff000ULL;
-                    if (((va_page & half_mask) != 0) != high_half)
+                    const uint64_t va_page = soft_tlb_tag_va(tag);
+                    if (((va_page >> 63) != 0) != high_half)
                         return;
-                    if (!all_asids && (tag >> 52) != asid)
+                    if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
                     tag = kSoftTlbInvalid;
                     soft_tlb->tlb_selective++;
@@ -1755,9 +1762,9 @@ struct P2Engine::Impl {
             auto drop = [&](uint64_t &tag) {
                 if (tag == kSoftTlbInvalid)
                     return;
-                if ((tag & 0x000fffffffff000ULL) != (va_page & 0x000fffffffff000ULL))
+                if ((tag & kSoftTlbVaMask) != (va_page & kSoftTlbVaMask))
                     return;
-                if (!all_asids && (tag >> 52) != asid)
+                if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                     return;
                 tag = kSoftTlbInvalid;
                 soft_tlb->tlb_selective++;
@@ -1778,7 +1785,7 @@ struct P2Engine::Impl {
         for (unsigned m = 0; m < 3; m++) {
             for (auto &e : soft_tlb->tables[m]) {
                 auto drop = [&](uint64_t &tag) {
-                    if (tag == kSoftTlbInvalid || (tag >> 52) != asid)
+                    if (tag == kSoftTlbInvalid || (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
                     tag = kSoftTlbInvalid;
                     soft_tlb->tlb_selective++;
@@ -1828,10 +1835,10 @@ struct P2Engine::Impl {
                 auto drop = [&](uint64_t &tag) {
                     if (tag == kSoftTlbInvalid)
                         return;
-                    const uint64_t va_page = tag & 0x000fffffffff000ULL;
+                    const uint64_t va_page = soft_tlb_tag_va(tag);
                     if (va_page < base || va_page >= end)
                         return;
-                    if (!all_asids && (tag >> 52) != asid)
+                    if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
                     tag = kSoftTlbInvalid;
                     soft_tlb->tlb_selective++;
@@ -1929,16 +1936,17 @@ struct P2Engine::Impl {
         if (pa_page < host->ram_base || pa_page - host->ram_base + kPageSize > host->ram_size)
             return;
         const uint64_t va_page = va & ~0xfffULL;
-        /* ASID lives in bits 63:52 of the tag. 52-bit VAs cannot use the tagged table. */
-        if ((va_page >> 52) != 0)
+        /* A 52-bit-VA (LVA) guest leaves no room for the ASID above the page number. */
+        if (va_bits_for((va >> 63) != 0) > kSoftTlbVaBits)
             return;
-        const uint64_t asid_bits = asid_for_va(va_page) << 52;
+        const uint64_t asid_bits = (asid_for_va(va_page) & 0xffffULL) << kSoftTlbAsidShift;
         const intptr_t addend = reinterpret_cast<intptr_t>(host->ram) +
                                 static_cast<intptr_t>(pa_page - host->ram_base) -
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
-        e.tag_r = can_r ? (va_page | asid_bits) : kSoftTlbInvalid;
-        e.tag_w = can_w ? (va_page | asid_bits) : kSoftTlbInvalid;
+        const uint64_t va_tag = va_page & kSoftTlbVaMask;
+        e.tag_r = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        e.tag_w = can_w ? (va_tag | asid_bits) : kSoftTlbInvalid;
         e.addend = static_cast<int64_t>(addend);
         e.gen = soft_tlb->tlb_epoch;
         soft_tlb->tlb_fills++;

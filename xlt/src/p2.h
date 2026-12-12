@@ -35,6 +35,14 @@ constexpr uint32_t kSoftTlbBits = 11;
 constexpr uint32_t kSoftTlbEntries = 1u << kSoftTlbBits;
 constexpr uint64_t kSoftTlbMask = kSoftTlbEntries - 1;
 constexpr uint64_t kSoftTlbInvalid = 1ULL; /* low bit 1 never matches a 4 KiB aligned va_page */
+/* Tag layout: bits 47:0 hold the page-aligned VA (the 48-bit VA space the guests use),
+ * bits 63:48 the ASID of the TTBR half that owns the translation.  Kernel VAs are
+ * sign-extended to 64 bits, so the bits above 47 are implied by the VA's own sign bit
+ * and must be masked off before they reach the tag.  A 52-bit-VA (LVA) guest has no room
+ * for the ASID above the page number and keeps using the slow path. */
+constexpr unsigned kSoftTlbVaBits = 48;
+constexpr uint64_t kSoftTlbVaMask = (1ULL << kSoftTlbVaBits) - 1ULL;
+constexpr unsigned kSoftTlbAsidShift = 48;
 
 struct alignas(32) JitTlbEntry {
     uint64_t tag_r = kSoftTlbInvalid;

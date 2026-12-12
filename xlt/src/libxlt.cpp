@@ -1619,10 +1619,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         reclaim_stale_epochs(impl_->p2->code_epoch());
         impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
         impl_->cache_stats.live_modules = impl_->jit->live_modules();
-        impl_->cache_stats.softtlb_hits = impl_->soft_tlb->tlb_hits;
-        impl_->cache_stats.softtlb_misses = impl_->soft_tlb->tlb_misses;
-        impl_->cache_stats.softtlb_fills = impl_->soft_tlb->tlb_fills;
-        impl_->cache_stats.softtlb_flushes = impl_->soft_tlb->tlb_flushes;
+        /* The Inline SoftTLB state is created with the first vCPU; a slice that runs before
+         * any vCPU was added (or an engine driven through the C ABI only) must not fault
+         * while reporting statistics. */
+        if (impl_->soft_tlb != nullptr) {
+            impl_->cache_stats.softtlb_hits = impl_->soft_tlb->tlb_hits;
+            impl_->cache_stats.softtlb_misses = impl_->soft_tlb->tlb_misses;
+            impl_->cache_stats.softtlb_fills = impl_->soft_tlb->tlb_fills;
+            impl_->cache_stats.softtlb_flushes = impl_->soft_tlb->tlb_flushes;
+        }
         impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
         impl_->jit->flush_disk_cache();
         impl_->cache_stats.disk_cache_hits = impl_->jit->disk_cache_hits();

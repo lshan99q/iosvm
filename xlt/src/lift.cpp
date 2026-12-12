@@ -111,7 +111,7 @@ struct Region {
     Value *ram_base = nullptr;
     Value *tlb_base = nullptr;
     Value *tlb_epoch = nullptr;
-    /* Current ASID << 52 for each TTBR half; the SoftTLB tag carries the half's ASID so a
+    /* Current ASID << 48 for each TTBR half; the SoftTLB tag carries the half's ASID so a
      * process switch (ASID change) does not have to flush the other half. */
     Value *asid_lo = nullptr;
     Value *asid_hi = nullptr;
@@ -952,10 +952,22 @@ Value *select_asid_bits(Region &r, Value *addr)
     return r.B.CreateSelect(is_hi, r.asid_hi, r.asid_lo);
 }
 
+/* Build the SoftTLB tag a probe must compare against: the page-aligned VA limited to the
+ * 48-bit VA space (the bits above it are sign extension of the same address) ORed with the
+ * ASID of the TTBR half that owns the VA, in bits 63:48. */
+Value *softTlbCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va_page = nullptr)
+{
+    Value *tag = r.B.CreateAnd(buildCmpTag(r, addr, span_bytes, out_va_page), c64(r, kSoftTlbVaMask));
+    if (r.asid_lo != nullptr)
+        tag = r.B.CreateOr(tag, select_asid_bits(r, addr));
+    return tag;
+}
+
 /* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
  * Returns (hit_i1, entry_ptr, va_page). */
 std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned span_bytes,
-                                                       bool is_write, bool notify_exclusive)
+                                                       bool is_write, bool notify_exclusive,
+                                                       Value **out_tag = nullptr)
 {
     Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
     Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
@@ -965,9 +977,9 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
     Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
     Value *va_page = nullptr;
-    Value *cmp_tag = buildCmpTag(r, addr, span_bytes, &va_page);
-    if (r.asid_lo != nullptr)
-        cmp_tag = r.B.CreateOr(cmp_tag, select_asid_bits(r, addr));
+    Value *cmp_tag = softTlbCmpTag(r, addr, span_bytes, &va_page);
+    if (out_tag != nullptr)
+        *out_tag = cmp_tag;
     Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
     if (is_write && notify_exclusive) {
         GlobalVariable *active = externSym(r, "xlt_excl_active", i32T(r));
@@ -986,13 +998,15 @@ Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr
             Value *hit = nullptr;
             Value *ent = nullptr;
             Value *va_page = nullptr;
+            Value *cmp_tag = nullptr;
             if (cached != nullptr) {
                 /* P3.5 intra-BB SoftTLB probe dedup: verify same 4 KiB page + no cross-page
                  * and reuse the already-validated host addend without touching JitTlbEntry. */
-                Value *cmp_tag = buildCmpTag(r, addr, size);
+                cmp_tag = softTlbCmpTag(r, addr, size);
                 hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
             } else {
-                std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size, false, false);
+                std::tie(hit, ent, va_page) =
+                    emitSoftTlbProbe(r, addr, size, false, false, &cmp_tag);
             }
             BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
             BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
@@ -1034,7 +1048,7 @@ Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr
             phi->addIncoming(slow_val, slowbb);
             if (cached == nullptr && base_key != nullptr) {
                 PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
-                c_page->addIncoming(va_page, fastbb);
+                c_page->addIncoming(cmp_tag, fastbb);
                 c_page->addIncoming(c64(r, kSoftTlbInvalid), slowbb);
                 PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
                 c_add->addIncoming(addend, fastbb);
@@ -1099,12 +1113,13 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             Value *hit = nullptr;
             Value *ent = nullptr;
             Value *va_page = nullptr;
+            Value *cmp_tag = nullptr;
             if (cached != nullptr) {
-                Value *cmp_tag = buildCmpTag(r, addr, size);
+                cmp_tag = softTlbCmpTag(r, addr, size);
                 hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
             } else {
                 std::tie(hit, ent, va_page) =
-                    emitSoftTlbProbe(r, addr, size, true, notify_exclusive);
+                    emitSoftTlbProbe(r, addr, size, true, notify_exclusive, &cmp_tag);
             }
             BasicBlock *fastbb = BasicBlock::Create(r.C, "tlb.fast", r.F);
             BasicBlock *slowbb = BasicBlock::Create(r.C, "tlb.slow", r.F);
@@ -1141,7 +1156,7 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             r.B.SetInsertPoint(donebb);
             if (cached == nullptr && base_key != nullptr && notify_exclusive) {
                 PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
-                c_page->addIncoming(va_page, fastbb);
+                c_page->addIncoming(cmp_tag, fastbb);
                 c_page->addIncoming(c64(r, kSoftTlbInvalid), slowbb);
                 PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
                 c_add->addIncoming(addend, fastbb);
@@ -1213,11 +1228,13 @@ std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size,
         Value *hit = nullptr;
         Value *ent = nullptr;
         Value *va_page = nullptr;
+        Value *cmp_tag = nullptr;
         if (cached != nullptr) {
-            Value *cmp_tag = buildCmpTag(r, addr, size * 2);
+            cmp_tag = softTlbCmpTag(r, addr, size * 2);
             hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
         } else {
-            std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size * 2, false, false);
+            std::tie(hit, ent, va_page) =
+                emitSoftTlbProbe(r, addr, size * 2, false, false, &cmp_tag);
         }
         BasicBlock *fastbb = BasicBlock::Create(r.C, "tlbp.fast", r.F);
         BasicBlock *slowbb = BasicBlock::Create(r.C, "tlbp.slow", r.F);
@@ -1272,7 +1289,7 @@ std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size,
         p1->addIncoming(sv1, slow2bb);
         if (cached == nullptr && base_key != nullptr) {
             PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
-            c_page->addIncoming(va_page, fastbb);
+            c_page->addIncoming(cmp_tag, fastbb);
             c_page->addIncoming(c64(r, kSoftTlbInvalid), slow2bb);
             PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
             c_add->addIncoming(addend, fastbb);
@@ -1295,11 +1312,13 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
         Value *hit = nullptr;
         Value *ent = nullptr;
         Value *va_page = nullptr;
+        Value *cmp_tag = nullptr;
         if (cached != nullptr) {
-            Value *cmp_tag = buildCmpTag(r, addr, size * 2);
+            cmp_tag = softTlbCmpTag(r, addr, size * 2);
             hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
         } else {
-            std::tie(hit, ent, va_page) = emitSoftTlbProbe(r, addr, size * 2, true, true);
+            std::tie(hit, ent, va_page) =
+                emitSoftTlbProbe(r, addr, size * 2, true, true, &cmp_tag);
         }
         BasicBlock *fastbb = BasicBlock::Create(r.C, "tlbp.fast", r.F);
         BasicBlock *slowbb = BasicBlock::Create(r.C, "tlbp.slow", r.F);
@@ -1344,7 +1363,7 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
         r.B.SetInsertPoint(donebb);
         if (cached == nullptr && base_key != nullptr) {
             PHINode *c_page = r.B.CreatePHI(i64T(r), 2, "stlb.pg");
-            c_page->addIncoming(va_page, fastbb);
+            c_page->addIncoming(cmp_tag, fastbb);
             c_page->addIncoming(c64(r, kSoftTlbInvalid), slow2bb);
             PHINode *c_add = r.B.CreatePHI(i64T(r), 2, "stlb.add");
             c_add->addIncoming(addend, fastbb);
