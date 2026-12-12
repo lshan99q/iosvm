@@ -189,6 +189,13 @@ class P2Engine
     /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
     void set_slice_mode(bool enabled);
     bool take_wfi_yield();
+    /* Guest PC of the WFI that parked the vCPU (0 when none): the dispatcher resumes at that
+     * instruction so a parked vCPU re-executes only its wait, not the whole dispatch block. */
+    uint64_t wfi_resume_pc() const;
+    /* WFE is a pure yield (TCG: HELPER(yield) -> EXCP_YIELD): it must not rewind the PC and
+     * must not park the vCPU the way WFI does.  Reported separately so the dispatcher can
+     * hand the host thread back without re-executing the WFE. */
+    bool take_wfe_yield();
     /* Per-vCPU architectural state that must never be shared between slices: the exclusive
      * monitor (keyed by PA) and the event register used by SEV/WFE. */
     xlt::ExclusiveMonitor &excl();

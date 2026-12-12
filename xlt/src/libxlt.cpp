@@ -1066,6 +1066,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         };
 
         bool diag_halted = false;
+        /* WFE back-off: consecutive yields before a short sleep (env override for tuning). */
+        static const unsigned wfe_backoff = [] {
+            const char *v = std::getenv("XLT_WFE_BACKOFF");
+            const long n = v != nullptr ? std::strtol(v, nullptr, 0) : 64;
+            return static_cast<unsigned>(n > 0 ? n : 1);
+        }();
+        unsigned wfe_yields = 0;
         /* XLT_DISP_PROF: default-off per-segment dispatch timing (M1.13 throughput work). */
         const bool disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
         uint64_t prof_pre = 0, prof_call = 0, prof_post = 0, prof_loop_ts = 0;
@@ -1126,8 +1133,25 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 continue;
             }
             if (slice_reason != nullptr && impl_->p2->take_wfi_yield()) {
-                regs->pc = pc;
+                /* WFI: the vCPU is idle, so re-execute the wait on the next slice.  Resume at
+                 * the wait instruction itself (TCG re-executes only the WFI), not at the block
+                 * start: replaying the whole block would re-run its loads/stores and vpiop
+                 * polls, which is exactly the SEP-ROM livelock this work fixes. */
+                const uint64_t wait_pc = impl_->p2->wfi_resume_pc();
+                regs->pc = wait_pc != 0 ? wait_pc : pc;
                 *slice_reason = kSliceWfi;
+                break;
+            }
+            if (slice_reason != nullptr && impl_->p2->take_wfe_yield()) {
+                /* WFE is a pure yield (TCG HELPER(yield) -> EXCP_YIELD): the PC already points
+                 * past the wait and no state parks the vCPU.  Bounded back-off keeps a polling
+                 * guest from pinning the host thread while it waits for its mailbox. */
+                *slice_reason = kSliceWfe;
+                if (++wfe_yields >= wfe_backoff) {
+                    wfe_yields = 0;
+                    const struct timespec delay = {0, 200000};
+                    nanosleep(&delay, nullptr);
+                }
                 break;
             }
             if (impl_->p2->has_illegal_state()) {

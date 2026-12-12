@@ -590,6 +590,10 @@ struct P2Engine::Impl {
     bool event_flag = false;
     uint64_t tlb_epoch_local = 0;
     bool wfi_stalled = false;
+    bool wfe_stalled = false;
+    uint64_t wfi_pc = 0;
+    uint64_t wfe_pc = 0;
+    bool wait_is_wfe = false;
     bool off_requested = false;
 
     /* M1.5c Apple guarded world (apple-virt HVC ABI). gxf_regs mirrors the AppleVirtVReg
@@ -2250,6 +2254,55 @@ struct P2Engine::Impl {
                          ec, iss, (unsigned long long)trap_pc, current_el(),
                          (unsigned long long)spsr, (unsigned long long)elr, in_exception ? 1 : 0,
                          (unsigned long long)regs->sp);
+        /* XLT_EXC_REGS=1: full register file on every exception (default off).  Optionally
+         * restricted with XLT_EXC_REGS_PC=<pc> to the exceptions taken at/for that PC, so a
+         * 76k-exception boot does not flood stderr. */
+        if (getenv("XLT_EXC_REGS") != nullptr) {
+            const char *pc_env = getenv("XLT_EXC_REGS_PC");
+            const bool want = pc_env == nullptr || std::strtoull(pc_env, nullptr, 0) == trap_pc ||
+                              std::strtoull(pc_env, nullptr, 0) == elr;
+            if (want) {
+                std::fprintf(stderr,
+                             "xlt: EXCREGS cpu=%u ec=%x iss=%x trap_pc=%llx far=%llx from_el=%u "
+                             "pstate=%08x elr=%llx spsr=%llx vbar=%llx tcr=%llx ttbr0=%llx "
+                             "ttbr1=%llx sctlr=%llx sp=%llx in_exc=%d\n",
+                             cpu_index, ec, iss, (unsigned long long)trap_pc,
+                             (unsigned long long)fault_addr, current_el(), pstate,
+                             (unsigned long long)elr, (unsigned long long)spsr,
+                             (unsigned long long)vbar, (unsigned long long)tcr,
+                             (unsigned long long)ttbr0, (unsigned long long)ttbr1,
+                             (unsigned long long)sctlr, (unsigned long long)regs->sp,
+                             in_exception ? 1 : 0);
+                std::fprintf(stderr,
+                             "xlt: EXCREGS   x0=%016llx x1=%016llx x2=%016llx x3=%016llx "
+                             "x4=%016llx x5=%016llx x6=%016llx x7=%016llx\n",
+                             (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                             (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                             (unsigned long long)regs->x[4], (unsigned long long)regs->x[5],
+                             (unsigned long long)regs->x[6], (unsigned long long)regs->x[7]);
+                std::fprintf(stderr,
+                             "xlt: EXCREGS   x8=%016llx x9=%016llx x10=%016llx x11=%016llx "
+                             "x12=%016llx x13=%016llx x14=%016llx x15=%016llx\n",
+                             (unsigned long long)regs->x[8], (unsigned long long)regs->x[9],
+                             (unsigned long long)regs->x[10], (unsigned long long)regs->x[11],
+                             (unsigned long long)regs->x[12], (unsigned long long)regs->x[13],
+                             (unsigned long long)regs->x[14], (unsigned long long)regs->x[15]);
+                std::fprintf(stderr,
+                             "xlt: EXCREGS   x16=%016llx x17=%016llx x18=%016llx x19=%016llx "
+                             "x20=%016llx x21=%016llx x22=%016llx x23=%016llx\n",
+                             (unsigned long long)regs->x[16], (unsigned long long)regs->x[17],
+                             (unsigned long long)regs->x[18], (unsigned long long)regs->x[19],
+                             (unsigned long long)regs->x[20], (unsigned long long)regs->x[21],
+                             (unsigned long long)regs->x[22], (unsigned long long)regs->x[23]);
+                std::fprintf(stderr,
+                             "xlt: EXCREGS   x24=%016llx x25=%016llx x26=%016llx x27=%016llx "
+                             "x28=%016llx x29=%016llx x30=%016llx\n",
+                             (unsigned long long)regs->x[24], (unsigned long long)regs->x[25],
+                             (unsigned long long)regs->x[26], (unsigned long long)regs->x[27],
+                             (unsigned long long)regs->x[28], (unsigned long long)regs->x[29],
+                             (unsigned long long)regs->x[30]);
+            }
+        }
         if (in_exception) {
             /* A second exception while the first one is still being handled is the
              * signature of a faulting vector entry: re-entering the vector is what
@@ -3571,9 +3624,16 @@ struct P2Engine::Impl {
                     /* Wake from WFI/WFE without taking an exception. */
                     at_block_start = true;
                 } else if (slice_mode) {
-                    /* Cooperative SMP: an idle vCPU must hand the host thread back to the
-                     * scheduler instead of sleeping inside its slice. */
-                    wfi_stalled = true;
+                    /* Cooperative SMP: hand the host thread back to the scheduler.  WFI parks
+                     * the vCPU (the dispatcher rewinds to re-execute it); WFE only yields
+                     * (TCG EXCP_YIELD), so it must not rewind and not park. */
+                    if (wait_is_wfe) {
+                        wfe_stalled = true;
+                        wfe_pc = cur_pc;
+                    } else {
+                        wfi_stalled = true;
+                        wfi_pc = cur_pc;
+                    }
                     *executed = count;
                     return 0;
                 } else {
@@ -3917,7 +3977,13 @@ struct P2Engine::Impl {
                 timer_update();
             if (!take_pending_interrupt() && !wake_event_pending()) {
                 if (slice_mode) {
-                    wfi_stalled = true;
+                    if (wait_is_wfe) {
+                        wfe_stalled = true;
+                        wfe_pc = cur_pc;
+                    } else {
+                        wfi_stalled = true;
+                        wfi_pc = cur_pc;
+                    }
                 } else {
                     struct timespec delay = {0, 1000000};
                     nanosleep(&delay, nullptr);
@@ -4188,6 +4254,7 @@ bool P2Engine::halt_requested() const
 void P2Engine::clear_wfi_stall()
 {
     impl_->wfi_stalled = false;
+    impl_->wfe_stalled = false;
     impl_->wait_yield = false;
 }
 
@@ -4627,10 +4694,22 @@ int P2Engine::handle_hypercall(CpuRegs *regs, uint32_t imm, uint64_t pc, bool is
     return -1;
 }
 
+uint64_t P2Engine::wfi_resume_pc() const
+{
+    return impl_->wfi_pc;
+}
+
 bool P2Engine::take_wfi_yield()
 {
     const bool stalled = impl_->wfi_stalled;
     impl_->wfi_stalled = false;
+    return stalled;
+}
+
+bool P2Engine::take_wfe_yield()
+{
+    const bool stalled = impl_->wfe_stalled;
+    impl_->wfe_stalled = false;
     return stalled;
 }
 
@@ -4677,6 +4756,7 @@ void P2Engine::reset_for_cpu_on()
     s.in_exception = false;
     s.wait_yield = false;
     s.wfi_stalled = false;
+    s.wfe_stalled = false;
     s.excl.clear();
     s.event_flag = false;
     s.timer_active = false;
@@ -5261,6 +5341,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     case Opcode::kWfi:
         wait_yield = true;
+        wait_is_wfe = false;
         return true;
     case Opcode::kWfe:
         /* WFE only waits when the event register is clear; SEV/SEVL (or a wake-up from the
@@ -5270,6 +5351,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return true;
         }
         wait_yield = true;
+        wait_is_wfe = true;
         return true;
     case Opcode::kSev:
         /* SEV signals the event register of every PE in the system. */

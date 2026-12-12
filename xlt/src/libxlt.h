@@ -208,8 +208,9 @@ struct CodeCacheStats {
 enum SliceReason : int {
     kSliceHalted = 0, /* the vCPU halted (or PSCI CPU_OFF parked it) */
     kSliceBudget = 1, /* the instruction budget for this slice expired */
-    kSliceWfi = 2,    /* WFI/WFE with no pending IRQ: the vCPU is idle */
+    kSliceWfi = 2,    /* WFI with no pending IRQ: the vCPU is idle (PC is re-executed) */
     kSliceOff = 3,    /* PSCI CPU_OFF: the vCPU is powered down */
+    kSliceWfe = 4,    /* WFE yield (TCG EXCP_YIELD): PC already advanced, just hand back */
 };
 
 /* A host-neutral translation engine over one flat guest RAM window. */

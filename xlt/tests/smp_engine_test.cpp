@@ -217,7 +217,10 @@ void test_wfe_sev()
 
     std::string error;
     CHECK(step(m.a, &error) == 0); /* WFE */
-    CHECK(m.a->take_wfi_yield());
+    /* M1.15: WFE is a yield, not a WFI park -- it reports its own stall so a polling guest
+     * does not replay the block. */
+    CHECK(m.a->take_wfe_yield());
+    CHECK(!m.a->take_wfi_yield());
     CHECK(!m.a->consume_event());
 
     /* A broadcast from another vCPU (here: the scheduler) resumes the CPU. */
