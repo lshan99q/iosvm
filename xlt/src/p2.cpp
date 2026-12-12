@@ -390,6 +390,54 @@ struct P2Engine::Impl {
         static const bool enabled = std::getenv("XLT_EXC_LOG") != nullptr;
         return enabled;
     }
+    /* EL/SPSel transition trace (XLT_EL_TRACE): a small ring of exception,
+     * ERET, IRQ and SPSR/ELR writes.  When a synchronous exception is taken at
+     * EL1 with an EL0 PC (the "SP1 selected" guest panic), the ring shows how
+     * the vCPU got there. */
+    static bool el_trace_enabled()
+    {
+        static const bool enabled = std::getenv("XLT_EL_TRACE") != nullptr;
+        return enabled;
+    }
+    struct ElRec {
+        const char *ev;
+        uint64_t a, b, c, d;
+    };
+    static constexpr unsigned kElRing = 64;
+    ElRec el_ring[kElRing] = {};
+    unsigned el_ring_pos = 0;
+    unsigned el_dumps = 0;
+    unsigned udef_dumps = 0;
+    void el_note(const char *ev, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0)
+    {
+        if (!el_trace_enabled())
+            return;
+        el_ring[el_ring_pos % kElRing] = ElRec{ev, a, b, c, d};
+        el_ring_pos++;
+    }
+    void el_dump(const char *why, uint64_t pc)
+    {
+        if (!el_trace_enabled())
+            return;
+        std::fprintf(stderr,
+                     "xlt: ELTRACE why=%s cpu=%u pc=%016llx el=%u spsel=%u pstate=%016llx "
+                     "elr=%016llx spsr=%016llx in_exc=%u sp=%016llx sp_el0=%016llx "
+                     "sp_el1=%016llx\n",
+                     why, cpu_index, (unsigned long long)pc, current_el(), uses_sp_elx(),
+                     (unsigned long long)pstate, (unsigned long long)elr,
+                     (unsigned long long)spsr, (unsigned)in_exception,
+                     (unsigned long long)regs->sp, (unsigned long long)sp_el0,
+                     (unsigned long long)sp_el1);
+        const unsigned n = el_ring_pos < kElRing ? el_ring_pos : kElRing;
+        for (unsigned i = 0; i < n; i++) {
+            const ElRec &r = el_ring[(el_ring_pos + kElRing - 1 - i) % kElRing];
+            std::fprintf(stderr, "xlt:   el[-%u] %s a=%016llx b=%016llx c=%016llx d=%016llx\n",
+                         i, r.ev, (unsigned long long)r.a, (unsigned long long)r.b,
+                         (unsigned long long)r.c, (unsigned long long)r.d);
+        }
+        std::fflush(stderr);
+    }
+
     uint64_t nested_pc = 0;
     uint32_t nested_ec = 0;
     unsigned nested_repeats = 0;
@@ -1701,6 +1749,19 @@ struct P2Engine::Impl {
             std::fprintf(stderr, "\n");
             exc_dump_count++;
         }
+        if (el_trace_enabled()) {
+            el_note("exc", (static_cast<uint64_t>(ec) << 32) | iss, trap_pc, elr, spsr);
+            /* The guest panic signature: a synchronous exception taken with
+             * SP1 selected (EL1h) whose faulting PC is an EL0 address. */
+            if (current_el() != 0 && trap_pc < 0x8000000000ULL && el_dumps < 4) {
+                el_dumps++;
+                std::fprintf(stderr,
+                             "xlt: EL1-USER-PC ec=%x iss=%x trap_pc=%016llx far=%016llx\n", ec,
+                             iss, (unsigned long long)trap_pc,
+                             (unsigned long long)(set_far ? fault_addr : far));
+                el_dump("el1-user-pc", trap_pc);
+            }
+        }
         if (in_exception) {
             /* A second exception while the first one is still in flight is
              * legal when the guest has already saved its ELR/SPSR frame: XNU's
@@ -1883,6 +1944,7 @@ struct P2Engine::Impl {
         }
         irq_ring[irq_ring_pos % 8] = IrqRec{intid, from_el, regs->pc, spsr = pack_spsr()};
         irq_ring_pos++;
+        el_note("irq", intid, regs->pc, from_el, pack_spsr());
         in_exception = true;
         in_exc_kind = 1;
         irq_seq++;
@@ -2042,10 +2104,17 @@ struct P2Engine::Impl {
             uint64_t pa = 0;
             uint32_t fsc = 0;
             if (!translate(pc + i, false, true, &pa, &fsc)) {
+                el_note("fetch-fault", pc + i, fsc, elr, spsr);
                 deliver_fault(true, pc, pc + i, false, fsc);
                 return false;
             }
-            read_phys(pa, 1, &bytes[i]);
+            if (!read_phys(pa, 1, &bytes[i])) {
+                std::fprintf(stderr,
+                             "xlt: BADFETCH pc=%016llx pa=%016llx el=%u pstate=%016llx\n",
+                             (unsigned long long)(pc + i), (unsigned long long)pa, current_el(),
+                             (unsigned long long)pstate);
+                el_note("badfetch", pc + i, pa, elr, spsr);
+            }
         }
         *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
                 (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
@@ -2171,6 +2240,7 @@ struct P2Engine::Impl {
         const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
                              (saved & 0xfu) == 1u;
         if (illegal) {
+            el_note("eret-illegal", saved, elr, cur_el, pstate);
             /* Illegal return: keep EL/SP selection, restore only NZCV and DAIF, set IL.
              * The next instruction fetch raises EC=0x0e before it executes. */
             pstate = (pstate & ~(0x3c0u | (1u << 20))) | (saved & 0x3c0u) | (1u << 20);
@@ -2193,6 +2263,9 @@ struct P2Engine::Impl {
         regs->pc = elr;
         in_exception = false;
         nested_repeats = 0;
+        el_note("eret", saved, elr, cur_el, target_el);
+        if (target_el != 0)
+            el_note("eret-to-el1", saved, elr, cur_el, 0);
     }
 
     bool sysreg_read(uint32_t reg, uint64_t *value) const
@@ -2463,11 +2536,13 @@ struct P2Engine::Impl {
             return true;
         case 0xc201:
             elr = value;
+            el_note("msr-elr", value, cur_pc, 0, 0);
             return true;
         case 0xc200:
             /* SPSR carries NZCV: XNU's syscall-error path sets PSR64_CF in the
              * saved SPSR and expects ERET to restore it into PSTATE.C. */
             spsr = value & (static_cast<uint64_t>(kPstateMask) | 0xf0000000ULL);
+            el_note("msr-spsr", value, spsr, cur_pc, 0);
             return true;
         case 0xc208:
             sp_el0 = value;
@@ -2984,6 +3059,55 @@ struct P2Engine::Impl {
         const Insn insn = decode(cur_pc, word);
         if (insn.unsupported) {
             if (insn.undefined_encoding) {
+                if (el_trace_enabled()) {
+                    std::fprintf(stderr,
+                                 "xlt: UDEF pc=%016llx word=%08x el=%u pstate=%016llx "
+                                 "elr=%016llx spsr=%016llx in_exc=%u irq_seq=%u\n",
+                                 (unsigned long long)cur_pc, word, current_el(),
+                                 (unsigned long long)pstate, (unsigned long long)elr,
+                                 (unsigned long long)spsr, (unsigned)in_exception,
+                                 (unsigned)irq_seq);
+                    if (udef_dumps < 8) {
+                        uint64_t pa_t = 0, pa_f = 0;
+                        uint32_t f_t = 0, f_f = 0;
+                        WalkExtra xt{}, xf{};
+                        const bool ok_t = translate(cur_pc, false, true, &pa_t, &f_t, -1, &xt, true);
+                        const bool ok_f = translate(cur_pc, false, true, &pa_f, &f_f, -1, &xf, false);
+                        std::fprintf(stderr,
+                                     "xlt: TLBCHK pc=%016llx tlb_ok=%d tlb_pa=%016llx fsc_t=%x "
+                                     "fresh_ok=%d fresh_pa=%016llx fsc_f=%x\n",
+                                     (unsigned long long)cur_pc, ok_t ? 1 : 0,
+                                     (unsigned long long)pa_t, f_t, ok_f ? 1 : 0,
+                                     (unsigned long long)pa_f, f_f);
+                        if (ok_f) {
+                            uint8_t r[4] = {0, 0, 0, 0};
+                            read_phys(pa_f, 4, r);
+                            std::fprintf(stderr, "xlt:   fresh word=%08x\n",
+                                         (unsigned)r[0] | ((unsigned)r[1] << 8) |
+                                             ((unsigned)r[2] << 16) | ((unsigned)r[3] << 24));
+                        }
+
+                    for (int k = -4; k <= 4; k++) {
+                        uint64_t pa = 0;
+                        uint32_t fsc = 0;
+                        const uint64_t va = cur_pc + (uint64_t)(int64_t)(k * 4);
+                        if (!translate(va, false, true, &pa, &fsc)) {
+                            std::fprintf(stderr, "xlt:   udef[%+d] va=%016llx <no xlate fsc=%x>\n",
+                                         k, (unsigned long long)va, fsc);
+                            continue;
+                        }
+                        uint8_t raw[4] = {0, 0, 0, 0};
+                        const size_t got = read_phys(pa, 4, raw);
+                        const uint32_t w = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                           ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                        std::fprintf(stderr, "xlt:   udef[%+d] va=%016llx pa=%016llx got=%u w=%08x\n",
+                                     k, (unsigned long long)va, (unsigned long long)pa,
+                                     (unsigned)got, w);
+                    }
+                    udef_dumps++;
+                    }
+                    el_dump("udef", cur_pc);
+                }
                 take_exception(0x00, 0, cur_pc, 0, false);
                 return 0;
             }
