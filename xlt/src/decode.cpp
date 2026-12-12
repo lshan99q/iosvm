@@ -1710,6 +1710,40 @@ Insn decode(uint64_t pc, uint32_t word)
         out.trap = true;
         return out;
     }
+    /* FEAT_LRCPC load-acquire RCpc: LDAPRB (size 0), LDAPRH (size 1) and LDAPR
+     * (size 2 = 32-bit, size 3 = 64-bit destination).  capstone 4.0.2 predates
+     * the feature and reports the encodings as undefined, so decode from the
+     * encoding.  The access itself is a plain load with release-consistent
+     * acquire ordering, which xlt cannot observe: a vCPU slice runs on a single
+     * host thread, so LDAPR is executed through the same kLdar path as LDAR.
+     * Encoding (ARM ARM C6.2.106-108): mask 0xfffffc00 for the byte/half forms
+     * and 0xbffffc00 (bit 30 = destination width) for LDAPR; bits 20:16 = Rn,
+     * bits 4:0 = Rt. */
+    if ((word & 0xfffffc00u) == 0x38bfc000u || (word & 0xfffffc00u) == 0x78bfc000u ||
+        (word & 0xbffffc00u) == 0xb8bfc000u) {
+        const unsigned rt_num = word & 0x1fu;
+        const unsigned rn_num = (word >> 5) & 0x1fu;
+        unsigned size = 8;
+        const bool byte_form = (word & 0xfffffc00u) == 0x38bfc000u;
+        const bool half_form = (word & 0xfffffc00u) == 0x78bfc000u;
+        if (byte_form)
+            size = 1;
+        else if (half_form)
+            size = 2;
+        else
+            size = ((word >> 30) & 1u) != 0 ? 8u : 4u;
+        out.opcode = Opcode::kLdapr;
+        out.mnemonic = byte_form ? "ldaprb" : half_form ? "ldaprh" : "ldapr";
+        out.access_width = static_cast<uint8_t>(size);
+        out.access_count = 1;
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rt_num == 31 ? Gpr::kZr : static_cast<Gpr>(rt_num),
+                                     static_cast<uint8_t>(size >= 8 ? 64 : 32)};
+        out.operands[1].kind = OperandKind::kMem;
+        out.operands[1].base = RegRef{rn_num == 31 ? Gpr::kSp : static_cast<Gpr>(rn_num), 64};
+        return out;
+    }
     /* Pointer authentication, data-processing forms. Capstone 4.0.2 predates
      * FEAT_PAuth, so the class has to come from the encoding. xlt runs without QARMA
      * keys and models identity semantics: signing leaves the pointer value alone,

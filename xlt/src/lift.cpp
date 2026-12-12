@@ -2485,7 +2485,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         write(0, b.CreateZExt(result, i64T(r)));
         return false;
     }
-    case Opcode::kLdar: {
+    case Opcode::kLdar:
+    case Opcode::kLdapr: {
         Value *addr = exclusiveAddress(r, insn);
         unsigned size = insn.access_width;
         if (!size)

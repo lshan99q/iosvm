@@ -2527,6 +2527,31 @@ struct P2Engine::Impl {
         return true;
     }
 
+    /* XLT_FATAL_DUMP: dump the 64 bytes around a faulting PC, translated through the
+     * engine's own stage-1 tables (the accel-side host cannot walk guest page tables from
+     * its thread), plus x8/x9.  Off by default: bring-up triage only. */
+    void dump_fatal_context(uint64_t fault_pc)
+    {
+        const char *env = getenv("XLT_FATAL_DUMP");
+        if (env == nullptr || env[0] == '\0' || strcmp(env, "0") == 0)
+            return;
+        fprintf(stderr, "xlt-faultinfo: pc=0x%016llx x8=0x%016llx x9=0x%016llx el=%u\n",
+                (unsigned long long)fault_pc, (unsigned long long)regs->x[8],
+                (unsigned long long)regs->x[9], current_el());
+        const uint64_t dump_base = fault_pc & ~static_cast<uint64_t>(7);
+        for (unsigned off = 0; off < 64; off += 8) {
+            const uint64_t dump_addr = dump_base + off;
+            uint64_t dump_value = 0;
+            if (read_data(dump_addr, 8, &dump_value)) {
+                fprintf(stderr, "xlt-faultbytes: 0x%016llx = 0x%016llx\n",
+                        (unsigned long long)dump_addr, (unsigned long long)dump_value);
+            } else {
+                fprintf(stderr, "xlt-faultbytes: 0x%016llx unreadable\n",
+                        (unsigned long long)dump_addr);
+            }
+        }
+    }
+
     bool write_data(uint64_t address, unsigned size, uint64_t value)
     {
         if (access_span_ok(address, size)) {
@@ -3425,10 +3450,11 @@ struct P2Engine::Impl {
                 }
                 if (error != nullptr) {
                     char buf[64];
-                    std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at %llx", word,
-                                  static_cast<unsigned long long>(cur_pc));
+                    std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at 0x%llx",
+                                  word, static_cast<unsigned long long>(cur_pc));
                     *error = buf;
                 }
+                dump_fatal_context(cur_pc);
                 return -1;
             }
             bool pc_written = false;
@@ -3766,10 +3792,11 @@ struct P2Engine::Impl {
             }
             if (error != nullptr) {
                 char buf[64];
-                std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at %llx", word,
-                              static_cast<unsigned long long>(cur_pc));
+                std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at 0x%llx",
+                              word, static_cast<unsigned long long>(cur_pc));
                 *error = buf;
             }
+            dump_fatal_context(cur_pc);
             return -1;
         }
         bool pc_written = false;
@@ -5639,6 +5666,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
 
     case Opcode::kLdar:
+    case Opcode::kLdapr:
     case Opcode::kStlr: {
         int mem_index = -1;
         for (unsigned i = 0; i < n; i++) {
@@ -5654,7 +5682,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         unsigned size = insn.access_width;
         if (size == 0)
             size = is_reg(insn, 0) && op(insn, 0).reg.width == 32 ? 4 : 8;
-        if (insn.opcode == Opcode::kLdar) {
+        if (insn.opcode != Opcode::kStlr) {
             uint64_t value = 0;
             if (!read_data(addr, size, &value)) {
                 *pc_written = true;

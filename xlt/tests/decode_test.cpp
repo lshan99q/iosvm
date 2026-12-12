@@ -1313,11 +1313,12 @@ static void test_undefined_encoding()
     Insn c = decode(0x40080000, 0xdeadbeefu); // unallocated
     CHECK(c.unsupported);
     CHECK(c.undefined_encoding);
-    // LDAPR is a valid instruction that the engine does not implement: host
-    // trap, not a guest undefined instruction.  (CASP used to be in this spot
-    // and is now implemented as kLseCasP.)
+    // LDAPR (FEAT_LRCPC) is implemented from the encoding (capstone 4.0.2
+    // predates it, so it must still not be reported as an undefined
+    // instruction).  (CASP used to be in this spot and is now kLseCasP.)
     Insn d = decode(0x40080000, 0xb8bfc082u); // ldapr w2, [x4]
-    CHECK(d.unsupported);
+    CHECK(!d.unsupported);
+    CHECK(d.opcode == Opcode::kLdapr);
     CHECK(!d.undefined_encoding);
     // PRFM (literal) is a prefetch hint: already a kNop, never "undefined".
     Insn e = decode(0x40080000, 0xd8000040u);

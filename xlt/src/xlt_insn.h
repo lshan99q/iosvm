@@ -369,6 +369,7 @@ enum class Opcode : uint16_t {
     kStxp,
     kStlxp,
     kLdar,
+    kLdapr, /* FEAT_LRCPC load-acquire RCpc: LDAPR/LDAPRB/LDAPRH */
     kStlr,
     kClrex,
     kLse, /* unsupported LSE atomic trap */
