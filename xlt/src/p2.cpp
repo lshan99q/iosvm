@@ -269,6 +269,14 @@ struct P2Engine::Impl {
     mutable uint32_t icc_rpr = 0xff;
     mutable uint32_t active_priority[kGicIntids] = {};
     mutable bool active[kGicIntids] = {};
+    /* Cross-thread: device models inject IRQs from the QEMU main thread
+     * (xltm_pl011/virtio_irq_handler -> P2Engine::set_irq -> gic_set_line)
+     * while the xlt-guest thread runs this engine outside the BQL, so the
+     * line/armed/pending state is shared.  Plain `|=` / `&=` here was a lost
+     * update: a device assertion racing the guest's ack could drop a real
+     * (level) interrupt or resurrect a just-cleared bit.  All access goes
+     * through the atomic builtins; the pending words use read-modify-write
+     * atomics so concurrent set/clear cannot tear the word. */
     uint8_t gic_line[kGicIntids] = {};
     mutable uint8_t gic_line_armed[kGicIntids] = {};
     mutable uint32_t gic_line_pending_words[kGicWords] = {};
@@ -290,7 +298,9 @@ struct P2Engine::Impl {
             return false;
         const bool latch = id < 32 ? (gicr_ispendr0 & (1u << id)) != 0
                                    : (gicd_ispendr[id / 32] & (1u << (id % 32))) != 0;
-        return latch || (gic_line[id] != 0 && gic_line_armed[id] != 0);
+        return latch ||
+            (__atomic_load_n(&gic_line[id], __ATOMIC_SEQ_CST) != 0 &&
+             __atomic_load_n(&gic_line_armed[id], __ATOMIC_SEQ_CST) != 0);
     }
 
     static bool timer_log_enabled()
@@ -341,24 +351,25 @@ struct P2Engine::Impl {
     void gic_set_line(unsigned id, bool level)
     {
         if (id < kGicIntids) {
-            if (level && gic_line[id] == 0) {
-                gic_line_armed[id] = 1;
+            if (level && __atomic_load_n(&gic_line[id], __ATOMIC_RELAXED) == 0) {
+                __atomic_store_n(&gic_line_armed[id], 1, __ATOMIC_RELAXED);
                 timer_line_log(id);
             }
-            gic_line[id] = level ? 1 : 0;
+            __atomic_store_n(&gic_line[id], level ? 1 : 0, __ATOMIC_SEQ_CST);
             const unsigned w = id / 32;
             const uint32_t bit = 1u << (id % 32);
-            if (gic_line[id] != 0 && gic_line_armed[id] != 0)
-                gic_line_pending_words[w] |= bit;
+            if (__atomic_load_n(&gic_line[id], __ATOMIC_RELAXED) != 0 &&
+                __atomic_load_n(&gic_line_armed[id], __ATOMIC_RELAXED) != 0)
+                __atomic_fetch_or(&gic_line_pending_words[w], bit, __ATOMIC_SEQ_CST);
             else
-                gic_line_pending_words[w] &= ~bit;
+                __atomic_fetch_and(&gic_line_pending_words[w], ~bit, __ATOMIC_SEQ_CST);
         }
     }
 
     uint32_t gic_pending_word(unsigned word) const
     {
         const uint32_t latch = word == 0 ? gicr_ispendr0 : gicd_ispendr[word];
-        return latch | gic_line_pending_words[word];
+        return latch | __atomic_load_n(&gic_line_pending_words[word], __ATOMIC_SEQ_CST);
     }
 
     bool gic_enabled(unsigned id) const
@@ -633,9 +644,9 @@ struct P2Engine::Impl {
         const bool p_en = (cntp_ctl & 3u) == 1u;
         const bool v_en = (cntv_ctl & 3u) == 1u;
         if (!p_en && !v_en) {
-            if (gic_line[30] != 0)
+            if (__atomic_load_n(&gic_line[30], __ATOMIC_SEQ_CST) != 0)
                 gic_set_line(30, false);
-            if (gic_line[27] != 0)
+            if (__atomic_load_n(&gic_line[27], __ATOMIC_SEQ_CST) != 0)
                 gic_set_line(27, false);
             return;
         }
@@ -652,9 +663,10 @@ struct P2Engine::Impl {
     void timer_rearm(unsigned intid)
     {
         if (intid < kGicIntids) {
-            gic_line[intid] = 0;
-            gic_line_armed[intid] = 0;
-            gic_line_pending_words[intid / 32] &= ~(1u << (intid % 32));
+            __atomic_store_n(&gic_line[intid], 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&gic_line_armed[intid], 0, __ATOMIC_SEQ_CST);
+            __atomic_fetch_and(&gic_line_pending_words[intid / 32],
+                               ~(1u << (intid % 32)), __ATOMIC_SEQ_CST);
         }
         timer_update();
     }
@@ -739,8 +751,9 @@ struct P2Engine::Impl {
             return 1023;
         const uint32_t before = gic_pending_word(id / 32);
         gic_clear_pending(id);
-        gic_line_armed[id] = 0;
-        gic_line_pending_words[id / 32] &= ~(1u << (id % 32));
+        __atomic_store_n(&gic_line_armed[id], 0, __ATOMIC_SEQ_CST);
+        __atomic_fetch_and(&gic_line_pending_words[id / 32],
+                           ~(1u << (id % 32)), __ATOMIC_SEQ_CST);
         const uint32_t after = gic_pending_word(id / 32);
         gic_set_active(id, true);
         active[id] = true;
