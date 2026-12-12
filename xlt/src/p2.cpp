@@ -654,6 +654,11 @@ struct P2Engine::Impl {
      * retry after the page-in can be inspected. */
     uint64_t ipage_va = 0;
     unsigned ipage_dumps = 0;
+    /* XLT_CACHEPG: dump the first 64 B of a dyld-shared-cache fault page right
+     * after the EL0 handler returns, so the page-in result is visible. */
+    uint64_t cachepg_va = 0;
+    bool cachepg_pending = false;
+    unsigned cachepg_dumps = 0;
 
     void vt_advance(uint64_t insns)
     {
@@ -1933,9 +1938,9 @@ struct P2Engine::Impl {
      * PC and the four bytes the guest page tables give for it.  A SIGILL that
      * TCG considers legal is either a decode gap (word is a real instruction)
      * or a wrong/zero page (word is 0 or garbage). */
-    void el0_exc_log(uint32_t ec, uint32_t iss, uint64_t trap_pc)
+    void el0_exc_log(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr)
     {
-        if (std::getenv("XLT_EL0_EXC") == nullptr || current_el() != 0 || el0_exc_dumps >= 32)
+        if (std::getenv("XLT_EL0_EXC") == nullptr || current_el() != 0 || el0_exc_dumps >= 64)
             return;
         el0_exc_dumps++;
         uint64_t pa = 0;
@@ -1948,9 +1953,10 @@ struct P2Engine::Impl {
         const uint32_t w = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
                            ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
         std::fprintf(stderr,
-                     "xlt: EL0-EXC n=%u ec=0x%x iss=0x%x pc=%016llx spsr=%016llx "
+                     "xlt: EL0-EXC n=%u ec=0x%x iss=0x%x pc=%016llx far=%016llx spsr=%016llx "
                      "xlate_ok=%d pa=%016llx fsc=%x got=%u word=%08x elr=%016llx\n",
                      el0_exc_dumps, ec, iss, (unsigned long long)trap_pc,
+                     (unsigned long long)fault_addr,
                      (unsigned long long)spsr, ok ? 1 : 0, (unsigned long long)pa, fsc,
                      (unsigned)got, w, (unsigned long long)elr);
         std::fflush(stderr);
@@ -1959,7 +1965,7 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far, bool /*resume_at_vector*/ = false)
     {
-        el0_exc_log(ec, iss, trap_pc);
+        el0_exc_log(ec, iss, trap_pc, set_far ? fault_addr : 0);
         if (std::getenv("XLT_EXC_DUMP") != nullptr && current_el() == 0 && exc_dump_count < 40) {
             std::fprintf(stderr,
                          "xlt: EXC-DUMP n=%u cpu=%u el=%u ec=0x%x iss=0x%x pc=0x%llx "
@@ -2110,6 +2116,11 @@ struct P2Engine::Impl {
         const uint32_t ec = instruction ? (from_el0 ? 0x20 : 0x21) : (from_el0 ? 0x24 : 0x25);
         if (instruction && from_el0)
             ipage_va = fault_pc;
+        if (!instruction && from_el0 && address >= 0x180000000ULL && cachepg_dumps < 8 &&
+            std::getenv("XLT_CACHEPG") != nullptr) {
+            cachepg_va = address & ~0xfffULL;
+            cachepg_pending = true;
+        }
         if (getenv("XLT_P2_FAULT") != nullptr) {
             fprintf(stderr,
                     "P2FAULT ec=%x pc=%llx far=%llx fsc=%x el=%u sctlr=%llx ttbr0=%llx "
@@ -2509,6 +2520,23 @@ struct P2Engine::Impl {
          * handler's current SP here: that would overwrite the interrupted
          * SP_EL1 with the handler frame and ERET would return on a corrupt
          * stack. */
+        if (target_el == 0 && cachepg_pending && cachepg_dumps < 8) {
+            cachepg_pending = false;
+            cachepg_dumps++;
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            const bool ok = translate(cachepg_va, false, false, &pa, &fsc);
+            unsigned char b[64] = {0};
+            if (ok)
+                read_phys(pa, sizeof(b), b);
+            std::fprintf(stderr,
+                         "xlt: CACHEPG va=%016llx ok=%d pa=%016llx fsc=%x b0=%02x%02x%02x%02x "
+                         "b4=%02x%02x%02x%02x b8=%02x%02x%02x%02x\n",
+                         (unsigned long long)cachepg_va, (int)ok, (unsigned long long)pa, fsc,
+                         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+                         b[11]);
+            std::fflush(stderr);
+        }
         if (target_el == 0 && std::getenv("XLT_IPAGEIN") != nullptr && ipage_dumps < 16 &&
             (elr >> 12) == (ipage_va >> 12)) {
             uint64_t pa = 0;
