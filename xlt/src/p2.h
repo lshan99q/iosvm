@@ -212,6 +212,11 @@ class P2Engine
     /* Device IRQ input: level-sensitive INTID injection from the machine model. */
     bool set_irq(unsigned intid, bool level);
 
+    /* XLT_VTIME: the guest-visible counter advances with retired instructions instead
+     * of the host clock.  libxlt advances it after every block it dispatches. */
+    void vtime_advance(uint64_t insns);
+    uint64_t vtime_now() const;
+
     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
     static bool is_device_window(uint64_t addr, unsigned size);
     void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
@@ -247,6 +252,9 @@ bool p2_device_window(uint64_t addr, unsigned size);
 void p2_flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
 bool p2_has_pending_fault();
 bool p2_set_irq(unsigned intid, bool level);
+bool p2_vtime_enabled();
+uint64_t p2_vtime_now();
+void p2_vtime_advance(uint64_t insns);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
 bool p2_read_phys_u32(uint64_t pa, uint32_t *word);

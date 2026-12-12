@@ -246,8 +246,21 @@ extern "C" void xlt_semihost(xlt::CpuRegs *regs)
     }
 }
 
+/* XLT_VTIME: keep the guest-visible counter in step with retired instructions. */
+static void advance_vtime(uint64_t insns)
+{
+    if (xlt::p2_vtime_enabled()) {
+        xlt::p2_vtime_advance(insns);
+    }
+}
+
 extern "C" uint64_t xlt_cntvct()
 {
+    /* XLT_VTIME: the counter is guest-retirement driven, so MRS CNTVCT_EL0 must
+     * not read the host clock (which advances during JIT pauses and host load). */
+    if (xlt::p2_vtime_enabled()) {
+        return xlt::p2_vtime_now();
+    }
     const xlt::HostOps *ops = xlt::host_ops();
     if (ops == nullptr || ops->cntvct == nullptr) {
         return 0;
@@ -1001,6 +1014,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     return -1;
                 }
                 impl_->stats.instructions_executed += executed;
+                advance_vtime(executed);
                 if (regs->halted != 0) {
                     if (regs->exit_code == kDiagHaltExitCode)
                         diag_halted = true;
@@ -1026,6 +1040,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     return -1;
                 }
                 impl_->stats.instructions_executed++;
+                advance_vtime(1);
                 impl_->cache_stats.p2_steps++;
                 pc = regs->pc;
                 patch_edge = nullptr;
@@ -1250,6 +1265,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 return -1;
                             }
                             impl_->stats.instructions_executed += stepped;
+                            advance_vtime(stepped);
                             impl_->stats.blocks_executed++;
                             impl_->cache_stats.lookups--;
                             impl_->cache_stats.tier0_blocks++;
@@ -1420,6 +1436,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const JitExitReason reason = impl_->p2->exit_reason();
             if (reason == JitExitReason::kSyncFault) {
                 impl_->stats.instructions_executed += cinsns_done;
+                advance_vtime(cinsns_done);
                 impl_->p2->commit_pending_fault();
                 impl_->cache_stats.sync_faults++;
                 impl_->dispatch_count++;
@@ -1429,12 +1446,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             if (reason == JitExitReason::kStepInP2) {
                 impl_->stats.instructions_executed += cinsns_done;
+                advance_vtime(cinsns_done);
                 impl_->p2->clear_exit_reason();
                 regs->pc = next;
                 if (impl_->p2->step_one(error) != 0) {
                     return -1;
                 }
                 impl_->stats.instructions_executed++;
+                advance_vtime(1);
                 impl_->cache_stats.p2_steps++;
                 impl_->dispatch_count++;
                 if (regs->halted != 0) {
@@ -1445,6 +1464,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 continue;
             }
             impl_->stats.instructions_executed += insns + cinsns_done;
+            advance_vtime(insns + cinsns_done);
             if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {
                 if (error != nullptr) {
                     *error = "instruction limit exceeded at " + hex_value(pc);
@@ -1542,6 +1562,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 return -1;
             }
             impl_->stats.instructions_executed += executed;
+                advance_vtime(executed);
             if (regs->halted != 0) {
                 if (regs->exit_code == kDiagHaltExitCode)
                     legacy_diag_halted = true;
@@ -1610,6 +1631,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }
         impl_->stats.blocks_executed++;
         impl_->stats.instructions_executed += insns;
+        advance_vtime(insns);
         if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {
             if (error != nullptr) {
                 *error = "instruction limit exceeded at " + hex_value(pc);

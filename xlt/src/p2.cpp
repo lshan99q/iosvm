@@ -629,12 +629,42 @@ struct P2Engine::Impl {
                16ull;
     }
 
+    /* XLT_VTIME=1 replaces the host clock with a virtual counter that only advances
+     * when the guest retires instructions (one tick per instruction, CNTFRQ 62.5 MHz
+     * => 16 ns per guest instruction).  The host clock is what makes 12G runs
+     * non-deterministic: a JIT compile pause or host CPU contention advances guest
+     * time without the guest doing any work, so a timer deadline fires at an
+     * arbitrary point in the boot.  With a retirement-driven counter the same
+     * instruction stream always reaches the same deadline at the same guest PC. */
+    static bool vtime_enabled()
+    {
+        static const bool enabled = std::getenv("XLT_VTIME") != nullptr;
+        return enabled;
+    }
+
+    uint64_t vt_ticks = 0;
+    unsigned eret_log_count = 0;
+    unsigned exc_trace_count = 0;
+
+    void vt_advance(uint64_t insns)
+    {
+        if (vtime_enabled())
+            vt_ticks += insns;
+    }
+
+    uint64_t vt_now() const
+    {
+        return vt_ticks;
+    }
+
     /* The guest counter must start near zero: XNU derives wall-clock time and timer
      * deadlines from CNTVCT/CNTPCT, and handing it the host's absolute uptime (tens of
      * hours of 24 MHz ticks) put the kernel log at [394423] seconds instead of [8.6].
      * The baseline is process-wide, so every vCPU shares one time base. */
-    static uint64_t monotonic_ticks()
+    uint64_t monotonic_ticks() const
     {
+        if (vtime_enabled())
+            return vt_ticks;
         static const uint64_t base = monotonic_ticks_raw();
         return monotonic_ticks_raw() - base;
     }
@@ -1150,12 +1180,14 @@ struct P2Engine::Impl {
         uint64_t pa;
         uint64_t val;
         uint64_t pc;
+        uint64_t vt; /* guest virtual time (XLT_VTIME) when the store retired */
         uint32_t size;
     };
     struct WPage {
         uint64_t base;
         uint64_t val;
         uint64_t pc;
+        uint64_t vt;
         uint32_t count;
     };
     static constexpr unsigned kWStoreRing = 256;
@@ -1173,16 +1205,17 @@ struct P2Engine::Impl {
     void wstore_note(uint64_t pa, unsigned size, uint64_t value)
     {
         const uint64_t pc = cur_pc != 0 ? cur_pc : regs->pc;
-        wstore_ring[wstore_pos % kWStoreRing] = WRec{pa, value, pc, size};
+        wstore_ring[wstore_pos % kWStoreRing] = WRec{pa, value, pc, vt_now(), size};
         wstore_pos++;
         WPage &p = wpage[(pa >> 14) & (kWPageSlots - 1)];
         const uint64_t base = pa & ~0x3fffULL;
         if (p.base == base) {
             p.val = value;
             p.pc = pc;
+            p.vt = vt_now();
             p.count++;
         } else {
-            p = WPage{base, value, pc, 1};
+            p = WPage{base, value, pc, vt_now(), 1};
         }
     }
 
@@ -1196,18 +1229,19 @@ struct P2Engine::Impl {
         const WPage &p = wpage[(page_pa >> 14) & (kWPageSlots - 1)];
         std::fprintf(stderr,
                      "xlt: WTRACE %s page=%016llx slot_base=%016llx slot_cnt=%u "
-                     "slot_val=%016llx slot_pc=%016llx ring_pos=%u\n",
+                     "slot_val=%016llx slot_pc=%016llx slot_vt=%llu ring_pos=%u\n",
                      why, (unsigned long long)base, (unsigned long long)p.base, p.count,
-                     (unsigned long long)p.val, (unsigned long long)p.pc, wstore_pos);
+                     (unsigned long long)p.val, (unsigned long long)p.pc,
+                     (unsigned long long)p.vt, wstore_pos);
         unsigned hits = 0;
         for (unsigned i = 0; i < kWStoreRing; i++) {
             const WRec &r = wstore_ring[(wstore_pos + kWStoreRing - 1 - i) % kWStoreRing];
             if (r.pa >= base && r.pa < base + 0x4000 && hits < 8) {
                 hits++;
                 std::fprintf(stderr,
-                             "xlt:   wring[-%u] pa=%016llx size=%u val=%016llx pc=%016llx\n", i,
-                             (unsigned long long)r.pa, r.size, (unsigned long long)r.val,
-                             (unsigned long long)r.pc);
+                             "xlt:   wring[-%u] t=%llu pa=%016llx size=%u val=%016llx pc=%016llx\n",
+                             i, (unsigned long long)r.vt, (unsigned long long)r.pa, r.size,
+                             (unsigned long long)r.val, (unsigned long long)r.pc);
             }
         }
         std::fprintf(stderr, "xlt:   wring_hits=%u\n", hits);
@@ -2015,6 +2049,17 @@ struct P2Engine::Impl {
                 }
             }
         }
+        if (std::getenv("XLT_EXC_TRACE") != nullptr && exc_trace_count < 20000) {
+            exc_trace_count++;
+            std::fprintf(stderr,
+                         "xlt: EXC n=%u ec=%02x iss=%05x from_el=%u spx=%d elr=%016llx "
+                         "spsr=%08x in_exc=%d sp=%016llx vbar=%016llx\n",
+                         exc_trace_count, ec, iss, from_el, (int)from_spx,
+                         (unsigned long long)trap_pc,
+                         (unsigned long long)pack_spsr(), (int)in_exception,
+                         (unsigned long long)regs->sp, (unsigned long long)vbar);
+            std::fflush(stderr);
+        }
         save_active_sp();
         elr = trap_pc;
         spsr = pack_spsr();
@@ -2420,6 +2465,20 @@ struct P2Engine::Impl {
         const uint32_t saved = static_cast<uint32_t>(spsr);
         const unsigned cur_el = current_el();
         const unsigned target_el = (saved >> 2) & 3u;
+        /* XLT_ERET_LOG: one line per ERET with the EL/SPSel it restores.  A user PC
+         * later faulting with EC=0x21 (same-EL instruction abort) is only explained
+         * if the last ERET left the core at EL1 while executing user code. */
+        if (std::getenv("XLT_ERET_LOG") != nullptr && eret_log_count < 20000) {
+            eret_log_count++;
+            std::fprintf(stderr,
+                         "xlt: ERET n=%u from_el=%u target_el=%u spsr=%08x elr=%016llx "
+                         "in_exc=%d spx=%d sp=%016llx sp1=%016llx sp0=%016llx\n",
+                         eret_log_count, cur_el, target_el, saved,
+                         (unsigned long long)elr, (int)in_exception,
+                         (int)uses_sp_elx(), (unsigned long long)regs->sp,
+                         (unsigned long long)sp_el1, (unsigned long long)sp_el0);
+            std::fflush(stderr);
+        }
         const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
                              (saved & 0xfu) == 1u;
         if (illegal) {
@@ -3271,6 +3330,30 @@ struct P2Engine::Impl {
                             std::fprintf(stderr, "xlt:   fresh word=%08x\n",
                                          (unsigned)r[0] | ((unsigned)r[1] << 8) |
                                              ((unsigned)r[2] << 16) | ((unsigned)r[3] << 24));
+                            /* Is the whole 16 KiB page zero, or just the 4 KiB window
+                             * around the faulting PC?  This separates "page-in never
+                             * delivered data" from "delivered data elsewhere". */
+                            const uint64_t page = pa_f & ~0x3fffULL;
+                            unsigned nz = 0;
+                            for (unsigned off = 0; off < 0x4000; off += 4) {
+                                uint8_t w[4] = {0, 0, 0, 0};
+                                read_phys(page + off, 4, w);
+                                if ((w[0] | w[1] | w[2] | w[3]) != 0)
+                                    nz++;
+                            }
+                            std::fprintf(stderr, "xlt:   page=%016llx nonzero_words=%u/4096\n",
+                                         (unsigned long long)page, nz);
+                            const uint64_t f4k = pa_f & ~0xfffULL;
+                            for (unsigned k = 0; k < 8; k++) {
+                                uint8_t w[4] = {0, 0, 0, 0};
+                                read_phys(f4k + k * 4, 4, w);
+                                std::fprintf(stderr, "xlt:   f4k[%u]=%08x", k,
+                                             (unsigned)w[0] | ((unsigned)w[1] << 8) |
+                                                 ((unsigned)w[2] << 16) |
+                                                 ((unsigned)w[3] << 24));
+                                if (k == 7)
+                                    std::fprintf(stderr, "\n");
+                            }
                         }
 
                     for (int k = -4; k <= 4; k++) {
@@ -3497,6 +3580,16 @@ bool P2Engine::mmio_read(uint64_t addr, unsigned size, uint64_t *value) const
 bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
 {
     return impl_->mmio_write(addr, size, value);
+}
+
+void P2Engine::vtime_advance(uint64_t insns)
+{
+    impl_->vt_advance(insns);
+}
+
+uint64_t P2Engine::vtime_now() const
+{
+    return impl_->vt_now();
 }
 
 bool P2Engine::set_irq(unsigned intid, bool level)
@@ -3984,6 +4077,23 @@ bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value)
 bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value)
 {
     return g_engine != nullptr && g_engine->mmio_write(addr, size, value);
+}
+
+bool p2_vtime_enabled()
+{
+    static const bool enabled = std::getenv("XLT_VTIME") != nullptr;
+    return enabled;
+}
+
+uint64_t p2_vtime_now()
+{
+    return g_engine != nullptr ? g_engine->vtime_now() : 0;
+}
+
+void p2_vtime_advance(uint64_t insns)
+{
+    if (g_engine != nullptr)
+        g_engine->vtime_advance(insns);
 }
 
 bool p2_set_irq(unsigned intid, bool level)
