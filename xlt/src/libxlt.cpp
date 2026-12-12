@@ -894,6 +894,20 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             ? std::strtoull(stop_before_env, nullptr, 0)
             : std::numeric_limits<uint64_t>::max();
     const bool has_stop_before = stop_before_pc != std::numeric_limits<uint64_t>::max();
+    /* XLT_WATCH_PC=<pc>: block-level watch for integration bring-up.  The region split
+     * (stop_split_pc) makes the PC a block boundary, chaining is disabled so every
+     * iteration passes the dispatcher, and the first XLT_WATCH_LIMIT (default 200) hits
+     * print the full register file.  Low frequency by construction. */
+    const char *watch_pc_env = std::getenv("XLT_WATCH_PC");
+    const uint64_t watch_pc = watch_pc_env != nullptr && watch_pc_env[0] != '\0'
+                                  ? std::strtoull(watch_pc_env, nullptr, 0)
+                                  : 0ULL;
+    const char *watch_limit_env = std::getenv("XLT_WATCH_LIMIT");
+    const uint64_t watch_limit =
+        watch_limit_env != nullptr && watch_limit_env[0] != '\0'
+            ? std::strtoull(watch_limit_env, nullptr, 0)
+            : 200ULL;
+    uint64_t watch_hits = 0;
     const char *br_env = std::getenv("XLT_BR_TRACE");
     const bool br_trace = br_env != nullptr && br_env[0] != '\0' && br_env[0] != '0';
 
@@ -1163,13 +1177,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 opts.tlb_epoch_ptr = &impl_->soft_tlb->tlb_epoch;
                 opts.tlb_hits_ptr = count_tlb_hits ? &impl_->soft_tlb->tlb_hits : nullptr;
             }
-            if (chain_enabled) {
+            if (chain_enabled && watch_pc == 0) {
                 opts.chain_state = impl_->chain_state.get();
             }
             opts.page_splits = &impl_->cache_stats.page_splits;
             /* Debug PC hook: split the region at XLT_STOP_PC / XLT_P2_AFTER_PC so those PCs
              * are block boundaries even inside a straight-line JIT run. */
-            if (has_stop_pc)
+            if (watch_pc != 0)
+                opts.stop_split_pc = watch_pc;
+            else if (has_stop_pc)
                 opts.stop_split_pc = stop_pc;
             else if (after_pc != std::numeric_limits<uint64_t>::max())
                 opts.stop_split_pc = after_pc;
@@ -1698,6 +1714,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
             if (disp_prof && prof_loop_ts != 0)
                 prof_pre += prof_t_call - prof_loop_ts;
+            if (watch_pc != 0 && pc == watch_pc && watch_hits < watch_limit) {
+                ++watch_hits;
+                dump_gprs("WATCH", pc, impl_->last_pc, regs);
+            }
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
             watch_block(pc, watch_before, true);
             const uint64_t prof_t_post = disp_prof ? now_ns() : 0;
