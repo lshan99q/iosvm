@@ -2,197 +2,221 @@
 
 # IOSVM
 
-**iOS booting in QEMU on Linux, operable from a web browser.**
+**iOS 27 on x86_64 Linux — unmodified Apple firmware, paravirtual GPU, one-command VM.**
+**在 x86_64 Linux 上启动 iOS 27：原厂固件、半虚拟 GPU、一条命令。**
 
-[![status](https://img.shields.io/badge/status-boots%20to%20the%20home%20screen-brightgreen)]()
-[![platform](https://img.shields.io/badge/host-Linux%20x86__64-blue)]()
-[![guest](https://img.shields.io/badge/guest-Darwin%2016.5%20%C2%B7%20arm64-blue)]()
-[![renderer](https://img.shields.io/badge/renderer-Mesa%20softpipe%20or%20host%20GL%20replay-orange)]()
+[![status](https://img.shields.io/badge/status-boots%20to%20SpringBoard-brightgreen)]()
+[![host](https://img.shields.io/badge/host-Linux%20x86__64-blue)]()
+[![guest](https://img.shields.io/badge/guest-iOS%2026.6.2%20%C2%B7%20iOS%2027%20pipeline-blue)]()
+[![gpu](https://img.shields.io/badge/gpu-Metal%20%E2%86%92%20Vulkan-orange)]()
+[![accel](https://img.shields.io/badge/accel-TCG%20%C2%B7%20xlt%20(WIP)-yellow)]()
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-[![中文文档](https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-E53935?style=for-the-badge)](README.zh-CN.md)
+<img src="docs/demo/ios27-home.png" width="250" alt="iOS home screen">
+<img src="docs/demo/ios27-settings.png" width="250" alt="Settings">
 
-<img src="docs/demo/control-center.png" width="230" alt="Control Center">
-<img src="docs/demo/settings-app.png" width="230" alt="Settings">
-<img src="docs/demo/screen-time-from-host.png" width="230" alt="Screen Time">
+<sub>A real iOS 26.6.2 system restored from Apple's public IPSW, running in QEMU on a Linux host —
+the UI is rendered by the host GPU through reims-vgpu (Metal → Vulkan).<br/>
+以上均为真实虚拟机画面：系统由 Apple 公开 IPSW 恢复，跑在 Linux 宿主的 QEMU 里，
+界面经 reims-vgpu 把 Metal 翻译成 Vulkan，由宿主 GPU 渲染。</sub>
 
-<sub>Screens from a machine booted by this project. Settings and Screen Time were reached by clicking in a browser.</sub>
+<br/>
+
+[**English**](#english) · [**中文**](#中文)
 
 </div>
 
 ---
 
+<a id="english"></a>
+
+# English
+
 ## What this is
 
-A Darwin/XNU port that boots Apple's **iOS 16.5 user space** in QEMU on ordinary Linux, draws its
-system UI, and lets you drive it from the host or a browser: taps, swipes and the software keyboard.
-Nothing of Apple's is in this repository; you supply your own IPSW.
+IOSVM boots **unmodified Apple firmware** in QEMU on an ordinary Linux x86_64 host and draws the
+iOS UI with the host GPU. No macOS, no jailbreak, no patched kernel: the guest is a stock iOS
+system restored from Apple's public IPSW, the way vphone does it.
 
-```
-    browser ──► webvnc.py ──► QMP ──► virtio-tablet ──► Darwin's touch driver
-       ▲                                                        │
-       │                                                        ▼
-    JPEG frames ◄── screendump ◄── ramfb ◄── IOMobileFramebuffer ◄── CoreAnimation
-                                                       ▲
-                                        Mesa softpipe ─┘  (a CPU rasteriser, hence the frame rate)
-```
+Three pieces make the loop:
 
-## What works today
+- **vphone-Linux** — a QEMU 10.2 machine (`vresearch101`) with OpenAVB/OpenSEP boot ROMs and a
+  SEP, plus the DFU/cloudOS restore pipeline that turns `iPhone17,3_*.ipsw` into a bootable VM.
+- **reims-vgpu** — a host library that implements Apple's paravirtual GPU (`apple-gfx-mmio`) by
+  translating Metal to Vulkan. The guest's SpringBoard/CoreAnimation frames are rendered on the
+  host GPU; the QEMU window mirrors the phone display.
+- **xlt** — an AArch64 → x86-64 binary translator implemented as a QEMU accelerator. It is the
+  speed path for the future; today TCG is the default and xlt is at M1.5 bring-up.
 
-| | State |
+## Status
+
+| Area | State |
 |---|---|
-| Boot to the home screen | Yes, about 8 minutes, roughly 40 % of attempts |
-| Launch apps, navigate inside them, swipe | Yes |
-| Operate from a host shell or a browser | Yes (`tools/qemu/tap.py`, `tools/qemu/webvnc.py`) |
-| Type text | Yes, as taps on the software keyboard |
-| Network to the host (LAN) | Yes |
-| DNS and names | No |
-| Animation | About 4–7 fps on the CPU rasteriser; **13.9 fps when the host draws the frame** |
-| Metal calls translated to Vulkan | Experimental, partly working (see below) |
+| Boot chain (iBoot → APFS → SEP → SpringBoard) | ✅ boots to the home screen |
+| Paravirtual GPU (Metal → Vulkan, host rendering) | ✅ window, animations, settings UI |
+| Display sizes | 430×932 @1x / 860×1864 @2x / 1290×2796 @3x |
+| Networking (user-mode slirp, DNS, proxies) | ✅ `net-check` L1–L5 |
+| One-command lifecycle (`iosvm-ctl`) | ✅ fetch / create / build / start / stop / snapshot |
+| Jailbreak + Sileo (`bootstrap-jb`) | 🚧 Phase 1.5, not yet validated end-to-end |
+| xlt accelerator | 🚧 M1.5 bring-up (boots to `launchd` intermittently) |
 
-Full state table: [`docs/state-of-the-port.md`](docs/state-of-the-port.md).
-
-## Milestones
-
-| Date | Milestone |
-|---|---|
-| 2026-10-31 | **M0**: the kernel is built on Linux from source and boots |
-| 2026-10-31 | **Home screen**: SpringBoard's UI on the panel |
-| 2026-11-01 | **Operated from a browser**, including typing without a keyboard service |
-| 2026-11-07 | **First real glyphs** on the screen through host replay |
-| 2026-11-17 | **Complete frame drawn on the host: 13.9 fps** (the delivered setting, one vCPU) |
-| 2026-11-22 | Metal calls translated to the host's Vulkan (experiment): 2,000 / 2,000 frames byte-exact |
-| 2026-11-23 | Desktop composites upright on the host; the two display buffers are equivalent |
-| 2026-11-25 | Metal stream merged into `main`. D1/D2 (wallpaper, widgets) still open |
-
-The complete, dated log is in [`docs/milestones.md`](docs/milestones.md).
-
-## Performance
-
-![Frame rate history](docs/charts/fps-history.png)
-
-![Development dashboard](docs/charts/dashboard.png)
-
-- `python3 docs/charts/make_chart.py` redraws `docs/charts/fps-history.png` from the measured runs.
-- `python3 docs/charts/dashboard.py` redraws `docs/charts/dashboard.png`.
-
-## Drawing the frame on the host
-
-The CPU rasteriser is the ceiling, so the guest records its CoreAnimation GL calls, ships them over a
-socket, and the host replays them on a real GL device. Measured on 2026-11-17 with the delivered
-settings: 75 ms a frame, byte-identical to the baseline picture. Wall-clock figures move about ±30 %
-with host load, so compare paired runs. Details: [stage 24](docs/stage24-blitfast.md).
-
-Two things look like they should help and do not: the guest never waits for the host, and the
-records are tiny (about 12 KB a frame). `virtio-gpu` is implemented end to end and gave zero gain,
-so the transport was never the bottleneck.
-
-## Open problem: multi-core
-
-Two pinned vCPUs reach about 15.9 fps in short runs, but they still panic on scheduler locks
-(`_pset0`) after minutes. Single-threaded TCG runs stable, which points at parallel vCPUs. Until a
-configuration passes, the delivered setting stays at one vCPU. Full table and hypotheses:
-[`docs/multicore.md`](docs/multicore.md) and [stage 27](docs/stage27-multicore.md).
-
-## Metal translation (experiment)
-
-An experimental path replaces the guest's Metal device and translates at the API level, recording
-commands in the guest and executing them on the host's Vulkan device. A synthetic Metal client runs
-at 58.3 fps median with byte-exact output, and CoreAnimation's own desktop composites execute on
-the host. It is not the delivered path, and its numbers must not be compared with the 13.9 fps
-CoreAnimation workload. Details: [stage 29](docs/stage29-metal-translation.md),
-[ADR-013](docs/adr/ADR-013-metal-translation.md).
-
-![A translated frame, served by webview.py](docs/demo/metal-translation-webview.png)
+Verified end-to-end on **iOS 26.6.2 (23G90)** with cloudOS 26.4 (`23E5207q`). iOS 27.x uses the
+same restore pipeline; the target of the architecture work is a fully accelerated iOS 27 desktop.
 
 ## Quick start
 
-Nothing in this repository is Apple's. You supply an IPSW you obtained yourself.
+```bash
+git clone https://github.com/lshan99q/IOSVM.git && cd IOSVM
 
-```sh
-git clone --recursive https://github.com/lshan99q/iosvm.git
-cd iosvm
+# 1. host check (deps, disk, artifacts)
+tools/iosvm-ctl/iosvm-ctl.sh doctor
 
-# 1. Bring your own IPSW
-tools/unpack-ipsw.sh ~/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+# 2. fetch Apple's IPSW + cloudOS, build the host tools and the VM
+tools/iosvm-ctl/iosvm-ctl.sh image --device iPhone17,3 --ios 26.6.2
 
-# 2. Build the kernel, the images and the loader (see docs/ for the pieces)
-make
-
-# 3. Boot, and wait until something is actually drawn (it retries: not every boot lands)
-tools/qemu/wait-for-ui.sh /tmp/home.png
-
-# 4. Operate it: from a browser...
-tools/qemu/qmpmux.py --qmp 4445 --port 4465
-tools/qemu/webvnc.py --port 5980 --qmp 4465      # then open http://127.0.0.1:5980/
-#    ...or from a shell
-tools/qemu/tap.py 683 1689                      # the Settings icon
-
-# 5. Or let the host draw the frame (the guest's own panel stays half-empty)
-GLWIRE_NO_PANEL=1 GLWIRE_STATIC_PATCH=1 \
-  GLWIRE_STATIC_PATCH_FILE=/tmp/patch-full.bgra GLWIRE_SHM=/dev/shm/glwire-frame \
-  tools/glwire/host_glwire &
-python3 tools/glwire/webview.py --port 6083 --crop 1624   # then open http://127.0.0.1:6083/
+# or step by step
+tools/iosvm-ctl/iosvm-ctl.sh fetch  --device iPhone17,3 --ios 26.6.2
+tools/iosvm-ctl/iosvm-ctl.sh create vphone-iPhone17-3-2662 --device iPhone17,3 --ios 26.6.2
+tools/iosvm-ctl/iosvm-ctl.sh build
+tools/iosvm-ctl/iosvm-ctl.sh start  vphone-iPhone17-3-2662
 ```
 
-| Tool | Does |
-|---|---|
-| `wait-for-ui.sh` | Boots and retries until a screen is drawn; `KEEP=1` leaves the machine running |
-| `tap.py` | A tap or swipe at panel coordinates, over QMP |
-| `qmpmux.py` | QEMU serves one QMP client; this serves many |
-| `webvnc.py` | Browser viewer: frames out, clicks and keys in |
-| `vncbridge.py` | The same for a VNC viewer |
-| `demo.sh` | The whole sequence in one command |
+`iosvm-ctl --help` lists the full surface, including snapshots, clones, `bootstrap-jb`,
+`install <ipa>`, and network checks. Defaults: `IOSVM_HOME=/data3/ios27`,
+`VSETUP_DEVICES=/data/vphone-devices`, accelerator `tcg`.
 
-## How it came to boot
+## How it fits together
 
-Three things had to be true:
-
-1. **The display must have a show service.** On a phone the GPU driver starts it; in QEMU nothing did (`patches/0001`).
-2. **`fb_beat` must be 0.** The driver's on-the-beat pacing dropped every frame after the first, which looked like "boots to a logo and stops".
-3. **Something must send the touch.** A launchd job of ours is not reliably run here, so synthetic touches come from `/etc/rc`.
-
-The long version, with dead ends, is in [`docs/research/linux-kernel-build.md`](docs/research/linux-kernel-build.md).
+```
+  Apple IPSW + cloudOS            host Linux x86_64
+  ────────────────────            ─────────────────────────────────────────────
+  iBoot / SEP / DeviceTree   ──►  vphone-Linux (QEMU vresearch101, TCG or xlt)
+        │                                │
+        │  AppleParavirtGPU              │  guest RAM (shared memfd)
+        ▼                                ▼
+  Metal commands  ──────────────►  reims-vgpu  ──►  Vulkan  ──►  host GPU
+                                         │
+                                         ▼
+                                   QEMU window (phone display)
+```
 
 ## Repository layout
 
-| Path | Contents |
+| Path | What |
 |---|---|
-| `patches/` | Changes made to the port, one patch per finding, with the reason |
-| `tools/qemu/` | Boot-and-operate tooling |
-| `tools/glwire/` | The GL wire protocol: `host_glwire.c` (replay), `webview.py` (browser view) |
-| `host/metalwire/`, `guest/metal-plugin/` | The Metal to Vulkan experiment |
-| `tools/metalwire/` | Run tree, root-image preparation and measurement harness for that experiment |
-| `tools/apfs/` | Reading and writing images without Apple's tools |
-| `guest/` | Programs that run inside the machine |
-| `proto/`, `host/vkbridge/` | GPU transport and its host-side Vulkan backend (submodules) |
-| `docs/` | ADRs, research notes, the state of the port, demo screenshots |
-
-## What this is not
-
-- **Not Apple's software.** No kernel, system image, dyld cache, firmware or font lives here.
-  Three rules are vetoes: no Apple binaries in the tree, no impersonating a device to Apple's
-  servers, no credentials. See `PROVENANCE.md`.
-- **Not a jailbreak.** The port's kernel is lenient about code signing by construction; nothing here
-  attacks a real device.
-- **Not fast.** The renderer is a CPU rasteriser. 24 fps is a target, not a claim: it needs a real 3D
-  path or same-architecture virtualisation.
+| `xlt/` | AArch64 → x86-64 translator, QEMU accelerator glue, tests |
+| `tools/iosvm-ctl/` | one-command VM toolchain (fetch/create/build/start/jailbreak/network) |
+| `patches/` | QEMU/vphone patches pinned by the xlt accelerator work |
+| `docs/` | architecture, phase plans, GPU stages, xlt translator docs |
+| `reports/` | per-task engineering reports and evidence |
 
 ## Documentation
 
-| | |
-|---|---|
-| [`docs/state-of-the-port.md`](docs/state-of-the-port.md) | One page: what works, what does not |
-| [`docs/milestones.md`](docs/milestones.md) | Full dated milestone log |
-| [`docs/multicore.md`](docs/multicore.md) | Multi-core measurements and status |
-| [`docs/architecture.md`](docs/architecture.md) | How the pieces fit |
-| [`docs/phases.md`](docs/phases.md) | Milestones, one acceptance command each |
-| [`docs/xlt-translator.md`](docs/xlt-translator.md) | xlt, our own AArch64→x86-64 translator: M1 measured against TCG, and the road to `-accel xlt` |
-| [`docs/adr/`](docs/adr) | Decisions, with their evidence |
-| [`docs/research/linux-kernel-build.md`](docs/research/linux-kernel-build.md) | The long note: every measurement, and the mistakes |
-| [`docs/zh/`](docs/zh) | Chinese translations |
+- [Architecture](docs/architecture.md)
+- [xlt translator](docs/xlt-translator.md)
+- [Phases](docs/zh/phases.md)
+- [iOS 27 × xlt × VGPU fusion architecture](docs/zh/ios27-xlt-vgpu-fusion-architecture.md)
+- [Git rules](docs/zh/git-rules.md)
+
+## What this is not
+
+- Not a simulator: the guest runs real iOS binaries on real firmware.
+- Not a jailbreak: the boot chain is Apple's; jailbreak support is an optional userspace layer.
+- Not affiliated with Apple. Use your own legally obtained firmware.
 
 ## License
 
-MIT for this project's code (`LICENSE`). Apple's open-source XNU keeps its APSL (`LICENSE.APSL`), and
-the GPL-2.0 parts (`LICENSE.GPL2`) stay GPL-2.0. See `NOTICE`.
+MIT — see [LICENSE](LICENSE).
+
+---
+
+<a id="中文"></a>
+
+# 中文
+
+## 这是什么
+
+IOSVM 在一台普通的 Linux x86_64 机器上，用 QEMU 启动**未修改的 Apple 固件**，并用宿主 GPU
+绘制 iOS 界面。不需要 macOS、不需要越狱、不需要改内核——客机是从 Apple 公开 IPSW 恢复出来的
+原版系统，与 vphone 的做法一致。
+
+三块拼起来：
+
+- **vphone-Linux** —— QEMU 10.2 的 `vresearch101` 机型，带 OpenAVB/OpenSEP 引导 ROM 和 SEP，
+  以及把 `iPhone17,3_*.ipsw` 变成可启动虚拟机的 DFU/cloudOS 恢复流水线。
+- **reims-vgpu** —— 宿主库，实现 Apple 半虚拟 GPU（`apple-gfx-mmio`），把 Metal 翻译成
+  Vulkan；SpringBoard/CoreAnimation 的画面由宿主 GPU 渲染，QEMU 窗口同步显示。
+- **xlt** —— AArch64 → x86-64 二进制翻译器，做成 QEMU 加速器；它是未来的提速路线，
+  当前默认仍是 TCG，xlt 处于 M1.5 bring-up。
+
+## 状态
+
+| 模块 | 状态 |
+|---|---|
+| 启动链（iBoot → APFS → SEP → SpringBoard） | ✅ 能到主屏 |
+| 半虚拟 GPU（Metal → Vulkan，宿主渲染） | ✅ 窗口、动画、设置界面 |
+| 分辨率 | 430×932 @1x / 860×1864 @2x / 1290×2796 @3x |
+| 网络（用户态 slirp、DNS、代理） | ✅ `net-check` L1–L5 |
+| 一键生命周期（`iosvm-ctl`） | ✅ fetch / create / build / start / stop / snapshot |
+| 越狱 + Sileo（`bootstrap-jb`） | 🚧 Phase 1.5，尚未端到端验证 |
+| xlt 加速器 | 🚧 M1.5 bring-up（已能间歇跑到 `launchd`） |
+
+已端到端验证：**iOS 26.6.2 (23G90)** + cloudOS 26.4 (`23E5207q`)。iOS 27.x 走同一条恢复流水线，
+架构工作的目标就是「全加速的 iOS 27 桌面」。
+
+## 快速开始
+
+```bash
+git clone https://github.com/lshan99q/IOSVM.git && cd IOSVM
+
+tools/iosvm-ctl/iosvm-ctl.sh doctor            # 主机体检
+tools/iosvm-ctl/iosvm-ctl.sh image --device iPhone17,3 --ios 26.6.2   # 一键造机
+tools/iosvm-ctl/iosvm-ctl.sh start vphone-iPhone17-3-2662
+```
+
+分步：`fetch` → `create` → `build` → `start`。`iosvm-ctl --help` 里有快照、克隆、
+`bootstrap-jb`、`install <ipa>`、`net-check` 等全部子命令。默认
+`IOSVM_HOME=/data3/ios27`，`VSETUP_DEVICES=/data/vphone-devices`，默认加速 `tcg`。
+
+## 架构
+
+```
+  Apple IPSW + cloudOS            宿主 Linux x86_64
+  ────────────────────            ─────────────────────────────────────────────
+  iBoot / SEP / DeviceTree   ──►  vphone-Linux (QEMU vresearch101，TCG 或 xlt)
+        │                                │
+        │  AppleParavirtGPU              │  客机内存（共享 memfd）
+        ▼                                ▼
+  Metal 命令      ──────────────►  reims-vgpu  ──►  Vulkan  ──►  宿主 GPU
+                                         │
+                                         ▼
+                                   QEMU 窗口（手机屏）
+```
+
+## 仓库结构
+
+| 路径 | 内容 |
+|---|---|
+| `xlt/` | AArch64 → x86-64 翻译器、QEMU 加速器胶水、测试 |
+| `tools/iosvm-ctl/` | 一键 VM 工具链（造机/编译/启动/越狱/网络） |
+| `patches/` | xlt 加速器工作锁定的 QEMU/vphone 补丁 |
+| `docs/` | 架构、阶段计划、GPU 各阶段、xlt 翻译器文档 |
+| `reports/` | 各任务的工程报告与证据 |
+
+## 文档
+
+- [架构](docs/architecture.md)
+- [xlt 翻译器](docs/xlt-translator.md)
+- [阶段计划](docs/zh/phases.md)
+- [iOS 27 × xlt × VGPU 融合架构](docs/zh/ios27-xlt-vgpu-fusion-architecture.md)
+- [Git 规则](docs/zh/git-rules.md)
+
+## 不是什么
+
+- 不是模拟器：客机跑的是真实 iOS 二进制和原厂固件。
+- 不是越狱：启动链是 Apple 的；越狱只是可选的上层。
+- 与 Apple 无关。请使用自己合法获得的固件。
+
+## 许可
+
+MIT —— 见 [LICENSE](LICENSE)。
