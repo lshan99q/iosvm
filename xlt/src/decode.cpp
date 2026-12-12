@@ -2264,6 +2264,21 @@ Insn decode(uint64_t pc, uint32_t word)
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
             out.opcode == Opcode::kVecShiftReg || out.opcode == Opcode::kVecSat) {
+            /* Scalar (D) forms of the shift-by-immediate family — `shl d6,d5,#0x24`,
+             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra d — share their capstone
+             * ids and the kVecShiftImm opcode with the vector forms but carry
+             * VAS-less operands: a 64-bit scalar is one lane, and the upper 64 bits
+             * of the destination are zeroed by the executor's vec_is_64() rule.
+             * Label the operands 1D so the 64-bit path is taken (deb/seb = 8), and
+             * pin access_width/access_count to the scalar shape below. */
+            const bool scalar_shift =
+                out.opcode == Opcode::kVecShiftImm && out.operand_count == 3 && v0 && v1 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 &&
+                out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8;
+            if (scalar_shift) {
+                out.operands[0].vas = ARM64_VAS_1D;
+                out.operands[1].vas = ARM64_VAS_1D;
+            }
             const unsigned debit = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
             const unsigned src = (out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec)
                                      ? vec_elem_bytes(out.operands[1].vas)
@@ -2368,6 +2383,20 @@ Insn decode(uint64_t pc, uint32_t word)
             out.vec_upper = upper;
             out.access_width = static_cast<uint8_t>(debit);
             out.access_count = static_cast<uint8_t>(16 / debit);
+            if (scalar_shift) {
+                /* One 64-bit lane, not two 1D lanes: keep the shape explicit for
+                 * tests and for any consumer that reads the access pattern. */
+                out.access_width = 8;
+                out.access_count = 1;
+                /* A 64-bit right shift encodes 64 for "shift out every bit";
+                 * xlt_vec_shift_imm only takes counts below the element width, so
+                 * keep that single encoding unsupported instead of executing it with
+                 * a masked count (same gap as the 2D vector forms, tracked in the
+                 * M1.8 report rather than papered over). */
+                if (out.vec_op != 0 && out.vec_op != 10 && out.operands[2].imm >= 64) {
+                    out.unsupported = true;
+                }
+            }
             return out;
         }
         /* `mov vD,vN` is encoded as ORR but capstone reports it as MOV without a VAS. */
