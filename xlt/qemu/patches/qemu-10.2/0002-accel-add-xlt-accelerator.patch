@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..3850b89
+index 0000000..e0149a1
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1855 @@
+@@ -0,0 +1,1867 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -73,6 +73,18 @@ index 0000000..3850b89
 +#include "internals.h"
 +
 +#include "libxlt_c.h"
++
++/*
++ * M1.17/M1.20: the engine host ABI (xlt_ram_region.readonly) can take ROM and ROMD
++ * windows as direct, executable, read-only mappings: loads and fetches hit the backing
++ * bytes, stores are forwarded to write_mem() so pflash still runs its command state
++ * machine.  The switch is opt-in so an older engine header can still build this accel:
++ * delete the #define below (or compile with -DXLT_NO_READONLY) to keep ROM/ROMD as
++ * device windows (M1.16 behaviour).
++ */
++#if !defined(XLT_NO_READONLY) && !defined(XLT_RAM_REGION_READONLY)
++#define XLT_RAM_REGION_READONLY 1
++#endif
 +
 +#define XLT_MAX_WINDOWS    512
 +#define XLT_MAX_VCPUS      64
