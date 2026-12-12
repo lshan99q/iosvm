@@ -600,6 +600,9 @@ struct LibXlt::Impl {
     }
 
     uint64_t run_begin_ns = 0;
+    /* Last periodic XLT_CACHE_STATS emission; lives on the engine so the interval keeps
+     * counting across the accel's per-slice run_vcpu calls instead of restarting each slice. */
+    uint64_t last_stats_emit_ns = 0;
     uint64_t prev_emit_lookups = 0;
     uint64_t prev_emit_chains = 0;
     uint64_t prev_emit_opt_ns = 0;
@@ -801,15 +804,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         BlockFn fn;
         uint64_t insns;
         bool mmu;
+        uint64_t gen;
     };
-    /* M1.6: per-thread dispatch cache — run_impl can execute on two host threads at once. */
+    /* M1.6: per-thread dispatch cache — run_impl can execute on two host threads at once.
+     * Cleared by generation bump instead of a per-slice memset: the accel calls run_vcpu
+     * every slice, and wiping 8192 entries there cost ~19 us of every WFI slice. */
     static thread_local DCacheEntry dc[1u << 13];
-    for (auto &entry : dc) {
-        entry.pc = std::numeric_limits<uint64_t>::max();
-        entry.fn = nullptr;
-        entry.insns = 0;
-        entry.mmu = false;
-    }
+    static thread_local uint64_t dc_gen = 0;
+    const uint64_t cur_dc_gen = ++dc_gen;
 
     if (impl_->soft_tlb == nullptr) {
         impl_->soft_tlb = std::make_unique<JitTlbState>();
@@ -894,7 +896,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             close_stats_fp = true;
         }
     }
-    uint64_t last_stats_ns = begin;
+    uint64_t &last_stats_ns = impl_->last_stats_emit_ns;
+    if (last_stats_ns == 0)
+        last_stats_ns = begin;
     impl_->stats_fp = stats_fp;
     impl_->close_stats_fp = close_stats_fp;
     impl_->emit_final_stats = cache_stats_en || stats_interval_ns != 0;
@@ -1062,6 +1066,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         };
 
         bool diag_halted = false;
+        /* XLT_DISP_PROF: default-off per-segment dispatch timing (M1.13 throughput work). */
+        const bool disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
+        uint64_t prof_pre = 0, prof_call = 0, prof_post = 0, prof_loop_ts = 0;
         JitDirectEdge *patch_edge = nullptr;
         impl_->chain_state->pending_patch_edge = nullptr;
         while (regs->halted == 0) {
@@ -1504,7 +1511,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->chain_state->pending_patch_edge = nullptr;
             impl_->p2->note_block_pc(pc);
             impl_->p2->clear_exit_reason();
+            const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
+            if (disp_prof && prof_loop_ts != 0)
+                prof_pre += prof_t_call - prof_loop_ts;
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            const uint64_t prof_t_post = disp_prof ? now_ns() : 0;
+            if (disp_prof)
+                prof_call += prof_t_post - prof_t_call;
             impl_->lost_pc.note(pc, next);
             if (g_hvc_failed) {
                 g_hvc_failed = false;
@@ -1578,6 +1591,24 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             regs->pc = pc;
             patch_edge = returned_patch_edge;
             (void)trace;
+            if (disp_prof) {
+                const uint64_t t = now_ns();
+                prof_post += t - prof_t_post;
+                prof_loop_ts = t;
+            }
+        }
+        if (disp_prof) {
+            std::fprintf(stderr,
+                         "XLTPROF dispatches=%llu pre_ms=%.2f call_ms=%.2f post_ms=%.2f "
+                         "promotes=%llu hops=%llu l1hits=%llu misses=%llu tier0=%llu p2steps=%llu\n",
+                         (unsigned long long)impl_->dispatch_count, prof_pre / 1e6, prof_call / 1e6,
+                         prof_post / 1e6,
+                         (unsigned long long)impl_->cache_stats.tier_promotions,
+                         (unsigned long long)impl_->cache_stats.chained_hops,
+                         (unsigned long long)impl_->cache_stats.l1_hits,
+                         (unsigned long long)impl_->cache_stats.misses,
+                         (unsigned long long)impl_->cache_stats.tier0_blocks,
+                         (unsigned long long)impl_->cache_stats.p2_steps);
         }
 
         /* A CPU_OFF executed inside a block halts the vCPU; report the slice reason the
@@ -1664,13 +1695,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             return -1;
         }
         const bool mmu_now = impl_->p2->mmu_on();
-        if (mmu_now != prev_mmu) {
-            for (auto &entry : dc)
-                entry.fn = nullptr;
-            prev_mmu = mmu_now;
-        }
+        prev_mmu = mmu_now;
         DCacheEntry &slot = dc[(pc ^ (pc >> 12)) & 0x1fffu];
-        if (slot.pc != pc || slot.fn == nullptr || slot.mmu != mmu_now) {
+        if (slot.pc != pc || slot.fn == nullptr || slot.mmu != mmu_now ||
+            slot.gen != cur_dc_gen) {
             uint64_t insns = 0;
             const uint64_t t0 = now_ns();
             const BlockFn fn = get(pc, &insns, error);
@@ -1695,6 +1723,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             slot.fn = fn;
             slot.mmu = mmu_now;
             slot.insns = insns;
+            slot.gen = cur_dc_gen;
             impl_->stats.blocks_translated++;
             impl_->stats.instructions_translated += insns;
             if (trace) {

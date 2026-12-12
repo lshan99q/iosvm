@@ -3853,7 +3853,20 @@ struct P2Engine::Impl {
         }
         if (sampling_enabled)
             sampling_p2(cur_pc, current_el(), uses_sp_elx());
-        const Insn insn = decode(cur_pc, word);
+        /* WFI/WFE sit in every boot-handshake polling loop; capstone costs ~2.4 us per
+         * decode here, which would dominate a 62 us WFI slice and any P2-only boot region.
+         * The two hint encodings are fixed, so decode them without capstone. */
+        Insn insn;
+        if (word == 0xd503207fu || word == 0xd503205fu) {
+            const bool wfi = word == 0xd503207fu;
+            insn.pc = cur_pc;
+            insn.raw = word;
+            insn.opcode = wfi ? Opcode::kWfi : Opcode::kWfe;
+            insn.mnemonic = wfi ? "wfi" : "wfe";
+            insn.operand_count = 0;
+        } else {
+            insn = decode(cur_pc, word);
+        }
         if (insn.unsupported) {
             if (insn.undefined_encoding) {
                 if (exc_trace())
