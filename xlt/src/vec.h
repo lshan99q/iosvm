@@ -175,3 +175,12 @@ void xlt_vec_fmov_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned e
 /* BIC (vector, immediate): dest = dest & ~((imm8 & 0xff) << shift) per lane. */
 void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
                      unsigned eb, unsigned lanes, unsigned shift);
+
+/* Armv8 crypto SHA-1/SHA-256 state update (Opcode::kVecCrypto).  The state
+ * vector d is read and written; n and m are read-only source vectors.  vec_op:
+ * 0 sha256su0 (d, n), 1 sha256su1 (d, n, m), 2 sha256h (d=ABCD, n=EFGH, m),
+ * 3 sha256h2 (d=EFGH, n=ABCD, m), 4 sha1c, 5 sha1p, 6 sha1m (d=ABCD, n=E, m),
+ * 7 sha1h (reads the source through m), 8 sha1su0 (d, n, m), 9 sha1su1 (d, m).
+ * Every operand is four 32-bit words, lane 0 in the low half of dlo. */
+void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                    uint64_t mlo, uint64_t mhi);

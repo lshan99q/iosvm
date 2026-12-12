@@ -315,6 +315,11 @@ enum class Opcode : uint16_t {
     kVecAddp,       /* addp; vec_op 0 = vector pairwise, 1 = scalar pairwise */
     kVecMinMax,     /* smax/umax/smin/umin (three same); vec_op 0..3 */
     kVecMinMaxP,    /* smaxp/umaxp/sminp/uminp; vec_op 0..3 */
+    kVecCrypto,     /* Armv8 crypto SHA-1/SHA-256 update instructions, always .4S.
+                     * vec_op: 0 sha256su0, 1 sha256su1, 2 sha256h, 3 sha256h2,
+                     * 4 sha1c, 5 sha1p, 6 sha1m, 7 sha1h, 8 sha1su0, 9 sha1su1.
+                     * Two-operand forms (sha256su0, sha1h) carry Vd and the source
+                     * vector; three-operand forms carry Vd (state), Vn and Vm. */
 
     /* Scalar floating point (raw low bits of v[32]). */
     kFmov,

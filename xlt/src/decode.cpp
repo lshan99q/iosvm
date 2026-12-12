@@ -512,6 +512,20 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_ST3:
     case ARM64_INS_ST4:
         return Opcode::kVecStStruct;
+    /* Armv8 crypto extensions: SHA-1 and SHA-256 state update instructions.  The
+     * operand shapes are unusual (Q or S state registers plus a .4S message
+     * vector), so they get their own opcode and a dedicated shape check below. */
+    case ARM64_INS_SHA256SU0:
+    case ARM64_INS_SHA256SU1:
+    case ARM64_INS_SHA256H:
+    case ARM64_INS_SHA256H2:
+    case ARM64_INS_SHA1C:
+    case ARM64_INS_SHA1P:
+    case ARM64_INS_SHA1M:
+    case ARM64_INS_SHA1H:
+    case ARM64_INS_SHA1SU0:
+    case ARM64_INS_SHA1SU1:
+        return Opcode::kVecCrypto;
     case ARM64_INS_MOV:
         return Opcode::kMov;
     case ARM64_INS_MOVZ:
@@ -1880,6 +1894,16 @@ Insn decode(uint64_t pc, uint32_t word)
     case ARM64_INS_UQSHRN: case ARM64_INS_UQSHRN2: out.vec_op = 13; break;
     case ARM64_INS_SQRSHRN: case ARM64_INS_SQRSHRN2: out.vec_op = 14; break;
     case ARM64_INS_UQRSHRN: case ARM64_INS_UQRSHRN2: out.vec_op = 15; break;
+    case ARM64_INS_SHA256SU0: out.vec_op = 0; break;
+    case ARM64_INS_SHA256SU1: out.vec_op = 1; break;
+    case ARM64_INS_SHA256H: out.vec_op = 2; break;
+    case ARM64_INS_SHA256H2: out.vec_op = 3; break;
+    case ARM64_INS_SHA1C: out.vec_op = 4; break;
+    case ARM64_INS_SHA1P: out.vec_op = 5; break;
+    case ARM64_INS_SHA1M: out.vec_op = 6; break;
+    case ARM64_INS_SHA1H: out.vec_op = 7; break;
+    case ARM64_INS_SHA1SU0: out.vec_op = 8; break;
+    case ARM64_INS_SHA1SU1: out.vec_op = 9; break;
     default: break;
     }
     if (opcode == Opcode::kNop) {
@@ -2257,6 +2281,34 @@ Insn decode(uint64_t pc, uint32_t word)
                     out.post_index ? static_cast<int64_t>(out.operands[mem_index + 1].imm)
                                    : out.operands[mem_index].disp;
             }
+            return out;
+        }
+
+        if (out.opcode == Opcode::kVecCrypto) {
+            /* SHA-1/SHA-256 state update instructions.  Their operand classes do
+             * not fit the generic vector shape rules: the 128-bit state operands
+             * are reported as Q registers (VAS-less) and SHA1C/SHA1P/SHA1M name
+             * their second state register S (only word 0 is live); the message
+             * operand is always .4S.  Two-operand forms are the ones whose only
+             * source is a vector (SHA256SU0) or a single word (SHA1H). */
+            const bool two_operand = out.vec_op == 0 || out.vec_op == 7 || out.vec_op == 9;
+            bool ok = out.operand_count == (two_operand ? 2u : 3u);
+            for (unsigned i = 0; ok && i < out.operand_count; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_width != 0 && o.vec_index < 0 &&
+                     (o.vas == 0 || o.vas == ARM64_VAS_4S);
+            }
+            if (ok && !two_operand) {
+                /* The message vector is four 32-bit words. */
+                ok = vec_elem_bytes(static_cast<uint8_t>(out.operands[2].vas)) == 4;
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.access_width = 4;
+            out.access_count = 4;
+            out.vec_upper = false;
             return out;
         }
 
@@ -3184,6 +3236,8 @@ const char *opcode_name(Opcode opcode)
         return "vecminmax";
     case Opcode::kVecMinMaxP:
         return "vecminmaxp";
+    case Opcode::kVecCrypto:
+        return "veccrypto";
     case Opcode::kVecAdalp:
         return "vecadalp";
     case Opcode::kDup:

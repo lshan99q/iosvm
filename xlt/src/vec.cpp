@@ -876,3 +876,148 @@ void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
     *dlo = d.lo;
     *dhi = d.hi;  /* d is zero-filled, so 64-bit forms already clear the top */
 }
+
+/* ------------------------------------------------------------------ */
+/* Armv8 crypto extensions: SHA-1 and SHA-256 state updates.
+ *
+ * The lane order follows the CRYPTO_STATE layout QEMU uses: lane 0 is the low
+ * 32 bits of dlo, lane 1 the high 32 bits, lane 2 the low 32 bits of dhi, lane
+ * 3 the high 32 bits.  The operations themselves are the architectural update
+ * functions, kept instruction-for-instruction equal to the TCG helpers so that
+ * a guest hashing under xlt and under TCG sees identical digests. */
+namespace {
+
+inline uint32_t sha_ror32(uint32_t x, unsigned r) { return (x >> r) | (x << (32 - r)); }
+inline uint32_t sha_rol32(uint32_t x, unsigned r) { return (x << r) | (x >> (32 - r)); }
+inline uint32_t sha_cho(uint32_t x, uint32_t y, uint32_t z) { return (x & (y ^ z)) ^ z; }
+inline uint32_t sha_par(uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; }
+inline uint32_t sha_maj(uint32_t x, uint32_t y, uint32_t z) { return (x & y) | ((x | y) & z); }
+/* SHA-256: capital-sigma and small-sigma rotations (FIPS 180-4, 4.1.2). */
+inline uint32_t sha256_s0(uint32_t x) { return sha_ror32(x, 2) ^ sha_ror32(x, 13) ^ sha_ror32(x, 22); }
+inline uint32_t sha256_s1(uint32_t x) { return sha_ror32(x, 6) ^ sha_ror32(x, 11) ^ sha_ror32(x, 25); }
+inline uint32_t sha256_l0(uint32_t x) { return sha_ror32(x, 7) ^ sha_ror32(x, 18) ^ (x >> 3); }
+inline uint32_t sha256_l1(uint32_t x) { return sha_ror32(x, 17) ^ sha_ror32(x, 19) ^ (x >> 10); }
+
+inline void sha_words(uint64_t lo, uint64_t hi, uint32_t w[4])
+{
+    w[0] = static_cast<uint32_t>(lo);
+    w[1] = static_cast<uint32_t>(lo >> 32);
+    w[2] = static_cast<uint32_t>(hi);
+    w[3] = static_cast<uint32_t>(hi >> 32);
+}
+
+inline void sha_store(const uint32_t w[4], uint64_t *lo, uint64_t *hi)
+{
+    *lo = (static_cast<uint64_t>(w[1]) << 32) | w[0];
+    *hi = (static_cast<uint64_t>(w[3]) << 32) | w[2];
+}
+
+/* SHA1C/SHA1P/SHA1M share this four-round body; `fn` is the round function
+ * applied to the (B, C, D) lanes. */
+inline void sha1_3reg(unsigned vec_op, uint32_t d[4], const uint32_t n[4], const uint32_t m[4])
+{
+    uint32_t e = n[0];
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t sel = vec_op == 4 ? sha_cho(d[1], d[2], d[3])
+                             : vec_op == 5 ? sha_par(d[1], d[2], d[3])
+                                           : sha_maj(d[1], d[2], d[3]);
+        const uint32_t t = sel + sha_rol32(d[0], 5) + e + m[i];
+        e = d[3];
+        d[3] = d[2];
+        d[2] = sha_ror32(d[1], 2);
+        d[1] = d[0];
+        d[0] = t;
+    }
+}
+
+} // namespace
+
+void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                    uint64_t mlo, uint64_t mhi)
+{
+    uint32_t d[4], n[4], m[4];
+    sha_words(*dlo, *dhi, d);
+    sha_words(nlo, nhi, n);
+    sha_words(mlo, mhi, m);
+
+    switch (vec_op) {
+    case 0: /* sha256su0: folds w[i+1..i+4] into the low four words. */
+        d[0] += sha256_l0(d[1]);
+        d[1] += sha256_l0(d[2]);
+        d[2] += sha256_l0(d[3]);
+        d[3] += sha256_l0(n[0]);
+        break;
+    case 1: /* sha256su1: completes w[i+16..i+19] from the partial sums.  Lanes 2
+             * and 3 fold in the already-updated lane 0/1, exactly as the TCG
+             * helper does (that is what links the schedule forward). */
+        d[0] += sha256_l1(m[2]) + n[1];
+        d[1] += sha256_l1(m[3]) + n[2];
+        d[2] += sha256_l1(d[0]) + n[3];
+        d[3] += sha256_l1(d[1]) + m[0];
+        break;
+    case 2: { /* sha256h: d = A..D (in/out), n = E..H, m = four round words. */
+        uint32_t a[4] = {d[0], d[1], d[2], d[3]};
+        uint32_t e[4] = {n[0], n[1], n[2], n[3]};
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t t = sha_cho(e[0], e[1], e[2]) + e[3] + sha256_s1(e[0]) + m[i];
+            e[3] = e[2];
+            e[2] = e[1];
+            e[1] = e[0];
+            e[0] = a[3] + t;
+            t += sha_maj(a[0], a[1], a[2]) + sha256_s0(a[0]);
+            a[3] = a[2];
+            a[2] = a[1];
+            a[1] = a[0];
+            a[0] = t;
+        }
+        d[0] = a[0];
+        d[1] = a[1];
+        d[2] = a[2];
+        d[3] = a[3];
+        break;
+    }
+    case 3: { /* sha256h2: d = E..H (in/out), n = the pre-round A..D. */
+        uint32_t e[4] = {d[0], d[1], d[2], d[3]};
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint32_t t = sha_cho(e[0], e[1], e[2]) + e[3] + sha256_s1(e[0]) + m[i];
+            e[3] = e[2];
+            e[2] = e[1];
+            e[1] = e[0];
+            e[0] = n[3 - i] + t;
+        }
+        d[0] = e[0];
+        d[1] = e[1];
+        d[2] = e[2];
+        d[3] = e[3];
+        break;
+    }
+    case 4: /* sha1c */
+    case 5: /* sha1p */
+    case 6: /* sha1m */
+        sha1_3reg(vec_op, d, n, m);
+        break;
+    case 7: /* sha1h: rotates word 0 right by two, clears the rest. */
+        d[0] = sha_ror32(m[0], 2);
+        d[1] = 0;
+        d[2] = 0;
+        d[3] = 0;
+        break;
+    case 8: { /* sha1su0 */
+        const uint32_t d0 = d[0] ^ d[1] ^ m[0];
+        const uint32_t d1 = n[0] ^ d[1] ^ m[1];
+        d[0] = d0;
+        d[1] = d1;
+        break;
+    }
+    case 9: /* sha1su1: note that d[3] folds in the already-rotated d[0]. */
+        d[0] = sha_rol32(d[0] ^ m[1], 1);
+        d[1] = sha_rol32(d[1] ^ m[2], 1);
+        d[2] = sha_rol32(d[2] ^ m[3], 1);
+        d[3] = sha_rol32(d[3] ^ d[0], 1);
+        break;
+    default:
+        break;
+    }
+
+    sha_store(d, dlo, dhi);
+}

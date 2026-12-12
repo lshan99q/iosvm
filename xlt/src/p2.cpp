@@ -6322,6 +6322,27 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
+    case Opcode::kVecCrypto: {
+        /* SHA-1/SHA-256 update instructions: two-operand forms carry Vd and a
+         * single source vector; three-operand forms carry Vd (state), Vn and the
+         * .4S message vector.  Only Vd is written (SHA256H2 reads the pre-round
+         * A..D from Vn, exactly as the TCG helper does). */
+        const bool two_operand = n == 2;
+        if ((!two_operand && n != 3) || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        if (!two_operand && !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec];
+        VecReg b{};
+        if (!two_operand)
+            b = regs->v[op(insn, 2).vec];
+        VecReg d = regs->v[op(insn, 0).vec];
+        /* Two-operand forms (sha256su0 reads Vn, sha1h reads Vm) share the source. */
+        xlt_vec_crypto(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi,
+                       two_operand ? a.lo : b.lo, two_operand ? a.hi : b.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
     case Opcode::kVecAddp: {
         if (insn.vec_op == 1) {
             if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
