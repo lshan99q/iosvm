@@ -385,6 +385,7 @@ enum class Opcode : uint16_t {
     kHvc,
     kSmc,
     kEret,
+    kPacga, /* pointer authentication code, generic key: Xd = PACGA(Xn, Xm)<63:32>:0 */
     kTlbi,
     kDc,
     kIc,

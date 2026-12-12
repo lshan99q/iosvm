@@ -4999,6 +4999,64 @@ void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write)
         g_engine->record_align_fault(pc, addr, is_write);
 }
 
+namespace {
+
+/* Port of include/qemu/xxhash.h (XXH64 component functions) exactly as QEMU 10.2
+ * ships them; pauth_computepac() with the impdef/noop configuration is
+ * qemu_xxhash64_4(data, modifier, key.lo, key.hi). */
+constexpr uint64_t kXxhSeed = 1;
+constexpr uint64_t kXxhPrime64_1 = 0x9E3779B185EBCA87ull;
+constexpr uint64_t kXxhPrime64_2 = 0xC2B2AE3D27D4EB4Full;
+constexpr uint64_t kXxhPrime64_3 = 0x165667B19E3779F9ull;
+constexpr uint64_t kXxhPrime64_4 = 0x85EBCA77C2B2AE63ull;
+
+constexpr uint64_t xxh_rol64(uint64_t v, unsigned n)
+{
+    return (v << n) | (v >> (64 - n));
+}
+
+constexpr uint64_t xxh_round(uint64_t acc, uint64_t input)
+{
+    return xxh_rol64(acc + input * kXxhPrime64_2, 31) * kXxhPrime64_1;
+}
+
+constexpr uint64_t xxh_mergeround(uint64_t acc, uint64_t value)
+{
+    return (acc ^ xxh_round(0, value)) * kXxhPrime64_1 + kXxhPrime64_4;
+}
+
+constexpr uint64_t xxh_avalanche(uint64_t h)
+{
+    h ^= h >> 33;
+    h *= kXxhPrime64_2;
+    h ^= h >> 29;
+    h *= kXxhPrime64_3;
+    h ^= h >> 32;
+    return h;
+}
+
+constexpr uint64_t xxh64_4(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    const uint64_t v1 = xxh_round(kXxhSeed + kXxhPrime64_1 + kXxhPrime64_2, a);
+    const uint64_t v2 = xxh_round(kXxhSeed + kXxhPrime64_2, b);
+    const uint64_t v3 = xxh_round(kXxhSeed, c);
+    const uint64_t v4 = xxh_round(kXxhSeed - kXxhPrime64_1, d);
+    uint64_t h = xxh_rol64(v1, 1) + xxh_rol64(v2, 7) + xxh_rol64(v3, 12) + xxh_rol64(v4, 18);
+    h = xxh_mergeround(h, v1);
+    h = xxh_mergeround(h, v2);
+    h = xxh_mergeround(h, v3);
+    h = xxh_mergeround(h, v4);
+    return xxh_avalanche(h);
+}
+
+} // namespace
+
+uint64_t xlt_pacga(uint64_t data, uint64_t modifier)
+{
+    /* helper_pacga() returns pac & 0xffffffff00000000: Xd keeps only the high half. */
+    return xxh64_4(data, modifier, 0, 0) & 0xffffffff00000000ull;
+}
+
 void p2_request_step()
 {
     if (g_engine != nullptr)
@@ -6678,6 +6736,15 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         }
         *pc_written = true;
+        return true;
+    }
+    case Opcode::kPacga: {
+        /* Generic-key PAC: Xd = PACGA(Xn, Xm)<63:32> with the low half zero, matching
+         * QEMU helper_pacga() under the apple-gxf (pauth-noop/impdef, zero keys)
+         * configuration.  The modifier may be SP (Rm == 11111). */
+        if (n != 3)
+            return false;
+        write(0, xlt_pacga(read(1), read(2)));
         return true;
     }
     case Opcode::kEret:

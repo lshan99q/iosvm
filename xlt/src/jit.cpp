@@ -56,6 +56,16 @@ using namespace llvm::orc;
 
 namespace xlt
 {
+/* PACGA (FEAT_PAuth): generic-key PAC over data/modifier; defined in p2.cpp.  xlt
+ * has no key state, so this models QEMU's apple-gxf configuration (pauth-noop /
+ * impdef, keys zero), where pauth_computepac is qemu_xxhash64_4(data, modifier,
+ * key.lo, key.hi). */
+uint64_t xlt_pacga(uint64_t data, uint64_t modifier);
+} // namespace xlt
+
+namespace xlt
+
+{
 namespace
 {
 
@@ -269,6 +279,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_tlbi", &xlt_tlbi);
         add_symbol("xlt_tlbi_op", &xlt_tlbi_op);
         add_symbol("xlt_ic_invalidate", &xlt_ic_invalidate);
+        add_symbol("xlt_pacga", &xlt_pacga);
         add_symbol("xlt_ic_ivau", &xlt_ic_ivau);
         add_symbol("xlt_mmu_excl_reserve", &xlt_mmu_excl_reserve);
         add_symbol("xlt_mmu_excl_claim", &xlt_mmu_excl_claim);

@@ -48,6 +48,16 @@ extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
 
 namespace xlt
 {
+/* PACGA (FEAT_PAuth): generic-key PAC over data/modifier; defined in p2.cpp.  xlt
+ * has no key state, so this models QEMU's apple-gxf configuration (pauth-noop /
+ * impdef, keys zero), where pauth_computepac is qemu_xxhash64_4(data, modifier,
+ * key.lo, key.hi). */
+uint64_t xlt_pacga(uint64_t data, uint64_t modifier);
+} // namespace xlt
+
+namespace xlt
+
+{
 namespace
 {
 
@@ -2323,6 +2333,16 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
 
     // --- clz / rbit / rev ---------------------------------------------------
+    case Opcode::kPacga: {
+        /* Generic-key PAC: a helper returns PACGA(Xn, Xm)<63:32> (low half zero). The
+         * modifier operand may be SP (Rm == 11111) and read() resolves it. */
+        if (n != 3 || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kReg ||
+            op(2).kind != OperandKind::kReg)
+            return true;
+        Function *f = declFn(r, "xlt_pacga", i64T(r), {i64T(r), i64T(r)});
+        write(0, b.CreateCall(f, {read(1), read(2)}));
+        return false;
+    }
     case Opcode::kClz:
     case Opcode::kRbit:
     case Opcode::kRev: {

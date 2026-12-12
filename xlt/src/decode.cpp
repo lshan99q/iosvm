@@ -1754,6 +1754,27 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+    /* PACGA (FEAT_PAuth): pointer authentication code with the generic key.  xlt has no
+     * QARMA key state, so it models the QEMU apple-gxf configuration exactly
+     * (pauth-noop / impdef, keys zero): helper_pacga() in target/arm/tcg/pauth_helper.c
+     * computes qemu_xxhash64_4(Xn, Xm, key.lo, key.hi) and writes its high half to Xd
+     * with the low half zero.  Rn is plain XZR when 11111; Rm is SP when 11111
+     * (translate-a64.c trans_PACGA uses cpu_reg_sp for the modifier). */
+    if ((word & 0xffe0fc00u) == 0x9ac03000u) {
+        const unsigned rd_num = word & 0x1fu;
+        const unsigned rn_num = (word >> 5) & 0x1fu;
+        const unsigned rm_num = (word >> 16) & 0x1fu;
+        out.opcode = Opcode::kPacga;
+        out.mnemonic = "pacga";
+        out.operand_count = 3;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rd_num == 31 ? Gpr::kZr : static_cast<Gpr>(rd_num), 64};
+        out.operands[1].kind = OperandKind::kReg;
+        out.operands[1].reg = RegRef{rn_num == 31 ? Gpr::kZr : static_cast<Gpr>(rn_num), 64};
+        out.operands[2].kind = OperandKind::kReg;
+        out.operands[2].reg = RegRef{rm_num == 31 ? Gpr::kSp : static_cast<Gpr>(rm_num), 64};
+        return out;
+    }
     /* RETAA/RETAB and ERETAA/ERETAB authenticate the branch target before jumping:
      * under identity auth they are plain RET/ERET (X30 / ELR unchanged). */
     {
