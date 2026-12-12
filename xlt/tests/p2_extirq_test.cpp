@@ -158,6 +158,46 @@ void test_irq_el1h()
     engine.set_irq_level(false, false); /* host lowers the line */
 }
 
+/* Interrupt delivery is gated by PSTATE.DAIF, not by the engine's exception bookkeeping.
+ * iBoot's bootROM SVC #3 handler returns with `ret` instead of ERET, which left the engine's
+ * in_exception flag set; before M1.5e that suppressed every later IRQ and starved the guest. */
+void test_irq_while_in_exception()
+{
+    HostOps ops = make_ops(true);
+    constexpr uint64_t kGuest = 0x40080700ULL;
+    constexpr uint32_t kSvc0 = 0xd4000001u; /* svc #0 */
+    put32(kGuest, kSvc0);
+    put32(kVector + 0x200, kBranchSelf); /* EL1h (SP_ELx) synchronous vector: stay in the handler */
+    put32(kVector + 0x280, kEret);
+
+    CpuRegs regs{};
+    regs.pc = kGuest;
+    regs.sp = kSpEl1;
+    P2Engine engine(&ops, &regs);
+    prepare_el1h(engine);
+
+    std::string error;
+    CHECK(engine.step_one(&error) == 0);  /* svc #0 -> exception entry */
+    CHECK(regs.pc == kVector + 0x200);    /* EL1h (SP_ELx) synchronous vector */
+    CHECK(pstate_daif(engine) == 0x3c0u); /* handler runs masked */
+
+    /* The handler clears I and spins; the engine still considers itself "in an exception"
+     * because no ERET happened. */
+    put32(kVector + 0x200, kDaifclrI);
+    put32(kVector + 0x204, kBranchSelf);
+    regs.pc = kVector + 0x200;
+    CHECK(engine.step_one(&error) == 0); /* daifclr #i */
+    CHECK(pstate_daif(engine) == 0x340u);
+
+    engine.set_irq_level(false, true);
+    CHECK(engine.poll_irq());          /* must be delivered despite in_exception */
+    CHECK(regs.pc == kVector + 0x280); /* EL1h IRQ vector */
+    uint64_t elr = 0;
+    CHECK(engine.sysreg_read(0xc201, &elr));
+    CHECK(elr == kVector + 0x204); /* interrupted PC inside the handler */
+    engine.set_irq_level(false, false);
+}
+
 /* Handler ERET returns to the interrupted frame and restores PSTATE.DAIF. */
 void test_irq_eret_roundtrip()
 {
@@ -439,6 +479,7 @@ int main()
 
     test_irq_el1h();
     test_irq_eret_roundtrip();
+    test_irq_while_in_exception();
     test_fiq_vectors_and_priority();
     test_lower_el_and_el1t_vectors();
     test_gic_isolation();

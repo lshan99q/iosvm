@@ -71,6 +71,9 @@ constexpr uint64_t tcr_el1(uint64_t t0sz, uint64_t tg0, uint64_t t1sz, uint64_t 
 }
 constexpr uint64_t kTg4K = 0;
 constexpr uint64_t kTg16K = 2;
+/* TG1 uses its own encoding: 0b01 = 16 KiB, 0b10 = 4 KiB. */
+constexpr uint64_t kTg1_16K = 1;
+constexpr uint64_t kTg1_4K = 2;
 constexpr uint64_t kTcrDs = 1ULL << 59;
 
 uint64_t dummy_read(void *, uint64_t, unsigned)
@@ -467,7 +470,7 @@ void test_mixed_granules_per_half()
 
     CpuRegs regs{};
     P2Engine engine(&f.ops, &regs);
-    enable_mmu(engine, tcr_el1(16, kTg16K, 16, kTg4K), root0, root1);
+    enable_mmu(engine, tcr_el1(16, kTg16K, 16, kTg1_4K), root0, root1);
 
     const uint64_t lo_value = 0x1111222233334444ULL;
     const uint64_t hi_value = 0x5555666677778888ULL;
@@ -527,6 +530,54 @@ void test_16k_root_alignment()
     CHECK(got == value);
 }
 
+/* ------------------------------------------------------------------ */
+/* TG1 has its own granule encoding: 0b01 is 16 KiB, where TG0 spells 16 KiB
+ * as 0b10.  Reading TG1 with the TG0 table turns the TTBR1 walk into a 4 KiB
+ * walk starting at L0 with a 9-bit index, which finds an empty entry and raises
+ * a bogus translation fault on every high-half access - the real EL0 fault was
+ * far=0xfffffcf000000000 at pc=0x700b4fa0 with TCR_EL1.TG1 = 0b01. */
+
+void test_16k_high_half_tg1_encoding()
+{
+    Fixture f;
+    const uint64_t root1 = kRamBase + 0x4000; /* 42-bit VA root: 512-byte aligned */
+    const uint64_t l2 = kRamBase + 0x8000;
+    const uint64_t l3 = kRamBase + 0xc000;
+    const uint64_t data = kRamBase + 0x20000;
+    const uint64_t va = 0xfffffcf000000000ULL;
+    const uint64_t value = 0x4141414142424242ULL;
+
+    /* 42-bit VA / 16 KiB: the walk starts at L1 and consumes only VA[41:36]. */
+    f.write_u64(root1 + idx_at(va, 14, 11, 1, 42) * 8, l2 | kPteTable);
+    f.write_u64(l2 + idx(va, 14, 11, 2) * 8, l3 | kPteTable);
+    f.write_u64(l3 + idx(va, 14, 11, 3) * 8, data | kPteAf | kPteShInner | kPtePage);
+    f.write_u64(data, value);
+
+    /* A 4 KiB interpretation of the same root walks L0 with VA[41:39] and must
+     * stay empty, so a walker that mis-decodes TG1 fails this test. */
+    CHECK(f.read_u64(root1 + idx_at(va, 12, 9, 0, 42) * 8) == 0);
+
+    CpuRegs regs{};
+    P2Engine engine(&f.ops, &regs);
+    /* T1SZ=22 => 42-bit TTBR1 VA, TG1=0b01 => 16 KiB. */
+    enable_mmu(engine, tcr_el1(16, kTg16K, 22, kTg1_16K), 0, root1);
+
+    uint64_t got = 0;
+    CHECK(engine.mmu_read(va, 8, va, &got));
+    CHECK(got == value);
+    /* The 16 KiB page offset survives to the PA (0x2ff8 is inside the page). */
+    CHECK(engine.mmu_write(va + 0x2ff8, 8, va, 0x5555666677778888ULL));
+    CHECK(f.read_u64(data + 0x2ff8) == 0x5555666677778888ULL);
+
+    /* Fetch translation uses the same TTBR1 walk: make the page executable. */
+    f.write_u64(l3 + idx(va, 14, 11, 3) * 8,
+                data | kPteAf | kPteShInner | kPtePage | kPteApUser);
+    uint64_t pa = 0;
+    uint32_t fsc = 0;
+    CHECK(engine.mmu_translate_fetch(va + 0x1000, &pa, &fsc));
+    CHECK(pa == data + 0x1000);
+}
+
 } // namespace
 
 int main()
@@ -539,6 +590,7 @@ int main()
     test_16k_el0_permissions();
     test_mixed_granules_per_half();
     test_16k_root_alignment();
+    test_16k_high_half_tg1_encoding();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "p2_granule_test: %d/%d checks failed\n", g_failures, g_checks);

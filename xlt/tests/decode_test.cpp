@@ -1437,6 +1437,36 @@ static void test_pauth()
     CHECK(!eretaa.unsupported && eretaa.opcode == Opcode::kEret);
     Insn eretab = decode(0x40080000, 0xd69f0fffu);
     CHECK(!eretab.unsupported && eretab.opcode == Opcode::kEret);
+
+    /* Pointer-authenticated branches (FEAT_PAuth): under identity auth BRAA/BLRAA and
+     * their Z forms are plain BR/BLR of the target register.  iBoot's memset caller
+     * (`blraaz x24` at 0x700a8808) took an Undefined Instruction exception before the
+     * class was decoded, which halted the boot right after the bootROM SVC #3. */
+    struct {
+        uint32_t raw;
+        Opcode opcode;
+        const char *mnemonic;
+        unsigned reg;
+    } const auth_branches[] = {
+        {0xd63f0b1fu, Opcode::kBlr, "blraaz", 24}, // blraaz x24 (Z form, key A)
+        {0xd61f0b1fu, Opcode::kBr, "braaz", 24},   // braaz x24
+        {0xd63f0f1fu, Opcode::kBlr, "blrabz", 24}, // blrabz x24 (key B)
+        {0xd73f09eeu, Opcode::kBlr, "blraa", 15},  // blraa x15, x14
+        {0xd71f0befu, Opcode::kBr, "braa", 31},    // braa xzr, x15
+        {0xd63f0fffu, Opcode::kBlr, "blrabz", 31}, // blrabz xzr (key B, Z form)
+        {0xd73f0c22u, Opcode::kBlr, "blrab", 1},   // blrab x1, x2
+        {0xd71f0822u, Opcode::kBr, "braa", 1},     // braa x1, x2
+    };
+    for (const auto &entry : auth_branches) {
+        Insn i = decode(0x40080000, entry.raw);
+        CHECK(!i.unsupported);
+        CHECK(i.opcode == entry.opcode);
+        CHECK(std::strcmp(i.mnemonic, entry.mnemonic) == 0);
+        CHECK(i.operand_count == 1);
+        CHECK(i.operands[0].kind == OperandKind::kReg);
+        if (i.operands[0].kind == OperandKind::kReg && entry.reg != 31)
+            CHECK(static_cast<unsigned>(i.operands[0].reg.gpr) == entry.reg);
+    }
 }
 
 static void test_vecdup()

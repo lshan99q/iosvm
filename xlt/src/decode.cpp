@@ -1754,6 +1754,36 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+    /* Pointer-authenticated branches (FEAT_PAuth): BRAA/BRAB/BLRAA/BLRAB and their
+     * Z forms (Rm==11111).  xlt models identity PAC, so authenticating the target
+     * leaves the register untouched and the instruction is a plain BR/BLR; the
+     * 0x...081f patterns keep the fixed bits 15:11 (00001) and 4:0 (11111) so no
+     * other class is caught here.  Decoding it is required: iBoot's memset caller
+     * uses `blraaz x24` and capstone 4.0.2 (which predates FEAT_PAuth) reports an
+     * undefined encoding, which used to be delivered as an architectural Undefined
+     * Instruction exception and halted the boot. */
+    {
+        /* Bits 31:12 and 11 carry the class; Rn (9:5), the key bit (10) and Rm (4:0)
+         * vary, so mask those three fields out before comparing. */
+        const uint32_t opc = word & 0xfffff800u;
+        if (opc == 0xd61f0800u || opc == 0xd63f0800u || opc == 0xd71f0800u ||
+            opc == 0xd73f0800u) {
+            const bool is_blr = (word & 0x00200000u) != 0; /* BLR vs BR */
+            const bool key_b = (word & 0x400u) != 0;       /* AP key B */
+            const bool z_form = ((word >> 0) & 0x1fu) == 0x1fu; /* Rm==11111 */
+            const unsigned rn_num = (word >> 5) & 0x1fu;
+            out.opcode = is_blr ? Opcode::kBlr : Opcode::kBr;
+            out.mnemonic = is_blr ? (key_b ? (z_form ? "blrabz" : "blrab")
+                                           : (z_form ? "blraaz" : "blraa"))
+                                  : (key_b ? (z_form ? "brabz" : "brab")
+                                           : (z_form ? "braaz" : "braa"));
+            out.operand_count = 1;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg =
+                RegRef{rn_num == 31 ? Gpr::kZr : static_cast<Gpr>(rn_num), 64};
+            return out;
+        }
+    }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),
         static_cast<uint8_t>(word >> 8),

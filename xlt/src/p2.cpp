@@ -38,6 +38,10 @@ __extension__ typedef unsigned __int128 uint128_t;
 namespace
 {
 
+/* How many exceptions may be delivered while the previous one has not ERETed
+ * before the engine treats it as a faulting-vector cascade and parks the vCPU. */
+constexpr unsigned kNestedExceptionLimit = 8;
+
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 
@@ -45,6 +49,14 @@ constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 bool halt_diag()
 {
     static const bool enabled = std::getenv("XLT_HALT_DIAG") != nullptr;
+    return enabled;
+}
+
+/* XLT_EXC_TRACE: log every exception entry (ec/iss/pc/from-EL/SPSR/ELR) and every ERET so the
+ * EL1<->EL0 transitions and the first delivery of a cascade can be read off one log. */
+bool exc_trace()
+{
+    static const bool enabled = std::getenv("XLT_EXC_TRACE") != nullptr;
     return enabled;
 }
 constexpr uint64_t kPageSize = 4096;
@@ -108,12 +120,18 @@ bool xlt_device_window(uint64_t addr, unsigned size)
  * Stage-1 translation derives its own mask from the granule selected by TCR_EL1. */
 constexpr uint32_t kPageMask = 0xfff;
 
-/* Stage-1 translation granules. TCR_EL1.TG0 (bits 15:14) selects the granule for TTBR0
- * walks and TG1 (bits 31:30) for TTBR1: 0b00 = 4 KiB, 0b10 = 16 KiB. Every level indexes
- * (granule shift - 3) VA bits, so the same walker covers both layouts. 64 KiB (0b01) and
- * the reserved encoding are not modelled and keep the legacy 4 KiB behaviour. */
+/* Stage-1 translation granules.  TCR_EL1.TG0 (bits 15:14) selects the granule for the
+ * TTBR0 walk and TG1 (bits 31:30) for the TTBR1 walk, and the two fields do **not** share
+ * an encoding: TG0 is 0b00 = 4 KiB, 0b01 = 64 KiB, 0b10 = 16 KiB, while TG1 is
+ * 0b01 = 16 KiB, 0b10 = 4 KiB, 0b11 = 64 KiB.  Every level indexes (granule shift - 3) VA
+ * bits, so one walker covers all three layouts.  Decoding TG1 with the TG0 table is what
+ * made the high half look unmapped: XNU/iBoot program TG1 = 0b01 (16 KiB) and the old
+ * "2 means 16 KiB" test read that as 4 KiB, walked the TTBR1 table at the wrong level with
+ * a 9-bit index and raised a spurious translation fault on the first kernel-VA access
+ * from EL0 (pc=0x700b4fa0, far=0xfffffcf000000000). */
 constexpr unsigned kGranule4KShift = 12;
 constexpr unsigned kGranule16KShift = 14;
+constexpr unsigned kGranule64KShift = 16;
 /* TCR_EL1.DS (bit 59): 52-bit intermediate physical addresses, which is what enables a
  * 16 KiB L1 block descriptor (64 GiB). L2 blocks (32 MiB) never need it. */
 constexpr uint64_t kTcrDs = 1ULL << 59;
@@ -421,6 +439,8 @@ struct P2Engine::Impl {
 
     bool has_exception = false;
     bool in_exception = false;
+    /* Deliveries seen while in_exception is still set; see take_exception(). */
+    unsigned nested_exceptions = 0;
     bool force_active = false;
     bool jit_mmu = false;
     bool force_flat = false;
@@ -1632,12 +1652,25 @@ struct P2Engine::Impl {
         return 64 - tsz;
     }
 
-    /* TCR_EL1.TG0 selects the granule for TTBR0 walks and TG1 for TTBR1 walks. 0b00 is
-     * 4 KiB and 0b10 is 16 KiB; unsupported encodings keep the legacy 4 KiB geometry. */
+    /* TCR_EL1.TG0 selects the granule for TTBR0 walks and TG1 for TTBR1 walks.  The two
+     * fields are encoded differently (see kGranule4KShift): TG0 is 0=4K, 1=64K, 2=16K and
+     * TG1 is 1=16K, 2=4K, 3=64K, so a `tg == 2` test is only correct for the low half.
+     * Reserved encodings keep the legacy 4 KiB behaviour. */
     unsigned granule_shift_for(bool use_ttbr1) const
     {
         const unsigned tg = static_cast<unsigned>((tcr >> (use_ttbr1 ? 30 : 14)) & 3u);
-        return tg == 2u ? kGranule16KShift : kGranule4KShift;
+        if (use_ttbr1) {
+            if (tg == 1u)
+                return kGranule16KShift;
+            if (tg == 3u)
+                return kGranule64KShift;
+            return kGranule4KShift; /* 0b10 = 4 KiB, 0b00 reserved */
+        }
+        if (tg == 2u)
+            return kGranule16KShift;
+        if (tg == 1u)
+            return kGranule64KShift;
+        return kGranule4KShift;
     }
 
     static unsigned index_bits_for(unsigned page_shift)
@@ -1756,13 +1789,14 @@ struct P2Engine::Impl {
             }
             const bool is_block = (desc & 3) == 1;
             const bool is_table = (desc & 3) == 3;
-            /* 16 KiB granule: only L2 blocks (32 MiB) are architecturally valid; an L1
-             * block (64 GiB) additionally requires TCR_EL1.DS for 52-bit output
-             * addresses. Reserved block levels are a translation fault, like QEMU's
-             * lpae_block_desc_valid(). The 4 KiB geometry keeps its legacy behaviour. */
+            /* Blocks: 4 KiB allows L1 (1 GiB) and L2 (2 MiB); 16 KiB and 64 KiB allow only
+             * L2 (32 MiB / 512 MiB) unless TCR_EL1.DS widens the output address to 52
+             * bits, which is what makes an L1 block legal.  Reserved block levels are a
+             * translation fault, like QEMU's lpae_block_desc_valid(). */
             const bool block_allowed =
-                page_shift != kGranule16KShift || level == 2 ||
-                (level == 1 && (tcr & kTcrDs) != 0);
+                page_shift == kGranule4KShift
+                    ? (level == 1 || level == 2)
+                    : (level == 2 || (level == 1 && (tcr & kTcrDs) != 0));
             if (level == 3) {
                 if (!is_table) {
                     fault = 0x04 + static_cast<uint32_t>(level);
@@ -1899,18 +1933,31 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        if (exc_trace())
+            std::fprintf(stderr,
+                         "xlt: EXC ec=%x iss=%x pc=%llx from_el=%u spsr=%llx elr=%llx "
+                         "in_exc=%d sp=%llx\n",
+                         ec, iss, (unsigned long long)trap_pc, current_el(),
+                         (unsigned long long)spsr, (unsigned long long)elr, in_exception ? 1 : 0,
+                         (unsigned long long)regs->sp);
         if (in_exception) {
-            /* A second exception while the first one is still being handled means
-             * the vector entry itself faulted.  Re-entering the vector is what
-             * produces XNU's "Nested panic ... entry count: 111" cascade and
-             * buries the first fault site, so park the vCPU with a diagnostic. */
+            /* A second exception while the first one is still being handled is the
+             * signature of a faulting vector entry: re-entering the vector is what
+             * produces XNU's "Nested panic ... entry count: 111" cascade and buries
+             * the first fault site.  It is not by itself fatal, though: firmware
+             * handlers legitimately leave the exception state through a plain RET
+             * into their own exit sequence (the bootROM SVC #3 handler jumps into
+             * iBoot and only ERETs much later), so a fault taken before the guest's
+             * own ERET is expected there.  Record every delivery and only park the
+             * vCPU once the cascade exceeds kNestedExceptionLimit. */
+            ++nested_exceptions;
             std::fprintf(stderr,
                          "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
-                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u halted\n",
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u count=%u\n",
                          cpu_index, ec, iss, (unsigned long long)trap_pc,
                          (unsigned long long)fault_addr, (unsigned long long)vbar,
                          (unsigned long long)sctlr, (unsigned long long)elr,
-                         (unsigned long long)regs->sp, in_exc_kind);
+                         (unsigned long long)regs->sp, in_exc_kind, nested_exceptions);
             for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
                 const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
                 std::fprintf(stderr,
@@ -1918,13 +1965,15 @@ struct P2Engine::Impl {
                              r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
             }
             dump_fault_walk(fault_addr);
-            regs->halted = 1;
-            if (halt_diag())
-                std::fprintf(stderr, "xlt: HALT-SET-P2-NESTED pc=%016llx\n",
-                             (unsigned long long)regs->pc);
-            regs->exit_code = 70;
-            exit_reason = JitExitReason::kNormal;
-            return;
+            if (nested_exceptions >= kNestedExceptionLimit) {
+                regs->halted = 1;
+                if (halt_diag())
+                    std::fprintf(stderr, "xlt: HALT-SET-P2-NESTED pc=%016llx\n",
+                                 (unsigned long long)regs->pc);
+                regs->exit_code = 70;
+                exit_reason = JitExitReason::kNormal;
+                return;
+            }
         }
         const unsigned from_el = current_el();
         const bool from_spx = uses_sp_elx();
@@ -2117,8 +2166,13 @@ struct P2Engine::Impl {
      * keeps polling the embedded GIC. */
     bool take_pending_interrupt()
     {
-        if (in_exception)
-            return false;
+        /* Interrupt delivery is gated by PSTATE.DAIF only, never by the engine's
+         * exception bookkeeping: firmware handlers are allowed to leave the exception
+         * state through a plain RET into their own exit sequence (the bootROM SVC #3
+         * handler jumps into iBoot and only ERETs much later), and suppressing
+         * interrupts for that whole window starves every timer tick -- the ACCEPT's
+         * WFE loops then spin forever.  A nested IRQ overwrites ELR/SPSR exactly as it
+         * does on hardware, which is why handlers mask DAIF before touching them. */
         if (external_gic()) {
             if (ext_fiq_line && (pstate & 0x40u) == 0) { /* PSTATE.F */
                 take_external_line(true);
@@ -2300,6 +2354,11 @@ struct P2Engine::Impl {
 
     bool fetch(uint64_t pc, uint32_t *word)
     {
+        /* XLT_FETCH_LOG_PC: one-shot look at how the given PC translates
+         * (identity/paging, granule, PA).  The iBoot wait loops run at VAs whose
+         * post-mortem RAM dump no longer matches the live mapping. */
+        static const char *fetch_log_env = std::getenv("XLT_FETCH_LOG_PC");
+        static bool fetch_logged = false;
         uint8_t bytes[4];
         for (unsigned i = 0; i < 4; i++) {
             uint64_t pa = 0;
@@ -2309,6 +2368,40 @@ struct P2Engine::Impl {
                 return false;
             }
             read_phys(pa, 1, &bytes[i]);
+            if (i == 0 && !fetch_logged && fetch_log_env != nullptr &&
+                pc == std::strtoull(fetch_log_env, nullptr, 0)) {
+                fetch_logged = true;
+                std::fprintf(stderr,
+                             "xlt: FETCH pc=%llx pa=%llx sctlr=%llx ttbr0=%llx ttbr1=%llx "
+                             "tcr=%llx el=%u sp=%llx\n",
+                             (unsigned long long)pc, (unsigned long long)pa,
+                             (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                             (unsigned long long)ttbr1, (unsigned long long)tcr, current_el(),
+                             (unsigned long long)regs->sp);
+                /* The next 64 bytes through the same translation, so the wait loop can be
+                 * disassembled without a live guest-RAM dump. */
+                for (unsigned j = 0; j < 64; j += 4) {
+                    uint8_t b[4];
+                    bool ok = true;
+                    for (unsigned k = 0; k < 4; k++) {
+                        uint64_t p2 = 0;
+                        uint32_t f2 = 0;
+                        if (!translate(pc + j + k, false, true, &p2, &f2)) {
+                            ok = false;
+                            break;
+                        }
+                        read_phys(p2, 1, &b[k]);
+                    }
+                    std::fprintf(stderr, "xlt: FETCH+%02u %08x%s", j,
+                                 ok ? (unsigned)(b[0] | (b[1] << 8) | (b[2] << 16) |
+                                                 (static_cast<unsigned>(b[3]) << 24))
+                                    : 0u,
+                                 ok ? "" : " (unmapped)");
+                    if (j % 16 == 12)
+                        std::fprintf(stderr, "\n");
+                }
+                std::fprintf(stderr, "\n");
+            }
         }
         *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
                 (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
@@ -2423,7 +2516,7 @@ struct P2Engine::Impl {
         const uint32_t saved = static_cast<uint32_t>(spsr);
         const unsigned cur_el = current_el();
         const unsigned target_el = (saved >> 2) & 3u;
-        if (std::getenv("XLT_ERET_LOG") != nullptr) {
+        if (std::getenv("XLT_ERET_LOG") != nullptr || exc_trace()) {
             static unsigned long long eret_no = 0;
             std::fprintf(stderr,
                          "xlt: ERET #%llu elr=%016llx spsr=%08x cur_el=%u target_el=%u "
@@ -3051,6 +3144,9 @@ struct P2Engine::Impl {
                     /* Architectural Undefined Instruction exception: ESR EC 0x00, IL 1,
                      * ELR = address of the undefined instruction, no FAR.  The guest
                      * vector decides whether to recover or panic. */
+                    if (exc_trace())
+                        std::fprintf(stderr, "xlt: UNDEFINED pc=%llx insn=%08x el=%u\n",
+                                     (unsigned long long)cur_pc, insn.raw, current_el());
                     take_exception(0x00, 0, cur_pc, 0, false);
                     count++;
                     at_block_start = true;
@@ -3391,6 +3487,9 @@ struct P2Engine::Impl {
         const Insn insn = decode(cur_pc, word);
         if (insn.unsupported) {
             if (insn.undefined_encoding) {
+                if (exc_trace())
+                    std::fprintf(stderr, "xlt: UNDEFINED pc=%llx insn=%08x el=%u\n",
+                                 (unsigned long long)cur_pc, insn.raw, current_el());
                 take_exception(0x00, 0, cur_pc, 0, false);
                 return 0;
             }
