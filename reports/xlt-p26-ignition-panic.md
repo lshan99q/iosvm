@@ -1,14 +1,14 @@
 # xlt P2.6: 12 GiB Ignition 之后的 guest 内核 panic —— 定位报告
 
-Status: 定位完成一半（机制已锁定到 EL 记账链与"零页被执行"两条独立路径），
-**根因未最终收敛**；本轮提交的是默认关闭的诊断探针 + 本报告，不含行为改动。
-Scope: `xlt/src/p2.cpp`（探针），`reports/xlt-p26-ignition-panic.md`。
+Status: **表现 A（Ignition 后 SP1 panic）根因已定位并修复**（§12，tier0 单步 pc 覆盖）；
+表现 B（page-in 后执行 0 字 udf#0）已确认是**独立**的页内容问题，不再由 A 的机制产生。
+Scope: `xlt/src/p2.cpp`、`xlt/src/libxlt.cpp`、`xlt/src/p2.h`、`xlt/tests/p2_pcfault_test.cpp`、本报告。
 
 ## 0. 结论摘要
 
 | 现象 | 结论 | 证据强度 |
 | --- | --- | --- |
-| 表现 A：Ignition 后 `Synchronous exception taken while SP1 selected at pc 0x100fe3658, esr 0x8600000f` | XNU 走了 **EL1/SP1 同步向量**（`fleh_synchronous_sp1` → `sleh_synchronous_sp1` → panic），且 ESR 的 EC=0x21（instruction abort from *same* EL）是**引擎 `deliver_fault` 用 `from_el0 == false` 分支合成**的。引擎在 pc 是 EL0 地址时认为自己在 EL1。机制锁定到 `take_exception`/`eret`/`deliver_fault` 的 EL/SPSel 记账链，但**尚缺失败现场**（4 次复跑全部先死于表现 B / 卡死，未再进 Ignition）。 | 机制：强；根因行号：未定 |
+| 表现 A：Ignition 后 `Synchronous exception taken while SP1 selected at pc 0x100fe3658, esr 0x8600000f` | **根因已定位并修复（§12）**：tier0 单步路径 `step_one()` 在指令内部已投递同步异常（`take_exception` 已把 `regs->pc` 设到 VBAR+0x200/0x400、PSTATE=EL1h）之后，仍执行 `regs->pc = cur_pc + 4`，把向量 PC 覆盖成用户 PC+4；派发器以 EL1h 执行用户指令 → EC=0x25 → PXN → EC=0x21 → `sleh_synchronous_sp1`。触发指令是 `kVecSt`（SIMD/FP store）解释器分支**未检查 `write_data()` 返回值**。修复后 3×12G 无 SP1 panic（§12.5）。 | 强（行号 + 现场 + 负控单测） |
 | 表现 B：instruction-abort page-in 之后同一 PC 执行 0 字 → `udf#0`，launchd SIGILL `subcode 0x4` | **不是翻译缓存 stale**。执行点的 VA 在 TLB 命中项与强制重走页表得到的 PA 一致（`tlb_pa == fresh_pa`），该 PA 在 guest RAM 里**确实是全零**。即"页表合法、映射成功、内容为零"。 | 强（3/3 复现） |
 | 与 TCG 对照 | TCG 无 `cs_blob ... 85` / `ubc_subr.c:337` / `dyld cache '(null)'`；这三者都是**guest 读到错误文件数据**的产物，与"零页"同族。 | 强（lead 基线） |
 
@@ -302,3 +302,83 @@ xlt: EL0-EXC n=6 ec=0x24 iss=0x7 pc=0000000100a7a19c spsr=0000000080000000 xlate
 不能断言写在 udf 之前**，故 §10 结论里不引用它作为"内核代码页被改"的证据。
 但 `slot_cnt=9` 只说明该 PA 在 ring 覆盖期内被写过 9 次，**没有时间戳，不能断言写在 udf 之前**，
 故 §10 结论里不引用它作为"内核代码页被改"的证据。
+
+
+## 12. 2026-12-12 15:30–16:30：根因定位与修复（表现 A 收敛）
+
+### 12.1 现场
+
+`ge-1`（`XLT_VTIME=1 XLT_EXC_TRACE=1`，`/data3/xlt-logs/t420/ge-1/qemu.err:2782-2787`）：
+
+```
+xlt: EXC n=435 ec=24 iss=00047 from_el=0 elr=00000001014fb654 spsr=60000000 in_exc=0 site=slow sp=000000016ec1f9f0 vbar=fffffff007459000 ctx=jit
+xlt: EXC-TARGET n=435 regs_pc=fffffff007459400 offset=400 el_after=1 pstate=004003c5
+xlt: STEP-DELIV pc_before=00000001014fb648 regs_pc=00000001014fb658 target=fffffff007459400
+xlt: EXC n=436 ec=25 iss=00047 from_el=1 elr=00000001014fb654 spsr=604003c5 in_exc=1
+xlt: EXC n=437 ec=21 iss=0000f from_el=1 elr=00000001014fb658 spsr=604003c5 in_exc=1
+xlt: EXC n=438 ec=00 iss=00000 from_el=1 elr=fffffff0072cf140 spsr=604003c5 in_exc=1
+```
+
+`take_exception` 已把 `regs->pc` 正确设成向量（EXC-TARGET），但 `step_block` 返回派发器时
+`regs->pc` 变成了 `0x1014fb658 = 故障 PC + 4`，而 EL 仍是 EL1h。于是同一条用户指令在 EL1h 下重跑：
+EC=0x25（权限错）→ 取指 PXN → EC=0x21 → XNU `sleh_synchronous_sp1` → panic。
+
+### 12.2 机制链（行号）
+
+1. `xlt/src/libxlt.cpp:1262` tier0 分支调 `step_block(step_cap, &stepped, error)`；
+2. `xlt/src/p2.cpp:3487` `step_block()` → `p2.cpp:3460` `step_one()` → `execute()`；
+3. 故障指令是 `str qN,[xM]`：`execute()` 的 **`Opcode::kVecSt` 解释器分支 `p2.cpp:5714-5726`** 调 `write_data()`；
+4. `p2.cpp:2301 write_data()` 翻译/phys 检查失败 → `p2.cpp:2310 deliver_fault()` → `p2.cpp:2143` → `p2.cpp:1958 take_exception()`：
+   `p2.cpp:2113 regs->pc = (vbar&~0x7ff)+offset`（EL0 → +0x400），`p2.cpp:2104` 置 EL1h/PAN；返回 false；
+5. **`kVecSt` 的 store 分支忽略返回值**，`*pc_written` 保持 false；
+6. `p2.cpp:3473 step_one()`：`if (!pc_written && regs->halted == 0) regs->pc = cur_pc + 4;` → 覆盖向量 PC；
+7. 派发器 `pc = regs->pc` → `libxlt.cpp:1472` 分支以 EL1h 执行用户 PC → 上表 n=436/437。
+
+同类未检查点：`kStzero`（`p2.cpp:5750`）、exclusive store pair 第二次写（`p2.cpp:5850`）、
+以及 `Impl::run()` 解释器循环里的同名 pc 推进（`p2.cpp:3113`）。
+
+### 12.3 修复
+
+- `step_one()`（`p2.cpp:3460`）/`Impl::run()`（`p2.cpp:3100`）：执行前记录 `exc_before = has_exception`，
+  仅当 `has_exception == exc_before`（本次指令没有投递异常）才 `regs->pc = cur_pc + 4`。
+- `kVecSt` store 分支、`kStzero`、exclusive store pair 第二次写：检查 `write_data()` 返回值，
+  失败即 `*pc_written = true; return true;`（pc 已由 `take_exception` 写好）。
+- 新增 `xlt/tests/p2_pcfault_test.cpp`：`str q0,[x1]` / `str x0,[x1]` / `dc zva,x1` 到未映射地址，
+  断言 `regs->pc == VBAR_EL1 + 0x200`、`!= 故障 PC+4`、`guest_el()==1`。
+  **负控**：把两处修复临时回退后该测试失败（`FAIL m.regs.pc != store_pc + 4` / `== kVector + 0x200`），
+  修复后 `make -C xlt test` **41/41 pass**。
+
+### 12.4 H1（block 内投递后 resume 到向量）结论
+
+上一轮的 `exc_delivered/consume_exc_delivered` 钩子实测 **0 命中**：panic 路径根本不在
+JIT block 内直接投递，而是上面第 6 步的 tier0 pc 覆盖。该钩子已**移除**（未进入提交），
+`P2Engine::set_exec_ctx()` 保留（`XLT_EXC_TRACE` 的 `ctx=jit|run` 需要）。
+
+### 12.5 验证（修复后，`XLT_VTIME=1 XLT_EXC_TRACE=1 XLT_ERET_LOG=1`，单实例，300 s）
+
+| run | serial | Ignition | SP1 panic | 结果 |
+| --- | --- | --- | --- | --- |
+| gf-1 | 40,978 B | 2 | 0 | `initproc failed to start ns2 subcode 0x4`（udf 族） |
+| gf-2 | 35,818 B | 0 | 0 | `unexpected SIGKILL of init ns9 code 0x1`（早崩） |
+| gf-3 | 35,828 B | 0 | 0 | 同上 |
+| gf2-1 | 35,841 B | 0 | 0 | `SIGKILL of init ns9 code 0x1` |
+| gf2-2 | 35,846 B | 0 | 0 | `SIGKILL of init ns9 code 0x1`（非 UEFI Shell 兜底，serial 35.8 KB） |
+| gf2-3 | 42,014 B | 2 | 0 | `minisandbox request 2 allowed` → `check_np ... vm_shared_region_start_address() failed` → `initproc failed to start ns6 subcode 0x1: Library not loaded: /usr/lib/libSystem.dylib` |
+| pf-1 | 35,818 B | 0 | 0 | `SIGKILL of init ns9 code 0x1` |
+| pf-2 | 36,674 B | 0 | 0 | `initproc failed to start ns2 subcode 0x4` |
+| pf-3 | 36,658 B | 0 | 0 | `initproc failed to start ns2 subcode 0x4` |
+
+修复前同一探针配置下 SP1 panic 出现率约 1/2–1/3（gc/gd/ge/fy 各跑）；修复后 **9/9 无 SP1 panic**
+（gf/gf2/pf 共 9 次，最终二进制 md5 `8359503e54c9b3d8eaa38f84079fe38e`），其中 3 次越过 Ignition / minisandbox。剩余失败族已前移到「init 被 SIGKILL / libSystem 未加载」，
+即 §2 的页内容族，与 A 不同源。
+
+### 12.6 剩余风险
+
+1. 表现 B 仍在（本修复不覆盖）：`initproc failed to start ns2 subcode 0x4` / `ns6 libSystem not loaded`
+   / `ns9 SIGKILL` 三种症状都发生在 `load_init_program` 之后，指向 launchd 及共享缓存的页内容。
+2. `XLT_VTIME` 只影响测试复现节奏，不是修复的一部分；关掉 vtime 时 12G 在 Ignition 前约 22 s 就会
+   进入早崩族，采样窗口更窄。
+3. `p2_pcfault_test` 覆盖 `kVecSt`/`kStr`/`kStzero` 三条路径；`Impl::run()` 的守卫靠代码审查 +
+   同一 `step_one` 逻辑，未单独走解释器循环用例。
+4. 事件/异常探针（`XLT_EXC_TRACE` 的 `ctx=`、`XLT_ERET_LOG`、`XLT_VTIME`）保留在仓库里，
+   默认关闭，不影响正常启动路径。

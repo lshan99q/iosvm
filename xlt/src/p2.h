@@ -146,6 +146,10 @@ class P2Engine
 
     JitExitReason exit_reason() const;
     void clear_exit_reason();
+    unsigned guest_el() const;
+    void set_exec_ctx(const char *ctx);
+    unsigned last_exc_from_el() const;
+    const char *last_exc_site() const;
     void request_p2_step();
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
     void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);

@@ -1421,7 +1421,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t cinsns_before = impl_->chain_state->chained_insns;
             impl_->chain_state->pending_patch_edge = nullptr;
             impl_->p2->clear_exit_reason();
-            const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            impl_->p2->set_exec_ctx("jit");
+            impl_->p2->set_exec_ctx("jit");
+        const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
             impl_->lost_pc.note(pc, next);
             const uint64_t b_after = impl_->chain_state->budget;
             const uint64_t hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;

@@ -7,6 +7,8 @@
  * the exception model in the engine makes the first milestone testable without changing the
  * committed QEMU patch series.
  */
+#include <dlfcn.h>
+
 #include "sampling.h"
 #include "p2.h"
 
@@ -442,6 +444,9 @@ struct P2Engine::Impl {
     unsigned timer_wr_log = 0;
 
     bool has_exception = false;
+    const char *exec_ctx = "?";
+    unsigned last_exc_from_el = 0;
+    const char *last_exc_site = "?";
     bool in_exception = false;
     const char *exc_site = "?";
     static bool exc_log_enabled()
@@ -645,6 +650,10 @@ struct P2Engine::Impl {
     uint64_t vt_ticks = 0;
     unsigned eret_log_count = 0;
     unsigned exc_trace_count = 0;
+    /* XLT_IPAGEIN: remember the last EL0 instruction fetch that faulted so the
+     * retry after the page-in can be inspected. */
+    uint64_t ipage_va = 0;
+    unsigned ipage_dumps = 0;
 
     void vt_advance(uint64_t insns)
     {
@@ -1948,7 +1957,7 @@ struct P2Engine::Impl {
     }
 
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
-                        bool set_far)
+                        bool set_far, bool /*resume_at_vector*/ = false)
     {
         el0_exc_log(ec, iss, trap_pc);
         if (std::getenv("XLT_EXC_DUMP") != nullptr && current_el() == 0 && exc_dump_count < 40) {
@@ -2053,11 +2062,11 @@ struct P2Engine::Impl {
             exc_trace_count++;
             std::fprintf(stderr,
                          "xlt: EXC n=%u ec=%02x iss=%05x from_el=%u spx=%d elr=%016llx "
-                         "spsr=%08x in_exc=%d sp=%016llx vbar=%016llx\n",
+                         "spsr=%08x in_exc=%d site=%s sp=%016llx vbar=%016llx ctx=%s forced=%d\n",
                          exc_trace_count, ec, iss, from_el, (int)from_spx,
-                         (unsigned long long)trap_pc,
-                         (unsigned long long)pack_spsr(), (int)in_exception,
-                         (unsigned long long)regs->sp, (unsigned long long)vbar);
+                         (unsigned long long)trap_pc, (unsigned long long)pack_spsr(),
+                         (int)in_exception, exc_site, (unsigned long long)regs->sp,
+                         (unsigned long long)vbar, exec_ctx, (int)(force_active || force_flat));
             std::fflush(stderr);
         }
         save_active_sp();
@@ -2090,6 +2099,8 @@ struct P2Engine::Impl {
         /* The fault is delivered: drop any pending record so a later commit at
          * a block boundary cannot deliver it again. */
         exit_reason = JitExitReason::kNormal;
+        last_exc_from_el = from_el;
+        last_exc_site = exc_site;
     }
 
     void deliver_fault(bool instruction, uint64_t fault_pc, uint64_t address, bool write,
@@ -2097,6 +2108,8 @@ struct P2Engine::Impl {
     {
         const bool from_el0 = current_el() == 0;
         const uint32_t ec = instruction ? (from_el0 ? 0x20 : 0x21) : (from_el0 ? 0x24 : 0x25);
+        if (instruction && from_el0)
+            ipage_va = fault_pc;
         if (getenv("XLT_P2_FAULT") != nullptr) {
             fprintf(stderr,
                     "P2FAULT ec=%x pc=%llx far=%llx fsc=%x el=%u sctlr=%llx ttbr0=%llx "
@@ -2119,7 +2132,7 @@ struct P2Engine::Impl {
             fault_prints++;
         }
         exc_site = "slow";
-        take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
+        take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true, true);
     }
 
     /* Natural alignment is a precondition for atomics and for exclusive
@@ -2138,7 +2151,7 @@ struct P2Engine::Impl {
     void deliver_illegal_state(uint64_t pc)
     {
         exc_site = "illegal";
-        take_exception(0x0e, 0, pc, 0, false);
+        take_exception(0x0e, 0, pc, 0, false, true);
     }
 
     /* Asynchronous IRQ entry at the current-EL-with-SPx vector (+0x280). */
@@ -2496,6 +2509,29 @@ struct P2Engine::Impl {
          * handler's current SP here: that would overwrite the interrupted
          * SP_EL1 with the handler frame and ERET would return on a corrupt
          * stack. */
+        if (target_el == 0 && std::getenv("XLT_IPAGEIN") != nullptr && ipage_dumps < 16 &&
+            (elr >> 12) == (ipage_va >> 12)) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (translate(elr, false, true, &pa, &fsc)) {
+                unsigned nz = 0;
+                const uint64_t page = pa & ~0x3fffULL;
+                for (unsigned off = 0; off < 0x4000; off += 4) {
+                    uint8_t w4[4] = {0, 0, 0, 0};
+                    read_phys(page + off, 4, w4);
+                    if ((w4[0] | w4[1] | w4[2] | w4[3]) != 0)
+                        nz++;
+                }
+                std::fprintf(stderr,
+                             "xlt: IPAGEIN pc=%016llx pa=%016llx page=%016llx nz=%u/4096 "
+                             "off=%03llx fsc=%x\n",
+                             (unsigned long long)elr, (unsigned long long)pa,
+                             (unsigned long long)page, nz,
+                             (unsigned long long)(pa & 0x3fffULL), fsc);
+                std::fflush(stderr);
+            }
+            ipage_dumps++;
+        }
         pstate = saved & kPstateMask;
         regs->nzcv = saved & 0xf0000000u;
         /* EL1t resumes on SP_EL0, so its saved user bank must be reloaded.
@@ -2970,6 +3006,7 @@ struct P2Engine::Impl {
         static const bool irq_any_pc = std::getenv("XLT_IRQ_AT_ANY_PC") != nullptr;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
+            exec_ctx = "run";
             if (halt_requested() || (stop_env != nullptr && cur_pc == stop_pc)) {
                 regs->halted = 1;
                 regs->exit_code = kDiagHaltExitCode;
@@ -3030,6 +3067,7 @@ struct P2Engine::Impl {
                 return -1;
             }
             bool pc_written = false;
+            const bool exc_before = has_exception;
             const uint32_t fp_flags = xlt_fp_take_flags();
             if (fp_flags != 0)
                 fpsr |= fp_flags;
@@ -3042,7 +3080,9 @@ struct P2Engine::Impl {
                 }
                 return -1;
             }
-            if (!pc_written && regs->halted == 0)
+            /* An in-instruction memory helper may have delivered a synchronous
+             * exception; keep the vector pc/PSTATE that take_exception installed. */
+            if (!pc_written && regs->halted == 0 && has_exception == exc_before)
                 regs->pc = cur_pc + 4;
             count++;
             at_block_start = insn.is_branch || insn.is_call || insn.is_return ||
@@ -3133,7 +3173,7 @@ struct P2Engine::Impl {
                     (unsigned long long)regs->sp);
         }
         exc_site = "commit";
-        take_exception(ec, iss, trap_pc, fault_addr, set_far_flag);
+        take_exception(ec, iss, trap_pc, fault_addr, set_far_flag, true);
     }
 
     bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
@@ -3390,6 +3430,7 @@ struct P2Engine::Impl {
             return -1;
         }
         bool pc_written = false;
+        const bool exc_before = has_exception;
         const uint32_t fp_flags = xlt_fp_take_flags();
         if (fp_flags != 0)
             fpsr |= fp_flags;
@@ -3402,7 +3443,12 @@ struct P2Engine::Impl {
             }
             return -1;
         }
-        if (!pc_written && regs->halted == 0)
+        /* A memory helper may have delivered a synchronous exception from inside the
+         * instruction (deliver_fault -> take_exception).  take_exception already pointed
+         * regs->pc at the guest vector and switched to EL1; advancing to cur_pc + 4 here
+         * would resume the faulting user instruction's successor with the handler's EL/PSTATE
+         * and turn the next fault into an "SP1 selected" abort. */
+        if (!pc_written && regs->halted == 0 && has_exception == exc_before)
             regs->pc = cur_pc + 4;
         if (wait_yield) {
             wait_yield = false;
@@ -3959,6 +4005,26 @@ void P2Engine::deliver_insn_abort(uint64_t pc, uint32_t fsc)
 JitExitReason P2Engine::exit_reason() const
 {
     return impl_->exit_reason;
+}
+
+unsigned P2Engine::guest_el() const
+{
+    return impl_->current_el();
+}
+
+unsigned P2Engine::last_exc_from_el() const
+{
+    return impl_->last_exc_from_el;
+}
+
+const char *P2Engine::last_exc_site() const
+{
+    return impl_->last_exc_site;
+}
+
+void P2Engine::set_exec_ctx(const char *ctx)
+{
+    impl_->exec_ctx = ctx;
 }
 
 void P2Engine::clear_exit_reason()
@@ -5607,20 +5673,24 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         } else {
             const unsigned v0 = op(insn, 0).vec;
             xlt_excl_invalidate(addr, pair ? width * 2 : width);
-            if (width == 16) {
-                write_data(addr, 8, regs->v[v0].lo);
-                write_data(addr + 8, 8, regs->v[v0].hi);
-            } else {
-                write_data(addr, width, regs->v[v0].lo);
+            const bool st_ok = width == 16
+                                   ? (write_data(addr, 8, regs->v[v0].lo) &&
+                                      write_data(addr + 8, 8, regs->v[v0].hi))
+                                   : write_data(addr, width, regs->v[v0].lo);
+            if (!st_ok) {
+                *pc_written = true;
+                return true;
             }
             if (pair && is_vec(insn, 1)) {
                 const unsigned v1 = op(insn, 1).vec;
                 const uint64_t addr2 = addr + width;
-                if (width == 16) {
-                    write_data(addr2, 8, regs->v[v1].lo);
-                    write_data(addr2 + 8, 8, regs->v[v1].hi);
-                } else {
-                    write_data(addr2, width, regs->v[v1].lo);
+                const bool st2_ok = width == 16
+                                        ? (write_data(addr2, 8, regs->v[v1].lo) &&
+                                           write_data(addr2 + 8, 8, regs->v[v1].hi))
+                                        : write_data(addr2, width, regs->v[v1].lo);
+                if (!st2_ok) {
+                    *pc_written = true;
+                    return true;
                 }
             }
         }
@@ -5644,8 +5714,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         const uint64_t addr = mem_addr(insn.operands[mem_index]);
         for (unsigned off = 0; off < insn.access_width; off += 8) {
-            if (!write_data(addr + off, 8, 0))
+            if (!write_data(addr + off, 8, 0)) {
+                *pc_written = true;
                 return true;
+            }
         }
         return true;
     }
@@ -5744,7 +5816,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             if (pair) {
                 const uint64_t v1 = read(1);
                 xlt_excl_invalidate(addr + size, size);
-                write_data(addr + size, size, v1);
+                if (!write_data(addr + size, size, v1)) {
+                    *pc_written = true;
+                    return true;
+                }
             }
         }
         if (base_reg.valid() && insn.writeback) {
