@@ -197,6 +197,11 @@ struct P2Engine::Impl {
     uint64_t sp_el0 = 0;
     uint64_t sp_el1 = 0;
     uint64_t tpidr_el0 = 0;
+    /* TPIDRRO_EL0 (S3_3_C13_C0_3): the EL0 read-only view of the thread pointer that
+     * libsystem/libdyld use for the per-thread errno slot. The kernel writes it on every
+     * thread switch (msr tpidrro_el0), and EL0 only ever reads it, so a discarded write
+     * leaves userspace with a NULL TSD base and every failing syscall aborts in _cerror. */
+    uint64_t tpidrro_el0 = 0;
     uint64_t mdscr = 0;
     uint64_t cpacr_el1 = 0;
     uint64_t tpidr_el1 = 0;
@@ -2275,7 +2280,7 @@ struct P2Engine::Impl {
             *value = contextidr_el1;
             return true;
         case 0xde83: /* TPIDRRO_EL0 */
-            *value = 0;
+            *value = tpidrro_el0;
             return true;
         /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
         case 0xc005: /* MPIDR_EL1: RES1 in bit 31, Aff0 = this vCPU (PSCI affinity) */
@@ -2505,10 +2510,12 @@ struct P2Engine::Impl {
         case 0xc681:
             contextidr_el1 = value;
             return true;
+        case 0xde83: /* TPIDRRO_EL0: writable at EL1, read-only at EL0 (QEMU aa64_tpidrro_el0) */
+            tpidrro_el0 = value;
+            return true;
         case 0xc081:
         case 0xc608:
         case 0xc807:
-        case 0xde83:
             return true;
         case 0xc020:
         case 0xc021:
@@ -3342,6 +3349,7 @@ void P2Engine::reset_for_cpu_on()
     s.sp_el0 = 0;
     s.sp_el1 = 0;
     s.tpidr_el0 = 0;
+    s.tpidrro_el0 = 0;
     s.tpidr_el1 = 0;
     s.mdscr = 0;
     s.cpacr_el1 = 0;

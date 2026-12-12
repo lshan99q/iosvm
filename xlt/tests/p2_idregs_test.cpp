@@ -78,6 +78,8 @@ int main()
     check(engine.sysreg_write(0xc681, 0xabc), "CONTEXTIDR_EL1 write");
     check(read_reg(engine, 0xc681) == 0xabc, "CONTEXTIDR_EL1 round-trip");
     check(read_reg(engine, 0xde83) == 0, "TPIDRRO_EL0");
+    check(engine.sysreg_write(0xde83, 0x00000000feedfaceull), "TPIDRRO_EL0 write");
+    check(read_reg(engine, 0xde83) == 0x00000000feedfaceull, "TPIDRRO_EL0 round-trip");
     check(read_reg(engine, 0xc663) == 7, "ICC_BPR1 reset");
 
     if (failures != 0) {

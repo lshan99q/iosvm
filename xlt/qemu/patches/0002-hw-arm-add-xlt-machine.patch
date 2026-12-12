@@ -2,7 +2,7 @@ diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/arm/xltm.c
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,689 @@
 +/*
 + * xlt machine: map guest RAM/PL011/devices and run an AArch64 image through libxlt.
 + *
@@ -69,6 +69,7 @@ new file mode 100644
 +    uint64_t sp_el0;
 +    uint64_t sp_el1;
 +    uint64_t tpidr_el0;
++    uint64_t tpidrro_el0;
 +    uint64_t mdscr;
 +    uint64_t cpacr_el1;
 +    uint64_t tpidr_el1;
@@ -172,7 +173,7 @@ new file mode 100644
 +    case 0xc081: return 0;
 +    case 0xc807: return 0;
 +    case 0xc681: return r->contextidr_el1;
-+    case 0xde83: return 0;
++    case 0xde83: return r->tpidrro_el0;
 +    case 0xc020: return 0x1100000011110012ull;
 +    case 0xc021: return 0x10;
 +    case 0xc028: return 0x10305408;
@@ -223,11 +224,11 @@ new file mode 100644
 +    case 0xda21: r->fpsr = value; break;
 +    case 0xc213: r->pan = value & 1; break;
 +    case 0xc681: r->contextidr_el1 = value; break;
++    case 0xde83: r->tpidrro_el0 = value; break;
 +    case 0xc3a0:
 +    case 0xc081:
 +    case 0xc608:
-+    case 0xc807:
-+    case 0xde83: break;
++    case 0xc807: break;
 +    default: break;
 +    }
 +}
