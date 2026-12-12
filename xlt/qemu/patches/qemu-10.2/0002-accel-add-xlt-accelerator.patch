@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..fc849ca
+index 0000000..f5cfca4
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1803 @@
+@@ -0,0 +1,1834 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -877,7 +877,7 @@ index 0000000..fc849ca
 +    XltVcpuState *vc = b->vc;
 +    uint64_t base = int128_getlo(start);
 +    uint64_t size = int128_getlo(len);
-+    bool pure_ram;
++    bool pure_ram, direct, readonly;
 +
 +    if (size == 0) {
 +        return false;
@@ -910,10 +910,28 @@ index 0000000..fc849ca
 +     * backing store, but writes must run the flash command state machine, so it stays a
 +     * device window and every access goes through read_mem/write_mem.  Plain ROM is
 +     * excluded for the same reason (a direct map would let the guest write it).
++     *
++     * M1.16: plain ROM (the 512 KiB SEP ROM) is the hot instruction-fetch window -- every
++     * SEP WFE poll used to fall back to a byte-at-a-time read_mem.  It is mapped read-only
++     * by contract: Apple firmware never writes its own ROM, so the engine's load/fetch path
++     * is exactly right and no store ever targets it.  ROMD (pflash) joins the table only
++     * when the engine advertises the read-only region flag, because its stores are flash
++     * commands and must keep running through the QEMU device.
 +     */
 +    pure_ram = memory_region_is_ram(mr) && !memory_region_is_ram_device(mr) &&
 +               !memory_region_is_rom(mr) && !memory_region_is_romd(mr);
-+    if (!pure_ram) {
++    direct = pure_ram;
++    readonly = false;
++    if (!direct && memory_region_is_ram(mr) &&
++        (memory_region_is_rom(mr) || memory_region_is_romd(mr))) {
++#ifdef XLT_RAM_REGION_READONLY
++        direct = true;
++        readonly = true;
++#else
++        direct = memory_region_is_rom(mr) && !memory_region_is_romd(mr);
++#endif
++    }
++    if (!direct) {
 +        return false;
 +    }
 +    if (vc->num_ram_regions >= XLT_MAX_RAM_REGIONS) {
@@ -925,7 +943,14 @@ index 0000000..fc849ca
 +    vc->ram_regions[vc->num_ram_regions].host =
 +        (uint8_t *)memory_region_get_ram_ptr(mr) + offset_in_region;
 +    vc->ram_regions[vc->num_ram_regions].exec = 1;
++#ifdef XLT_RAM_REGION_READONLY
++    vc->ram_regions[vc->num_ram_regions].readonly = readonly ? 1 : 0;
++#endif
 +    vc->num_ram_regions++;
++    if (!pure_ram) {
++        info_report("xlt: vCPU %u: ROM window 0x%" PRIx64 "+0x%" PRIx64 " mapped%s",
++                    vc->index, base, size, readonly ? " read-only" : " (fetch-only contract)");
++    }
 +    return false;
 +}
 +
@@ -1469,15 +1494,21 @@ index 0000000..fc849ca
 +        switch (reason) {
 +        case 1: /* kSliceBudget */
 +            break;
++        case 4: /* kSliceWfeYield (M1.15): TCG's WFE is EXCP_YIELD, not a halt */
++            break;
 +        case 2: /* kSliceWfi */
 +        case 3: /* kSliceOff */
 +            cs->halted = 1;
 +            break;
-+        default: /* 0 = halted */
++        case 0: /* halted */
 +            if (xlt_debug_level() >= 2) {
 +                xlt_dbg_dump(vc, "reason0");
 +            }
 +            cs->halted = 1;
++            break;
++        default:
++            /* Unknown/future slice reasons (e.g. a new kind of yield) must never be
++             * mistaken for a halt: re-dispatch instead of parking the vCPU. */
 +            break;
 +        }
 +        if (cs->halted == 1) {
