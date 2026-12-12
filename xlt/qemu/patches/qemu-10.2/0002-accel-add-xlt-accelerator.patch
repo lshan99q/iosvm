@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..f5cfca4
+index 0000000..3850b89
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1834 @@
+@@ -0,0 +1,1855 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -769,7 +769,12 @@ index 0000000..f5cfca4
 +            break;
 +        }
 +        tvc = &s->vcpu[tcs->cpu_index];
-+        if (tvc->powered_on) {
++        /*
++         * M1.16: a start-powered-off CPU is realized with halted=1 and, since M1.5h,
++         * powered_on=1 from the first reset; it is still the firmware's CPU_ON that brings
++         * it to its entry point.  Only a CPU that is already executing counts as ALREADY_ON.
++         */
++        if (tvc->powered_on && !tcs->halted) {
 +            ret = PSCI_RET_ALREADY_ON;
 +            break;
 +        }
@@ -1716,7 +1721,14 @@ index 0000000..f5cfca4
 +        vc->index = cs->cpu_index;
 +    }
 +    vc->need_reset = true;
-+    vc->powered_on = (cs->cpu_index == 0 || cs->cpu_index >= s->boot_cpus);
++    /*
++     * M1.5g: every AP vCPU starts at the reset vector (rvbar), exactly as TCG does.  The
++     * Apple firmware elects the boot CPU from MPIDR and parks the others in its own WFE
++     * loop; parking them inside the accelerator instead meant that --accel xlt never ran
++     * vCPU 1 at all, and the kernel stalled in WFE waiting for its secondaries.  PSCI
++     * CPU_OFF still parks a vCPU and CPU_ON restarts it from an entry point.
++     */
++    vc->powered_on = true;
 +    vc->pending_start = false;
 +    vc->line_valid = false;
 +    vc->irq_level = 0;
@@ -1782,6 +1794,15 @@ index 0000000..f5cfca4
 +    xlt_allowed = true;
 +    for (unsigned i = 0; i < XLT_MAX_VCPUS; i++) {
 +        qemu_rec_mutex_init(&s->vcpu[i].engine_lock);
++        /*
++         * M1.5h: every vCPU is powered on from the start, i.e. it begins at the reset vector
++         * exactly as under TCG (this machine never enables the PSCI start-powered-off path,
++         * so TCG's secondaries do run from rvbar).  Without this the secondary thread hit
++         * the "not powered on" early return in xlt_cpu_exec on its very first iteration,
++         * set cs->halted = 1, and then slept in qemu_wait_io_event() forever -- so vCPU 1
++         * executed zero guest instructions for the whole boot.
++         */
++        s->vcpu[i].powered_on = true;
 +    }
 +
 +    env = getenv("XLT_QEMU_SLICE");
