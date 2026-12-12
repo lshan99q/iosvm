@@ -6092,6 +6092,20 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kHvc:
     case Opcode::kSmc: {
         const uint32_t hv_imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0);
+        if (std::getenv("XLT_HVC_LOG") != nullptr) {
+            static unsigned long long hvc_no = 0;
+            std::fprintf(stderr,
+                         "xlt: HVC #%llu %s imm=0x%04x pc=%016llx el=%u pstate=%08x "
+                         "x0=%016llx x1=%016llx x2=%016llx x3=%016llx x4=%016llx x5=%016llx "
+                         "x6=%016llx x7=%016llx lr=%016llx\n",
+                         hvc_no++, insn.opcode == Opcode::kSmc ? "smc" : "hvc", hv_imm,
+                         (unsigned long long)insn.pc, current_el(), (unsigned)pstate,
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                         (unsigned long long)regs->x[4], (unsigned long long)regs->x[5],
+                         (unsigned long long)regs->x[6], (unsigned long long)regs->x[7],
+                         (unsigned long long)regs->x[30]);
+        }
         /* M1.5c: one decoder for the JIT and the interpreter: Apple GXF/GENTER immediates,
          * the host conduit and the engine's own PSCI implementation. */
         const int verdict = owner->handle_hypercall(regs, hv_imm, insn.pc,
