@@ -58,7 +58,7 @@ Three pieces make the loop:
 | Networking (user-mode slirp, DNS, proxies) | ✅ `net-check` L1–L5 |
 | One-command lifecycle (`iosvm-ctl`) | ✅ fetch / create / build / start / stop / snapshot |
 | Jailbreak + Sileo (`bootstrap-jb`) | 🚧 Phase 1.5, not yet validated end-to-end |
-| xlt accelerator | 🚧 M1.5 bring-up (boots to `launchd` intermittently) |
+| xlt accelerator | 🚧 M1.5 bring-up (iBoot/LLB executes; not yet to `launchd`) |
 
 Verified end-to-end on **iOS 26.6.2 (23G90)** with cloudOS 26.4 (`23E5207q`). iOS 27.x uses the
 same restore pipeline; the target of the architecture work is a fully accelerated iOS 27 desktop.
