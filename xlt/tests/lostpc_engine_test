@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# ENGINE_LOST_PC: the JIT used to return a bare -1 when a block handed back no
+# successor, which the caller turned into a silent exit with no guest state
+# (t253 kernel: "block at 0xfffffff0074615dc returned no successor").  The
+# engine must keep pc/next/registers on stderr and halt cleanly, and a
+# requested stop PC must use the same diagnostic exit.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+elf="$root/build/fixtures/p2/lostpc.elf"
+"$here/fixtures/p2/lostpc/build.sh" "$elf" >/dev/null
+
+did_fail=0
+
+# 1) Lost successor: ret with x30 = 0.  Exit must be clean (70 = kDiagHaltExitCode),
+#    with the lost pc/next and registers on stderr.
+err="$("$root/build/xlt" run "$elf" 2>&1 >/dev/null)" && rc=0 || rc=$?
+if [ "$rc" -ne 70 ]; then
+    echo "lostpc: expected exit 70 (diagnostic halt), got $rc" >&2
+    did_fail=1
+fi
+for want in \
+    "XLT ENGINE_LOST_PC reason=lost_successor" \
+    "pc=0000000040080000 next=0000000000000000" \
+    "x30=0000000000000000"; do
+    case "$err" in
+        *"$want"*) ;;
+        *) echo "lostpc: diagnostic missing '$want'" >&2; did_fail=1 ;;
+    esac
+done
+
+# 2) XLT_STOP_PC goes through the same diagnostic exit (reason=stop_pc) and
+#    keeps the halt clean instead of exiting with a bare error.
+err_stop="$(XLT_STOP_PC=0x40080000 "$root/build/xlt" run "$elf" 2>&1 >/dev/null)" && rc=0 || rc=$?
+if [ "$rc" -ne 70 ]; then
+    echo "lostpc: stop-PC expected exit 70, got $rc" >&2
+    did_fail=1
+fi
+case "$err_stop" in
+    *"XLT ENGINE_LOST_PC reason=stop_pc pc=0000000040080000"*) ;;
+    *) echo "lostpc: stop-PC diagnostic missing" >&2; did_fail=1 ;;
+esac
+
+if [ "$did_fail" -ne 0 ]; then
+    exit 1
+fi
+echo "ENGINE_LOST_PC diagnostics (lost successor and stop PC) passed"

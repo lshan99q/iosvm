@@ -1,0 +1,3 @@
+sbfx-lsb4-ok
+sbfx-lsb0-ok
+sbfx-w-ok

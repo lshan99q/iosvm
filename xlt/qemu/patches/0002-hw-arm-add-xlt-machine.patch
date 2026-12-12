@@ -1,0 +1,703 @@
+diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
+new file mode 100644
+--- /dev/null
++++ b/hw/arm/xltm.c
+@@ -0,0 +1,688 @@
++/*
++ * xlt machine: map guest RAM/PL011/devices and run an AArch64 image through libxlt.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include <libfdt.h>
++
++#include "qemu/accel.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "elf.h"
++#include "hw/arm/fdt.h"
++#include "hw/block/flash.h"
++#include "hw/boards.h"
++#include "hw/char/pl011.h"
++#include "hw/display/ramfb.h"
++#include "hw/irq.h"
++#include "hw/loader.h"
++#include "hw/nvram/fw_cfg.h"
++#include "hw/qdev-properties.h"
++#include "sysemu/block-backend.h"
++#include "sysemu/device_tree.h"
++#include "sysemu/sysemu.h"
++#include "sysemu/xlt-accel.h"
++#include "target/arm/cpu.h"
++#include "exec/address-spaces.h"
++#include "exec/memory.h"
++#include "libxlt_c.h"
++
++#define TYPE_XLT_MACHINE MACHINE_TYPE_NAME("xlt")
++OBJECT_DECLARE_SIMPLE_TYPE(XltMachineState, XLT_MACHINE)
++
++#define XLT_RAM_BASE 0x40000000ULL
++#define XLT_UART_BASE 0x09000000ULL
++#define XLT_FW_CFG_BASE 0x09020000ULL
++#define XLT_GIC_DIST_BASE 0x08000000ULL
++#define XLT_GIC_REDIST_BASE 0x080A0000ULL
++#define XLT_PFLASH_BASE 0x00000000ULL
++#define XLT_PFLASH_SIZE (64ULL * MiB)
++#define XLT_PFLASH_SECTOR (256ULL * KiB)
++#define XLT_VIRTIO_BASE 0x0A000000ULL
++#define XLT_VIRTIO_SIZE 0x200ULL
++#define XLT_VIRTIO_COUNT 32
++#define XLT_VIRTIO_IRQ_BASE 16
++#define XLT_STACK_SIZE (8ULL * MiB)
++#define XLT_DTB_LIMIT (512ULL * KiB)
++
++typedef struct ArmSysRegs {
++    uint64_t sctlr;
++    uint64_t ttbr0;
++    uint64_t ttbr1;
++    uint64_t tcr;
++    uint64_t mair;
++    uint64_t vbar;
++    uint64_t esr;
++    uint64_t far;
++    uint64_t elr;
++    uint64_t spsr;
++    uint64_t sp_el0;
++    uint64_t sp_el1;
++    uint64_t tpidr_el0;
++    uint64_t mdscr;
++    uint64_t cpacr_el1;
++    uint64_t tpidr_el1;
++    uint64_t fpcr;
++    uint64_t fpsr;
++    uint64_t pan;
++    uint64_t contextidr_el1;
++    uint64_t daif;
++    uint64_t current_el;
++} ArmSysRegs;
++
++struct XltMachineState {
++    MachineState parent;
++
++    MemoryRegion ram;
++    uint8_t *ram_ptr;
++    uint64_t ram_size;
++    uint64_t ram_end;
++
++    PFlashCFI01 *flash[2];
++    FWCfgState *fw_cfg;
++    qemu_irq pl011_irq;
++    qemu_irq *virtio_irqs;
++    void *fdt;
++    int fdt_size;
++    bool firmware_mode;
++
++    xlt_host_ops ops;
++    xlt_engine *engine;
++    xlt_cpu_regs regs;
++    uint64_t entry;
++    ArmSysRegs sysregs;
++    Chardev *serial;
++    bool guest_started;
++};
++
++static void xltm_fatal(void *opaque, const char *message, int exit_code)
++{
++    fprintf(stderr, "xlt: %s\n", message);
++    fflush(NULL);
++    exit(exit_code);
++}
++
++static uint64_t xltm_read_mem(void *opaque, uint64_t addr, unsigned size)
++{
++    uint64_t value = 0;
++    MemTxResult result;
++
++    qemu_mutex_lock_iothread();
++    result = address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
++                              &value, size, false);
++    qemu_mutex_unlock_iothread();
++    if (result != MEMTX_OK) {
++        xltm_fatal(opaque, "guest MMIO read failed", 70);
++    }
++    return value;
++}
++
++static void xltm_write_mem(void *opaque, uint64_t addr, uint64_t value, unsigned size)
++{
++    MemTxResult result;
++
++    qemu_mutex_lock_iothread();
++    result = address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
++                              &value, size, true);
++    qemu_mutex_unlock_iothread();
++    if (result != MEMTX_OK) {
++        xltm_fatal(opaque, "guest MMIO write failed", 70);
++    }
++}
++
++static uint64_t xltm_read_sysreg(void *opaque, uint32_t reg)
++{
++    XltMachineState *s = opaque;
++    const ArmSysRegs *r = &s->sysregs;
++
++    switch (reg) {
++    case 0xc080: return r->sctlr;
++    case 0xc100: return r->ttbr0;
++    case 0xc101: return r->ttbr1;
++    case 0xc102: return r->tcr;
++    case 0xc510: return r->mair;
++    case 0xc600: return r->vbar;
++    case 0xc290: return r->esr;
++    case 0xc300: return r->far;
++    case 0xc201: return r->elr;
++    case 0xc200: return r->spsr;
++    case 0xc208: return r->sp_el0;
++    case 0xde82: return r->tpidr_el0;
++    case 0xe208: return r->sp_el1;
++    case 0xc212: return r->current_el;
++    case 0xda11: return r->daif;
++    case 0x8012: return r->mdscr;
++    case 0xc082: return r->cpacr_el1;
++    case 0xc684: return r->tpidr_el1;
++    case 0xda20: return r->fpcr;
++    case 0xda21: return r->fpsr;
++    case 0xc608: return 0;
++    case 0xc213: return r->pan;
++    case 0xc3a0: return 0;
++    case 0xc081: return 0;
++    case 0xc807: return 0;
++    case 0xc681: return r->contextidr_el1;
++    case 0xde83: return 0;
++    case 0xc020: return 0x1100000011110012ull;
++    case 0xc021: return 0x10;
++    case 0xc028: return 0x10305408;
++    case 0xc029: return 0;
++    case 0xc030: return 0x0000100010211120ull;
++    case 0xc031: return 0x100001;
++    case 0xc038: return 0x101122;
++    case 0xc039: return 0x10212122;
++    case 0xc03a: return 0x1011;
++    case 0xc03b: return 0;
++    case 0xc000: return 0x414fd0b1;
++    case 0xc006: return 0;
++    case 0xd801: return 0x8444c004;
++    case 0xd807: return 4;
++    case 0xc801: return 0x82000023;
++    case 0xc800: return 0x701fe01a;
++    case 0xdf00: return 62500000;
++    case 0xdf02: return (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 16;
++    case 0xc005: return 0x80000000ull;
++    default: return 0;
++    }
++}
++
++static void xltm_write_sysreg(void *opaque, uint32_t reg, uint64_t value)
++{
++    XltMachineState *s = opaque;
++    ArmSysRegs *r = &s->sysregs;
++
++    switch (reg) {
++    case 0xc080: r->sctlr = value; break;
++    case 0xc100: r->ttbr0 = value; break;
++    case 0xc101: r->ttbr1 = value; break;
++    case 0xc102: r->tcr = value; break;
++    case 0xc510: r->mair = value; break;
++    case 0xc600: r->vbar = value; break;
++    case 0xc290: r->esr = value; break;
++    case 0xc300: r->far = value; break;
++    case 0xc201: r->elr = value; break;
++    case 0xc200: r->spsr = value; break;
++    case 0xc208: r->sp_el0 = value; break;
++    case 0xde82: r->tpidr_el0 = value; break;
++    case 0xe208: r->sp_el1 = value; break;
++    case 0xda11: r->daif = value & 0x3c0; break;
++    case 0x8012: r->mdscr = value; break;
++    case 0xc082: r->cpacr_el1 = value; break;
++    case 0xc684: r->tpidr_el1 = value; break;
++    case 0xda20: r->fpcr = value; break;
++    case 0xda21: r->fpsr = value; break;
++    case 0xc213: r->pan = value & 1; break;
++    case 0xc681: r->contextidr_el1 = value; break;
++    case 0xc3a0:
++    case 0xc081:
++    case 0xc608:
++    case 0xc807:
++    case 0xde83: break;
++    default: break;
++    }
++}
++
++static void xltm_semihost(void *opaque, xlt_cpu_regs *regs)
++{
++    XltMachineState *s = opaque;
++    const uint64_t op = regs->x[0];
++    const uint64_t arg = regs->x[1];
++
++    if (op == 0x04) { /* SYS_WRITE0 */
++        uint8_t buf[256];
++        unsigned len = 0;
++        for (; len < sizeof(buf) - 1; len++) {
++            const uint64_t addr = arg + len;
++            uint8_t ch = 0;
++            if (addr >= XLT_RAM_BASE && addr < s->ram_end) {
++                ch = s->ram_ptr[addr - XLT_RAM_BASE];
++            } else {
++                if (address_space_rw(&address_space_memory, addr,
++                                     MEMTXATTRS_UNSPECIFIED, &ch, 1, false) != MEMTX_OK) {
++                    break;
++                }
++            }
++            if (ch == 0) {
++                break;
++            }
++            buf[len] = ch;
++        }
++        if (s->serial != NULL && len != 0) {
++            qemu_mutex_lock_iothread();
++            qemu_chr_write_all(s->serial, buf, len);
++            qemu_mutex_unlock_iothread();
++        }
++        return;
++    }
++    if (op == 0x18) { /* SYS_EXIT */
++        fflush(NULL);
++        exit((int)arg);
++    }
++    xltm_fatal(s, "unsupported semihosting operation", 71);
++}
++
++static void xltm_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
++{
++    const uint64_t fn = regs->x[0];
++    int64_t ret = -1;
++
++    (void)imm;
++
++    switch (fn) {
++    case 0x84000000: /* PSCI_VERSION */
++        ret = 0x00010001;
++        break;
++    case 0x8400000A: /* PSCI_FEATURES */
++        switch (regs->x[1]) {
++        case 0x84000000:
++        case 0x84000008:
++        case 0x84000009:
++        case 0x8400000A:
++        case 0xC4000003:
++        case 0xC4000004:
++            ret = 0;
++            break;
++        default:
++            ret = -1;
++            break;
++        }
++        break;
++    case 0x84000001: /* CPU_SUSPEND (32-bit) */
++    case 0xC4000001: /* CPU_SUSPEND */
++        ret = -1;
++        break;
++    case 0x84000002: /* CPU_OFF */
++        ret = -1;
++        break;
++    case 0x84000003: /* CPU_ON (32-bit) */
++    case 0xC4000003: /* CPU_ON */
++        ret = regs->x[1] == 0 ? -4 : -2;
++        break;
++    case 0x84000004: /* AFFINITY_INFO (32-bit) */
++    case 0xC4000004: /* AFFINITY_INFO */
++        ret = (regs->x[1] == 0 && regs->x[2] == 0) ? 0 : -2;
++        break;
++    case 0x84000006: /* MIGRATE_INFO_TYPE */
++        ret = 2;
++        break;
++    case 0x84000008: /* SYSTEM_OFF */
++    case 0x84000009: /* SYSTEM_RESET */
++        fflush(NULL);
++        exit(0);
++    default:
++        break;
++    }
++    regs->x[0] = (uint64_t)ret;
++}
++
++static uint64_t xltm_cntvct(void *opaque)
++{
++    return (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 16;
++}
++
++static void xltm_guest_run(void *opaque)
++{
++    XltMachineState *s = opaque;
++    char error[512] = { 0 };
++
++    if (xlt_engine_run(s->engine, &s->regs, 0, error, sizeof(error)) != 0) {
++        xltm_fatal(s, error[0] ? error : "engine run failed", 70);
++    }
++    fflush(NULL);
++    exit((int)s->regs.exit_code);
++}
++
++static void xltm_pl011_irq_handler(void *opaque, int n, int level)
++{
++    XltMachineState *s = opaque;
++
++    (void)n;
++    if (s->engine != NULL) {
++        xlt_engine_set_irq(s->engine, 33, level);
++    }
++}
++
++static void xltm_virtio_irq_handler(void *opaque, int n, int level)
++{
++    XltMachineState *s = opaque;
++
++    if (s->engine != NULL) {
++        xlt_engine_set_irq(s->engine, 48 + n, level);
++    }
++}
++
++static PFlashCFI01 *xltm_flash_create(XltMachineState *s, const char *name,
++                                       const char *alias)
++{
++    DeviceState *dev = qdev_new(TYPE_PFLASH_CFI01);
++
++    qdev_prop_set_uint64(dev, "sector-length", XLT_PFLASH_SECTOR);
++    qdev_prop_set_uint8(dev, "width", 4);
++    qdev_prop_set_uint8(dev, "device-width", 2);
++    qdev_prop_set_bit(dev, "big-endian", false);
++    qdev_prop_set_uint16(dev, "id0", 0x89);
++    qdev_prop_set_uint16(dev, "id1", 0x18);
++    qdev_prop_set_uint16(dev, "id2", 0x00);
++    qdev_prop_set_uint16(dev, "id3", 0x00);
++    qdev_prop_set_string(dev, "name", name);
++    object_property_add_child(OBJECT(s), name, OBJECT(dev));
++    object_property_add_alias(OBJECT(s), alias, OBJECT(dev), "drive");
++    return PFLASH_CFI01(dev);
++}
++
++static void xltm_flash_map(XltMachineState *s)
++{
++    int i;
++
++    for (i = 0; i < 2; i++) {
++        DeviceState *dev = DEVICE(s->flash[i]);
++        hwaddr base = XLT_PFLASH_BASE + i * XLT_PFLASH_SIZE;
++
++        pflash_cfi01_legacy_drive(s->flash[i], drive_get(IF_PFLASH, 0, i));
++        qdev_prop_set_uint32(dev, "num-blocks",
++                             XLT_PFLASH_SIZE / XLT_PFLASH_SECTOR);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++        memory_region_add_subregion(get_system_memory(), base,
++                                    pflash_cfi01_get_memory(s->flash[i]));
++    }
++}
++
++static void xltm_fdt_stringlist(void *fdt, const char *node, const char *prop,
++                                const char *const *values)
++{
++    size_t len = 0;
++    int count = 0;
++    char *buf;
++    char *p;
++
++    while (values[count] != NULL) {
++        len += strlen(values[count]) + 1;
++        count++;
++    }
++    buf = g_malloc(len);
++    p = buf;
++    for (int i = 0; i < count; i++) {
++        size_t n = strlen(values[i]) + 1;
++        memcpy(p, values[i], n);
++        p += n;
++    }
++    qemu_fdt_setprop(fdt, node, prop, buf, len);
++    g_free(buf);
++}
++
++static void xltm_build_fdt(XltMachineState *s)
++{
++    static const char *const psci_compat[] = {
++        "arm,psci-1.0", "arm,psci-0.2", "arm,psci", NULL
++    };
++    static const char *const timer_compat[] = {
++        "arm,armv8-timer", "arm,armv7-timer", NULL
++    };
++    static const char *const pl011_compat[] = {
++        "arm,pl011", "arm,primecell", NULL
++    };
++    void *fdt;
++    int fdt_size;
++    uint32_t gic_phandle;
++    char *path;
++    int i;
++
++    fdt = create_device_tree(&fdt_size);
++    qemu_fdt_setprop_string(fdt, "/", "compatible", "linux,dummy-virt");
++    qemu_fdt_setprop_cell(fdt, "/", "#address-cells", 2);
++    qemu_fdt_setprop_cell(fdt, "/", "#size-cells", 2);
++
++    gic_phandle = qemu_fdt_alloc_phandle(fdt);
++    qemu_fdt_setprop_cell(fdt, "/", "interrupt-parent", gic_phandle);
++
++    qemu_fdt_add_subnode(fdt, "/chosen");
++    qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path", "/pl011@9000000");
++
++    qemu_fdt_add_subnode(fdt, "/psci");
++    xltm_fdt_stringlist(fdt, "/psci", "compatible", psci_compat);
++    qemu_fdt_setprop_string(fdt, "/psci", "method", "hvc");
++    qemu_fdt_setprop_cell(fdt, "/psci", "cpu_suspend", 0xC4000001);
++    qemu_fdt_setprop_cell(fdt, "/psci", "cpu_off", 0x84000002);
++    qemu_fdt_setprop_cell(fdt, "/psci", "cpu_on", 0xC4000003);
++    qemu_fdt_setprop_cell(fdt, "/psci", "migrate", 0xC4000005);
++
++    qemu_fdt_add_subnode(fdt, "/memory@40000000");
++    qemu_fdt_setprop_string(fdt, "/memory@40000000", "device_type", "memory");
++    qemu_fdt_setprop_sized_cells(fdt, "/memory@40000000", "reg",
++                                 2, XLT_RAM_BASE, 2, s->ram_size);
++
++    qemu_fdt_add_subnode(fdt, "/cpus");
++    qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
++    qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
++    for (int i = 0; i < MACHINE(s)->smp.cpus; i++) {
++        char *cpu = g_strdup_printf("/cpus/cpu@%d", i);
++        qemu_fdt_add_subnode(fdt, cpu);
++        qemu_fdt_setprop_string(fdt, cpu, "device_type", "cpu");
++        qemu_fdt_setprop_string(fdt, cpu, "compatible", "arm,cortex-a76");
++        qemu_fdt_setprop_cell(fdt, cpu, "reg", i);
++        g_free(cpu);
++    }
++
++    qemu_fdt_add_subnode(fdt, "/timer");
++    xltm_fdt_stringlist(fdt, "/timer", "compatible", timer_compat);
++    qemu_fdt_setprop(fdt, "/timer", "always-on", NULL, 0);
++    qemu_fdt_setprop_cells(fdt, "/timer", "interrupts",
++                           GIC_FDT_IRQ_TYPE_PPI, 13, GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_PPI, 14, GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_PPI, 11, GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_PPI, 10, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++
++    qemu_fdt_add_subnode(fdt, "/intc@8000000");
++    qemu_fdt_setprop_string(fdt, "/intc@8000000", "compatible", "arm,gic-v3");
++    qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#interrupt-cells", 3);
++    qemu_fdt_setprop(fdt, "/intc@8000000", "interrupt-controller", NULL, 0);
++    qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#address-cells", 2);
++    qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#size-cells", 2);
++    qemu_fdt_setprop_sized_cells(fdt, "/intc@8000000", "reg",
++                                 2, XLT_GIC_DIST_BASE, 2, 0x10000,
++                                 2, XLT_GIC_REDIST_BASE, 2, 0x20000);
++    qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#redistributor-regions", 1);
++    qemu_fdt_setprop_cell(fdt, "/intc@8000000", "phandle", gic_phandle);
++
++    qemu_fdt_add_subnode(fdt, "/pl011@9000000");
++    xltm_fdt_stringlist(fdt, "/pl011@9000000", "compatible", pl011_compat);
++    qemu_fdt_setprop_sized_cells(fdt, "/pl011@9000000", "reg",
++                                 2, XLT_UART_BASE, 2, 0x1000);
++    qemu_fdt_setprop_cells(fdt, "/pl011@9000000", "interrupts",
++                           GIC_FDT_IRQ_TYPE_SPI, 1, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++
++    qemu_fdt_add_subnode(fdt, "/flash@0");
++    qemu_fdt_setprop_string(fdt, "/flash@0", "compatible", "cfi-flash");
++    qemu_fdt_setprop_sized_cells(fdt, "/flash@0", "reg",
++                                 2, XLT_PFLASH_BASE, 2, XLT_PFLASH_SIZE,
++                                 2, XLT_PFLASH_BASE + XLT_PFLASH_SIZE,
++                                 2, XLT_PFLASH_SIZE);
++    qemu_fdt_setprop_cell(fdt, "/flash@0", "bank-width", 4);
++
++    for (i = 0; i < XLT_VIRTIO_COUNT; i++) {
++        uint64_t base = XLT_VIRTIO_BASE + i * XLT_VIRTIO_SIZE;
++
++        path = g_strdup_printf("/virtio_mmio@%" PRIx64, base);
++        qemu_fdt_add_subnode(fdt, path);
++        qemu_fdt_setprop_string(fdt, path, "compatible", "virtio,mmio");
++        qemu_fdt_setprop_sized_cells(fdt, path, "reg",
++                                     2, base, 2, XLT_VIRTIO_SIZE);
++        qemu_fdt_setprop_cells(fdt, path, "interrupts",
++                               GIC_FDT_IRQ_TYPE_SPI, XLT_VIRTIO_IRQ_BASE + i,
++                               GIC_FDT_IRQ_FLAGS_EDGE_LO_HI);
++        qemu_fdt_setprop(fdt, path, "dma-coherent", NULL, 0);
++        g_free(path);
++    }
++
++    fdt_pack(fdt);
++    s->fdt_size = fdt_totalsize(fdt);
++    if (s->fdt_size > XLT_DTB_LIMIT) {
++        error_report("xlt: generated DTB is too large (%d bytes)", s->fdt_size);
++        exit(1);
++    }
++    s->fdt = fdt;
++    MACHINE(s)->fdt = fdt;
++    rom_add_blob_fixed_as("xlt.dtb", fdt, s->fdt_size, XLT_RAM_BASE,
++                          &address_space_memory);
++}
++
++static void xltm_init(MachineState *machine)
++{
++    XltMachineState *s = XLT_MACHINE(machine);
++    uint64_t entry = 0, low = 0, high = 0;
++    uint32_t flags = 0;
++    char error[512] = { 0 };
++    BlockBackend *blk0;
++    BlockBackend *blk1;
++
++    if (g_strcmp0(current_accel_name(), "xlt") != 0) {
++        error_setg(&error_fatal, "-M xlt requires -accel xlt");
++        return;
++    }
++    if (machine->ram_size < 128 * MiB) {
++        error_report("xlt: -m must be at least 128M");
++        exit(1);
++    }
++    s->ram_size = machine->ram_size;
++    s->ram_end = XLT_RAM_BASE + s->ram_size;
++
++    if (machine->ram != NULL) {
++        /* -machine memory-backend=<file backend>: the backend owns the RAM. */
++        memory_region_add_subregion(get_system_memory(), XLT_RAM_BASE,
++                                    machine->ram);
++        s->ram_ptr = memory_region_get_ram_ptr(machine->ram);
++    } else {
++        memory_region_init_ram(&s->ram, NULL, "xlt.ram", s->ram_size,
++                               &error_fatal);
++        memory_region_add_subregion(get_system_memory(), XLT_RAM_BASE,
++                                    &s->ram);
++        s->ram_ptr = memory_region_get_ram_ptr(&s->ram);
++    }
++
++    s->flash[0] = xltm_flash_create(s, "xlt.flash0", "pflash0");
++    s->flash[1] = xltm_flash_create(s, "xlt.flash1", "pflash1");
++    xltm_flash_map(s);
++    blk0 = pflash_cfi01_get_blk(s->flash[0]);
++    blk1 = pflash_cfi01_get_blk(s->flash[1]);
++
++    s->serial = serial_hd(0);
++    s->pl011_irq = qemu_allocate_irq(xltm_pl011_irq_handler, s, 0);
++    pl011_create(XLT_UART_BASE, s->pl011_irq, s->serial);
++
++    s->virtio_irqs = qemu_allocate_irqs(xltm_virtio_irq_handler, s,
++                                        XLT_VIRTIO_COUNT);
++    for (int i = 0; i < XLT_VIRTIO_COUNT; i++) {
++        sysbus_create_simple("virtio-mmio",
++                             XLT_VIRTIO_BASE + i * XLT_VIRTIO_SIZE,
++                             s->virtio_irqs[i]);
++    }
++
++    s->fw_cfg = fw_cfg_init_mem_wide(XLT_FW_CFG_BASE + 8, XLT_FW_CFG_BASE, 8,
++                                     XLT_FW_CFG_BASE + 16,
++                                     &address_space_memory);
++    fw_cfg_add_i16(s->fw_cfg, FW_CFG_NB_CPUS, (uint16_t)machine->smp.cpus);
++
++    s->sysregs.current_el = 4;
++    memset(&s->regs, 0, sizeof(s->regs));
++
++    if (machine->kernel_filename != NULL) {
++        if (blk0 != NULL || blk1 != NULL) {
++            error_report("xlt: -kernel cannot be combined with pflash firmware");
++            exit(1);
++        }
++        if (load_elf(machine->kernel_filename, NULL, NULL, NULL, &entry, &low,
++                     &high, &flags, 0, EM_AARCH64, 0, 0) < 0) {
++            error_report("xlt: cannot load %s", machine->kernel_filename);
++            exit(1);
++        }
++        if (entry < XLT_RAM_BASE || entry >= s->ram_end || high > s->ram_end) {
++            error_report("xlt: kernel does not fit in guest RAM");
++            exit(1);
++        }
++        s->entry = entry;
++        s->firmware_mode = false;
++        s->regs.pc = entry;
++        s->regs.sp = (s->ram_end - XLT_STACK_SIZE) & ~0xFULL;
++    } else {
++        if (blk0 == NULL) {
++            error_report("xlt: -kernel <elf> is required for fixture mode; "
++                         "provide -drive if=pflash firmware for EDK2");
++            exit(1);
++        }
++        s->entry = 0;
++        s->firmware_mode = true;
++        s->regs.pc = 0;
++        s->regs.sp = (s->ram_end - XLT_STACK_SIZE) & ~0xFULL;
++    }
++
++    s->ops = (xlt_host_ops){
++        .opaque = s,
++        .ram = s->ram_ptr,
++        .ram_base = XLT_RAM_BASE,
++        .ram_size = s->ram_size,
++        .read_mem = xltm_read_mem,
++        .write_mem = xltm_write_mem,
++        .read_sysreg = xltm_read_sysreg,
++        .write_sysreg = xltm_write_sysreg,
++        .semihost = xltm_semihost,
++        .hvc = xltm_hvc,
++        .cntvct = xltm_cntvct,
++        .fatal = xltm_fatal,
++    };
++    s->engine = xlt_engine_create(&s->ops);
++    if (s->engine == NULL ||
++        xlt_engine_init(s->engine, error, sizeof(error)) != 0) {
++        error_report("xlt: %s", error[0] ? error : "engine init failed");
++        exit(1);
++    }
++
++    if (s->firmware_mode) {
++        xltm_build_fdt(s);
++    }
++}
++
++void xlt_machine_start_guest(MachineState *machine)
++{
++    XltMachineState *s = XLT_MACHINE(machine);
++
++    if (s->guest_started) {
++        return;
++    }
++    s->guest_started = true;
++    xlt_start_guest_thread(xltm_guest_run, s);
++}
++
++static void xltm_class_init(ObjectClass *oc, void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    mc->desc = "xlt AArch64-to-x86-64 translator (P2.4)";
++    mc->init = xltm_init;
++    mc->max_cpus = 4;
++    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a57");
++    mc->no_parallel = 1;
++    mc->no_floppy = 1;
++    mc->no_cdrom = 1;
++    mc->no_sdcard = 1;
++    mc->default_ram_size = 256 * MiB;
++    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_RAMFB_DEVICE);
++}
++
++static const TypeInfo xltm_type_info = {
++    .name = TYPE_XLT_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(XltMachineState),
++    .class_init = xltm_class_init,
++};
++
++static void xltm_register_types(void)
++{
++    type_register_static(&xltm_type_info);
++}
++
++type_init(xltm_register_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -71,4 +71,6 @@
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_peripherals.c'))
+ system_ss.add(when: 'CONFIG_TOSA', if_true: files('tosa.c'))
+ 
++arm_ss.add(when: 'CONFIG_XLT', if_true: files('xltm.c'))
++
+ hw_arch += {'arm': arm_ss}

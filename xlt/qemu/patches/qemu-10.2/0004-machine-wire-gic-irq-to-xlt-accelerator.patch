@@ -1,0 +1,64 @@
+diff --git a/hw/vmapple/vresearch101.c b/hw/vmapple/vresearch101.c
+index 30b85b6..3de3c67 100644
+--- a/hw/vmapple/vresearch101.c
++++ b/hw/vmapple/vresearch101.c
+@@ -62,6 +62,7 @@
+ #include "system/runstate.h"
+ #include "system/system.h"
+ #include "system/block-backend-global-state.h"
++#include "system/xlt.h"
+ 
+ struct VResearchMachineState {
+     MachineState parent;
+@@ -917,6 +918,27 @@ static int arm_gic_ppi_index(int cpu_nr, int ppi_index)
+     return NUM_IRQS + cpu_nr * GIC_INTERNAL + ppi_index;
+ }
+ 
++/*
++ * Route a GIC IRQ/FIQ output to whichever vCPU implementation is active.
++ * Under -accel xlt the engine owns exception entry and the ARMCPU GPIOs stay
++ * unconnected; TCG/HVF keep the old CPU gpio path.
++ */
++static qemu_irq vresearch_cpu_irq(DeviceState *cpudev, bool fiq)
++{
++    CPUState *cs = CPU(cpudev);
++
++    if (xlt_enabled()) {
++        qemu_irq irq = xlt_accel_irq_sink(cs, fiq);
++
++        if (irq != NULL) {
++            return irq;
++        }
++        warn_report("xlt: no IRQ sink for CPU %u, falling back to ARMCPU gpio",
++                    cs->cpu_index);
++    }
++    return qdev_get_gpio_in(cpudev, fiq ? ARM_CPU_FIQ : ARM_CPU_IRQ);
++}
++
+ static void create_gic(VResearchMachineState *vms)
+ {
+     MachineState *ms = MACHINE(vms);
+@@ -958,10 +980,10 @@ static void create_gic(VResearchMachineState *vms)
+                               qdev_get_gpio_in(vms->gic,
+                                                arm_gic_ppi_index(i, 27)));
+ 
+-        sysbus_connect_irq(gicbusdev, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
++        sysbus_connect_irq(gicbusdev, i, vresearch_cpu_irq(cpudev, false));
+         /* XNU puts the timer PPIs in group 0, so they arrive as FIQs. */
+         sysbus_connect_irq(gicbusdev, i + smp_cpus,
+-                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
++                           vresearch_cpu_irq(cpudev, true));
+     }
+ }
+ 
+@@ -1006,8 +1028,8 @@ static void create_sep_gic(VResearchMachineState *vms)
+                                                arm_gic_ppi_index(0,
+                                                                  timer_ppi[t])));
+     }
+-    sysbus_connect_irq(gicbusdev, 0, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+-    sysbus_connect_irq(gicbusdev, 1, qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
++    sysbus_connect_irq(gicbusdev, 0, vresearch_cpu_irq(cpudev, false));
++    sysbus_connect_irq(gicbusdev, 1, vresearch_cpu_irq(cpudev, true));
+ 
+     /* sepOS enables the mailbox's INTIDs 0x34/0x35 on its own GIC too */
+     sysbus_connect_irq(SYS_BUS_DEVICE(vms->vpiop), 2,

@@ -1,0 +1,61 @@
+diff --git a/include/system/xlt.h b/include/system/xlt.h
+new file mode 100644
+index 0000000..961ac69
+--- /dev/null
++++ b/include/system/xlt.h
+@@ -0,0 +1,32 @@
++/*
++ * xlt accelerator (vphone): header for non-xlt-specific code.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef SYSTEM_XLT_H
++#define SYSTEM_XLT_H
++
++#include "hw/core/cpu.h"
++#include "hw/irq.h"
++
++#ifdef CONFIG_XLT
++extern bool xlt_allowed;
++#define xlt_enabled() (xlt_allowed)
++
++/*
++ * Return a qemu_irq that injects a GIC IRQ (fiq == false) or FIQ
++ * (fiq == true) into the xlt engine belonging to @cs.  The machine wires
++ * the GIC outputs here instead of the ARMCPU GPIOs while xlt is active.
++ * Returns NULL when the accelerator has no state for this CPU yet.
++ */
++qemu_irq xlt_accel_irq_sink(CPUState *cs, bool fiq);
++#else
++#define xlt_enabled() 0
++static inline qemu_irq xlt_accel_irq_sink(CPUState *cs, bool fiq)
++{
++    return NULL;
++}
++#endif
++
++#endif /* SYSTEM_XLT_H */
+diff --git a/target/arm/cpu64.c b/target/arm/cpu64.c
+index a164895..c2097b1 100644
+--- a/target/arm/cpu64.c
++++ b/target/arm/cpu64.c
+@@ -27,6 +27,7 @@
+ #include "system/kvm.h"
+ #include "system/hvf.h"
+ #include "system/tcg.h"
++#include "system/xlt.h"
+ #include "kvm_arm.h"
+ #include "hvf_arm.h"
+ #include "qapi/visitor.h"
+@@ -734,7 +735,9 @@ static void aarch64_max_initfn(Object *obj)
+         return;
+     }
+ 
+-    if (tcg_enabled()) {
++    if (tcg_enabled() || xlt_enabled()) {
++        /* xlt is a software accelerator: it executes the same base CPU model
++         * (A57 minimum; no TCG-only architectural extensions). */
+         aarch64_a57_initfn(obj);
+     }
+ 

@@ -1,0 +1,6682 @@
+// SPDX-License-Identifier: MIT
+/*
+ * p2.cpp — stage-1 MMU, synchronous aborts and ERET for the P2 engine.
+ *
+ * The P2 path is an interpreter over the same neutral Insn model used by the JIT. It is entered
+ * only while SCTLR_EL1.M is set, so the M1 flat-RAM fast path is unchanged. Keeping the walker and
+ * the exception model in the engine makes the first milestone testable without changing the
+ * committed QEMU patch series.
+ */
+#include "sampling.h"
+#include "p2.h"
+
+#include "fp.h"
+#include "vec.h"
+
+#include "decode.h"
+#include "exclusive.h"
+#include "libxlt.h"
+#include "xlt_insn.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <limits>
+#include <string>
+#include <unordered_set>
+
+namespace xlt
+{
+
+__extension__ typedef __int128 int128_t;
+__extension__ typedef unsigned __int128 uint128_t;
+
+namespace
+{
+
+/* How many exceptions may be delivered while the previous one has not ERETed
+ * before the engine treats it as a faulting-vector cascade and parks the vCPU. */
+constexpr unsigned kNestedExceptionLimit = 8;
+
+constexpr uint64_t kRamBase = 0x40000000ULL;
+constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
+
+/* HALT-SET-* diagnostics: opt-in. Under QEMU every vCPU kick used to print one. */
+bool halt_diag()
+{
+    static const bool enabled = std::getenv("XLT_HALT_DIAG") != nullptr;
+    return enabled;
+}
+
+/* XLT_EXC_TRACE: log every exception entry (ec/iss/pc/from-EL/SPSR/ELR) and every ERET so the
+ * EL1<->EL0 transitions and the first delivery of a cascade can be read off one log. */
+bool exc_trace()
+{
+    static const bool enabled = std::getenv("XLT_EXC_TRACE") != nullptr;
+    return enabled;
+}
+constexpr uint64_t kPageSize = 4096;
+constexpr uint64_t kGicrBase = 0x080a0000ull;
+constexpr uint64_t kGicrFrame = 0x20000ull;
+/* -M xlt advertises one redistributor frame per vCPU and allows up to 4 vCPUs; model all of
+ * them (frames at or beyond the live CPU count read TYPER, writes are RAZ/WI) so a guest can
+ * never fall through to the host bridge and abort QEMU with exit(70). */
+constexpr uint64_t kGicrFrames = 4;
+
+/* Guest device windows serviced by the host MMIO bridge (mirrors the -M xlt memory map in
+ * xlt/qemu/patches/0002-hw-arm-add-xlt-machine.patch and 0004-...-smp.patch). Anything else is
+ * not a physical address the host can service: it must become a guest data abort, never an
+ * address_space_rw() (which aborts QEMU with exit(70) on an unassigned address). The GICR
+ * window is owned by the in-tree GIC model below, not by the host. */
+constexpr uint64_t kDevGicdBase = 0x08000000ull;
+constexpr uint64_t kDevGicdSize = 0x00010000ull;
+constexpr uint64_t kDevUartBase = 0x09000000ull;
+constexpr uint64_t kDevUartSize = 0x1000ull;
+constexpr uint64_t kDevFwCfgBase = 0x09020000ull;
+constexpr uint64_t kDevFwCfgSize = 0x18ull;
+constexpr uint64_t kDevPflashBase = 0x00000000ull;
+constexpr uint64_t kDevPflashSize = 128ull * 1024ull * 1024ull; /* both 64 MiB banks */
+constexpr uint64_t kDevVirtioBase = 0x0a000000ull;
+constexpr uint64_t kDevVirtioSize = 32ull * 0x200ull;
+constexpr uint64_t kDevPayloadBase = 0xf0000000ull;
+constexpr uint64_t kDevPayloadSize = 256ull * 1024ull * 1024ull; /* 0xF0000000..4GiB */
+
+bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
+{
+    return addr >= base && len >= size && addr - base <= len - size;
+}
+
+/* ICC_PMR_EL1 plus the ICC_* group the in-tree GIC model understands. In external-GIC mode
+ * these are owned by the host: the engine must not touch its local ICC state. */
+bool is_icc_sysreg(uint32_t reg)
+{
+    /* PMR lives in C4_C6; the group-0/1 interface words are C8, C9 (AP0R/AP1R) and
+     * C11..C12 (DIR, RPR, the SGI requests, IAR, EOIR, HPPIR, BPR, CTLR, SRE, IGRPEN). */
+    return reg == 0xc230u || (reg >= 0xc640u && reg <= 0xc64bu) ||
+           (reg >= 0xc659u && reg <= 0xc667u);
+}
+
+bool icc_trace()
+{
+    static const bool enabled = std::getenv("XLT_ICC_TRACE") != nullptr;
+    return enabled;
+}
+
+/* Arch timer registers.  In external-GIC (accelerator) mode the host QEMU owns the arch
+ * timer as well: its gt_timer raises the virtual-timer PPI, which re-enters the engine as an
+ * external interrupt line.  If the engine kept these reads/writes to itself the host timer
+ * would never see a guest deadline and never fire (the guest then spins on CNTVCT). */
+bool is_timer_sysreg(uint32_t reg)
+{
+    switch (reg) {
+    case 0xdf00: /* CNTFRQ_EL0 */
+    case 0xdf01: /* CNTPCT_EL0 */
+    case 0xdf02: /* CNTVCT_EL0 */
+    case 0xdf10: /* CNTP_TVAL_EL0 */
+    case 0xdf11: /* CNTP_CTL_EL0 */
+    case 0xdf12: /* CNTP_CVAL_EL0 */
+    case 0xdf18: /* CNTV_TVAL_EL0 */
+    case 0xdf19: /* CNTV_CTL_EL0 */
+    case 0xdf1a: /* CNTV_CVAL_EL0 */
+    case 0xe700: /* CNTVOFF_EL2 */
+    case 0xc708: /* CNTKCTL_EL1 */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* M1.5f: the hypervisor physical timer (CNTHP_*) is not modelled. Delegation covers it when a
+ * host publishes the timer callbacks; without one the access is reported once and left to the
+ * host's generic fallback instead of silently reading zero every time. */
+bool is_cnthp_sysreg(uint32_t reg)
+{
+    return reg == 0xf710u || reg == 0xf711u || reg == 0xf712u; /* CNTHP_TVAL/CTL/CVAL_EL2 */
+}
+
+bool timer_trace()
+{
+    static const bool enabled = std::getenv("XLT_TIMER_TRACE") != nullptr;
+    return enabled;
+}
+
+bool xlt_device_window(uint64_t addr, unsigned size)
+{
+    const bool ok = window_contains(addr, size, kDevGicdBase, kDevGicdSize) ||
+                    window_contains(addr, size, kDevUartBase, kDevUartSize) ||
+                    window_contains(addr, size, kDevFwCfgBase, kDevFwCfgSize) ||
+                    window_contains(addr, size, kDevPflashBase, kDevPflashSize) ||
+                    window_contains(addr, size, kDevVirtioBase, kDevVirtioSize) ||
+                    window_contains(addr, size, kDevPayloadBase, kDevPayloadSize) ||
+                    window_contains(addr, size, kGicrBase, kGicrFrame * kGicrFrames);
+    if (!ok && std::getenv("XLT_DEV_LOG") != nullptr) {
+        static unsigned rejected = 0;
+        if (++rejected <= 48u || (rejected & 0xfffffu) == 0u)
+            std::fprintf(stderr, "xlt: DEV-REJECT addr=%016llx size=%u n=%u\n",
+                         (unsigned long long)addr, size, rejected);
+    }
+    return ok;
+}
+
+/* 4 KiB mask used only where the engine is deliberately 4 KiB-granular: the JIT Inline
+ * SoftTLB page index, the compiled-page (IC IVAU) index and the flat MMU-off path.
+ * Stage-1 translation derives its own mask from the granule selected by TCR_EL1. */
+constexpr uint32_t kPageMask = 0xfff;
+
+/* Stage-1 translation granules.  TCR_EL1.TG0 (bits 15:14) selects the granule for the
+ * TTBR0 walk and TG1 (bits 31:30) for the TTBR1 walk, and the two fields do **not** share
+ * an encoding: TG0 is 0b00 = 4 KiB, 0b01 = 64 KiB, 0b10 = 16 KiB, while TG1 is
+ * 0b01 = 16 KiB, 0b10 = 4 KiB, 0b11 = 64 KiB.  Every level indexes (granule shift - 3) VA
+ * bits, so one walker covers all three layouts.  Decoding TG1 with the TG0 table is what
+ * made the high half look unmapped: XNU/iBoot program TG1 = 0b01 (16 KiB) and the old
+ * "2 means 16 KiB" test read that as 4 KiB, walked the TTBR1 table at the wrong level with
+ * a 9-bit index and raised a spurious translation fault on the first kernel-VA access
+ * from EL0 (pc=0x700b4fa0, far=0xfffffcf000000000). */
+constexpr unsigned kGranule4KShift = 12;
+constexpr unsigned kGranule16KShift = 14;
+constexpr unsigned kGranule64KShift = 16;
+/* TCR_EL1.DS (bit 59): 52-bit intermediate physical addresses, which is what enables a
+ * 16 KiB L1 block descriptor (64 GiB). L2 blocks (32 MiB) never need it. */
+constexpr uint64_t kTcrDs = 1ULL << 59;
+
+P2Engine *g_engine = nullptr;
+
+/* The vCPU that owns the GICv3 distributor programming (cpu0 = the first engine).  A new
+ * vCPU's private copy of the distributor state is seeded from it on PSCI CPU_ON so that
+ * GICD_CTLR/IGROUPR/priority — programmed once by the boot CPU — are visible to every core. */
+P2Engine *g_boot_engine = nullptr;
+
+/* Registered vCPUs, in PSCI index order. SEV has to reach all of them; the cooperative
+ * scheduler runs on one host thread, so the registry needs no locking. */
+std::vector<P2Engine *> g_engines;
+
+/* Monotonic source of Inline-SoftTLB epochs. Never reuse a value: an epoch is namespaced by
+ * vCPU index and published into the shared JitTlbState, so a TLB entry filled by one vCPU can
+ * never match another vCPU's current epoch. */
+uint64_t g_tlb_epoch_seq = 1;
+
+/* Cooperative SMP: IC invalidation and the compiled-page index are process-wide because the
+ * translated block cache is shared by every vCPU.  Any CPU's IC IVAU/IALLU must therefore
+ * invalidate blocks that any other CPU may execute. */
+struct P2IcState {
+    uint64_t epoch = 1;
+    uint64_t bloom[64] = {};
+    std::unordered_set<uint64_t> va_pages;
+    std::unordered_set<uint64_t> pa_pages;
+    std::vector<std::pair<uint64_t, uint64_t>> pending;
+};
+P2IcState g_ic;
+
+/* SGI delivery across vCPUs; installed by LibXlt when more than one engine exists. */
+P2SgiRouter g_sgi_router = nullptr;
+/* M1.5c: cooperative PSCI hooks installed by LibXlt (see p2_set_psci_hooks). */
+P2PsciCpuOn g_psci_cpu_on = nullptr;
+P2PsciAffinity g_psci_affinity = nullptr;
+void *g_psci_opaque = nullptr;
+P2GicMirror g_gic_mirror = nullptr;
+void *g_gic_mirror_opaque = nullptr;
+bool g_gic_mirror_active = false;
+void *g_sgi_opaque = nullptr;
+
+const Operand &none_operand()
+{
+    static const Operand none{};
+    return none;
+}
+
+const Operand &op(const Insn &insn, unsigned index)
+{
+    return index < insn.operand_count ? insn.operands[index] : none_operand();
+}
+
+bool is_imm(const Insn &insn, unsigned index)
+{
+    return index < insn.operand_count && insn.operands[index].kind == OperandKind::kImm;
+}
+
+bool is_reg(const Insn &insn, unsigned index)
+{
+    return index < insn.operand_count && insn.operands[index].kind == OperandKind::kReg &&
+           insn.operands[index].reg.valid();
+}
+
+bool is_vec(const Insn &insn, unsigned index)
+{
+    return index < insn.operand_count && insn.operands[index].kind == OperandKind::kVec;
+}
+
+bool is_mem(const Insn &insn, unsigned index)
+{
+    return index < insn.operand_count && insn.operands[index].kind == OperandKind::kMem;
+}
+
+uint64_t mask_width(unsigned bits)
+{
+    return bits >= 64 ? ~0ULL : ((1ULL << bits) - 1);
+}
+
+uint64_t sext(uint64_t value, unsigned bits)
+{
+    if (bits == 0)
+        return 0;
+    if (bits >= 64)
+        return value;
+    const uint64_t m = 1ULL << (bits - 1);
+    return (value ^ m) - m;
+}
+
+} // namespace
+
+static void excl_invalidate_peers(uint64_t addr, uint32_t size);
+
+struct P2Engine::Impl {
+    const HostOps *host = nullptr;
+    /* Back-pointer to the public object, so interpreter trampolines can bind the process-wide
+     * current-engine slot (g_engine) to this vCPU without a scheduler call. */
+    P2Engine *owner = nullptr;
+    CpuRegs *regs = nullptr;
+
+    /* System registers. */
+    uint64_t sctlr = 0x30c50838ULL;
+    uint64_t ttbr0 = 0;
+    uint64_t ttbr1 = 0;
+    uint64_t tcr = 0;
+    uint64_t mair = 0;
+    uint64_t vbar = 0;
+    uint64_t esr = 0;
+    uint64_t far = 0;
+    uint64_t elr = 0;
+    uint64_t spsr = 0;
+    uint64_t sp_el0 = 0;
+    uint64_t sp_el1 = 0;
+    uint64_t tpidr_el0 = 0;
+    uint64_t tpidrro_el0 = 0;
+    uint64_t mdscr = 0;
+    uint64_t cpacr_el1 = 0;
+    uint64_t tpidr_el1 = 0;
+    uint64_t fpcr = 0;
+    uint64_t fpsr = 0;
+    uint64_t contextidr_el1 = 0;
+    uint64_t par_el1 = 0;
+    /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
+    uint32_t pstate = 0x3c5;
+    static constexpr uint32_t kPstateMask = 0x005003cf; /* PAN (22), IL, DAIF, NZCV */
+    static constexpr uint32_t kPstatePan = 1u << 22;
+    bool last_fault_write = false;
+    uint32_t last_fault_fsc = 0;
+
+    /* Direct-mapped last-N TLB: 4 sets x 128 entries via a 512-entry table. */
+    struct TlbEntry {
+        uint64_t va_page = 0;
+        uint64_t pa_page = 0;
+        /* Granule shift this entry was filled for. Kept per entry so a TCR granule change
+         * can never alias a 4 KiB page slot onto a 16 KiB page slot (the epoch flush also
+         * covers it, but the tag comparison makes the invariant local). */
+        uint8_t page_shift = kGranule4KShift;
+        bool af = false;
+        bool ap_readonly = false;
+        bool ap_user = false;
+        bool uxn = false;
+        bool pxn = false;
+        uint32_t generation = 0;
+        uint16_t asid = 0;
+        bool valid = false;
+    };
+    TlbEntry tlb[512];
+    uint32_t generation = 1;
+    JitTlbState *soft_tlb = nullptr;
+    std::unique_ptr<JitTlbState> owned_soft_tlb;
+    uint64_t ptw_walk_count = 0;
+
+    /* Minimal single-CPU GICv3 model for the P2.3 oracle. QEMU's GICv3 CPU
+     * interface is tied to a real ARMCPU's sysreg environment, which the xlt
+     * execution engine does not have; the distributor/redistributor register
+     * semantics needed by the fixture are therefore modelled here. */
+    static constexpr unsigned kGicIntids = 256; /* GICD_TYPER ITLinesNumber=7 */
+    static constexpr unsigned kGicWords = kGicIntids / 32;
+    /* QEMU GICv3 no-security reset: DS|ARE (0x50).  ArmGicV3Dxe checks DS
+     * before reconfiguring the interrupt groups to non-secure Group 1. */
+    uint32_t gicd_ctlr = 0x50;
+    bool gic_active = false;
+    uint32_t gicd_igroupr[kGicWords] = {};
+    uint32_t gicd_ienabler[kGicWords] = {};
+    mutable uint32_t gicd_ispendr[kGicWords] = {};
+    mutable uint32_t gicd_iactiver[kGicWords] = {};
+    uint32_t gicd_icfgr[16] = {};
+    uint64_t gicd_irouter[kGicIntids] = {};
+    uint32_t gicr_ctlr = 0x2; /* GICR_CTLR reset: EnableLPIs */
+    uint32_t gicr_waker = 0x6;
+    uint32_t gicr_igroupr0 = 0; /* QEMU GICv3 no-security reset: groups clear */
+    uint32_t gicr_ienabler0 = 0;
+    mutable uint32_t gicr_ispendr0 = 0;
+    mutable uint32_t gicr_iactiver0 = 0;
+    uint8_t gic_priority[kGicIntids] = {};
+    uint32_t icc_sre = 0x7;
+    uint32_t icc_pmr = 0;
+    uint32_t icc_bpr1 = 7;
+    uint32_t icc_ctlr = 0x8c00;
+    uint32_t icc_igrpen1 = 0;
+    mutable uint32_t icc_rpr = 0xff;
+    mutable uint32_t active_priority[kGicIntids] = {};
+    mutable bool active[kGicIntids] = {};
+    uint8_t gic_line[kGicIntids] = {};
+    mutable uint8_t gic_line_armed[kGicIntids] = {};
+    mutable uint32_t gic_line_pending_words[kGicWords] = {};
+    mutable bool timer_active = false;
+    bool wait_yield = false;
+
+    Impl()
+    {
+        /* GICD_IGROUPR0 (SGI/PPI) is RAZ/WI under ARE; the group state for
+         * PPIs lives in GICR_IGROUPR0.  SPIs default to Group 1. */
+        gicd_igroupr[0] = 0;
+        for (unsigned i = 1; i < kGicWords; i++)
+            gicd_igroupr[i] = 0xffffffffu;
+    }
+
+    bool gic_pending(unsigned id) const
+    {
+        if (id >= kGicIntids || active[id])
+            return false;
+        const bool latch = id < 32 ? (gicr_ispendr0 & (1u << id)) != 0
+                                   : (gicd_ispendr[id / 32] & (1u << (id % 32))) != 0;
+        return latch || (gic_line[id] != 0 && gic_line_armed[id] != 0);
+    }
+
+    void gic_set_line(unsigned id, bool level)
+    {
+        if (id < kGicIntids) {
+            if (level && gic_line[id] == 0)
+                gic_line_armed[id] = 1;
+            gic_line[id] = level ? 1 : 0;
+            const unsigned w = id / 32;
+            const uint32_t bit = 1u << (id % 32);
+            if (gic_line[id] != 0 && gic_line_armed[id] != 0)
+                gic_line_pending_words[w] |= bit;
+            else
+                gic_line_pending_words[w] &= ~bit;
+        }
+    }
+
+    uint32_t gic_pending_word(unsigned word) const
+    {
+        const uint32_t latch = word == 0 ? gicr_ispendr0 : gicd_ispendr[word];
+        return latch | gic_line_pending_words[word];
+    }
+
+    bool gic_enabled(unsigned id) const
+    {
+        if (id < 32)
+            return (gicr_ienabler0 & (1u << id)) != 0;
+        const unsigned w = id / 32;
+        return (gicd_ienabler[w] & (1u << (id % 32))) != 0;
+    }
+
+    bool gic_group1(unsigned id) const
+    {
+        if (id < 32)
+            return (gicr_igroupr0 & (1u << id)) != 0;
+        const unsigned w = id / 32;
+        return (gicd_igroupr[w] & (1u << (id % 32))) != 0;
+    }
+
+    void gic_set_active(unsigned id, bool value) const
+    {
+        if (id < 32) {
+            if (value)
+                gicr_iactiver0 |= 1u << id;
+            else
+                gicr_iactiver0 &= ~(1u << id);
+            return;
+        }
+        const unsigned w = id / 32;
+        const uint32_t bit = 1u << (id % 32);
+        if (value)
+            gicd_iactiver[w] |= bit;
+        else
+            gicd_iactiver[w] &= ~bit;
+    }
+
+    void gic_clear_pending(unsigned id) const
+    {
+        if (id < 32) {
+            gicr_ispendr0 &= ~(1u << id);
+            return;
+        }
+        const unsigned w = id / 32;
+        gicd_ispendr[w] &= ~(1u << (id % 32));
+    }
+
+    void gic_set_pending(unsigned id, bool value) const
+    {
+        if (id < 32) {
+            if (value)
+                gicr_ispendr0 |= 1u << id;
+            else
+                gicr_ispendr0 &= ~(1u << id);
+            return;
+        }
+        const unsigned w = id / 32;
+        const uint32_t bit = 1u << (id % 32);
+        if (value)
+            gicd_ispendr[w] |= bit;
+        else
+            gicd_ispendr[w] &= ~bit;
+    }
+
+    /* M1.5a: one generic-timer timebase for every path. An accel host publishes its own
+     * frequency and counter through HostOps (QEMU: gt_cntfrq_hz = 24 MHz), so CNTFRQ_EL0, the
+     * CNTPCT/CNTVCT model and every timer deadline agree with the host's clock. Standalone
+     * hosts leave the callbacks null and keep the 62.5 MHz CLOCK_MONOTONIC/16 model. */
+    static constexpr uint64_t kStandaloneTimerHz = 62500000;
+    mutable uint64_t host_tick_base = 0;
+    mutable bool host_tick_base_set = false;
+    /* M1.5a: per-engine halt. Never a process-wide flag: the AP and SEP engines share one
+     * QEMU process and a kick (SIGUSR1) must not stop either of them. */
+    std::atomic<int> halt_flag{0};
+    uint32_t cntp_ctl = 0;
+    uint64_t cntp_cval = 0;
+    uint32_t cntv_ctl = 0;
+    uint64_t cntv_cval = 0;
+    /* CNTVOFF_EL2: architectural offset applied to the virtual counter (CNTVCT = CNTPCT -
+     * CNTVOFF). Zero by default, so the standalone/16K/P1 paths stay bit-identical. */
+    uint64_t cntv_off = 0;
+    uint64_t cntkctl = 0;
+
+    bool has_exception = false;
+    bool in_exception = false;
+    /* Deliveries seen while in_exception is still set; see take_exception(). */
+    unsigned nested_exceptions = 0;
+    bool force_active = false;
+    bool jit_mmu = false;
+    bool force_flat = false;
+    bool legacy_mmu_jit = false;
+    uint32_t irq_seq = 0;
+    uint64_t cur_pc = 0;
+    /* Last block PC noted by the JIT dispatcher. The interpreter updates cur_pc per
+     * instruction; compiled blocks call into the sysreg helpers with no PC argument, so the
+     * trace reports the block PC instead (stage-1 bring-up diffing only needs the address). */
+    uint64_t block_pc_hint = 0;
+    uint64_t epoch = 0;
+    unsigned exc_prints = 0;
+    /* XLT_SVC_TRACE: record the next EL0->EL1 SVC for syscall 294/536 so the
+     * return (ERET) can be checked against the kernel's x0/C contract. */
+    bool svc_trace = false;
+    bool svc_trace_pending = false;
+    uint64_t svc_trace_no = 0;
+    uint64_t svc_trace_x0_in = 0;
+    uint64_t svc_trace_ttbr0 = 0;
+    unsigned in_exc_kind = 0; /* 1 = IRQ handler, 2 = synchronous handler */
+    /* M1.2 external GIC: when the host owns the interrupt controller the engine never
+     * inspects or mutates internal GIC/timer state; it only latches the two CPU lines and
+     * takes them at a block boundary (poll_irq) subject to PSTATE.DAIF. */
+    /* Written by the host's IRQ path, possibly from another thread; read at every
+     * block boundary by the engine thread. */
+    std::atomic<bool> ext_irq_line{false};
+    std::atomic<bool> ext_fiq_line{false};
+    struct IrqRec { uint32_t intid; uint32_t el; uint64_t elr; uint64_t spsr; };
+    IrqRec irq_ring[8] = {};
+    unsigned irq_ring_pos = 0;
+    mutable uint64_t bad_phys_events = 0;
+    /* Shared with every vCPU: the block cache is process-wide. */
+    uint64_t &code_epoch = g_ic.epoch;
+
+    /* P3.3 compiled-page presence index for selective per-page IC IVAU invalidation.
+     * Avoids flushing the entire keyed code cache and ORC JIT modules when firmware
+     * (e.g. EDK2 InvalidateInstructionCacheRange) runs IC IVAU over freshly loaded
+     * buffers or single reused pool pages. */
+    static constexpr uint64_t kNoInvalidPage = ~0ULL;
+    uint64_t (&compiled_page_bloom)[64] = g_ic.bloom;
+    std::unordered_set<uint64_t> &compiled_va_pages = g_ic.va_pages;
+    std::unordered_set<uint64_t> &compiled_pa_pages = g_ic.pa_pages;
+    std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = g_ic.pending;
+
+    /* Cooperative SMP state. */
+    unsigned cpu_index = 0;
+    unsigned cpu_count = 1;
+    bool slice_mode = false;
+    /* Per-vCPU architectural state (F3): the exclusive monitor and the event register belong to
+     * the guest PE, not to the host thread that happens to run its slice. */
+    ExclusiveMonitor excl;
+    bool event_flag = false;
+    uint64_t tlb_epoch_local = 0;
+    bool wfi_stalled = false;
+    bool off_requested = false;
+
+    /* M1.5c Apple guarded world (apple-virt HVC ABI). gxf_regs mirrors the AppleVirtVReg
+     * numbering from include/hw/arm/apple_virt_hvc.h; guarded is the world the vCPU is in and
+     * gxf_saved keeps the unguarded EL1 state while a GENTER is active. pc_override tells
+     * execute() that a hypercall moved the PC and the decode increment must not undo it. */
+    uint64_t gxf_regs[32] = {};
+    bool guarded = false;
+    bool pc_override = false;
+    uint8_t hypercall_seen[512] = {};
+    struct GxfSaved {
+        uint64_t sctlr = 0;
+        uint64_t tcr = 0;
+        uint64_t ttbr0 = 0;
+        uint64_t ttbr1 = 0;
+        uint64_t vbar = 0;
+        uint64_t sp_el1 = 0;
+        uint64_t tpidr_el1 = 0;
+        uint64_t pstate = 0;
+        uint64_t pmask = 0;
+    } gxf_saved;
+
+    /* M1.5c PSCI 0.2/1.0 and Apple HVC dispatch (implemented after the class helpers). */
+    bool psci_call(uint64_t function);
+    bool apple_hvc(uint32_t imm);
+    void gxf_enter(unsigned syndrome);
+    void gxf_exit();
+    /* Guest-driven exception return from the guarded world (GXF_ERET / IRQ_LOWER /
+     * LOWER_ENTRY). Returns false when the guest handed over an impossible target. */
+    bool gxf_eret(uint32_t imm, bool require_el0);
+    void report_hypercall(uint32_t imm, const char *what);
+
+    void register_compiled_page(uint64_t va_page, uint64_t pa_page)
+    {
+        va_page &= ~0xfffULL;
+        pa_page &= ~0xfffULL;
+        const uint64_t vb = (va_page >> 12) & 4095ULL;
+        const uint64_t pb = (pa_page >> 12) & 4095ULL;
+        compiled_page_bloom[vb >> 6] |= (1ULL << (vb & 63ULL));
+        compiled_page_bloom[pb >> 6] |= (1ULL << (pb & 63ULL));
+        compiled_va_pages.insert(va_page);
+        compiled_pa_pages.insert(pa_page);
+    }
+
+    void clear_compiled_pages()
+    {
+        std::memset(compiled_page_bloom, 0, sizeof(compiled_page_bloom));
+        compiled_va_pages.clear();
+        compiled_pa_pages.clear();
+        pending_invalid_pages.clear();
+    }
+
+    bool bloom_test(uint64_t page) const
+    {
+        const uint64_t idx = (page >> 12) & 4095ULL;
+        return (compiled_page_bloom[idx >> 6] & (1ULL << (idx & 63ULL))) != 0;
+    }
+
+    bool ic_ivau(uint64_t va)
+    {
+        if (compiled_va_pages.empty() && compiled_pa_pages.empty())
+            return false;
+        const uint64_t va_page = va & ~0xfffULL;
+        bool va_hit =
+            bloom_test(va_page) && compiled_va_pages.find(va_page) != compiled_va_pages.end();
+        uint64_t pa_page = kNoInvalidPage;
+        bool pa_hit = false;
+        if ((sctlr & 1ULL) != 0) {
+            if (!compiled_pa_pages.empty()) {
+                uint64_t pa = 0;
+                uint32_t fsc = 0;
+                if (translate(va_page, false, false, &pa, &fsc)) {
+                    pa_page = pa & ~0xfffULL;
+                    pa_hit = bloom_test(pa_page) &&
+                             compiled_pa_pages.find(pa_page) != compiled_pa_pages.end();
+                }
+            }
+        } else {
+            pa_page = va_page;
+            pa_hit = va_hit;
+        }
+        if (!va_hit && !pa_hit)
+            return false;
+        if (va_hit)
+            compiled_va_pages.erase(va_page);
+        if (pa_hit && pa_page != kNoInvalidPage)
+            compiled_pa_pages.erase(pa_page);
+        pending_invalid_pages.push_back(
+            {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
+        return true;
+    }
+
+    bool ic_iallu()
+    {
+        if (compiled_va_pages.empty() && compiled_pa_pages.empty())
+            return false;
+        code_epoch++;
+        clear_compiled_pages();
+        return true;
+    }
+
+    /* P3.1 unified JIT-to-P2 exit/fault handoff state. Populated by slow paths without
+     * mutating architectural exception registers mid-block; committed in LibXlt::run()
+     * only after the region epilogue has flushed CpuRegs/SP/NZCV. */
+    JitExitReason exit_reason = JitExitReason::kNormal;
+    uint32_t pending_ec = 0;
+    uint32_t pending_iss = 0;
+    uint64_t pending_elr = 0;
+    uint64_t pending_far = 0;
+    bool pending_set_far = false;
+
+    static uint64_t monotonic_ticks_raw()
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+                static_cast<uint64_t>(ts.tv_nsec)) /
+               16ull;
+    }
+
+    uint64_t timer_hz() const
+    {
+        if (host != nullptr && host->cntfrq != nullptr) {
+            const uint64_t hz = host->cntfrq(host->opaque);
+            if (hz != 0)
+                return hz;
+        }
+        return kStandaloneTimerHz;
+    }
+
+    /* The guest counter must start near zero: XNU derives wall-clock time and timer
+     * deadlines from CNTVCT/CNTPCT, and handing it the host's absolute uptime (tens of
+     * hours of 24 MHz ticks) put the kernel log at [394423] seconds instead of [8.6].
+     * With a host counter the first sample becomes the guest's zero; without one the
+     * baseline is process-wide so every vCPU shares one time base. */
+    uint64_t monotonic_ticks() const
+    {
+        uint64_t ticks = 0;
+        if (host != nullptr && host->cntvct != nullptr) {
+            const uint64_t now = host->cntvct(host->opaque);
+            if (!host_tick_base_set) {
+                host_tick_base_set = true;
+                host_tick_base = now;
+            }
+            ticks = now - host_tick_base;
+        } else {
+            static const uint64_t base = monotonic_ticks_raw();
+            ticks = monotonic_ticks_raw() - base;
+        }
+        if (timer_trace()) {
+            /* One sample per 1000 counter reads: ticks/second of guest time against the wall
+             * clock. A bring-up run that stalls in a CNTVCT timeout loop (iBoot's
+             * elapsed_at_least) shows up here as a rate far below timer_hz(). */
+            static uint64_t samples = 0;
+            static uint64_t first_wall = 0;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint64_t wall = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+                                  static_cast<uint64_t>(ts.tv_nsec);
+            if (samples++ % 1000u == 0) {
+                if (first_wall == 0)
+                    first_wall = wall;
+                const uint64_t wall_ns = wall - first_wall;
+                std::fprintf(stderr,
+                             "xlt: TIMER sample ticks=0x%llx wall_ms=%llu hz=%llu "
+                             "ticks_per_s=%llu\n",
+                             (unsigned long long)ticks, (unsigned long long)(wall_ns / 1000000ull),
+                             (unsigned long long)timer_hz(),
+                             (unsigned long long)(wall_ns != 0 ? ticks * 1000000000ull / wall_ns
+                                                               : 0));
+            }
+        }
+        return ticks;
+    }
+
+    /* The virtual counter is the physical counter minus CNTVOFF_EL2. Every CNTV_* consumer
+     * (counter read, deadline comparison, TVAL delta, PPI27 line) goes through this one
+     * helper; with CNTVOFF == 0 it is exactly monotonic_ticks().
+     *
+     * M1.5f note on time bases: when the host publishes timer_read/timer_write, none of this
+     * runs. The guest then reads the host's counter directly (delegate_timer_read() runs
+     * before this model) and a CVAL the guest writes is compared by the host against that
+     * same counter, so a delegated engine never mixes its zero-based clock with the host's
+     * absolute 24 MHz one. Do not add a local CVAL bias to make the two agree: that is the
+     * constant offset this delegation exists to remove. */
+    uint64_t virtual_ticks() const
+    {
+        return monotonic_ticks() - cntv_off;
+    }
+
+    void timer_update()
+    {
+        /* External GIC or delegated timer: the host's generic timer owns both the counter
+         * and the interrupt (its gt_timer raises PPI27, which re-enters us as an external
+         * line). Touching the local lines here would fight that model. */
+        if (external_gic() || timer_delegated())
+            return;
+        const bool p_en = (cntp_ctl & 3u) == 1u;
+        const bool v_en = (cntv_ctl & 3u) == 1u;
+        if (!p_en && !v_en) {
+            if (gic_line[30] != 0)
+                gic_set_line(30, false);
+            if (gic_line[27] != 0)
+                gic_set_line(27, false);
+            return;
+        }
+        gic_set_line(30, p_en && monotonic_ticks() >= cntp_cval);
+        gic_set_line(27, v_en && virtual_ticks() >= cntv_cval);
+    }
+
+    /* A level source is deasserted when its deadline is moved into the future
+     * or the timer is disabled/reprogrammed.  If the guest explicitly writes a
+     * new deadline that has already elapsed (e.g. across a JIT compile pause),
+     * clearing gic_line[intid] first guarantees timer_update() observes a fresh
+     * 0->1 assertion instead of leaving gic_line_armed[intid] stuck at 0. */
+    void timer_rearm(unsigned intid)
+    {
+        if (intid < kGicIntids) {
+            gic_line[intid] = 0;
+            gic_line_armed[intid] = 0;
+            gic_line_pending_words[intid / 32] &= ~(1u << (intid % 32));
+        }
+        timer_update();
+    }
+
+    bool timer_line(unsigned intid) const
+    {
+        /* Delegated timers belong to the host: the local model has no line to report. */
+        if (timer_delegated())
+            return false;
+        if (intid == 27) {
+            const uint64_t now = virtual_ticks();
+            return (cntv_ctl & 1u) != 0 && (cntv_ctl & 2u) == 0 && now >= cntv_cval;
+        }
+        if (intid == 30) {
+            const uint64_t now = monotonic_ticks();
+            return (cntp_ctl & 1u) != 0 && (cntp_ctl & 2u) == 0 && now >= cntp_cval;
+        }
+        return gic_pending(intid);
+    }
+
+    void log_irq_event(const char *event, uint32_t id, uint32_t before, uint32_t after) const
+    {
+        static const bool irq_life = getenv("XLT_IRQ_LIFE") != nullptr;
+        if (!irq_life || irq_seq == 0 || irq_seq > 64)
+            return;
+        std::fprintf(stderr,
+                     "P2IRQLIFE seq=%u event=%s id=%u before=%08x after=%08x active=%d "
+                     "line=%d elr=%llx pstate=%x\n",
+                     irq_seq, event, id, before, after, (id < kGicIntids && active[id]) ? 1 : 0,
+                     (id < kGicIntids && timer_line(id)) ? 1 : 0, (unsigned long long)elr, pstate);
+    }
+
+    uint32_t gic_highest_pending(bool respect_pmr = true) const
+    {
+        uint32_t best = 1023;
+        uint32_t best_prio = 0x100;
+        for (unsigned w = 0; w < kGicWords; w++) {
+            uint32_t pend = gic_pending_word(w);
+            if (pend == 0)
+                continue;
+            const uint32_t en = w == 0 ? gicr_ienabler0 : gicd_ienabler[w];
+            const uint32_t grp = w == 0 ? gicr_igroupr0 : gicd_igroupr[w];
+            pend &= en & grp;
+            while (pend != 0) {
+                const unsigned bit = static_cast<unsigned>(__builtin_ctz(pend));
+                pend &= pend - 1u;
+                const unsigned id = w * 32u + bit;
+                if (active[id])
+                    continue;
+                /* SPIs are routed by GICD_IROUTER affinity: a core must not take an
+                 * interrupt that the distributor steers at another core.  PPIs/SGIs
+                 * (id < 32) are inherently per-CPU. */
+                if (cpu_count > 1 && id >= 32u &&
+                    ((gicd_irouter[id] >> 8) & 0xffu) != (cpu_index & 0xffu))
+                    continue;
+                const uint32_t prio = gic_priority[id];
+                if (respect_pmr && prio >= icc_pmr)
+                    continue;
+                if (prio < best_prio) {
+                    best_prio = prio;
+                    best = id;
+                }
+            }
+        }
+        return best;
+    }
+
+    bool gic_irq_pending(uint32_t *id) const
+    {
+        static const bool no_irq = getenv("XLT_NO_IRQ") != nullptr;
+        if (no_irq || (gicd_ctlr & 0x10u) == 0 || (icc_igrpen1 & 1u) == 0)
+            return false;
+        const uint32_t best = gic_highest_pending();
+        static const bool no_spi = getenv("XLT_NO_SPI") != nullptr;
+        if (best == 1023 || (no_spi && best >= 32))
+            return false;
+        *id = best;
+        return true;
+    }
+
+    uint32_t gic_ack() const
+    {
+        const uint32_t id = gic_highest_pending();
+        if (id == 1023)
+            return 1023;
+        const uint32_t before = gic_pending_word(id / 32);
+        gic_clear_pending(id);
+        gic_line_armed[id] = 0;
+        gic_line_pending_words[id / 32] &= ~(1u << (id % 32));
+        const uint32_t after = gic_pending_word(id / 32);
+        gic_set_active(id, true);
+        active[id] = true;
+        if (id == 30 || id == 27)
+            timer_active = true;
+        active_priority[id] = gic_priority[id];
+        icc_rpr = gic_priority[id];
+        log_irq_event("iar", id, before, after);
+        return id;
+    }
+
+    void gic_eoi(uint32_t id)
+    {
+        if (id < kGicIntids) {
+            const uint32_t before = gic_pending_word(id / 32);
+            active[id] = false;
+            if (id == 30 || id == 27)
+                timer_active = false;
+            gic_set_active(id, false);
+            log_irq_event("eoi", id, before, gic_pending_word(id / 32));
+        }
+        uint32_t rpr = 0xff;
+        for (unsigned i = 0; i < kGicIntids; i++) {
+            if (active[i] && gic_priority[i] < rpr)
+                rpr = gic_priority[i];
+        }
+        icc_rpr = rpr;
+    }
+
+    uint64_t redist_typer(unsigned frame) const
+    {
+        /* Affinity_Value in bits 63:32, Processor_Number valid, Last on the final frame. */
+        /* GICR_TYPER layout: Affinity_Value in 63:32, Processor_Number in 31:8,
+         * bit 4 Last (set only on the final redistributor frame), bit 0 always 1.
+         * With a single vCPU the old encoding also set bit 32, which firmware reads
+         * as Affinity_Value 1: its GICv3 driver then rejects its own redistributor,
+         * never enables the timer PPI and the DXE core idles forever after the
+         * TianoCore splash. */
+        uint64_t typer = (static_cast<uint64_t>(frame) << 32) |
+                         (static_cast<uint64_t>(frame) << 8) | 0x1ull;
+        if (frame + 1 >= cpu_count)
+            typer |= 1ull << 4;
+        return typer;
+    }
+
+    void gic_send_sgi(uint64_t value)
+    {
+        const unsigned intid = (value >> 24) & 0xf;
+        const bool irm = ((value >> 40) & 1) != 0;
+        const uint16_t target_list = value & 0xffff;
+        if (intid >= 16)
+            return;
+        if (irm) {
+            gicr_ispendr0 |= 1u << intid;
+            for (unsigned cpu = 0; cpu < cpu_count; cpu++) {
+                if (cpu != cpu_index && g_sgi_router != nullptr)
+                    g_sgi_router(cpu, intid, g_sgi_opaque);
+            }
+            return;
+        }
+        for (unsigned cpu = 0; cpu < cpu_count && cpu < 16; cpu++) {
+            if ((target_list & (1u << cpu)) == 0)
+                continue;
+            if (cpu == cpu_index)
+                gicr_ispendr0 |= 1u << intid;
+            else if (g_sgi_router != nullptr)
+                g_sgi_router(cpu, intid, g_sgi_opaque);
+        }
+    }
+
+    bool gic_read(uint64_t addr, unsigned size, uint64_t *out) const
+    {
+        if (external_gic())
+            return false;
+        if (size != 1 && size != 2 && size != 4 && size != 8)
+            return false;
+        uint64_t value = 0;
+        if (addr >= 0x08000000ull && addr < 0x08010000ull) {
+            const uint64_t off = addr - 0x08000000ull;
+            if (off == 0x0000) {
+                value = gicd_ctlr;
+            } else if (off == 0x0004) {
+                /* Matches QEMU 8.2.2 GICv3 without security: ITLinesNumber=8, DS=1 and no
+                 * CPUNumber field (QEMU leaves it zero regardless of the vCPU count). */
+                value = 0x037a0008u;
+            } else if (off == 0x0008) {
+                value = 0x0000043bu;
+            } else if (off >= 0x0080 && off < 0x00a0) {
+                value = (off < 0x0084) ? 0u : gicd_igroupr[(off - 0x0080) / 4];
+            } else if (off >= 0x0100 && off < 0x0120) {
+                value = gicd_ienabler[(off - 0x0100) / 4];
+            } else if (off >= 0x0180 && off < 0x01a0) {
+                value = gicd_ienabler[(off - 0x0180) / 4];
+            } else if (off >= 0x0200 && off < 0x0220) {
+                value = gic_pending_word((off - 0x0200) / 4);
+            } else if (off >= 0x0280 && off < 0x02a0) {
+                value = gic_pending_word((off - 0x0280) / 4);
+            } else if (off >= 0x0300 && off < 0x0320) {
+                value = gicd_iactiver[(off - 0x0300) / 4];
+            } else if (off >= 0x0380 && off < 0x03a0) {
+                value = gicd_iactiver[(off - 0x0380) / 4];
+            } else if (off >= 0x0400 && off < 0x0500) {
+                for (unsigned i = 0; i < size && off + i < 0x0500; i++)
+                    value |= static_cast<uint64_t>(gic_priority[off - 0x0400 + i]) << (8 * i);
+            } else if (off >= 0x0c00 && off < 0x0c40) {
+                value = gicd_icfgr[(off - 0x0c00) / 4];
+            } else if (off >= 0x6000 && off < 0x6800) {
+                const unsigned id = static_cast<unsigned>((off - 0x6000) / 8);
+                if (id < kGicIntids)
+                    value = (off & 4u) != 0 ? (gicd_irouter[id] >> 32) : gicd_irouter[id];
+            } else {
+                value = 0; /* RAZ/WI reserved offsets inside the 64 KiB frame */
+            }
+        } else if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * kGicrFrames) {
+            const uint64_t frame_off = addr - kGicrBase;
+            const unsigned frame = static_cast<unsigned>(frame_off / kGicrFrame);
+            const uint64_t off = frame_off % kGicrFrame;
+            if (frame != cpu_index) {
+                /* Firmware discovers redistributor frames by walking TYPER from the BSP;
+                 * other registers of a foreign frame read as zero here. */
+                value = (off == 0x0008) ? redist_typer(frame) : 0;
+                *out = value;
+                return true;
+            }
+            if (off < 0x10000ull) {
+                switch (off) {
+                case 0x0000:
+                    value = gicr_ctlr;
+                    break;
+                case 0x0004:
+                    value = 0x0000043bu;
+                    break;
+                case 0x0008:
+                    value = redist_typer(cpu_index);
+                    break;
+                case 0x0010:
+                    value = 0;
+                    break;
+                case 0x0014:
+                    value = gicr_waker;
+                    break;
+                default:
+                    value = 0;
+                    break;
+                }
+            } else {
+                const uint64_t sgi = off - 0x10000ull;
+                if (sgi == 0x0080) {
+                    value = gicr_igroupr0;
+                } else if (sgi == 0x0100 || sgi == 0x0180) {
+                    value = gicr_ienabler0;
+                } else if (sgi == 0x0200 || sgi == 0x0280) {
+                    value = gic_pending_word(0);
+                } else if (sgi == 0x0300 || sgi == 0x0380) {
+                    value = gicr_iactiver0;
+                } else if (sgi >= 0x0400 && sgi < 0x0420) {
+                    const unsigned base = static_cast<unsigned>(sgi - 0x0400);
+                    for (unsigned i = 0; i < size && base + i < 32; i++)
+                        value |= static_cast<uint32_t>(gic_priority[base + i]) << (8 * i);
+                } else if (sgi >= 0x0c00 && sgi < 0x0c08) {
+                    value = 0; /* ICFGR0/1: two bits per interrupt, all level by default */
+                } else {
+                    value = 0;
+                }
+            }
+        } else {
+            return false;
+        }
+        if (size == 8 && addr >= 0x08000000ull && addr < 0x08010000ull &&
+            (addr - 0x08000000ull) >= 0x6000 && (addr - 0x08000000ull) < 0x6800) {
+            const unsigned id = static_cast<unsigned>((addr - 0x08000000ull - 0x6000) / 8);
+            value = id < kGicIntids ? gicd_irouter[id] : 0;
+        } else if (size == 8) {
+            value |= (value & 0x8000000000000000ull)
+                         ? 0
+                         : 0; /* 32-bit banked registers are zero-extended */
+        }
+        *out = value;
+        return true;
+    }
+
+    bool gic_write(uint64_t addr, unsigned size, uint64_t value)
+    {
+        if (external_gic())
+            return false;
+        if (size != 1 && size != 2 && size != 4 && size != 8)
+            return false;
+        const uint32_t v = static_cast<uint32_t>(value);
+        if (addr >= 0x08000000ull && addr < 0x08010000ull) {
+            if (g_gic_mirror != nullptr && !g_gic_mirror_active) {
+                g_gic_mirror_active = true;
+                g_gic_mirror(cpu_index, addr, size, v, g_gic_mirror_opaque);
+                g_gic_mirror_active = false;
+            }
+            const uint64_t off = addr - 0x08000000ull;
+            if (off == 0x0000) {
+                gicd_ctlr = v;
+                gic_active = (gicd_ctlr & 0x10u) != 0;
+            } else if (off >= 0x0080 && off < 0x00a0) {
+                if (off >= 0x0084)
+                    gicd_igroupr[(off - 0x0080) / 4] = v;
+            } else if (off >= 0x0100 && off < 0x0120) {
+                gicd_ienabler[(off - 0x0100) / 4] |= v;
+            } else if (off >= 0x0180 && off < 0x01a0) {
+                gicd_ienabler[(off - 0x0180) / 4] &= ~v;
+            } else if (off >= 0x0200 && off < 0x0220) {
+                gicd_ispendr[(off - 0x0200) / 4] |= v;
+            } else if (off >= 0x0280 && off < 0x02a0) {
+                gicd_ispendr[(off - 0x0280) / 4] &= ~v;
+            } else if (off >= 0x0300 && off < 0x0320) {
+                gicd_iactiver[(off - 0x0300) / 4] |= v;
+            } else if (off >= 0x0380 && off < 0x03a0) {
+                gicd_iactiver[(off - 0x0380) / 4] &= ~v;
+            } else if (off >= 0x0400 && off < 0x0500) {
+                for (unsigned i = 0; i < size && off + i < 0x0500; i++)
+                    gic_priority[off - 0x0400 + i] = static_cast<uint8_t>(value >> (8 * i));
+            } else if (off >= 0x0c00 && off < 0x0c40) {
+                gicd_icfgr[(off - 0x0c00) / 4] = v;
+            } else if (off >= 0x6000 && off < 0x6800) {
+                const unsigned id = static_cast<unsigned>((off - 0x6000) / 8);
+                if (id < kGicIntids) {
+                    if ((off & 4u) != 0)
+                        gicd_irouter[id] = (gicd_irouter[id] & 0x00000000ffffffffull) |
+                                           (static_cast<uint64_t>(v) << 32);
+                    else
+                        gicd_irouter[id] = (gicd_irouter[id] & 0xffffffff00000000ull) | v;
+                }
+            }
+            return true;
+        }
+        if (addr >= kGicrBase && addr < kGicrBase + kGicrFrame * kGicrFrames) {
+            const uint64_t frame_off = addr - kGicrBase;
+            if (frame_off / kGicrFrame != cpu_index)
+                return true; /* foreign redistributor frame: RAZ/WI here */
+            const uint64_t off = frame_off % kGicrFrame;
+            if (off < 0x10000ull) {
+                switch (off) {
+                case 0x0000:
+                    gicr_ctlr = v;
+                    break;
+                case 0x0014:
+                    /* QEMU 8.2.2 models ProcessorSleep at bit 1 (reset 0x6); the
+                     * fixture clears both bits and polls ChildrenAsleep bit 2. */
+                    gicr_waker = (v & 0x2u) != 0 ? 0x6u : 0x0u;
+                    break;
+                default:
+                    break;
+                }
+            } else {
+                const uint64_t sgi = off - 0x10000ull;
+                if (sgi == 0x0080) {
+                    gicr_igroupr0 = v;
+                } else if (sgi == 0x0100) {
+                    gicr_ienabler0 |= v;
+                } else if (sgi == 0x0180) {
+                    gicr_ienabler0 &= ~v;
+                } else if (sgi == 0x0200) {
+                    gicr_ispendr0 |= v;
+                } else if (sgi == 0x0280) {
+                    gicr_ispendr0 &= ~v;
+                } else if (sgi == 0x0300) {
+                    gicr_iactiver0 |= v;
+                } else if (sgi == 0x0380) {
+                    gicr_iactiver0 &= ~v;
+                } else if (sgi >= 0x0400 && sgi < 0x0420) {
+                    const unsigned base = static_cast<unsigned>(sgi - 0x0400);
+                    for (unsigned i = 0; i < size && base + i < 32; i++)
+                        gic_priority[base + i] = static_cast<uint8_t>(value >> (8 * i));
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool mmio_read(uint64_t addr, unsigned size, uint64_t *value) const
+    {
+        return gic_read(addr, size, value);
+    }
+
+    bool set_irq(unsigned intid, bool level)
+    {
+        if (external_gic())
+            return false;
+        if (intid >= kGicIntids)
+            return false;
+        gic_set_line(intid, level);
+        return true;
+    }
+
+    bool mmio_write(uint64_t addr, unsigned size, uint64_t value)
+    {
+        return gic_write(addr, size, value);
+    }
+
+    void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
+    {
+        note_bad_phys(addr, size, write);
+        const uint32_t ec = current_el() == 0 ? 0x24u : 0x25u;
+        last_fault_write = write;
+        last_fault_fsc = 0x06;
+        record_sync_fault(ec, 0x40u | 0x06u, pc, addr, true);
+    }
+
+    bool has_pending_fault() const
+    {
+        return exit_reason == JitExitReason::kSyncFault;
+    }
+
+    uint64_t ram_base() const
+    {
+        return host != nullptr && host->ram_base != 0 ? host->ram_base : kRamBase;
+    }
+
+    uint64_t ram_size() const
+    {
+        return host != nullptr && host->ram_size != 0 ? host->ram_size : kRamSize;
+    }
+
+    /* M1.4a: guest RAM is a sparse table of regions (firmware, scratch, DRAM...). Resolve a
+     * physical access to the host bytes backing it. The legacy single window is just a
+     * one-entry table, so both configurations share one code path. `require_exec` rejects
+     * data-only windows for instruction fetch. */
+    bool ram_lookup(uint64_t addr, unsigned size, uint8_t **out, bool require_exec = false) const
+    {
+        if (host == nullptr)
+            return false;
+        if (host->ram_regions != nullptr) {
+            for (unsigned i = 0; i < host->ram_region_count; i++) {
+                const HostOps::RamRegion &r = host->ram_regions[i];
+                if (r.host == nullptr || (require_exec && !r.exec))
+                    continue;
+                if (!window_contains(addr, size, r.base, r.size))
+                    continue;
+                if (out != nullptr)
+                    *out = r.host + (addr - r.base);
+                return true;
+            }
+            return false;
+        }
+        if (host->ram == nullptr || !window_contains(addr, size, ram_base(), ram_size()))
+            return false;
+        if (out != nullptr)
+            *out = host->ram + (addr - ram_base());
+        return true;
+    }
+
+    bool ram_window(uint64_t addr, unsigned size) const
+    {
+        return ram_lookup(addr, size, nullptr);
+    }
+
+    /* Region-aware helpers used by the JIT's slow paths and by the lift-time decoder, so a
+     * guest can reach RAM outside the block's own region without a host callback. */
+    bool ram_read(uint64_t addr, unsigned size, uint64_t *value) const
+    {
+        uint8_t *bytes = nullptr;
+        if (!ram_lookup(addr, size, &bytes))
+            return false;
+        uint64_t result = 0;
+        for (unsigned i = 0; i < size; i++)
+            result |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+        *value = result;
+        return true;
+    }
+
+    bool ram_write(uint64_t addr, unsigned size, uint64_t value)
+    {
+        uint8_t *bytes = nullptr;
+        if (!ram_lookup(addr, size, &bytes))
+            return false;
+        for (unsigned i = 0; i < size; i++)
+            bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+        return true;
+    }
+
+    bool ram_window_ptr(uint64_t addr, unsigned size, const uint8_t **host_out) const
+    {
+        uint8_t *bytes = nullptr;
+        if (!ram_lookup(addr, size, &bytes))
+            return false;
+        if (host_out != nullptr)
+            *host_out = bytes;
+        return true;
+    }
+
+    bool external_gic() const
+    {
+        return host != nullptr && host->external_gic;
+    }
+
+    /* M1.5f: hand a GICv3 CPU-interface access to the host before the local model. A host
+     * that owns the controller owns ICC_* too (its cpreg handlers are what let gicv3 assert
+     * the parent IRQ), so the local state must not shadow it. false = not handled. */
+    bool delegate_icc_read(uint32_t reg, uint64_t *value) const
+    {
+        if (!is_icc_sysreg(reg))
+            return false;
+        if (host == nullptr || host->icc_read == nullptr) {
+            if (icc_trace())
+                std::fprintf(stderr, "xlt: ICC read reg=0x%04x delegated=0 (no host callback)\n",
+                             reg);
+            return false;
+        }
+        const bool handled = host->icc_read(host->opaque, reg, value);
+        if (icc_trace())
+            std::fprintf(stderr, "xlt: ICC read reg=0x%04x value=0x%llx delegated=%d\n", reg,
+                         (unsigned long long)*value, handled ? 1 : 0);
+        return handled;
+    }
+
+    bool delegate_icc_write(uint32_t reg, uint64_t value) const
+    {
+        if (!is_icc_sysreg(reg))
+            return false;
+        if (host == nullptr || host->icc_write == nullptr) {
+            if (icc_trace())
+                std::fprintf(stderr,
+                             "xlt: ICC write reg=0x%04x value=0x%llx delegated=0 (no host callback)\n",
+                             reg, (unsigned long long)value);
+            return false;
+        }
+        const bool handled = host->icc_write(host->opaque, reg, value);
+        if (icc_trace())
+            std::fprintf(stderr, "xlt: ICC write reg=0x%04x value=0x%llx delegated=%d\n", reg,
+                         (unsigned long long)value, handled ? 1 : 0);
+        return handled;
+    }
+
+    /* M1.5f: architected-timer delegation, same shape as the ICC contract. A handled access
+     * never reaches the local CNT* model, so the host's gt_timer is the only state and the
+     * engine cannot double-write or shadow a deadline. TVAL is passed through as the raw
+     * signed tick delta: the host converts it against its own counter (gt_virt_tval_write),
+     * which is what keeps a delegated CVAL free of a constant bias. */
+    bool delegate_timer_read(uint32_t reg, uint64_t *value) const
+    {
+        if (!is_timer_sysreg(reg))
+            return false;
+        if (host == nullptr || host->timer_read == nullptr) {
+            if (timer_trace())
+                std::fprintf(stderr,
+                             "xlt: TIMER read reg=0x%04x delegated=0 (no host callback)\n", reg);
+            return false;
+        }
+        const bool handled = host->timer_read(host->opaque, reg, value);
+        if (timer_trace())
+            std::fprintf(stderr, "xlt: TIMER read reg=0x%04x value=0x%llx delegated=%d\n", reg,
+                         (unsigned long long)*value, handled ? 1 : 0);
+        return handled;
+    }
+
+    bool delegate_timer_write(uint32_t reg, uint64_t value) const
+    {
+        if (!is_timer_sysreg(reg))
+            return false;
+        if (host == nullptr || host->timer_write == nullptr) {
+            if (timer_trace())
+                std::fprintf(stderr,
+                             "xlt: TIMER write reg=0x%04x delegated=0 (no host callback)\n",
+                             reg);
+            return false;
+        }
+        const bool handled = host->timer_write(host->opaque, reg, value);
+        if (timer_trace())
+            std::fprintf(stderr,
+                         "xlt: TIMER write reg=0x%04x value=0x%llx delegated=%d pc=0x%llx\n",
+                         reg, (unsigned long long)value, handled ? 1 : 0,
+                         (unsigned long long)(cur_pc != 0 ? cur_pc : block_pc_hint));
+        return handled;
+    }
+
+    /* True when a host owns the architected timer: the local CNT* model must stay out of the
+     * way (counter reads, deadline comparisons and PPI27/30 lines). */
+    bool timer_delegated() const
+    {
+        return host != nullptr &&
+               (host->timer_read != nullptr || host->timer_write != nullptr);
+    }
+
+    bool is_device_window(uint64_t addr, unsigned size) const
+    {
+        if (host != nullptr && host->mmio_regions != nullptr) {
+            for (unsigned i = 0; i < host->mmio_region_count; i++) {
+                if (window_contains(addr, size, host->mmio_regions[i].base,
+                                    host->mmio_regions[i].size))
+                    return true;
+            }
+            return false;
+        }
+        return xlt_device_window(addr, size);
+    }
+
+    /* True when a physical address may be touched at all: guest RAM, the machine's
+     * device windows, or the in-tree GIC model. */
+    bool phys_ok(uint64_t addr, unsigned size) const
+    {
+        if (ram_window(addr, size) || is_device_window(addr, size))
+            return true;
+        /* The GIC model owns the same windows as is_device_window(), so no extra range. */
+        return false;
+    }
+
+    /* Rate-limited diagnostics: a broken PA must be visible without flooding the log. */
+    void note_bad_phys(uint64_t addr, unsigned size, bool write) const
+    {
+        bad_phys_events++;
+        const bool first = bad_phys_events <= 8 || (bad_phys_events & 0xffffu) == 0;
+        if (!first && std::getenv("XLT_PHYS_LOG") == nullptr)
+            return;
+        std::fprintf(stderr,
+                     "xlt: BADPHYS cpu=%u %s addr=%016llx size=%u sp=%016llx elr=%016llx "
+                     "sctlr=%016llx ttbr0=%016llx ttbr1=%016llx events=%llu\n",
+                     cpu_index, write ? "write" : "read", (unsigned long long)addr, size,
+                     (unsigned long long)regs->sp, (unsigned long long)elr,
+                     (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                     (unsigned long long)ttbr1, (unsigned long long)bad_phys_events);
+    }
+
+    uint64_t read_phys(uint64_t addr, unsigned size, uint8_t *out) const
+    {
+        uint64_t gic_value = 0;
+        if (gic_read(addr, size, &gic_value)) {
+            for (unsigned i = 0; i < size; i++)
+                out[i] = static_cast<uint8_t>(gic_value >> (8 * i));
+            return size;
+        }
+        uint8_t *host_bytes = nullptr;
+        if (ram_lookup(addr, size, &host_bytes)) {
+            std::memcpy(out, host_bytes, size);
+            return size;
+        }
+        if (host != nullptr && host->read_mem != nullptr && is_device_window(addr, size)) {
+            const uint64_t value = host->read_mem(host->opaque, addr, size);
+            for (unsigned i = 0; i < size; i++)
+                out[i] = static_cast<uint8_t>(value >> (8 * i));
+            return size;
+        }
+        note_bad_phys(addr, size, false);
+        return 0;
+    }
+
+    void write_phys(uint64_t addr, unsigned size, uint64_t value)
+    {
+        if (gic_write(addr, size, value))
+            return;
+        uint8_t *host_bytes = nullptr;
+        if (ram_lookup(addr, size, &host_bytes)) {
+            for (unsigned i = 0; i < size; i++)
+                host_bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+            return;
+        }
+        if (host != nullptr && host->write_mem != nullptr && is_device_window(addr, size)) {
+            host->write_mem(host->opaque, addr, value, size);
+            return;
+        }
+        note_bad_phys(addr, size, true);
+    }
+
+    uint64_t read_reg(RegRef reg) const
+    {
+        if (!reg.valid() || reg.is_zero())
+            return 0;
+        uint64_t value;
+        if (reg.is_sp()) {
+            value = regs->sp;
+        } else {
+            const int index = static_cast<int>(reg.gpr);
+            value = index >= 0 && index < 31 ? regs->x[index] : 0;
+        }
+        return reg.width == 32 ? static_cast<uint32_t>(value) : value;
+    }
+
+    void write_reg(RegRef reg, uint64_t value)
+    {
+        if (!reg.valid() || reg.is_zero())
+            return;
+        if (reg.width == 32)
+            value = static_cast<uint32_t>(value);
+        if (reg.is_sp()) {
+            /* `mov sp, xN` at EL1h changes SP_EL1; the shadow bank must follow
+             * it or the next exception/IRQ runs on the stale stack. */
+            regs->sp = value;
+            if (uses_sp_elx())
+                sp_el1 = value;
+            else
+                sp_el0 = value;
+        } else {
+            const int index = static_cast<int>(reg.gpr);
+            if (index >= 0 && index < 31)
+                regs->x[index] = value;
+        }
+    }
+
+    uint64_t read_fp(const Operand &operand) const
+    {
+        if (operand.kind != OperandKind::kVec || operand.vec >= 32)
+            return 0;
+        /* vec_index 1 names the top lane (fmov xN, vD.d[1]). */
+        const uint64_t lo = operand.vec_index > 0 ? regs->v[operand.vec].hi : regs->v[operand.vec].lo;
+        return operand.vec_width == 4 ? static_cast<uint32_t>(lo) : lo;
+    }
+
+    void write_fp(const Operand &operand, uint64_t value)
+    {
+        if (operand.kind != OperandKind::kVec || operand.vec >= 32)
+            return;
+        regs->v[operand.vec].lo = operand.vec_width == 4 ? static_cast<uint32_t>(value) : value;
+        regs->v[operand.vec].hi = 0;
+    }
+
+    uint64_t apply_extend(uint64_t value, ExtendType ext) const
+    {
+        switch (ext) {
+        case ExtendType::kUxtb:
+            return value & 0xff;
+        case ExtendType::kUxth:
+            return value & 0xffff;
+        case ExtendType::kUxtw:
+            return value & 0xffffffffULL;
+        case ExtendType::kUxtx:
+            return value;
+        case ExtendType::kSxtb:
+            return sext(value, 8);
+        case ExtendType::kSxth:
+            return sext(value, 16);
+        case ExtendType::kSxtw:
+            return sext(value, 32);
+        case ExtendType::kSxtx:
+            return value;
+        default:
+            return value;
+        }
+    }
+
+    uint64_t apply_shift(uint64_t value, ShiftType type, unsigned amount, bool w) const
+    {
+        const unsigned bits = w ? 32 : 64;
+        const uint64_t mask = mask_width(bits);
+        amount &= bits - 1;
+        value &= mask;
+        switch (type) {
+        case ShiftType::kLsl:
+            return (value << amount) & mask;
+        case ShiftType::kLsr:
+            return value >> amount;
+        case ShiftType::kAsr:
+            return static_cast<uint64_t>(static_cast<int64_t>(sext(value, bits)) >> amount) & mask;
+        case ShiftType::kRor: {
+            if (amount == 0)
+                return value;
+            return ((value >> amount) | (value << (bits - amount))) & mask;
+        }
+        default:
+            return value;
+        }
+    }
+
+    uint64_t eval(const Operand &operand, bool w) const
+    {
+        if (operand.kind == OperandKind::kImm) {
+            uint64_t value = operand.imm;
+            if (operand.shift != ShiftType::kNone)
+                value = apply_shift(value, operand.shift, operand.shift_amount, w);
+            return w ? static_cast<uint32_t>(value) : value;
+        }
+        if (operand.kind == OperandKind::kReg) {
+            uint64_t value = read_reg(operand.reg);
+            if (operand.extend != ExtendType::kNone) {
+                value = apply_extend(value, operand.extend);
+                if (operand.extend_amount != 0)
+                    value = apply_shift(value, ShiftType::kLsl, operand.extend_amount, w);
+            } else if (operand.shift != ShiftType::kNone) {
+                value = apply_shift(value, operand.shift, operand.shift_amount, w);
+            }
+            return w ? static_cast<uint32_t>(value) : value;
+        }
+        return 0;
+    }
+
+    uint64_t mem_addr(const Operand &mem) const
+    {
+        uint64_t addr = read_reg(mem.base) + static_cast<uint64_t>(mem.disp);
+        if (mem.index.valid()) {
+            uint64_t index = read_reg(mem.index);
+            if (mem.extend != ExtendType::kNone) {
+                index = apply_extend(index, mem.extend);
+                if (mem.extend_amount != 0)
+                    index = apply_shift(index, ShiftType::kLsl, mem.extend_amount, false);
+            } else if (mem.shift != ShiftType::kNone) {
+                index = apply_shift(index, mem.shift, mem.shift_amount, false);
+            }
+            addr += index;
+        }
+        return addr;
+    }
+
+    unsigned current_el() const
+    {
+        return (pstate >> 2) & 3u;
+    }
+
+    bool uses_sp_elx() const
+    {
+        return (pstate & 1u) != 0;
+    }
+
+    uint32_t daif_bits() const
+    {
+        return pstate & 0x3c0u;
+    }
+
+    struct WalkExtra {
+        uint32_t attrs = 0;
+        uint32_t sh = 0;
+        bool read_ok = false;
+        bool write_ok = false;
+    };
+
+    bool tlb_lookup(uint64_t va, bool write, bool execute, uint64_t *pa,
+                    WalkExtra *extra = nullptr) const
+    {
+        const unsigned page_shift = granule_shift_for((va >> 63) != 0);
+        const uint64_t page_mask = mask_width(page_shift);
+        const TlbEntry &entry = tlb[(va >> page_shift) & 511];
+        if (!entry.valid || entry.page_shift != page_shift ||
+            entry.generation != generation || entry.va_page != (va & ~page_mask) ||
+            entry.asid != asid_for_va(va))
+            return false;
+        const bool el0 = current_el() == 0;
+        /* PSTATE.PAN blocks EL1 data accesses to mappings that are accessible at
+         * EL0 (AP[1] == 1), producing a permission fault. */
+        const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && entry.ap_user;
+        const bool read_ok = entry.af && (!el0 || entry.ap_user) && !pan_denied;
+        const bool write_ok = entry.af && !entry.ap_readonly && (!el0 || entry.ap_user) && !pan_denied;
+        const bool xn = el0 ? entry.uxn : (entry.pxn || (entry.ap_user && !entry.ap_readonly));
+        const bool exec_ok = entry.af && !xn;
+        if (write && !write_ok)
+            return false;
+        if (execute && !exec_ok)
+            return false;
+        if (!write && !execute && !read_ok)
+            return false;
+        *pa = entry.pa_page | (va & page_mask);
+        if (extra != nullptr) {
+            extra->read_ok = read_ok;
+            extra->write_ok = write_ok;
+        }
+        return true;
+    }
+
+    void tlb_store(uint64_t va, uint64_t pa, bool af, bool ap_readonly, bool ap_user, bool uxn,
+                   bool pxn, unsigned page_shift)
+    {
+        const uint64_t page_mask = mask_width(page_shift);
+        TlbEntry &entry = tlb[(va >> page_shift) & 511];
+        entry.va_page = va & ~page_mask;
+        entry.pa_page = pa & ~page_mask;
+        entry.page_shift = static_cast<uint8_t>(page_shift);
+        entry.af = af;
+        entry.ap_readonly = ap_readonly;
+        entry.ap_user = ap_user;
+        entry.uxn = uxn;
+        entry.pxn = pxn;
+        entry.generation = generation;
+        entry.asid = static_cast<uint16_t>(asid_for_va(entry.va_page));
+        entry.valid = true;
+    }
+
+    /* The shared JitTlbState is referenced by an absolute symbol baked into every translated
+     * block, so it cannot be swapped per vCPU. Instead every vCPU owns a private epoch namespace
+     * (index << 40 | counter) and make_current() publishes the running vCPU's value: entries
+     * filled by another vCPU can never match. */
+    /* Low-half VAs use TTBR0's ASID (TCR.A1=0; A1=1 would use TTBR1's), high-half VAs
+     * always use TTBR1's ASID. Kernel entries therefore survive a process switch: only
+     * the low-half slots carry the user ASID. */
+    uint64_t asid_for_va(uint64_t va) const
+    {
+        if ((va >> 63) != 0)
+            return (ttbr1 >> 48) & 0xffffULL;
+        const uint64_t ttbr = (tcr & (1ULL << 22)) != 0 ? ttbr1 : ttbr0;
+        return (ttbr >> 48) & 0xffffULL;
+    }
+
+    void publish_tlb_epoch()
+    {
+        if (soft_tlb == nullptr)
+            return;
+        if (tlb_epoch_local == 0)
+            tlb_epoch_local = g_tlb_epoch_seq++;
+        soft_tlb->tlb_epoch =
+            (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
+        /* Entries are tagged with their ASID so an address-space switch only has to
+         * change this word instead of flushing the whole table. */
+        soft_tlb->asid_shift = (asid_for_va(0) << 52);
+        soft_tlb->asid_shift_hi = (asid_for_va(~0ULL) << 52);
+    }
+
+    void bump_tlb_epoch()
+    {
+        tlb_epoch_local = g_tlb_epoch_seq++;
+        publish_tlb_epoch();
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_flushes++;
+    }
+
+    /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
+     * changes: the other half's translations (kernel text/data) stay cached. */
+    void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (!entry.valid || ((entry.va_page >> 63) != 0) != high_half)
+                continue;
+            if (all_asids || entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        const uint64_t half_mask = high_half ? (1ULL << 51) : 0ULL;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid)
+                        return;
+                    const uint64_t va_page = tag & 0x000fffffffff000ULL;
+                    if (((va_page & half_mask) != 0) != high_half)
+                        return;
+                    if (!all_asids && (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
+    /* Stage 2A-1: drop only the slots whose (VA page, ASID) matches. The epoch is left
+     * alone, so unrelated entries survive a user/kernel address-space switch. */
+    void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
+    {
+        const uint64_t va_page = va & ~0xfffULL;
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.va_page == va_page &&
+                (all_asids || entry.asid == static_cast<uint16_t>(asid)))
+                entry.valid = false;
+        }
+        /* (soft table below) */
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            JitTlbEntry &e = soft_tlb->tables[m][(va >> 12) & kSoftTlbMask];
+            auto drop = [&](uint64_t &tag) {
+                if (tag == kSoftTlbInvalid)
+                    return;
+                if ((tag & 0x000fffffffff000ULL) != (va_page & 0x000fffffffff000ULL))
+                    return;
+                if (!all_asids && (tag >> 52) != asid)
+                    return;
+                tag = kSoftTlbInvalid;
+                soft_tlb->tlb_selective++;
+            };
+            drop(e.tag_r);
+            drop(e.tag_w);
+        }
+    }
+
+    void invalidate_tlb_asid(uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+        if (soft_tlb == nullptr)
+            return;
+        for (unsigned m = 0; m < 3; m++) {
+            for (auto &e : soft_tlb->tables[m]) {
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid || (tag >> 52) != asid)
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
+        }
+    }
+
+    /* Decode a TLBI instruction. Only the single-VA/single-ASID forms are selective;
+     * anything else (VMALLE1/ALLE1/VAAE1-IS/OS variants, unknown encodings) keeps the
+     * conservative full flush. */
+    void tlbi_op(uint32_t raw)
+    {
+        const uint32_t op = raw & 0xffffffe0u;
+        const unsigned rt = raw & 0x1fu;
+        const uint64_t operand = rt == 31u ? 0 : regs->x[rt];
+        const uint64_t asid = asid_for_va(operand);
+        switch (op) {
+        case 0xd5088720: /* tlbi vae1, Xt */
+        case 0xd50887a0: /* tlbi vale1, Xt */
+            invalidate_tlb_va(operand, asid, false);
+            return;
+        case 0xd5088760: /* tlbi vaae1, Xt: every ASID */
+            invalidate_tlb_va(operand, 0, true);
+            return;
+        case 0xd5088740: /* tlbi aside1, Xt: ASID = Xt<63:48> */
+            invalidate_tlb_asid((operand >> 48) & 0xffffULL);
+            return;
+        case 0xd5088320: /* tlbi vae1is */
+        case 0xd50883a0: /* tlbi vale1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_va(operand, asid, false);
+            return;
+        case 0xd5088360: /* tlbi vaae1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_va(operand, 0, true);
+            return;
+        case 0xd5088340: /* tlbi aside1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi_asid((operand >> 48) & 0xffffULL);
+            return;
+        case 0xd5088700: /* tlbi vmalle1 */
+            invalidate_tlb();
+            return;
+        case 0xd5088300: /* tlbi vmalle1is */
+            for (P2Engine *e : g_engines)
+                e->tlbi();
+            return;
+        default:
+            /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
+            for (P2Engine *e : g_engines)
+                e->tlbi();
+            return;
+        }
+    }
+
+    void invalidate_tlb()
+    {
+        generation++;
+        epoch++;
+        for (auto &entry : tlb)
+            entry.valid = false;
+        if (soft_tlb != nullptr) {
+            /* O(1) flush of this vCPU's Inline SoftTLB: only its epoch namespace advances. */
+            bump_tlb_epoch();
+        }
+    }
+
+    void soft_tlb_fill(uint64_t va, uint64_t pa, bool can_r, bool can_w)
+    {
+        if (soft_tlb == nullptr || host == nullptr || host->ram == nullptr)
+            return;
+        const uint8_t mode = mmu_mode();
+        if (mode < 1 || mode > 3)
+            return;
+        const uint64_t pa_page = pa & ~0xfffULL;
+        /* Only cache flat RAM pages in the Inline SoftTLB; MMIO/GIC/pflash always take
+         * the slow path so device side-effects are preserved. */
+        if (pa_page < host->ram_base || pa_page - host->ram_base + kPageSize > host->ram_size)
+            return;
+        const uint64_t va_page = va & ~0xfffULL;
+        /* ASID lives in bits 63:52 of the tag. 52-bit VAs cannot use the tagged table. */
+        if ((va_page >> 52) != 0)
+            return;
+        const uint64_t asid_bits = asid_for_va(va_page) << 52;
+        const intptr_t addend = reinterpret_cast<intptr_t>(host->ram) +
+                                static_cast<intptr_t>(pa_page - host->ram_base) -
+                                static_cast<intptr_t>(va_page);
+        JitTlbEntry &e = soft_tlb->tables[mode - 1][(va >> 12) & kSoftTlbMask];
+        e.tag_r = can_r ? (va_page | asid_bits) : kSoftTlbInvalid;
+        e.tag_w = can_w ? (va_page | asid_bits) : kSoftTlbInvalid;
+        e.addend = static_cast<int64_t>(addend);
+        e.gen = soft_tlb->tlb_epoch;
+        soft_tlb->tlb_fills++;
+    }
+
+    unsigned va_bits_for(bool use_ttbr1) const
+    {
+        const unsigned tsz = static_cast<unsigned>((tcr >> (use_ttbr1 ? 16 : 0)) & 0x3f);
+        return 64 - tsz;
+    }
+
+    /* TCR_EL1.TG0 selects the granule for TTBR0 walks and TG1 for TTBR1 walks.  The two
+     * fields are encoded differently (see kGranule4KShift): TG0 is 0=4K, 1=64K, 2=16K and
+     * TG1 is 1=16K, 2=4K, 3=64K, so a `tg == 2` test is only correct for the low half.
+     * Reserved encodings keep the legacy 4 KiB behaviour. */
+    unsigned granule_shift_for(bool use_ttbr1) const
+    {
+        const unsigned tg = static_cast<unsigned>((tcr >> (use_ttbr1 ? 30 : 14)) & 3u);
+        if (use_ttbr1) {
+            if (tg == 1u)
+                return kGranule16KShift;
+            if (tg == 3u)
+                return kGranule64KShift;
+            return kGranule4KShift; /* 0b10 = 4 KiB, 0b00 reserved */
+        }
+        if (tg == 2u)
+            return kGranule16KShift;
+        if (tg == 1u)
+            return kGranule64KShift;
+        return kGranule4KShift;
+    }
+
+    static unsigned index_bits_for(unsigned page_shift)
+    {
+        return page_shift - 3u;
+    }
+
+    /* VA bits consumed by the index of `level` when the walk covers up to `index_bits`
+     * per level and level 3 maps one granule page: L3 covers [page_shift + index_bits),
+     * each earlier level adds index_bits. */
+    static unsigned level_shift(unsigned page_shift, unsigned index_bits, int level)
+    {
+        return page_shift + index_bits * static_cast<unsigned>(3 - level);
+    }
+
+    /* The starting level is the first level whose span covers the VA. In the Arm ARM this
+     * is level = 4 - RoundUp((va_bits - grainsize) / index_bits), which simplifies to
+     * 4 - (va_bits - 4) / index_bits for both granules (QEMU's ptw.c uses the same form). */
+    static int start_level(unsigned va_bits, unsigned index_bits)
+    {
+        if (va_bits <= 4u)
+            return 3;
+        const unsigned levels = (va_bits - 4u) / index_bits;
+        return levels >= 4u ? 0 : static_cast<int>(4u - levels);
+    }
+
+    /* Alignment of the *root* translation table.  The table only has enough
+     * entries to cover va_bits at the starting level, so it can be smaller
+     * than one granule page and the TTBR base is only aligned to the table
+     * size.  XNU's __ARM64_PMAP_SUBPAGE_L1__ 4K/38-bit geometry has 256 root
+     * entries (2 KiB), which is regularly placed at page offset 0x800; the
+     * hardware (and TCG's ptw.c) masks the TTBR base with the table size,
+     * not with the 4 KiB granule.  Rounding down to 4 KiB picks up the other
+     * half of the page and walks the wrong table.  For the same reason a
+     * full 48-bit 16 KiB root only has two entries and is 16-byte aligned. */
+    static uint64_t root_table_base(unsigned va_bits, int first, unsigned index_bits)
+    {
+        /* 8 bytes per entry: the table occupies index_bits * (4 - first) fewer VA bits
+         * than a full page table, so masking that many low address bits gives the
+         * table-size alignment (the same `va_bits - stride * (4 - level)` mask QEMU
+         * applies in get_phys_addr_lpae()). */
+        const unsigned first_bits = index_bits * static_cast<unsigned>(4 - first);
+        const unsigned bits = va_bits > first_bits ? va_bits - first_bits : 0;
+        /* TTBR only holds a 48-bit base; clear the ASID and other high bits
+         * before rounding down to the table alignment. */
+        const uint64_t base_mask = 0x0000ffffffffffffULL;
+        if (bits >= 48u)
+            return base_mask;
+        return base_mask & ~((1ULL << bits) - 1ULL);
+    }
+
+    /* A single device/MMIO access must not cross the translation granule of the VA it
+     * starts in: the wide path keeps a register access as one transaction, and a crossing
+     * access is split into per-byte translations. The granule is per VA half, so this
+     * cannot be a compile-time page size. */
+    bool access_span_ok(uint64_t address, unsigned size) const
+    {
+        const uint64_t page_mask = mask_width(granule_shift_for((address >> 63) != 0));
+        return size <= 8 && (address & page_mask) + size <= page_mask + 1;
+    }
+
+    bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc,
+                   int el0_override = -1, WalkExtra *extra = nullptr, bool allow_tlb = true)
+    {
+        if ((sctlr & 1) == 0) {
+            *pa = va;
+            *fsc = 0;
+            if (extra != nullptr) {
+                extra->attrs = 0;
+                extra->sh = 0;
+                extra->read_ok = true;
+                extra->write_ok = true;
+            }
+            return true;
+        }
+        if (allow_tlb && tlb_lookup(va, write, execute, pa, extra))
+            return true;
+
+        ptw_walk_count++;
+        if (soft_tlb != nullptr)
+            soft_tlb->ptw_walks++;
+
+        const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned index_bits = index_bits_for(page_shift);
+        const uint64_t page_mask = mask_width(page_shift);
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits, index_bits);
+        uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
+        table &= root_table_base(va_bits, first, index_bits);
+        uint32_t fault = 0;
+        bool valid = false;
+        uint64_t result = 0;
+        bool read_ok = true;
+        bool write_ok = true;
+        bool exec_ok = true;
+
+        for (int level = first; level <= 3; level++) {
+            const unsigned shift = level_shift(page_shift, index_bits, level);
+            unsigned walk_index_bits = index_bits;
+            if (level == first && va_bits < shift + index_bits)
+                walk_index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(walk_index_bits);
+            uint8_t raw[8];
+            if (read_phys(table + index * 8, 8, raw) != 8) {
+                fault = 0x04 + static_cast<uint32_t>(level);
+                break;
+            }
+            uint64_t desc = 0;
+            for (unsigned i = 0; i < 8; i++)
+                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
+
+            if ((desc & 1) == 0) {
+                fault = 0x04 + static_cast<uint32_t>(level);
+                break;
+            }
+            const bool is_block = (desc & 3) == 1;
+            const bool is_table = (desc & 3) == 3;
+            /* Blocks: 4 KiB allows L1 (1 GiB) and L2 (2 MiB); 16 KiB and 64 KiB allow only
+             * L2 (32 MiB / 512 MiB) unless TCR_EL1.DS widens the output address to 52
+             * bits, which is what makes an L1 block legal.  Reserved block levels are a
+             * translation fault, like QEMU's lpae_block_desc_valid(). */
+            const bool block_allowed =
+                page_shift == kGranule4KShift
+                    ? (level == 1 || level == 2)
+                    : (level == 2 || (level == 1 && (tcr & kTcrDs) != 0));
+            if (level == 3) {
+                if (!is_table) {
+                    fault = 0x04 + static_cast<uint32_t>(level);
+                    break;
+                }
+                result = (desc & 0x0000ffffffffffffULL & ~page_mask) | (va & page_mask);
+                valid = true;
+            } else if (is_block && block_allowed) {
+                const unsigned block_bits = shift;
+                const uint64_t block_mask = mask_width(block_bits);
+                result = (desc & 0x0000ffffffffffffULL & ~block_mask) | (va & block_mask);
+                valid = true;
+            } else if (!is_table) {
+                fault = 0x04 + static_cast<uint32_t>(level);
+                break;
+            }
+
+            if (valid) {
+                const bool af = (desc & (1ULL << 10)) != 0;
+                const bool ap_readonly = (desc & (1ULL << 7)) != 0;
+                const bool ap_user = (desc & (1ULL << 6)) != 0;
+                const bool uxn = (desc & (1ULL << 54)) != 0;
+                const bool pxn = (desc & (1ULL << 53)) != 0;
+                const bool el0 = el0_override >= 0 ? el0_override != 0 : current_el() == 0;
+                const bool user_rw = ap_user && !ap_readonly;
+                /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
+                 * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
+                 * EL1 execution also honours PXN and EL0 execution honours UXN. */
+                const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && ap_user;
+                read_ok = af && (!el0 || ap_user) && !pan_denied;
+                write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
+                const bool xn = el0 ? uxn : (pxn || user_rw);
+                exec_ok = af && !xn;
+                if (!af) {
+                    /* Access Flag fault (Arm ARM D8.2.3): L1=0x09, L2=0x0a, L3=0x0b. */
+                    fault = 0x08 + static_cast<uint32_t>(level);
+                    valid = false;
+                } else if (execute && !exec_ok) {
+                    fault = 0x0c + static_cast<uint32_t>(level);
+                    valid = false;
+                } else if (write && !write_ok) {
+                    fault = 0x0c + static_cast<uint32_t>(level);
+                    valid = false;
+                } else if (!write && !execute && !read_ok) {
+                    fault = 0x0c + static_cast<uint32_t>(level);
+                    valid = false;
+                }
+                if (valid) {
+                    tlb_store(va, result, af, ap_readonly, ap_user, uxn, pxn, page_shift);
+                    if (extra != nullptr) {
+                        const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
+                        extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
+                        extra->sh = static_cast<uint32_t>((desc >> 8) & 3u);
+                        extra->read_ok = read_ok;
+                        extra->write_ok = write_ok;
+                    }
+                }
+                break;
+            }
+            /* Table descriptors carry the next level's base; low output-address
+             * bits below the granule are RES0 for the selected granule. */
+            table = desc & 0x0000ffffffffffffULL & ~page_mask;
+        }
+
+        if (!valid) {
+            *fsc = fault != 0 ? fault : 0x04;
+            return false;
+        }
+        *pa = result;
+        *fsc = 0;
+        return true;
+    }
+
+    uint32_t pack_spsr() const
+    {
+        return (regs->nzcv & 0xf0000000u) | (pstate & kPstateMask);
+    }
+
+    void save_active_sp()
+    {
+        if (uses_sp_elx())
+            sp_el1 = regs->sp;
+        else
+            sp_el0 = regs->sp;
+    }
+
+    void load_active_sp()
+    {
+        regs->sp = uses_sp_elx() ? sp_el1 : sp_el0;
+    }
+
+    /* Common architectural exception entry: save ELR/SPSR, mask DAIF, switch to EL1h and
+     * take the synchronous vector for the source EL. */
+    /* Fault-site forensics: replay the page-table walk for a faulting VA and print
+     * every level so a stale per-vCPU TTBR, an un-broadcast table update and a PTE
+     * that was never written can be told apart from a log. */
+    void dump_fault_walk(uint64_t va)
+    {
+        const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned index_bits = index_bits_for(page_shift);
+        const uint64_t page_mask = mask_width(page_shift);
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits, index_bits);
+        uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first, index_bits);
+        std::fprintf(stderr,
+                     "xlt: walk cpu=%u va=%016llx ttbr0=%016llx ttbr1=%016llx tcr=%016llx "
+                     "sctlr=%016llx el=%u level=%d table=%016llx\n",
+                     cpu_index, (unsigned long long)va, (unsigned long long)ttbr0,
+                     (unsigned long long)ttbr1, (unsigned long long)tcr,
+                     (unsigned long long)sctlr, current_el(), first, (unsigned long long)table);
+        for (int level = first; level <= 3; level++) {
+            const unsigned shift = level_shift(page_shift, index_bits, level);
+            unsigned walk_index_bits = index_bits;
+            if (level == first && va_bits < shift + index_bits)
+                walk_index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(walk_index_bits);
+            uint8_t raw[8];
+            const size_t got = read_phys(table + index * 8, 8, raw);
+            uint64_t desc = 0;
+            for (unsigned i = 0; i < 8 && i < got; i++)
+                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
+            std::fprintf(stderr, "xlt:   L%d pa=%016llx index=%03llx desc=%016llx%s\n", level,
+                         (unsigned long long)(table + index * 8), (unsigned long long)index,
+                         (unsigned long long)desc, got != 8 ? " (unreadable)" : "");
+            if (got != 8 || (desc & 1u) == 0)
+                break;
+            if (level == 3 || (desc & 3u) == 1u)
+                break;
+            table = desc & 0x0000ffffffffffffULL & ~page_mask;
+        }
+    }
+
+    void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
+                        bool set_far)
+    {
+        if (exc_trace())
+            std::fprintf(stderr,
+                         "xlt: EXC ec=%x iss=%x pc=%llx from_el=%u spsr=%llx elr=%llx "
+                         "in_exc=%d sp=%llx\n",
+                         ec, iss, (unsigned long long)trap_pc, current_el(),
+                         (unsigned long long)spsr, (unsigned long long)elr, in_exception ? 1 : 0,
+                         (unsigned long long)regs->sp);
+        if (in_exception) {
+            /* A second exception while the first one is still being handled is the
+             * signature of a faulting vector entry: re-entering the vector is what
+             * produces XNU's "Nested panic ... entry count: 111" cascade and buries
+             * the first fault site.  It is not by itself fatal, though: firmware
+             * handlers legitimately leave the exception state through a plain RET
+             * into their own exit sequence (the bootROM SVC #3 handler jumps into
+             * iBoot and only ERETs much later), so a fault taken before the guest's
+             * own ERET is expected there.  Record every delivery and only park the
+             * vCPU once the cascade exceeds kNestedExceptionLimit. */
+            ++nested_exceptions;
+            std::fprintf(stderr,
+                         "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
+                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u count=%u\n",
+                         cpu_index, ec, iss, (unsigned long long)trap_pc,
+                         (unsigned long long)fault_addr, (unsigned long long)vbar,
+                         (unsigned long long)sctlr, (unsigned long long)elr,
+                         (unsigned long long)regs->sp, in_exc_kind, nested_exceptions);
+            for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
+                const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
+                std::fprintf(stderr,
+                             "xlt:   irq[-%u] intid=%u el=%u elr=%llx spsr=%llx\n", i, r.intid,
+                             r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
+            }
+            dump_fault_walk(fault_addr);
+            if (nested_exceptions >= kNestedExceptionLimit) {
+                regs->halted = 1;
+                if (halt_diag())
+                    std::fprintf(stderr, "xlt: HALT-SET-P2-NESTED pc=%016llx\n",
+                                 (unsigned long long)regs->pc);
+                regs->exit_code = 70;
+                exit_reason = JitExitReason::kNormal;
+                return;
+            }
+        }
+        const unsigned from_el = current_el();
+        const bool from_spx = uses_sp_elx();
+        /* First-exception record: keep the very first synchronous/IRQ entries
+         * per vCPU so the entry that starts a nested cascade is distinguishable
+         * from the suppressed secondaries. */
+        if (exc_prints < 2) {
+            const uint64_t spsr_now = pack_spsr();
+            const uint64_t sp_now = regs->sp;
+            const uint64_t sp0 = from_spx ? sp_el0 : sp_now;
+            const uint64_t sp1 = from_spx ? sp_now : sp_el1;
+            std::fprintf(stderr,
+                         "xlt: FIRST-EXC cpu=%u ec=%x iss=%x elr=%llx spsr=%llx far=%llx "
+                         "sp_el0=%llx sp_el1=%llx vec=%03llx el=%u in_exc=%u\n",
+                         cpu_index, ec, iss, (unsigned long long)trap_pc,
+                         (unsigned long long)spsr_now,
+                         (unsigned long long)(set_far ? fault_addr : far),
+                         (unsigned long long)sp0, (unsigned long long)sp1,
+                         (unsigned long long)(from_el == 0 ? 0x400 : (from_spx ? 0x200 : 0x000)),
+                         from_el, 0u);
+            exc_prints++;
+            if (!from_spx ? sp_now == 0 : false) {
+                if (getenv("XLT_PARK_SP0") != nullptr) {
+                    std::fprintf(stderr, "xlt: park cpu=%u null SP_EL0 at ec=%x pc=%llx\n",
+                                 cpu_index, ec, (unsigned long long)trap_pc);
+                    regs->halted = 1;
+                    if (halt_diag())
+                        std::fprintf(stderr, "xlt: HALT-SET-P2-SP0 pc=%016llx\n",
+                                     (unsigned long long)regs->pc);
+                    regs->exit_code = 70;
+                    exit_reason = JitExitReason::kNormal;
+                    return;
+                }
+            }
+        }
+        save_active_sp();
+        elr = trap_pc;
+        spsr = pack_spsr();
+        esr = (static_cast<uint64_t>(ec) << 26) | (1ULL << 25) |
+              (static_cast<uint64_t>(iss) & 0x1ffffffu);
+        if (set_far)
+            far = fault_addr;
+        const uint64_t offset = from_el == 0 ? 0x400 : (from_spx ? 0x200 : 0x000);
+        if (getenv("XLT_P2_EXC"))
+            fprintf(
+                stderr,
+                "P2EXC ec=%x pc=%llx el=%u spx=%u sp=%llx sp1=%llx sp0=%llx pstate=%x far=%llx\n",
+                ec, (unsigned long long)trap_pc, from_el, (unsigned)from_spx,
+                (unsigned long long)regs->sp, (unsigned long long)sp_el1,
+                (unsigned long long)sp_el0, (unsigned)pstate, (unsigned long long)fault_addr);
+        const uint32_t old_pstate = pstate;
+        pstate = 0x3c0u | 0x5u; /* EL1h, DAIF masked, IL clear */
+        /* PAN is preserved across exception entry, but when the target is EL1
+         * and SCTLR_EL1.SPAN == 0 it is set to 1 (Arm ARM D1.7, QEMU
+         * take_aarch64_exception).  All exceptions in this model target EL1. */
+        pstate |= old_pstate & kPstatePan;
+        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+            pstate |= kPstatePan;
+        load_active_sp();
+        regs->pc = (vbar & ~0x7ffULL) + offset;
+        has_exception = true;
+        in_exception = true;
+    }
+
+    void deliver_fault(bool instruction, uint64_t fault_pc, uint64_t address, bool write,
+                       uint32_t fsc)
+    {
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = instruction ? (from_el0 ? 0x20 : 0x21) : (from_el0 ? 0x24 : 0x25);
+        if (getenv("XLT_P2_FAULT") != nullptr) {
+            fprintf(stderr,
+                    "P2FAULT ec=%x pc=%llx far=%llx fsc=%x el=%u sctlr=%llx ttbr0=%llx "
+                    "ttbr1=%llx tcr=%llx vbar=%llx sp=%llx\n",
+                    ec, (unsigned long long)fault_pc, (unsigned long long)address, fsc,
+                    current_el(), (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                    (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
+                    (unsigned long long)regs->sp);
+        }
+        take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
+    }
+
+    /* Natural alignment is a precondition for atomics and for exclusive
+     * accesses.  Arm ARM: for STXR an alignment fault is guaranteed when
+     * AArch64_ExclusiveMonitorsPass() is TRUE; otherwise it is IMPLEMENTATION
+     * DEFINED, and (like QEMU/TCG) we return status 1 without a fault.  LSE
+     * atomics always fault.  Returns true when a fault was delivered. */
+    bool alignment_fault(uint64_t addr, unsigned size, bool write)
+    {
+        if ((addr & (size - 1)) == 0)
+            return false;
+        deliver_fault(false, cur_pc, addr, write, 0x21);
+        return true;
+    }
+
+    void deliver_illegal_state(uint64_t pc)
+    {
+        take_exception(0x0e, 0, pc, 0, false);
+    }
+
+    /* Vector offsets in the 2 KiB-aligned VBAR_EL1 table (ARMv8-A exception model): the
+     * four groups are "current EL with SP_EL0", "current EL with SP_ELx", "lower EL using
+     * AArch64" and "lower EL using AArch32", 0x200 apart; IRQ is 0x080 into a group and FIQ
+     * 0x100.  The engine executes the guest at EL0/EL1 only (no stage-2, HCR_EL2.VM == 0),
+     * so VBAR_EL1 is the single modelled vector base and an EL2/EL3 source cannot occur
+     * (it would be treated as EL1h). */
+    static constexpr uint32_t kVectorIrqOffset = 0x080;
+    static constexpr uint32_t kVectorFiqOffset = 0x100;
+    static constexpr uint32_t kVectorGroupSameElSp0 = 0x000;
+    static constexpr uint32_t kVectorGroupSameElSpx = 0x200;
+    static constexpr uint32_t kVectorGroupLowerA64 = 0x400;
+
+    uint64_t async_vector_pc(bool fiq, unsigned from_el, bool from_spx) const
+    {
+        const uint32_t base = fiq ? kVectorFiqOffset : kVectorIrqOffset;
+        uint32_t group = kVectorGroupSameElSpx;
+        if (from_el == 0)
+            group = kVectorGroupLowerA64;
+        else if (!from_spx)
+            group = kVectorGroupSameElSp0;
+        return (vbar & ~0x7ffULL) + base + group;
+    }
+
+    /* Shared IRQ/FIQ entry: park the interrupted PC/PSTATE in ELR_EL1/SPSR_EL1, enter EL1h
+     * with DAIF masked (PAN is inherited from the interrupted PSTATE unless
+     * SCTLR_EL1.SPAN clears it), mount the handler stack bank and return the vector to
+     * branch to.  The internal GIC and the external-line paths both use this so the two
+     * cannot drift apart. */
+    uint64_t enter_irq_exception(bool fiq, unsigned from_el)
+    {
+        spsr = pack_spsr();
+        elr = regs->pc;
+        const uint32_t old_pstate = pstate;
+        if (from_el == 0) {
+            save_active_sp();
+            pstate = 0x3c0u | 0x5u;
+            pstate |= old_pstate & kPstatePan;
+            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+                pstate |= kPstatePan;
+            load_active_sp();
+            return async_vector_pc(fiq, from_el, true);
+        }
+        /* Exception entry from EL1 selects the current-EL stack bank: an
+         * EL1t source must run the handler on SP_EL1, and ERET must restore
+         * SP_EL0 for the interrupted EL1t frame.  For EL1h the same bank is
+         * reused and the handler epilogue restores it. */
+        const bool from_spx = uses_sp_elx();
+        save_active_sp();
+        pstate = 0x3c5u;
+        pstate |= old_pstate & kPstatePan;
+        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+            pstate |= kPstatePan;
+        if (!from_spx)
+            load_active_sp();
+        return async_vector_pc(fiq, from_el, from_spx);
+    }
+
+    /* External GIC (M1.2): the host owns the controller and has already acknowledged the
+     * source, so delivery reuses the architectural entry above but reads/writes no internal
+     * GIC or timer state. */
+    void take_external_line(bool fiq)
+    {
+        const unsigned from_el = current_el();
+        if (exc_prints < 2) {
+            std::fprintf(stderr,
+                         "xlt: FIRST-%s(ext) cpu=%u elr=%llx spsr=%llx el=%u in_exc=%u\n",
+                         fiq ? "FIQ" : "IRQ", cpu_index, (unsigned long long)regs->pc,
+                         (unsigned long long)pack_spsr(), from_el,
+                         static_cast<unsigned>(in_exception));
+            exc_prints++;
+        }
+        in_exception = true;
+        in_exc_kind = 1; /* asynchronous handler */
+        irq_seq++;
+        regs->pc = enter_irq_exception(fiq, from_el);
+        has_exception = true;
+    }
+
+    /* M1.2: latch one CPU line level from the host.  The values are only consulted in
+     * external_gic mode; internal mode keeps driving its own embedded GIC. */
+    void set_irq_level(bool fiq, bool level)
+    {
+        if (fiq)
+            ext_fiq_line = level;
+        else
+            ext_irq_line = level;
+    }
+
+    /* Take the highest-priority pending interrupt at this block boundary.  FIQ wins over IRQ,
+     * as on a real core.  External mode consults only the host-driven lines; internal mode
+     * keeps polling the embedded GIC. */
+    bool take_pending_interrupt()
+    {
+        /* Interrupt delivery is gated by PSTATE.DAIF only, never by the engine's
+         * exception bookkeeping: firmware handlers are allowed to leave the exception
+         * state through a plain RET into their own exit sequence (the bootROM SVC #3
+         * handler jumps into iBoot and only ERETs much later), and suppressing
+         * interrupts for that whole window starves every timer tick -- the ACCEPT's
+         * WFE loops then spin forever.  A nested IRQ overwrites ELR/SPSR exactly as it
+         * does on hardware, which is why handlers mask DAIF before touching them. */
+        if (external_gic()) {
+            if (ext_fiq_line && (pstate & 0x40u) == 0) { /* PSTATE.F */
+                take_external_line(true);
+                return true;
+            }
+            if (ext_irq_line && (pstate & 0x80u) == 0) { /* PSTATE.I */
+                take_external_line(false);
+                return true;
+            }
+            return false;
+        }
+        if ((pstate & 0x80u) != 0)
+            return false;
+        uint32_t irq = 0;
+        if (gic_irq_pending(&irq)) {
+            take_irq(irq);
+            return true;
+        }
+        return false;
+    }
+
+    /* A WFI/WFE wake-up is an *event*, not an exception: on ARM a PE in a wait state
+     * wakes on a physical IRQ/FIQ assertion even when PSTATE masks that line (the
+     * exception itself is only taken later, once the mask is clear).  Modelling only the
+     * masked path here parked every guest that waits on a masked line while an idle loop
+     * re-arms it -- the iOS boot chain does exactly that around the SEP mailbox.
+     */
+    bool wake_event_pending() const
+    {
+        return external_gic() && (ext_irq_line || ext_fiq_line);
+    }
+
+    void take_irq(uint32_t intid)
+    {
+        const unsigned from_el = current_el();
+        if (exc_prints < 2) {
+            const uint64_t spsr_now = pack_spsr();
+            const bool spx_now = uses_sp_elx();
+            const uint64_t sp_now = regs->sp;
+            std::fprintf(stderr,
+                         "xlt: FIRST-IRQ cpu=%u intid=%u elr=%llx spsr=%llx far=%llx "
+                         "sp_el0=%llx sp_el1=%llx vec=%03x el=%u in_exc=%u\n",
+                         cpu_index, intid, (unsigned long long)regs->pc,
+                         (unsigned long long)spsr_now, (unsigned long long)far,
+                         (unsigned long long)(spx_now ? sp_el0 : sp_now),
+                         (unsigned long long)(spx_now ? sp_now : sp_el1),
+                         from_el == 0 ? 0x480 : (spx_now ? 0x280 : 0x080), from_el,
+                         static_cast<unsigned>(in_exception));
+            exc_prints++;
+        }
+        irq_ring[irq_ring_pos % 8] = IrqRec{intid, from_el, regs->pc, spsr = pack_spsr()};
+        irq_ring_pos++;
+        in_exception = true;
+        in_exc_kind = 1;
+        irq_seq++;
+        static const bool irq_life = getenv("XLT_IRQ_LIFE") != nullptr;
+        if (irq_life && irq_seq <= 64) {
+            const uint32_t before = gic_pending_word(intid / 32);
+            std::fprintf(stderr,
+                         "P2IRQLIFE seq=%u event=deliver id=%u before=%08x after=%08x "
+                         "active=%d line=%d elr=%llx pstate=%x sp=%llx\n",
+                         irq_seq, intid, before, before,
+                         (intid < kGicIntids && active[intid]) ? 1 : 0, timer_line(intid) ? 1 : 0,
+                         (unsigned long long)elr, pstate, (unsigned long long)regs->sp);
+        }
+        regs->pc = enter_irq_exception(false, from_el);
+        has_exception = true;
+    }
+
+    bool read_data(uint64_t address, unsigned size, uint64_t *value)
+    {
+        uint64_t result = 0;
+        /* Keep a device access as one transaction: splitting a 32-bit PL011 write into four
+         * byte writes would enqueue three NUL characters after the real byte. */
+        if (access_span_ok(address, size)) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            WalkExtra extra;
+            if (!translate(address, false, false, &pa, &fsc, -1, &extra)) {
+                last_fault_write = false;
+                last_fault_fsc = fsc;
+                deliver_fault(false, cur_pc, address, false, fsc);
+                return false;
+            }
+            /* Warm the JIT SoftTLB as well: the interpreter and translated blocks share the
+             * same translation cache, and a later block must not re-walk a hot page. */
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            if (!phys_ok(pa, size)) {
+                /* The translation produced a PA that is neither RAM nor a known device.
+                 * This is a guest data abort; it must never reach the host address space. */
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address, true, 0x06);
+                return false;
+            }
+            uint8_t bytes[8] = {};
+            if (read_phys(pa, size, bytes) != size) {
+                if (error_on_phys_failure())
+                    return false;
+            }
+            for (unsigned i = 0; i < size; i++)
+                result |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+            *value = result;
+            return true;
+        }
+        for (unsigned i = 0; i < size; i++) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (!translate(address + i, false, false, &pa, &fsc)) {
+                last_fault_write = false;
+                last_fault_fsc = fsc;
+                deliver_fault(false, cur_pc, address + i, false, fsc);
+                return false;
+            }
+            if (!phys_ok(pa, 1)) {
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address + i, true, 0x06);
+                return false;
+            }
+            uint8_t byte = 0;
+            read_phys(pa, 1, &byte);
+            result |= static_cast<uint64_t>(byte) << (8 * i);
+        }
+        *value = result;
+        return true;
+    }
+
+    bool write_data(uint64_t address, unsigned size, uint64_t value)
+    {
+        if (access_span_ok(address, size)) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            WalkExtra extra;
+            if (!translate(address, true, false, &pa, &fsc, -1, &extra)) {
+                last_fault_write = true;
+                last_fault_fsc = fsc;
+                deliver_fault(false, cur_pc, address, true, fsc);
+                return false;
+            }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            if (!phys_ok(pa, size)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address, true, 0x06);
+                return false;
+            }
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pa, size);
+            write_phys(pa, size, value);
+            return true;
+        }
+        for (unsigned i = 0; i < size; i++) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (!translate(address + i, true, false, &pa, &fsc)) {
+                last_fault_write = true;
+                last_fault_fsc = fsc;
+                deliver_fault(false, cur_pc, address + i, true, fsc);
+                return false;
+            }
+            if (!phys_ok(pa, 1)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                deliver_fault(false, cur_pc, address + i, true, 0x06);
+                return false;
+            }
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pa, 1);
+            write_phys(pa, 1, static_cast<uint8_t>(value >> (8 * i)));
+        }
+        return true;
+    }
+
+    static bool error_on_phys_failure()
+    {
+        return true;
+    }
+
+    bool fetch(uint64_t pc, uint32_t *word)
+    {
+        /* XLT_FETCH_LOG_PC: one-shot look at how the given PC translates
+         * (identity/paging, granule, PA).  The iBoot wait loops run at VAs whose
+         * post-mortem RAM dump no longer matches the live mapping. */
+        static const char *fetch_log_env = std::getenv("XLT_FETCH_LOG_PC");
+        static bool fetch_logged = false;
+        uint8_t bytes[4];
+        for (unsigned i = 0; i < 4; i++) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (!translate(pc + i, false, true, &pa, &fsc)) {
+                deliver_fault(true, pc, pc + i, false, fsc);
+                return false;
+            }
+            read_phys(pa, 1, &bytes[i]);
+            if (i == 0 && !fetch_logged && fetch_log_env != nullptr &&
+                pc == std::strtoull(fetch_log_env, nullptr, 0)) {
+                fetch_logged = true;
+                std::fprintf(stderr,
+                             "xlt: FETCH pc=%llx pa=%llx sctlr=%llx ttbr0=%llx ttbr1=%llx "
+                             "tcr=%llx el=%u sp=%llx\n",
+                             (unsigned long long)pc, (unsigned long long)pa,
+                             (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                             (unsigned long long)ttbr1, (unsigned long long)tcr, current_el(),
+                             (unsigned long long)regs->sp);
+                /* The next 64 bytes through the same translation, so the wait loop can be
+                 * disassembled without a live guest-RAM dump. */
+                for (unsigned j = 0; j < 64; j += 4) {
+                    uint8_t b[4];
+                    bool ok = true;
+                    for (unsigned k = 0; k < 4; k++) {
+                        uint64_t p2 = 0;
+                        uint32_t f2 = 0;
+                        if (!translate(pc + j + k, false, true, &p2, &f2)) {
+                            ok = false;
+                            break;
+                        }
+                        read_phys(p2, 1, &b[k]);
+                    }
+                    std::fprintf(stderr, "xlt: FETCH+%02u %08x%s", j,
+                                 ok ? (unsigned)(b[0] | (b[1] << 8) | (b[2] << 16) |
+                                                 (static_cast<unsigned>(b[3]) << 24))
+                                    : 0u,
+                                 ok ? "" : " (unmapped)");
+                    if (j % 16 == 12)
+                        std::fprintf(stderr, "\n");
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+        *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+                (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+        return true;
+    }
+
+    bool read_flag_n() const
+    {
+        return (regs->nzcv & kN) != 0;
+    }
+    bool read_flag_z() const
+    {
+        return (regs->nzcv & kZ) != 0;
+    }
+    bool read_flag_c() const
+    {
+        return (regs->nzcv & kC) != 0;
+    }
+    bool read_flag_v() const
+    {
+        return (regs->nzcv & kV) != 0;
+    }
+
+    void set_flags(bool n, bool z, bool c, bool v)
+    {
+        regs->nzcv = (n ? static_cast<uint32_t>(kN) : 0u) | (z ? static_cast<uint32_t>(kZ) : 0u) |
+                     (c ? static_cast<uint32_t>(kC) : 0u) | (v ? static_cast<uint32_t>(kV) : 0u);
+    }
+
+    bool condition(Cond cond) const
+    {
+        const bool n = read_flag_n();
+        const bool z = read_flag_z();
+        const bool c = read_flag_c();
+        const bool v = read_flag_v();
+        switch (cond) {
+        case Cond::kEq:
+            return z;
+        case Cond::kNe:
+            return !z;
+        case Cond::kHs:
+            return c;
+        case Cond::kLo:
+            return !c;
+        case Cond::kMi:
+            return n;
+        case Cond::kPl:
+            return !n;
+        case Cond::kVs:
+            return v;
+        case Cond::kVc:
+            return !v;
+        case Cond::kHi:
+            return c && !z;
+        case Cond::kLs:
+            return !c || z;
+        case Cond::kGe:
+            return n == v;
+        case Cond::kLt:
+            return n != v;
+        case Cond::kGt:
+            return !z && n == v;
+        case Cond::kLe:
+            return z || n != v;
+        case Cond::kAl:
+            return true;
+        case Cond::kNv:
+            return false;
+        }
+        return false;
+    }
+
+    void add_flags(uint64_t a, uint64_t b, bool sub, bool use_carry, bool carry_in, bool w,
+                   uint64_t *result)
+    {
+        const unsigned bits = w ? 32 : 64;
+        const uint64_t mask = mask_width(bits);
+        a &= mask;
+        b &= mask;
+        const uint64_t carry = use_carry && carry_in ? 1 : 0;
+        const uint64_t b2 = sub ? (mask - b + (use_carry && !carry_in ? 1 : 0)) & mask : b;
+        const uint128_t ua = a;
+        const uint128_t ub = b;
+        uint128_t full;
+        if (sub) {
+            const uint128_t subtrahend = static_cast<uint128_t>(b) + carry;
+            full = (static_cast<uint128_t>(mask) + 1 + ua) - subtrahend;
+            *result = static_cast<uint64_t>(full) & mask;
+        } else {
+            full = ua + ub + carry;
+            *result = static_cast<uint64_t>(full) & mask;
+        }
+        const bool c = sub ? (ua >= (static_cast<uint128_t>(b) + carry)) : ((full >> bits) != 0);
+        /* sext() returns the sign-extended value as uint64_t; convert through int64_t
+         * before widening to int128_t, otherwise the value is interpreted as a large
+         * positive number and V is never set. */
+        const int128_t sa = static_cast<int64_t>(sext(a, bits));
+        const int128_t sb = static_cast<int64_t>(sext(b, bits)) + static_cast<int128_t>(carry);
+        const int128_t sres = static_cast<int64_t>(sext(*result, bits));
+        /* ADD overflows when the operands have the same sign and the result
+         * differs; SUB overflows when they differ and the result differs from
+         * the first operand. */
+        const bool v = sub ? ((sa >= 0) != (sb >= 0) && (sres >= 0) != (sa >= 0))
+                           : ((sa >= 0) == (sb >= 0) && (sres >= 0) != (sa >= 0));
+        set_flags((*result >> (bits - 1)) & 1, *result == 0, c, v);
+        (void)b2;
+    }
+
+    bool execute(const Insn &insn, bool *pc_written);
+    void eret()
+    {
+        const uint32_t saved = static_cast<uint32_t>(spsr);
+        const unsigned cur_el = current_el();
+        const unsigned target_el = (saved >> 2) & 3u;
+        if (std::getenv("XLT_ERET_LOG") != nullptr || exc_trace()) {
+            static unsigned long long eret_no = 0;
+            std::fprintf(stderr,
+                         "xlt: ERET #%llu elr=%016llx spsr=%08x cur_el=%u target_el=%u "
+                         "sp_el0=%016llx sp_el1=%016llx pstate=%03x\n",
+                         eret_no++, (unsigned long long)elr, saved, cur_el, target_el,
+                         (unsigned long long)sp_el0, (unsigned long long)sp_el1, (unsigned)pstate);
+        }
+        const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
+                             (saved & 0xfu) == 1u;
+        if (illegal) {
+            /* Illegal return: keep EL/SP selection, restore only NZCV and DAIF, set IL.
+             * The next instruction fetch raises EC=0x0e before it executes. */
+            pstate = (pstate & ~(0x3c0u | (1u << 20))) | (saved & 0x3c0u) | (1u << 20);
+            regs->nzcv = saved & 0xf0000000u;
+            if (svc_trace_pending && svc_trace) {
+                std::fprintf(stderr,
+                             "xlt: SVC-RET svc=0x%llx x0_in=0x%llx x0_out=0x%llx spsr=0x%llx C=%d "
+                             "illegal=1 elr=0x%llx ttbr0=0x%llx\n",
+                             (unsigned long long)svc_trace_no,
+                             (unsigned long long)svc_trace_x0_in,
+                             (unsigned long long)regs->x[0], (unsigned long long)saved,
+                             (int)((saved >> 29) & 1u), (unsigned long long)elr,
+                             (unsigned long long)svc_trace_ttbr0);
+                svc_trace_pending = false;
+            }
+            regs->pc = elr;
+            in_exception = false;
+            return;
+        }
+        /* The interrupted bank was saved at exception entry.  Do NOT save the
+         * handler's current SP here: that would overwrite the interrupted
+         * SP_EL1 with the handler frame and ERET would return on a corrupt
+         * stack. */
+        pstate = saved & kPstateMask;
+        regs->nzcv = saved & 0xf0000000u;
+        /* EL1t resumes on SP_EL0, so its saved user bank must be reloaded.
+         * EL1h resumes on the same SP_EL1 that the handler epilogue restored. */
+        if (target_el == 0 || (target_el == 1 && (saved & 1u) == 0))
+            regs->sp = sp_el0;
+        if (svc_trace_pending && svc_trace) {
+            std::fprintf(stderr,
+                         "xlt: SVC-RET svc=0x%llx x0_in=0x%llx x0_out=0x%llx spsr=0x%llx C=%d "
+                         "elr=0x%llx ttbr0=0x%llx\n",
+                         (unsigned long long)svc_trace_no,
+                         (unsigned long long)svc_trace_x0_in,
+                         (unsigned long long)regs->x[0], (unsigned long long)saved,
+                         (int)((saved >> 29) & 1u), (unsigned long long)elr,
+                         (unsigned long long)svc_trace_ttbr0);
+            svc_trace_pending = false;
+        }
+        regs->pc = elr;
+        in_exception = false;
+    }
+
+    /* XLT_SYSREG_TRACE_PC_START/END: dump (pc, reg, value) for MRS/MSR inside a PC window.
+     * A bring-up run can then be diffed against the TCG reference (which has no sysreg
+     * trace of its own) without a guest gdbstub. The interpreter reports the instruction
+     * PC; compiled blocks report the PC noted by the JIT dispatcher. */
+    static bool sysreg_trace_window(uint64_t *start, uint64_t *end)
+    {
+        static const bool enabled = std::getenv("XLT_SYSREG_TRACE_PC_START") != nullptr ||
+                                    std::getenv("XLT_SYSREG_TRACE_PC_END") != nullptr;
+        if (!enabled)
+            return false;
+        static const uint64_t win_start = [] {
+            const char *s = std::getenv("XLT_SYSREG_TRACE_PC_START");
+            return s != nullptr ? std::strtoull(s, nullptr, 0) : 0ULL;
+        }();
+        static const uint64_t win_end = [] {
+            const char *e = std::getenv("XLT_SYSREG_TRACE_PC_END");
+            return e != nullptr ? std::strtoull(e, nullptr, 0) : ~0ULL;
+        }();
+        *start = win_start;
+        *end = win_end;
+        return true;
+    }
+
+    void sysreg_trace(bool write, uint32_t reg, uint64_t value) const
+    {
+        uint64_t win_start = 0;
+        uint64_t win_end = 0;
+        if (!sysreg_trace_window(&win_start, &win_end))
+            return;
+        const uint64_t pc = cur_pc != 0 ? cur_pc : block_pc_hint;
+        if (pc < win_start || pc >= win_end)
+            return;
+        static uint64_t traced = 0;
+        if (++traced > 500000u)
+            return;
+        std::fprintf(stderr, "xlt: SYSREG %s pc=%016llx reg=0x%04x val=%016llx\n",
+                     write ? "MSR" : "MRS", (unsigned long long)pc, reg,
+                     (unsigned long long)value);
+    }
+
+    void note_block_pc(uint64_t pc)
+    {
+        block_pc_hint = pc;
+        /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
+         * execution here, and faults/traces in that block should name its start. */
+        cur_pc = pc;
+    }
+
+    bool sysreg_read(uint32_t reg, uint64_t *value) const
+    {
+        const bool ok = sysreg_read_raw(reg, value);
+        sysreg_trace(false, reg, ok ? *value : 0);
+        return ok;
+    }
+
+    bool sysreg_write(uint32_t reg, uint64_t value)
+    {
+        sysreg_trace(true, reg, value);
+        return sysreg_write_raw(reg, value);
+    }
+
+    bool sysreg_read_raw(uint32_t reg, uint64_t *value) const
+    {
+        /* External GIC: the host owns ICC_* state; returning false routes MRS through the
+         * host read_sysreg callback (see the kMrs handler). */
+        /* M1.5f: the ICC callbacks win over both the local model and the generic host
+         * read_sysreg route. */
+        if (delegate_icc_read(reg, value))
+            return true;
+        if (delegate_timer_read(reg, value))
+            return true;
+        if (is_cnthp_sysreg(reg)) {
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr,
+                             "xlt: CNTHP_* is not modelled by the engine (reg=0x%04x), leaving "
+                             "it to the host\n",
+                             reg);
+            }
+            return false;
+        }
+        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg))) {
+            if (timer_trace() && is_timer_sysreg(reg)) {
+                /* No timer callbacks: the host's generic sysreg fallback owns the counter,
+                 * which is how QEMU's gt counter (and its time base) reaches the guest. */
+                std::fprintf(stderr,
+                             "xlt: TIMER read reg=0x%04x via host generic read_sysreg (local "
+                             "model bypassed)\n",
+                             reg);
+            }
+            return false;
+        }
+        switch (reg) {
+        case 0xc080:
+            *value = sctlr;
+            return true;
+        case 0xc100:
+            *value = ttbr0;
+            return true;
+        case 0xc101:
+            *value = ttbr1;
+            return true;
+        case 0xc102:
+            *value = tcr;
+            return true;
+        case 0xc510:
+            *value = mair;
+            return true;
+        case 0xc600:
+            *value = vbar;
+            return true;
+        case 0xc290:
+            *value = esr;
+            return true;
+        case 0xc300:
+            *value = far;
+            return true;
+        case 0xc201:
+            *value = elr;
+            return true;
+        case 0xc200:
+            *value = spsr;
+            return true;
+        case 0xc208:
+            *value = uses_sp_elx() ? sp_el0 : regs->sp;
+            return true;
+        case 0xde82:
+            *value = tpidr_el0;
+            return true;
+        case 0xe208:
+            *value = uses_sp_elx() ? regs->sp : sp_el1;
+            return true;
+        case 0xc212:
+            *value = static_cast<uint64_t>(current_el()) << 2;
+            return true;
+        case 0xda11:
+            *value = daif_bits();
+            return true;
+        case 0xda10:
+            *value = regs->nzcv;
+            return true;
+        case 0x8012:
+            *value = mdscr;
+            return true;
+        case 0xc082: /* CPACR_EL1 */
+            *value = cpacr_el1;
+            return true;
+        case 0xc684: /* TPIDR_EL1 */
+            *value = tpidr_el1;
+            return true;
+        case 0xda20: /* FPCR */
+            *value = fpcr;
+            return true;
+        case 0xda21: /* FPSR */
+            *value = fpsr;
+            return true;
+        case 0xc608: /* ISR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc213: /* PAN: PSTATE bit 22 encoded, like QEMU aa64_pan_read */
+            *value = pstate & kPstatePan;
+            return true;
+        case 0xc3a0: /* PAR_EL1: last AT result; MRS must return what AT wrote */
+            *value = par_el1;
+            return true;
+        case 0xc081: /* ACTLR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc807: /* AIDR_EL1 */
+            *value = 0;
+            return true;
+        case 0xc681: /* CONTEXTIDR_EL1 */
+            *value = contextidr_el1;
+            return true;
+        case 0xde83: /* TPIDRRO_EL0 */
+            *value = tpidrro_el0;
+            return true;
+        /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
+        case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31 */
+            *value = 0x80000000ull;
+            return true;
+        case 0xc020: /* ID_AA64PFR0_EL1 */
+            *value = 0x1100000011110012ull;
+            return true;
+        case 0xc021: /* ID_AA64PFR1_EL1 */
+            *value = 0x10;
+            return true;
+        case 0xc028: /* ID_AA64DFR0_EL1 */
+            *value = 0x10305408;
+            return true;
+        case 0xc029: /* ID_AA64DFR1_EL1 */
+            *value = 0;
+            return true;
+        case 0xc030: /* ID_AA64ISAR0_EL1 */
+            *value = 0x0000100010211120ull;
+            return true;
+        case 0xc031: /* ID_AA64ISAR1_EL1 */
+            *value = 0x100001;
+            return true;
+        case 0xc038: /* ID_AA64MMFR0_EL1: PARange 40-bit */
+            *value = 0x101122;
+            return true;
+        case 0xc039: /* ID_AA64MMFR1_EL1 */
+            *value = 0x10212122;
+            return true;
+        case 0xc03a: /* ID_AA64MMFR2_EL1 */
+            *value = 0x1011;
+            return true;
+        case 0xc03b: /* ID_AA64MMFR3_EL1 */
+            *value = 0;
+            return true;
+        case 0xc000: /* MIDR_EL1 */
+            *value = 0x414fd0b1;
+            return true;
+        case 0xc006: /* REVIDR_EL1 */
+            *value = 0;
+            return true;
+        case 0xd801: /* CTR_EL0 */
+            *value = 0x8444c004;
+            return true;
+        case 0xd807: /* DCZID_EL0 */
+            *value = 4;
+            return true;
+        case 0xc801: /* CLIDR_EL1 */
+            *value = 0x82000023;
+            return true;
+        case 0xc800: /* CCSIDR_EL1 (L1 data cache) */
+            *value = 0x701fe01a;
+            return true;
+        case 0xc665: /* ICC_SRE_EL1 */
+            *value = icc_sre;
+            return true;
+        case 0xc230: /* ICC_PMR_EL1 */
+            *value = icc_pmr;
+            return true;
+        case 0xc663: /* ICC_BPR1_EL1 */
+            *value = icc_bpr1;
+            return true;
+        case 0xc664: /* ICC_CTLR_EL1 */
+            *value = icc_ctlr;
+            return true;
+        case 0xc667: /* ICC_IGRPEN1_EL1 */
+            *value = icc_igrpen1;
+            return true;
+        case 0xc660: /* ICC_IAR1_EL1 */
+            *value = gic_ack();
+            return true;
+        case 0xc662: /* ICC_HPPIR1_EL1: highest pending, independent of PMR */
+            *value = gic_highest_pending(false);
+            return true;
+        case 0xc65b: /* ICC_RPR_EL1 */
+            *value = icc_rpr;
+            return true;
+        case 0xdf00: /* CNTFRQ_EL0 */
+            *value = timer_hz();
+            return true;
+        case 0xdf01: /* CNTPCT_EL0 */
+            *value = monotonic_ticks();
+            return true;
+        case 0xdf02: /* CNTVCT_EL0: physical counter minus CNTVOFF_EL2 */
+            *value = virtual_ticks();
+            return true;
+        case 0xe700: /* CNTVOFF_EL2 */
+            *value = cntv_off;
+            return true;
+        case 0xdf11: { /* CNTP_CTL_EL0 */
+            uint64_t ctl = cntp_ctl;
+            if ((ctl & 1u) != 0 && (ctl & 2u) == 0 && monotonic_ticks() >= cntp_cval)
+                ctl |= 4u;
+            else
+                ctl &= ~4u;
+            *value = ctl;
+            return true;
+        }
+        case 0xdf10: { /* CNTP_TVAL_EL0 */
+            const uint64_t now = monotonic_ticks();
+            *value = static_cast<uint32_t>(static_cast<int32_t>(cntp_cval - now));
+            return true;
+        }
+        case 0xdf12: /* CNTP_CVAL_EL0 */
+            *value = cntp_cval;
+            return true;
+        case 0xdf19: { /* CNTV_CTL_EL0 */
+            uint64_t ctl = cntv_ctl;
+            if ((ctl & 1u) != 0 && (ctl & 2u) == 0 && virtual_ticks() >= cntv_cval)
+                ctl |= 4u;
+            else
+                ctl &= ~4u;
+            *value = ctl;
+            return true;
+        }
+        case 0xdf18: { /* CNTV_TVAL_EL0 */
+            const uint64_t now = virtual_ticks();
+            *value = static_cast<uint32_t>(static_cast<int32_t>(cntv_cval - now));
+            return true;
+        }
+        case 0xdf1a: /* CNTV_CVAL_EL0 */
+            *value = cntv_cval;
+            return true;
+        case 0xc708: /* CNTKCTL_EL1 */
+            *value = cntkctl;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool sysreg_write_raw(uint32_t reg, uint64_t value)
+    {
+        /* M1.5f: a delegated ICC write must not reach the local GIC model; the generic
+         * write_sysreg trace callback would only double-report it. */
+        if (delegate_icc_write(reg, value))
+            return true;
+        if (delegate_timer_write(reg, value))
+            return true;
+        if (host != nullptr && host->write_sysreg != nullptr) {
+            host->write_sysreg(host->opaque, reg, value);
+        }
+        if (external_gic() && (is_icc_sysreg(reg) || is_timer_sysreg(reg))) {
+            if (timer_trace() && is_timer_sysreg(reg)) {
+                std::fprintf(stderr,
+                             "xlt: TIMER write reg=0x%04x via host generic write_sysreg (local "
+                             "model bypassed)\n",
+                             reg);
+            }
+            return true;
+        }
+        switch (reg) {
+        case 0xc3a0: /* PAR_EL1 is software-visible and writable */
+            par_el1 = value;
+            return true;
+        case 0xc080:
+            sctlr = value;
+            invalidate_tlb();
+            return true;
+        case 0xc100: {
+            /* A TTBR write that only changes the ASID leaves every entry valid: the new
+             * ASID cannot match the old tags, so skip the full flush (Stage 2A-1). */
+            /* Compare with the granule's output-address mask: bits below it are not
+             * part of the table base (16 KiB tables are 16 KiB aligned). */
+            const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(false));
+            const bool base_changed = ((ttbr0 ^ value) & base_mask) != 0;
+            ttbr0 = value;
+            /* Only the low half can change with TTBR0; kernel (high-half) entries stay. */
+            if (base_changed)
+                invalidate_tlb_half(false, true, 0);
+            publish_tlb_epoch();
+            return true;
+        }
+        case 0xc101: {
+            const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(true));
+            const bool base_changed = ((ttbr1 ^ value) & base_mask) != 0;
+            ttbr1 = value;
+            if (base_changed)
+                invalidate_tlb_half(true, true, 0);
+            publish_tlb_epoch();
+            return true;
+        }
+        case 0xc102:
+            tcr = value;
+            invalidate_tlb();
+            return true;
+        case 0xc510:
+            mair = value;
+            invalidate_tlb();
+            return true;
+        case 0xc600:
+            vbar = value;
+            invalidate_tlb();
+            return true;
+        case 0xc290:
+            esr = value;
+            return true;
+        case 0xc300:
+            far = value;
+            return true;
+        case 0xc201:
+            elr = value;
+            return true;
+        case 0xc200:
+            spsr = value & kPstateMask;
+            return true;
+        case 0xc208:
+            sp_el0 = value;
+            if (!uses_sp_elx())
+                regs->sp = value;
+            return true;
+        case 0xde82:
+            tpidr_el0 = value;
+            return true;
+        case 0xde83: /* TPIDRRO_EL0: PL0_RO, EL1 may write (QEMU: PL0_RW cpreg) */
+            tpidrro_el0 = value;
+            return true;
+        case 0xe208:
+            sp_el1 = value;
+            if (uses_sp_elx())
+                regs->sp = value;
+            return true;
+        case 0xda11:
+            pstate = (pstate & ~0x3c0u) | (static_cast<uint32_t>(value) & 0x3c0u);
+            return true;
+        case 0xda10:
+            regs->nzcv = static_cast<uint32_t>(value) & 0xf0000000u;
+            return true;
+        case 0x8012:
+            mdscr = value;
+            return true;
+        case 0xc082:
+            cpacr_el1 = value;
+            return true;
+        case 0xc684:
+            tpidr_el1 = value;
+            return true;
+        case 0xda20:
+            fpcr = value;
+            return true;
+        case 0xda21:
+            fpsr = value;
+            return true;
+        case 0xc213: /* PAN via MRS encoding */
+        case 0xda13: /* PAN via MSR encoding (capstone keeps op1=3 for writes) */
+            pstate = (pstate & ~kPstatePan) | (value & kPstatePan);
+            return true;
+        case 0xc681:
+            contextidr_el1 = value;
+            return true;
+        case 0xc081:
+        case 0xc608:
+        case 0xc807:
+            return true;
+        case 0xc020:
+        case 0xc021:
+        case 0xc028:
+        case 0xc029:
+        case 0xc030:
+        case 0xc031:
+        case 0xc038:
+        case 0xc039:
+        case 0xc03a:
+        case 0xc03b:
+        case 0xc000:
+        case 0xc006:
+        case 0xd801:
+        case 0xd807:
+        case 0xc801:
+        case 0xc800:
+        case 0xc212:
+            return true;
+        case 0xc665: /* ICC_SRE_EL1: system-register access is always enabled */
+            icc_sre = 7;
+            return true;
+        case 0xc230: /* ICC_PMR_EL1 */
+            icc_pmr = static_cast<uint32_t>(value) & 0xffu;
+            return true;
+        case 0xc663: /* ICC_BPR1_EL1 */
+            icc_bpr1 = static_cast<uint32_t>(value) & 7u;
+            return true;
+        case 0xc664: /* ICC_CTLR_EL1 */
+            icc_ctlr = static_cast<uint32_t>(value);
+            return true;
+        case 0xc667: /* ICC_IGRPEN1_EL1 */
+            icc_igrpen1 = static_cast<uint32_t>(value) & 1u;
+            return true;
+        case 0xc661: /* ICC_EOIR1_EL1 */
+            gic_eoi(static_cast<uint32_t>(value) & 0xffffffu);
+            return true;
+        case 0xc65d: /* ICC_SGI1R_EL1 */
+            gic_send_sgi(value);
+            return true;
+        case 0xdf11: /* CNTP_CTL_EL0 */
+            cntp_ctl = static_cast<uint32_t>(value) & 7u;
+            timer_rearm(30);
+            return true;
+        case 0xdf10: /* CNTP_TVAL_EL0: signed 32-bit tick delta */
+            cntp_cval = monotonic_ticks() +
+                        static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
+            timer_rearm(30);
+            return true;
+        case 0xdf12: /* CNTP_CVAL_EL0 */
+            cntp_cval = value;
+            timer_rearm(30);
+            return true;
+        case 0xdf19: /* CNTV_CTL_EL0 */
+            cntv_ctl = static_cast<uint32_t>(value) & 7u;
+            timer_rearm(27);
+            return true;
+        case 0xdf18: /* CNTV_TVAL_EL0 */
+            cntv_cval = virtual_ticks() +
+                        static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(value)));
+            timer_rearm(27);
+            return true;
+        case 0xe700: /* CNTVOFF_EL2 */
+            cntv_off = value;
+            timer_rearm(27);
+            return true;
+        case 0xdf1a: /* CNTV_CVAL_EL0 */
+            cntv_cval = value;
+            timer_rearm(27);
+            return true;
+        case 0xc708: /* CNTKCTL_EL1 */
+            cntkctl = value;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void sp_write(uint64_t value)
+    {
+        regs->sp = value;
+        if (uses_sp_elx())
+            sp_el1 = value;
+        else
+            sp_el0 = value;
+    }
+
+    bool pstate_write(uint32_t code, uint64_t immediate)
+    {
+        switch (code) {
+        case 0x04: /* PAN: MSR PAN, #imm sets/clears PSTATE.PAN */
+            if (immediate & 1u)
+                pstate |= kPstatePan;
+            else
+                pstate &= ~kPstatePan;
+            return true;
+        case 0x05: /* SPSel */
+            save_active_sp();
+            pstate = (pstate & ~1u) | ((static_cast<uint32_t>(immediate) & 1u));
+            load_active_sp();
+            return true;
+        case 0x1e: /* DAIFSet */
+            pstate |= (static_cast<uint32_t>(immediate) & 0xfu) << 6;
+            return true;
+        case 0x1f: /* DAIFClr */
+            pstate &= ~((static_cast<uint32_t>(immediate) & 0xfu) << 6);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool run(uint64_t max_instructions, uint64_t *executed, std::string *error)
+    {
+        uint64_t count = 0;
+        cur_pc = regs->pc;
+        unsigned fault_streak = 0;
+        const bool trace = getenv("XLT_TRACE") != nullptr;
+        const uint64_t trace_limit = getenv("XLT_TRACE_LIMIT") != nullptr
+                                         ? strtoull(getenv("XLT_TRACE_LIMIT"), nullptr, 0)
+                                         : 200000u;
+        const uint64_t trace_start = getenv("XLT_TRACE_START") != nullptr
+                                         ? strtoull(getenv("XLT_TRACE_START"), nullptr, 0)
+                                         : 0;
+        const uint64_t trace_end = getenv("XLT_TRACE_END") != nullptr
+                                       ? strtoull(getenv("XLT_TRACE_END"), nullptr, 0)
+                                       : (~static_cast<uint64_t>(0));
+        const char *stop_env = getenv("XLT_STOP_PC");
+        const uint64_t stop_pc = stop_env != nullptr ? strtoull(stop_env, nullptr, 0)
+                                                     : (~static_cast<uint64_t>(0));
+        bool at_block_start = true;
+        while (regs->halted == 0 && enabled()) {
+            cur_pc = regs->pc;
+            if (halt_flag.load(std::memory_order_relaxed) != 0 || xlt::halt_requested() ||
+                (stop_env != nullptr && cur_pc == stop_pc)) {
+                if (halt_diag()) {
+                    std::fprintf(stderr, "xlt: HALT-SET-P2-REQ pc=%016llx lr=%016llx sp=%016llx x0=%016llx x1=%016llx x2=%016llx x19=%016llx pstate=%08x el=%u\n",
+                             (unsigned long long)cur_pc,
+                             (unsigned long long)regs->x[30],
+                             (unsigned long long)regs->sp,
+                             (unsigned long long)regs->x[0],
+                             (unsigned long long)regs->x[1],
+                             (unsigned long long)regs->x[2],
+                             (unsigned long long)regs->x[19],
+                             pstate, current_el());
+                }
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                break;
+            }
+            if (!external_gic())
+                timer_update();
+            if (at_block_start && take_pending_interrupt())
+                continue;
+            uint32_t word = 0;
+            if (!fetch(cur_pc, &word)) {
+                if (++fault_streak > 4) {
+                    if (error != nullptr)
+                        *error = "instruction abort loop at a vector pc=" + std::to_string(cur_pc) +
+                                 " vbar=" + std::to_string(vbar) +
+                                 " sctlr=" + std::to_string(sctlr) + " esr=" + std::to_string(esr) +
+                                 " far=" + std::to_string(far) + " ttbr0=" + std::to_string(ttbr0) +
+                                 " tcr=" + std::to_string(tcr) +
+                                 " el=" + std::to_string(current_el());
+                    return -1;
+                }
+                continue;
+            }
+            fault_streak = 0;
+            if (sampling_enabled)
+                sampling_p2(cur_pc, current_el(), uses_sp_elx());
+            if ((pstate & (1u << 20)) != 0) {
+                deliver_illegal_state(cur_pc);
+                continue;
+            }
+            const Insn insn = decode(cur_pc, word);
+            if (trace && count < trace_limit && cur_pc >= trace_start && cur_pc < trace_end) {
+                fprintf(stderr, "XLTTRACE pc=%016llx insn=%08x", (unsigned long long)cur_pc,
+                        insn.raw);
+                for (unsigned i = 0; i < 31; i++)
+                    fprintf(stderr, " x%u=%016llx", i, (unsigned long long)regs->x[i]);
+                fprintf(stderr, " sp=%016llx pstate=%08x\n", (unsigned long long)regs->sp, pstate);
+            }
+            if (insn.unsupported) {
+                if (insn.undefined_encoding) {
+                    /* Architectural Undefined Instruction exception: ESR EC 0x00, IL 1,
+                     * ELR = address of the undefined instruction, no FAR.  The guest
+                     * vector decides whether to recover or panic. */
+                    if (exc_trace())
+                        std::fprintf(stderr, "xlt: UNDEFINED pc=%llx insn=%08x el=%u\n",
+                                     (unsigned long long)cur_pc, insn.raw, current_el());
+                    take_exception(0x00, 0, cur_pc, 0, false);
+                    count++;
+                    at_block_start = true;
+                    continue;
+                }
+                if (error != nullptr) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at %llx", word,
+                                  static_cast<unsigned long long>(cur_pc));
+                    *error = buf;
+                }
+                return -1;
+            }
+            bool pc_written = false;
+            const uint32_t fp_flags = xlt_fp_take_flags();
+            if (fp_flags != 0)
+                fpsr |= fp_flags;
+            if (!execute(insn, &pc_written)) {
+                if (error != nullptr) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "P2 execution error at %llx insn %08x",
+                                  static_cast<unsigned long long>(cur_pc), word);
+                    *error = buf;
+                }
+                return -1;
+            }
+            if (!pc_written && regs->halted == 0)
+                regs->pc = cur_pc + 4;
+            count++;
+            at_block_start = insn.is_branch || insn.is_call || insn.is_return ||
+                             insn.opcode == Opcode::kEret || insn.opcode == Opcode::kSvc ||
+                             insn.opcode == Opcode::kHvc || insn.opcode == Opcode::kSmc ||
+                             insn.opcode == Opcode::kHlt || insn.opcode == Opcode::kBrk;
+            if (wait_yield) {
+                wait_yield = false;
+                if (!external_gic())
+                    timer_update();
+                if (take_pending_interrupt()) {
+                    at_block_start = true;
+                } else if (wake_event_pending()) {
+                    /* Wake from WFI/WFE without taking an exception. */
+                    at_block_start = true;
+                } else if (slice_mode) {
+                    /* Cooperative SMP: an idle vCPU must hand the host thread back to the
+                     * scheduler instead of sleeping inside its slice. */
+                    wfi_stalled = true;
+                    *executed = count;
+                    return 0;
+                } else {
+                    /* WFI/WFE with no pending interrupt is a bounded yield: let the outer
+                     * dispatcher run and try the GIC again shortly. */
+                    struct timespec delay = {0, 1000000};
+                    nanosleep(&delay, nullptr);
+                }
+            }
+            if (max_instructions != 0 && count > max_instructions) {
+                if (error != nullptr)
+                    *error = "P2 instruction limit exceeded";
+                return -1;
+            }
+        }
+        *executed = count;
+        return 0;
+    }
+
+    uint64_t diag_pte(uint64_t va)
+    {
+        if ((sctlr & 1) == 0)
+            return 0;
+        const bool use_ttbr1 = (va >> 63) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned index_bits = index_bits_for(page_shift);
+        const uint64_t page_mask = mask_width(page_shift);
+        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const int first = start_level(va_bits, index_bits);
+        uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
+        table &= root_table_base(va_bits, first, index_bits);
+        uint64_t desc = 0;
+        for (int level = first; level <= 3; level++) {
+            const unsigned shift = level_shift(page_shift, index_bits, level);
+            unsigned walk_index_bits = index_bits;
+            if (level == first && va_bits < shift + index_bits)
+                walk_index_bits = va_bits > shift ? va_bits - shift : 0;
+            const uint64_t index = (va >> shift) & mask_width(walk_index_bits);
+            uint8_t raw[8];
+            if (read_phys(table + index * 8, 8, raw) != 8)
+                return 0;
+            desc = 0;
+            for (unsigned i = 0; i < 8; i++)
+                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
+            if ((desc & 1) == 0)
+                return desc;
+            if (level == 3 || (desc & 3) == 1)
+                return desc;
+            table = desc & 0x0000ffffffffffffULL & ~page_mask;
+        }
+        return desc;
+    }
+
+    void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr_pc, uint64_t fault_addr,
+                           bool set_far_flag)
+    {
+        if (std::getenv("XLT_FAULT_LOG") != nullptr)
+            std::fprintf(stderr, "xlt: SYNC_FAULT cpu=%u ec=%x iss=%x elr=%016llx far=%016llx "
+                                 "sctlr=%016llx\n", cpu_index, ec, iss,
+                         (unsigned long long)elr_pc, (unsigned long long)fault_addr,
+                         (unsigned long long)sctlr);
+            if (ec == 0x24u && regs != nullptr) {
+                uint64_t ipa = 0;
+                uint32_t ir = 0, ix = 0;
+                uint8_t raw[4] = {};
+                uint64_t insn = 0;
+                const bool elr_read = translate(elr_pc, false, false, &ipa, &ir, 0, nullptr, false);
+                if (elr_read && read_phys(ipa, 4, raw) == 4)
+                    for (unsigned i = 0; i < 4; i++)
+                        insn |= static_cast<uint64_t>(raw[i]) << (8 * i);
+                const bool elr_exec = translate(elr_pc, false, true, &ipa, &ix, 0, nullptr, false);
+                uint64_t fpa = 0;
+                uint32_t fr = 0, fw = 0, fwt = 0;
+                const bool far_read = translate(fault_addr, false, false, &fpa, &fr, 0, nullptr, false);
+                const bool far_write = translate(fault_addr, true, false, &fpa, &fw, 0, nullptr, false);
+                const bool far_write_tlb = translate(fault_addr, true, false, &fpa, &fwt, 0, nullptr, true);
+                std::fprintf(stderr,
+                             "xlt: FAULT_DIAG insn=%08llx elr_r=%d/%x elr_x=%d/%x far_r=%d/%x "
+                             "far_w=%d/%x far_w_tlb=%d/%x pte_elr=%016llx pte_far=%016llx "
+                             "ttbr0=%016llx tcr=%016llx ptw=%llu gen=%llu\n",
+                             (unsigned long long)insn, elr_read, ir, elr_exec, ix,
+                             far_read, fr, far_write, fw, far_write_tlb, fwt,
+                             (unsigned long long)diag_pte(elr_pc),
+                             (unsigned long long)diag_pte(fault_addr),
+                             (unsigned long long)ttbr0, (unsigned long long)tcr,
+                             (unsigned long long)ptw_walk_count, (unsigned long long)generation);
+            }
+        exit_reason = JitExitReason::kSyncFault;
+        pending_ec = ec;
+        pending_iss = iss;
+        pending_elr = elr_pc;
+        pending_far = fault_addr;
+        pending_set_far = set_far_flag;
+    }
+
+    void record_align_fault(uint64_t fault_pc, uint64_t addr, bool is_write)
+    {
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+        const uint32_t iss = (is_write ? 0x40u : 0u) | 0x21u;
+        last_fault_write = is_write;
+        last_fault_fsc = 0x21u;
+        record_sync_fault(ec, iss, fault_pc, addr, true);
+    }
+
+    void commit_pending_fault()
+    {
+        if (exit_reason != JitExitReason::kSyncFault)
+            return;
+        const uint32_t ec = pending_ec;
+        const uint32_t iss = pending_iss;
+        const uint64_t trap_pc = pending_elr;
+        const uint64_t fault_addr = pending_far;
+        const bool set_far_flag = pending_set_far;
+        exit_reason = JitExitReason::kNormal;
+        /* Architectural exceptions clear the local exclusive monitor. */
+        excl.clear();
+        if (getenv("XLT_P2_FAULT") != nullptr && set_far_flag) {
+            fprintf(stderr,
+                    "P2FAULT(JIT) ec=%x pc=%llx far=%llx iss=%x el=%u sctlr=%llx ttbr0=%llx "
+                    "ttbr1=%llx tcr=%llx vbar=%llx sp=%llx\n",
+                    ec, (unsigned long long)trap_pc, (unsigned long long)fault_addr, iss,
+                    current_el(), (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                    (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
+                    (unsigned long long)regs->sp);
+        }
+        take_exception(ec, iss, trap_pc, fault_addr, set_far_flag);
+    }
+
+    bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
+    {
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_misses++;
+        uint64_t result = 0;
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+        if (access_span_ok(address, size)) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            WalkExtra extra;
+            if (!translate(address, false, false, &pa, &fsc, -1, &extra)) {
+                last_fault_write = false;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, fsc & 0x3fu, pc, address, true);
+                return false;
+            }
+            if (!phys_ok(pa, size)) {
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address, true);
+                return false;
+            }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            uint8_t bytes[8] = {};
+            read_phys(pa, size, bytes);
+            for (unsigned i = 0; i < size; i++)
+                result |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+            *value = result;
+            return true;
+        }
+        uint64_t pas[8] = {};
+        const unsigned capped = size <= 8 ? size : 8;
+        for (unsigned i = 0; i < capped; i++) {
+            uint32_t fsc = 0;
+            if (!translate(address + i, false, false, &pas[i], &fsc)) {
+                last_fault_write = false;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, fsc & 0x3fu, pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            if (!phys_ok(pas[i], 1)) {
+                last_fault_write = false;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            uint8_t byte = 0;
+            read_phys(pas[i], 1, &byte);
+            result |= static_cast<uint64_t>(byte) << (8 * i);
+        }
+        *value = result;
+        return true;
+    }
+
+    bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
+    {
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_misses++;
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+        if (access_span_ok(address, size)) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            WalkExtra extra;
+            if (!translate(address, true, false, &pa, &fsc, -1, &extra)) {
+                last_fault_write = true;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, 0x40u | (fsc & 0x3fu), pc, address, true);
+                return false;
+            }
+            if (!phys_ok(pa, size)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address, true);
+                return false;
+            }
+            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pa, size);
+            write_phys(pa, size, value);
+            return true;
+        }
+        /* Validate all bytes before writing any byte to avoid partial cross-page writes on fault. */
+        uint64_t pas[8] = {};
+        const unsigned capped = size <= 8 ? size : 8;
+        for (unsigned i = 0; i < capped; i++) {
+            uint32_t fsc = 0;
+            if (!translate(address + i, true, false, &pas[i], &fsc)) {
+                last_fault_write = true;
+                last_fault_fsc = fsc;
+                record_sync_fault(ec, 0x40u | (fsc & 0x3fu), pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            if (!phys_ok(pas[i], 1)) {
+                last_fault_write = true;
+                last_fault_fsc = 0x06;
+                record_sync_fault(ec, 0x06, pc, address + i, true);
+                return false;
+            }
+        }
+        for (unsigned i = 0; i < capped; i++) {
+            if (xlt_excl_active)
+                xlt_excl_invalidate(pas[i], 1);
+            write_phys(pas[i], 1, static_cast<uint8_t>(value >> (8 * i)));
+        }
+        return true;
+    }
+
+    bool mmu_excl_pa(uint64_t va, uint64_t *pa)
+    {
+        if ((sctlr & 1) == 0) {
+            *pa = va;
+            return true;
+        }
+        uint32_t fsc = 0;
+        return translate(va, false, false, pa, &fsc);
+    }
+
+    uint64_t excl_key(uint64_t va)
+    {
+        uint64_t pa = va;
+        if ((sctlr & 1) != 0)
+            (void)mmu_excl_pa(va, &pa);
+        return pa;
+    }
+
+    bool poll_irq(bool check_timer = true)
+    {
+        /* Internal mode refreshes the embedded timer model before the mask check so a
+         * deadline that already elapsed shows up as an asserted GIC line.  External mode
+         * must not: the host owns CNT/P routing and internal GIC/timer state stays
+         * untouched (M1.2). */
+        if (check_timer && !external_gic())
+            timer_update();
+        return take_pending_interrupt();
+    }
+
+    int step_one(std::string *error)
+    {
+        /* Interpreter trampolines (exclusive monitor, event, sysregs) resolve through the
+         * process-wide current-engine slot; bind it so a directly driven engine (tests, unit
+         * harnesses) uses its own per-vCPU state instead of the shared fallback. */
+        g_engine = owner;
+        publish_tlb_epoch();
+        cur_pc = regs->pc;
+        if ((pstate & (1u << 20)) != 0) {
+            deliver_illegal_state(cur_pc);
+            return 0;
+        }
+        uint32_t word = 0;
+        if (!fetch(cur_pc, &word)) {
+            return 0;
+        }
+        if (sampling_enabled)
+            sampling_p2(cur_pc, current_el(), uses_sp_elx());
+        const Insn insn = decode(cur_pc, word);
+        if (insn.unsupported) {
+            if (insn.undefined_encoding) {
+                if (exc_trace())
+                    std::fprintf(stderr, "xlt: UNDEFINED pc=%llx insn=%08x el=%u\n",
+                                 (unsigned long long)cur_pc, insn.raw, current_el());
+                take_exception(0x00, 0, cur_pc, 0, false);
+                return 0;
+            }
+            if (error != nullptr) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "unsupported P2 instruction %08x at %llx", word,
+                              static_cast<unsigned long long>(cur_pc));
+                *error = buf;
+            }
+            return -1;
+        }
+        bool pc_written = false;
+        const uint32_t fp_flags = xlt_fp_take_flags();
+        if (fp_flags != 0)
+            fpsr |= fp_flags;
+        if (!execute(insn, &pc_written)) {
+            if (error != nullptr) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "P2 execution error at %llx insn %08x",
+                              static_cast<unsigned long long>(cur_pc), word);
+                *error = buf;
+            }
+            return -1;
+        }
+        if (!pc_written && regs->halted == 0)
+            regs->pc = cur_pc + 4;
+        if (wait_yield) {
+            wait_yield = false;
+            if (!external_gic())
+                timer_update();
+            if (!take_pending_interrupt() && !wake_event_pending()) {
+                if (slice_mode) {
+                    wfi_stalled = true;
+                } else {
+                    struct timespec delay = {0, 1000000};
+                    nanosleep(&delay, nullptr);
+                }
+            }
+        }
+        return 0;
+    }
+
+    int step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
+    {
+        uint64_t steps = 0;
+        const uint64_t start_page = regs->pc & ~0xfffULL;
+        const uint64_t start_cepoch = code_epoch;
+        const uint8_t start_mode = mmu_mode();
+        while (regs->halted == 0 && steps < max_steps) {
+            const uint64_t pc_before = regs->pc;
+            if (step_one(error) != 0) {
+                if (executed != nullptr)
+                    *executed = steps;
+                return -1;
+            }
+            steps++;
+            if (regs->halted != 0)
+                break;
+            if (regs->pc != pc_before + 4)
+                break;
+            if ((regs->pc & ~0xfffULL) != start_page)
+                break;
+            if (code_epoch != start_cepoch || mmu_mode() != start_mode)
+                break;
+        }
+        if (executed != nullptr)
+            *executed = steps;
+        return 0;
+    }
+
+    uint8_t mmu_mode() const
+    {
+        if ((sctlr & 1) == 0)
+            return 0;
+        if (current_el() == 0)
+            return 3;
+        return (pstate & kPstatePan) != 0 ? 2 : 1;
+    }
+
+    bool p2_forced() const
+    {
+        return force_active || force_flat;
+    }
+
+    bool enabled() const
+    {
+        /* Keep enabled() unchanged for direct P2Engine::run() callers (e.g. p2_irq_test) and
+         * legacy XLT_JIT_MMU=0 mode. Under XLT_JIT_MMU=1, LibXlt::run() checks p2_forced()
+         * instead so SCTLR.M and gic_active do not lock execution into the interpreter. */
+        if (legacy_mmu_jit && (sctlr & 1) != 0)
+            return false;
+        return (sctlr & 1) != 0 || gic_active || force_active || force_flat;
+    }
+};
+
+P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
+    : impl_(std::make_unique<Impl>())
+{
+    impl_->host = host;
+    impl_->owner = this;
+    static bool peer_invalidator_installed = false;
+    if (!peer_invalidator_installed) {
+        peer_invalidator_installed = true;
+        xlt_excl_set_peer_invalidator(excl_invalidate_peers);
+    }
+    impl_->regs = regs;
+    impl_->sp_el1 = regs->sp;
+    impl_->sp_el0 = 0;
+    impl_->pstate = 0x3c5;
+    if (soft_tlb != nullptr) {
+        impl_->soft_tlb = soft_tlb;
+    } else {
+        impl_->owned_soft_tlb = std::make_unique<JitTlbState>();
+        impl_->soft_tlb = impl_->owned_soft_tlb.get();
+    }
+    const char *jm = std::getenv("XLT_JIT_MMU");
+    const char *legacy = std::getenv("XLT_MMU_JIT");
+    if (jm != nullptr) {
+        impl_->jit_mmu = jm[0] != '\0' && std::strcmp(jm, "0") != 0;
+    } else {
+        /* P3.2 default: XLT_JIT_MMU=1 unless disabled with XLT_JIT_MMU=0 or legacy XLT_MMU_JIT. */
+        impl_->jit_mmu = (legacy == nullptr);
+    }
+    impl_->force_flat = std::getenv("XLT_P2_FORCE") != nullptr;
+    impl_->legacy_mmu_jit = legacy != nullptr;
+    g_engines.push_back(this);
+    g_engine = this;
+    if (g_boot_engine == nullptr)
+        g_boot_engine = this;
+}
+
+P2Engine::~P2Engine()
+{
+    impl_->excl.clear();
+    for (auto it = g_engines.begin(); it != g_engines.end(); ++it) {
+        if (*it == this) {
+            g_engines.erase(it);
+            break;
+        }
+    }
+    if (g_engine == this)
+        g_engine = nullptr;
+}
+
+bool P2Engine::enabled() const
+{
+    return impl_->enabled();
+}
+
+bool P2Engine::p2_forced() const
+{
+    return impl_->p2_forced();
+}
+
+void P2Engine::activate()
+{
+    impl_->force_active = true;
+}
+
+int P2Engine::run(uint64_t max_instructions, uint64_t *executed, std::string *error)
+{
+    return impl_->run(max_instructions, executed, error);
+}
+
+bool P2Engine::sysreg_read(uint32_t reg, uint64_t *value) const
+{
+    return impl_->sysreg_read(reg, value);
+}
+
+bool P2Engine::sysreg_write(uint32_t reg, uint64_t value)
+{
+    return impl_->sysreg_write(reg, value);
+}
+
+bool P2Engine::pstate_write(uint32_t pstate, uint64_t immediate)
+{
+    return impl_->pstate_write(pstate, immediate);
+}
+
+void P2Engine::fpsr_or(uint32_t value)
+{
+    impl_->fpsr |= value;
+}
+
+void P2Engine::sp_write(uint64_t value)
+{
+    impl_->sp_write(value);
+}
+
+void P2Engine::eret()
+{
+    impl_->eret();
+}
+
+bool P2Engine::mmio_read(uint64_t addr, unsigned size, uint64_t *value) const
+{
+    return impl_->mmio_read(addr, size, value);
+}
+
+bool P2Engine::mmio_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return impl_->mmio_write(addr, size, value);
+}
+
+bool P2Engine::set_irq(unsigned intid, bool level)
+{
+    return impl_->set_irq(intid, level);
+}
+
+void P2Engine::set_irq_level(bool fiq, bool level)
+{
+    impl_->set_irq_level(fiq, level);
+}
+
+void P2Engine::flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
+{
+    impl_->flat_data_abort(addr, size, pc, write);
+}
+
+bool P2Engine::has_pending_fault() const
+{
+    return impl_->has_pending_fault();
+}
+
+void P2Engine::make_current()
+{
+    g_engine = this;
+    /* A slice always starts with its own TLB epoch published, so a block that was linked
+     * against the shared JitTlbState cannot hit an entry filled by another vCPU. */
+    impl_->publish_tlb_epoch();
+    /* Trace one line per vCPU switch: enough to prove every vCPU runs its own slice without
+     * perturbing the schedule. */
+    static unsigned trace_cpu = ~0u;
+    if (std::getenv("XLT_SMP_TRACE") != nullptr && impl_->cpu_index != trace_cpu) {
+        trace_cpu = impl_->cpu_index;
+        std::fprintf(stderr, "XLTSMP cpu=%u tlb_epoch=%llx excl=%d event=%d\n", impl_->cpu_index,
+                     static_cast<unsigned long long>(impl_->tlb_epoch_local),
+                     impl_->excl.valid() ? 1 : 0, impl_->event_flag ? 1 : 0);
+    }
+}
+
+ExclusiveMonitor &P2Engine::excl()
+{
+    return impl_->excl;
+}
+
+void P2Engine::set_event()
+{
+    impl_->event_flag = true;
+}
+
+bool P2Engine::consume_event()
+{
+    const bool had = impl_->event_flag;
+    impl_->event_flag = false;
+    return had;
+}
+
+/* Called by xlt_excl_invalidate() after the storing vCPU invalidated its own monitor: every
+ * other vCPU watching this physical block must drop its reservation too. */
+static void excl_invalidate_peers(uint64_t addr, uint32_t size)
+{
+    for (P2Engine *engine : g_engines)
+        engine->excl().invalidate(addr, size);
+}
+
+void P2Engine::request_halt()
+{
+    impl_->halt_flag.store(1, std::memory_order_relaxed);
+}
+
+bool P2Engine::halt_requested() const
+{
+    return impl_->halt_flag.load(std::memory_order_relaxed) != 0 || xlt::halt_requested();
+}
+
+/* M1.5a: a host kick wakes a vCPU parked on WFI/WFE. It is explicitly not a halt: the guest
+ * stays runnable and the next slice simply re-executes the wait. */
+void P2Engine::clear_wfi_stall()
+{
+    impl_->wfi_stalled = false;
+    impl_->wait_yield = false;
+}
+
+void P2Engine::broadcast_event()
+{
+    for (P2Engine *engine : g_engines)
+        engine->impl_->event_flag = true;
+}
+
+void P2Engine::set_cpu(unsigned index, unsigned count)
+{
+    impl_->cpu_index = index;
+    impl_->cpu_count = count == 0 ? 1 : count;
+    impl_->publish_tlb_epoch();
+}
+
+unsigned P2Engine::cpu_index() const
+{
+    return impl_->cpu_index;
+}
+
+unsigned P2Engine::cpu_count() const
+{
+    return impl_->cpu_count;
+}
+
+void P2Engine::set_slice_mode(bool enabled)
+{
+    impl_->slice_mode = enabled;
+}
+
+void P2Engine::request_off()
+{
+    impl_->off_requested = true;
+}
+
+bool P2Engine::take_off_request()
+{
+    if (!impl_->off_requested)
+        return false;
+    impl_->off_requested = false;
+    return true;
+}
+
+/* ---- M1.5c: PSCI 0.2/1.0 conduit and the Apple hypervisor HVC ABI ---------------------- */
+
+namespace
+{
+
+/* PSCI return values (PSCI 1.0, table 6): errors are negative 32-bit values in W0. */
+constexpr uint64_t kPsciSuccess = 0;
+constexpr uint64_t kPsciInvalidParams = ~0ull;      /* -1 */
+constexpr uint64_t kPsciNotSupported = ~1ull;       /* -2 */
+constexpr uint64_t kPsciAlreadyOn = ~2ull;          /* -3 */
+constexpr uint64_t kPsciInternalFailure = ~4ull;    /* -5 */
+constexpr uint64_t kPsciNotPresent = ~5ull;         /* -6 */
+constexpr uint64_t kPsciVersionValue = 0x00010001ull;
+
+uint64_t psci_status(int status)
+{
+    if (status == 0)
+        return kPsciSuccess;
+    return static_cast<uint64_t>(static_cast<int64_t>(status));
+}
+
+/* Function IDs are 0x8400_00xx (SMC32) or 0xC400_00xx (SMC64); the low 16 bits carry the
+ * function number in both forms.  Anything else is not PSCI and belongs to the host. */
+bool psci_function_number(uint64_t function, uint32_t *number)
+{
+    const uint64_t id = function & 0xffff0000ull;
+    if (id != 0x84000000ull && id != 0xc4000000ull)
+        return false;
+    *number = static_cast<uint32_t>(function & 0xffffu);
+    return true;
+}
+
+/* Apple hypervisor HVC immediates (include/hw/arm/apple_virt_hvc.h). */
+enum : uint32_t {
+    kAppleHvcSysreg = 1u << 15,
+    kAppleHvcGxfMask = 0xffe0u,
+    kAppleHvcGenter = 0x1420u,
+    kAppleHvcGexit = 0x1400u,
+    kAppleHvcResume = 0x1300u,
+    kAppleHvcTlbiAsid = 0x1320u,
+    kAppleHvcLowerEntry = 0x1340u,
+    kAppleHvcEret = 0x1341u,
+    kAppleHvcIrqEntry = 0x1342u,
+    kAppleHvcIrqLower = 0x1343u,
+};
+
+/* AppleVirtVReg positions the engine models, in apple_virt_hvc.h enum order. */
+enum : unsigned {
+    kVregSprrConfig = 0,
+    kVregGxfConfig = 1,
+    kVregGxfStatus = 2,
+    kVregGxfEnter = 3,
+    kVregGxfAbort = 4,
+    kVregAspsrGl11 = 9,
+    kVregSpGl11 = 10,
+    kVregTpidrGl11 = 11,
+    kVregVbarGl11 = 12,
+    kVregSpsrGl11 = 13,
+    kVregEsrGl11 = 14,
+    kVregElrGl11 = 15,
+    kVregFarGl11 = 16,
+    kVregTtbr0El1 = 17,
+    kVregTtbr1El1 = 18,
+    kVregTcrEl1 = 19,
+    kVregSctlrEl1 = 20,
+    kVregSpEl1 = 21,
+    kVregLimit = 32,
+};
+
+} // namespace
+
+void P2Engine::Impl::report_hypercall(uint32_t imm, const char *what)
+{
+    const unsigned slot = imm & 511u;
+    if (hypercall_seen[slot] != 0)
+        return;
+    hypercall_seen[slot] = 1;
+    std::fprintf(stderr, "xlt: unimplemented hypercall imm=0x%04x (%s) at pc=0x%llx\n", imm, what,
+                 static_cast<unsigned long long>(regs->pc));
+}
+
+bool P2Engine::Impl::psci_call(uint64_t function)
+{
+    uint32_t number = 0;
+    if (!psci_function_number(function, &number))
+        return false;
+
+    uint64_t result = kPsciNotSupported;
+    switch (number) {
+    case 0x00: /* PSCI_VERSION */
+        result = kPsciVersionValue;
+        break;
+    case 0x01: /* CPU_SUSPEND: no retention states exist; standby behaves as a WFI yield. */
+        result = kPsciSuccess;
+        break;
+    case 0x02: /* CPU_OFF */
+        off_requested = true;
+        regs->halted = 1;
+        return true;
+    case 0x03: { /* CPU_ON(target_cpu, entry_point_address, context_id) */
+        const unsigned target = static_cast<unsigned>(regs->x[1] & 0xffffffu);
+        const uint64_t entry = regs->x[2];
+        const uint64_t context = regs->x[3];
+        if ((regs->x[1] & ~0xffffffull) != 0 || entry == 0) {
+            result = kPsciInvalidParams;
+            break;
+        }
+        if (target == cpu_index) {
+            result = kPsciAlreadyOn;
+            break;
+        }
+        /* A host provider owns the real topology (one engine per vCPU under QEMU accel, where
+         * our own cpu_count is 1), so it is asked without the local presence check. */
+        int status = -1;
+        if (host != nullptr && host->psci_cpu_on != nullptr) {
+            status = host->psci_cpu_on(host->opaque, target, entry, context);
+        } else {
+            if (target >= cpu_count) {
+                result = kPsciNotPresent;
+                break;
+            }
+            if (g_psci_cpu_on != nullptr)
+                status = g_psci_cpu_on(target, entry, context, g_psci_opaque);
+        }
+        result = psci_status(status);
+        break;
+    }
+    case 0x04: { /* AFFINITY_INFO(target_affinity, lowest_affinity_level) */
+        const unsigned level = static_cast<unsigned>(regs->x[2]);
+        const unsigned target = static_cast<unsigned>(regs->x[1] & 0xffffffu);
+        if (level != 0) {
+            result = kPsciInvalidParams;
+            break;
+        }
+        if (target == cpu_index) {
+            result = 0; /* ON */
+            break;
+        }
+        int state = 1; /* OFF */
+        if (host != nullptr && host->psci_affinity_info != nullptr)
+            state = host->psci_affinity_info(host->opaque, target);
+        else if (g_psci_affinity != nullptr)
+            state = g_psci_affinity(target, g_psci_opaque);
+        result = state == 0 ? 0ull : state == 2 ? 2ull : 1ull;
+        break;
+    }
+    case 0x08: /* SYSTEM_OFF */
+    case 0x09: /* SYSTEM_RESET */
+        /* Halting the vCPU is not a power transition: the host owns the machine and has to
+         * request the shutdown from inside the callback (M1.5b: a halt-only answer used to
+         * leave QEMU waiting for a shutdown that never came). */
+        if (host != nullptr && host->psci_shutdown != nullptr)
+            host->psci_shutdown(host->opaque, number == 0x09 ? 1 : 0);
+        regs->halted = 1;
+        regs->exit_code = 0;
+        result = kPsciSuccess;
+        break;
+    case 0x0a: { /* PSCI_FEATURES(function_id) */
+        uint32_t queried = 0;
+        const bool known = psci_function_number(regs->x[1], &queried) && queried <= 0x0bull;
+        result = known ? kPsciSuccess : kPsciNotSupported;
+        break;
+    }
+    default: /* MIGRATE*, SUSPEND_MODE, NODE_HW_STATE, STAT_*: not modelled. */
+        break;
+    }
+    regs->x[0] = result;
+    return true;
+}
+
+bool P2Engine::Impl::apple_hvc(uint32_t imm)
+{
+    if ((imm & kAppleHvcSysreg) != 0) {
+        /* SPRR/GXF system register: [14:6] vreg, [5] 1 = MRS / 0 = MSR, [4:0] Xt. */
+        const unsigned vreg = (imm >> 6) & 0x1ffu;
+        const bool is_read = ((imm >> 5) & 1u) != 0;
+        const unsigned rt = imm & 0x1fu;
+        if (vreg >= kVregLimit) {
+            report_hypercall(imm, "SPRR/GXF system register");
+            return true;
+        }
+        if (is_read) {
+            if (rt != 31)
+                regs->x[rt] = gxf_regs[vreg];
+        } else {
+            gxf_regs[vreg] = rt == 31 ? 0 : regs->x[rt];
+        }
+        return true;
+    }
+
+    /* The control immediates are exact: under the GXF mask (0xffe0) 0x1341/0x1342/0x1343
+     * all collapse onto 0x1340, so they must be matched before the masked families. */
+    switch (imm) {
+    case kAppleHvcResume:
+        report_hypercall(imm, "RESUME (no parked vCPU context)");
+        return false;
+    case kAppleHvcEret:
+        return gxf_eret(kAppleHvcEret, false);
+    case kAppleHvcLowerEntry:
+        return gxf_eret(kAppleHvcLowerEntry, true);
+    case kAppleHvcIrqEntry:
+    case kAppleHvcIrqLower:
+        /* QEMU's fast path answers a lower-EL IRQ entry with "already taken": the `hvc`
+         * is the vector's first instruction, so the guest simply continues after it.  The
+         * engine has no pacemaker that could deliver the interrupt from here, and making
+         * this an exception entry would re-enter a vector the guest is already running. */
+        return true;
+    default:
+        break;
+    }
+    if ((imm & kAppleHvcGxfMask) == kAppleHvcGenter) {
+        gxf_enter(imm & 0x1fu);
+        return true;
+    }
+    if ((imm & kAppleHvcGxfMask) == kAppleHvcGexit) {
+        gxf_exit();
+        return true;
+    }
+    if ((imm & kAppleHvcGxfMask) == kAppleHvcTlbiAsid) {
+        /* TLBI ASIDE1: the engine has one TLB per vCPU, so an ASID-wide flush is the
+         * conservative correct answer (and always at least as strong as the request). */
+        invalidate_tlb();
+        return true;
+    }
+    return false;
+}
+
+void P2Engine::Impl::gxf_enter(unsigned syndrome)
+{
+    const uint32_t genter_imm = kAppleHvcGenter | syndrome;
+    if (guarded) {
+        report_hypercall(genter_imm, "GENTER while guarded");
+        return;
+    }
+    if (((pstate >> 2) & 3u) != 1u) {
+        report_hypercall(genter_imm, "GENTER from EL0");
+        return;
+    }
+
+    /* Keep the unguarded EL1 world in gxf_saved; the guarded world's copies are whatever the
+     * guest programmed into the SPRR/GXF bank through the MRS/MSR hypercalls. */
+    gxf_saved.sctlr = sctlr;
+    gxf_saved.tcr = tcr;
+    gxf_saved.ttbr0 = ttbr0;
+    gxf_saved.ttbr1 = ttbr1;
+    gxf_saved.vbar = vbar;
+    gxf_saved.sp_el1 = sp_el1;
+    gxf_saved.tpidr_el1 = tpidr_el1;
+    gxf_saved.pstate = pstate;
+    gxf_regs[kVregElrGl11] = regs->pc; /* GEXIT returns to the instruction after GENTER */
+    gxf_regs[kVregSpsrGl11] = pstate;
+    gxf_regs[kVregEsrGl11] = syndrome;
+    gxf_regs[kVregGxfStatus] |= 1ull;
+
+    sctlr = gxf_regs[kVregSctlrEl1];
+    tcr = gxf_regs[kVregTcrEl1];
+    ttbr0 = gxf_regs[kVregTtbr0El1];
+    ttbr1 = gxf_regs[kVregTtbr1El1];
+    vbar = gxf_regs[kVregVbarGl11];
+    sp_el1 = gxf_regs[kVregSpGl11];
+    tpidr_el1 = gxf_regs[kVregTpidrGl11];
+    /* PSTATE: EL1h with DAIF masked (gxf_genter_fast() in apple-virt.c). */
+    pstate = 0x3c5u;
+    guarded = true;
+    pc_override = true;
+    generation++;
+    regs->pc = gxf_regs[kVregGxfEnter];
+    if (gxf_regs[kVregGxfEnter] == 0)
+        report_hypercall(genter_imm, "GENTER with GXF_ENTER_EL1==0");
+}
+
+void P2Engine::Impl::gxf_exit()
+{
+    if (!guarded) {
+        report_hypercall(kAppleHvcGexit, "GEXIT while unguarded");
+        return;
+    }
+    guarded = false;
+    pc_override = true;
+    gxf_regs[kVregGxfStatus] &= ~1ull;
+    sctlr = gxf_saved.sctlr;
+    tcr = gxf_saved.tcr;
+    ttbr0 = gxf_saved.ttbr0;
+    ttbr1 = gxf_saved.ttbr1;
+    vbar = gxf_saved.vbar;
+    sp_el1 = gxf_saved.sp_el1;
+    tpidr_el1 = gxf_saved.tpidr_el1;
+    pstate = static_cast<uint32_t>(gxf_saved.pstate);
+    generation++;
+    regs->pc = gxf_regs[kVregElrGl11] + 4;
+}
+
+bool P2Engine::Impl::gxf_eret(uint32_t imm, bool require_el0)
+{
+    if (!guarded) {
+        report_hypercall(imm, "ERET while unguarded");
+        return false;
+    }
+    const uint64_t target_pc = gxf_regs[kVregElrGl11];
+    const uint32_t target_spsr = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
+    const uint32_t target_el = (target_spsr >> 2) & 3u;
+    if (target_el > 1u) {
+        report_hypercall(imm, "ERET to EL2/EL3");
+        return false;
+    }
+    if (require_el0 && target_el != 0u) {
+        report_hypercall(imm, "LOWER_ENTRY with a non-EL0 SPSR");
+        return false;
+    }
+    if (target_pc == 0) {
+        report_hypercall(imm, "ERET with ELR_GL11==0");
+        return false;
+    }
+
+    /* Leave the guarded world, then take the return.  The exception return restores the
+     * unguarded translation state -- that is the world the target EL runs in. */
+    guarded = false;
+    gxf_regs[kVregGxfStatus] &= ~1ull;
+    sctlr = gxf_saved.sctlr;
+    tcr = gxf_saved.tcr;
+    ttbr0 = gxf_saved.ttbr0;
+    ttbr1 = gxf_saved.ttbr1;
+    vbar = gxf_saved.vbar;
+    sp_el1 = gxf_saved.sp_el1;
+    tpidr_el1 = gxf_saved.tpidr_el1;
+    pstate = target_spsr & kPstateMask;
+    elr = target_pc;
+    pc_override = true;
+    generation++;
+    regs->pc = target_pc;
+    return true;
+}
+
+
+bool P2Engine::psci_call(uint64_t function)
+{
+    return impl_->psci_call(function);
+}
+
+bool P2Engine::apple_hvc(uint32_t imm)
+{
+    return impl_->apple_hvc(imm);
+}
+
+bool P2Engine::guarded() const
+{
+    return impl_->guarded;
+}
+int P2Engine::handle_hypercall(CpuRegs *regs, uint32_t imm, uint64_t pc, bool is_smc)
+{
+    if (regs == nullptr) {
+        return 0;
+    }
+    /* The JIT hands us the block's register file; make it the one the helpers see. */
+    impl_->regs = regs;
+    regs->pc = pc;
+    /* Apple GXF/GENTER travels on HVC immediates and belongs to the engine even when a host
+     * conduit exists: a host cannot model the guarded world. */
+    if (!is_smc && imm != 0 && impl_->apple_hvc(imm)) {
+        /* GENTER/GEXIT already stored the resume PC and raised pc_override. */
+        if (!impl_->pc_override) {
+            regs->pc = pc + 4;
+        }
+        impl_->pc_override = false;
+        return 1;
+    }
+    /* A host conduit owns the architectural conduit (QEMU's accelerator answers PSCI SMC #0
+     * with its real vCPU topology); the engine decodes PSCI itself only when there is none. */
+    if (impl_->host != nullptr && impl_->host->hvc != nullptr) {
+        impl_->host->hvc(impl_->host->opaque, regs, imm);
+        if (regs->pc == pc) {
+            regs->pc = pc + 4;
+        }
+        return 1;
+    }
+    /* PSCI 0.2/1.0 conduit: SMC #0 or HVC #0 with x0 = function id. */
+    if (imm == 0 && impl_->psci_call(regs->x[0])) {
+        regs->pc = pc + 4;
+        return 1;
+    }
+    /* Nothing can consume it: report the operation instead of pretending it did nothing. */
+    impl_->report_hypercall(imm, is_smc ? "SMC" : "HVC");
+    return -1;
+}
+
+bool P2Engine::take_wfi_yield()
+{
+    const bool stalled = impl_->wfi_stalled;
+    impl_->wfi_stalled = false;
+    return stalled;
+}
+
+void P2Engine::inject_sgi(unsigned intid)
+{
+    if (intid < 16)
+        impl_->gicr_ispendr0 |= 1u << intid;
+}
+
+/* PSCI CPU_ON reset state: EL1h with DAIF masked, MMU off, no pending timers or GIC state. */
+void P2Engine::reset_for_cpu_on()
+{
+    Impl &s = *impl_;
+    s.sctlr = 0;
+    s.ttbr0 = 0;
+    s.ttbr1 = 0;
+    s.tcr = 0;
+    s.mair = 0;
+    /* Architectural reset leaves VBAR_EL1 at 0, but a vCPU that takes an
+     * interrupt before programming its vectors would branch to 0 and fault in
+     * the empty vector table.  Seed the boot vCPU's vector base as a safety
+     * net; the guest overwrites it during bring-up. */
+    s.vbar = (getenv("XLT_NO_SEED_VBAR") == nullptr && g_boot_engine != nullptr &&
+              g_boot_engine != this)
+                 ? g_boot_engine->impl_->vbar
+                 : 0;
+    s.esr = 0;
+    s.far = 0;
+    s.elr = 0;
+    s.spsr = 0;
+    s.sp_el0 = 0;
+    s.sp_el1 = 0;
+    s.tpidr_el0 = 0;
+    s.tpidrro_el0 = 0;
+    s.tpidr_el1 = 0;
+    s.mdscr = 0;
+    s.cpacr_el1 = 0;
+    s.contextidr_el1 = 0;
+    s.fpcr = 0;
+    s.fpsr = 0;
+    s.par_el1 = 0;
+    s.pstate = 0x3c5u;
+    s.has_exception = false;
+    s.in_exception = false;
+    s.wait_yield = false;
+    s.wfi_stalled = false;
+    s.excl.clear();
+    s.event_flag = false;
+    s.timer_active = false;
+    s.cntp_ctl = 0;
+    s.cntv_ctl = 0;
+    s.cntp_cval = 0;
+    s.cntv_cval = 0;
+    s.icc_rpr = 0xff;
+    s.icc_igrpen1 = 0;
+    s.gicr_igroupr0 = 0;
+    s.gicr_ienabler0 = 0;
+    s.gicr_ispendr0 = 0;
+    s.gicr_iactiver0 = 0;
+    std::memset(s.gic_line, 0, sizeof(s.gic_line));
+    std::memset(s.gic_line_armed, 0, sizeof(s.gic_line_armed));
+    std::memset(s.active, 0, sizeof(s.active));
+    std::memset(s.active_priority, 0, sizeof(s.active_priority));
+    s.off_requested = false;
+    s.epoch++;
+    s.invalidate_tlb();
+    s.pending_invalid_pages.clear();
+    s.exit_reason = JitExitReason::kNormal;
+    s.pending_ec = 0;
+    s.pending_iss = 0;
+    s.pending_elr = 0;
+    s.pending_far = 0;
+    s.pending_set_far = false;
+
+    /* Seed the distributor-side state from the boot CPU.  Each vCPU keeps its own copy (the
+     * model is register-granular), but the distributor is programmed once by cpu0; without
+     * this a secondary core starts with GICD_CTLR reset (Group 1 disabled) and never takes
+     * an interrupt. */
+    if (g_boot_engine != nullptr && g_boot_engine != this) {
+        const Impl &boot = *g_boot_engine->impl_;
+        s.gicd_ctlr = boot.gicd_ctlr;
+        s.gic_active = boot.gic_active;
+        std::memcpy(s.gicd_igroupr, boot.gicd_igroupr, sizeof(s.gicd_igroupr));
+        std::memcpy(s.gicd_ienabler, boot.gicd_ienabler, sizeof(s.gicd_ienabler));
+        std::memcpy(s.gicd_ispendr, boot.gicd_ispendr, sizeof(s.gicd_ispendr));
+        std::memcpy(s.gicd_iactiver, boot.gicd_iactiver, sizeof(s.gicd_iactiver));
+        std::memcpy(s.gicd_icfgr, boot.gicd_icfgr, sizeof(s.gicd_icfgr));
+        std::memcpy(s.gicd_irouter, boot.gicd_irouter, sizeof(s.gicd_irouter));
+        std::memcpy(s.gic_priority, boot.gic_priority, sizeof(s.gic_priority));
+    }
+}
+
+bool P2Engine::mmu_on() const
+{
+    return (impl_->sctlr & 1) != 0;
+}
+
+bool P2Engine::mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
+{
+    impl_->cur_pc = pc;
+    return impl_->read_data(address, size, value);
+}
+
+bool P2Engine::mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
+{
+    impl_->cur_pc = pc;
+    return impl_->write_data(address, size, value);
+}
+
+bool P2Engine::mmu_fetch(uint64_t pc, uint32_t *word)
+{
+    impl_->cur_pc = pc;
+    uint64_t pa = 0;
+    uint32_t fsc = 0;
+    if (!impl_->translate(pc, false, true, &pa, &fsc))
+        return false;
+    uint8_t bytes[4] = {};
+    if (impl_->read_phys(pa, 4, bytes) != 4)
+        return false;
+    *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+            (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+    return true;
+}
+
+uint64_t P2Engine::epoch() const
+{
+    return impl_->epoch;
+}
+
+bool P2Engine::jit_mmu_enabled() const
+{
+    return impl_->jit_mmu;
+}
+
+uint8_t P2Engine::mmu_mode() const
+{
+    return impl_->mmu_mode();
+}
+
+uint64_t P2Engine::code_epoch() const
+{
+    return impl_->code_epoch;
+}
+
+void P2Engine::bump_code_epoch()
+{
+    impl_->code_epoch++;
+    impl_->clear_compiled_pages();
+}
+
+void P2Engine::register_compiled_page(uint64_t va_page, uint64_t pa_page)
+{
+    impl_->register_compiled_page(va_page, pa_page);
+}
+
+bool P2Engine::ic_ivau(uint64_t va)
+{
+    return impl_->ic_ivau(va);
+}
+
+bool P2Engine::ic_iallu()
+{
+    return impl_->ic_iallu();
+}
+
+bool P2Engine::has_pending_invalid_pages() const
+{
+    return !impl_->pending_invalid_pages.empty();
+}
+
+void P2Engine::take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64_t>> *out)
+{
+    out->swap(impl_->pending_invalid_pages);
+    impl_->pending_invalid_pages.clear();
+}
+
+void P2Engine::tlbi()
+{
+    impl_->invalidate_tlb();
+}
+
+uint64_t P2Engine::tlb_flushes() const
+{
+    return impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_flushes : 0;
+}
+
+uint64_t P2Engine::tlb_selective() const
+{
+    return impl_->soft_tlb != nullptr ? impl_->soft_tlb->tlb_selective : 0;
+}
+
+void P2Engine::tlbi_va(uint64_t va, uint64_t asid, bool all_asids)
+{
+    impl_->invalidate_tlb_va(va, asid, all_asids);
+}
+
+void P2Engine::tlbi_asid(uint64_t asid)
+{
+    impl_->invalidate_tlb_asid(asid);
+}
+
+void P2Engine::tlbi_op(uint32_t raw)
+{
+    impl_->tlbi_op(raw);
+}
+
+bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
+{
+    return impl_->mmu_slow_read(address, size, pc, value);
+}
+
+bool P2Engine::mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
+{
+    return impl_->mmu_slow_write(address, size, pc, value);
+}
+
+bool P2Engine::mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc)
+{
+    return impl_->translate(pc, false, true, pa, fsc);
+}
+
+bool P2Engine::ram_read(uint64_t addr, unsigned size, uint64_t *value) const
+{
+    return impl_->ram_read(addr, size, value);
+}
+
+bool P2Engine::ram_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return impl_->ram_write(addr, size, value);
+}
+
+bool P2Engine::ram_window_ptr(uint64_t addr, unsigned size, const uint8_t **host_out) const
+{
+    return impl_->ram_window_ptr(addr, size, host_out);
+}
+
+bool P2Engine::read_phys_u32(uint64_t pa, uint32_t *word) const
+{
+    uint8_t bytes[4] = {};
+    if (impl_->read_phys(pa, 4, bytes) != 4)
+        return false;
+    *word = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+            (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+    return true;
+}
+
+void P2Engine::deliver_insn_abort(uint64_t pc, uint32_t fsc)
+{
+    impl_->deliver_fault(true, pc, pc, false, fsc);
+}
+
+JitExitReason P2Engine::exit_reason() const
+{
+    return impl_->exit_reason;
+}
+
+void P2Engine::note_block_pc(uint64_t pc)
+{
+    impl_->note_block_pc(pc);
+}
+
+void P2Engine::clear_exit_reason()
+{
+    impl_->exit_reason = JitExitReason::kNormal;
+}
+
+void P2Engine::request_p2_step()
+{
+    impl_->exit_reason = JitExitReason::kStepInP2;
+}
+
+void P2Engine::record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far,
+                                 bool set_far)
+{
+    impl_->record_sync_fault(ec, iss, elr, far, set_far);
+}
+
+void P2Engine::record_align_fault(uint64_t pc, uint64_t addr, bool is_write)
+{
+    impl_->record_align_fault(pc, addr, is_write);
+}
+
+void P2Engine::commit_pending_fault()
+{
+    impl_->commit_pending_fault();
+}
+
+int P2Engine::step_one(std::string *error)
+{
+    return impl_->step_one(error);
+}
+
+int P2Engine::step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
+{
+    return impl_->step_block(max_steps, executed, error);
+}
+
+bool P2Engine::has_illegal_state() const
+{
+    return (impl_->pstate & (1u << 20)) != 0;
+}
+
+bool P2Engine::poll_irq(bool check_timer)
+{
+    return impl_->poll_irq(check_timer);
+}
+
+bool P2Engine::mmu_excl_pa(uint64_t va, uint64_t *pa)
+{
+    return impl_->mmu_excl_pa(va, pa);
+}
+
+uint64_t P2Engine::ptw_walks() const
+{
+    return impl_->ptw_walk_count;
+}
+
+void p2_set_gic_mirror(P2GicMirror mirror, void *opaque)
+{
+    g_gic_mirror = mirror;
+    g_gic_mirror_opaque = opaque;
+}
+
+void P2Engine::mirror_gic_write(uint64_t addr, unsigned size, uint32_t value)
+{
+    const bool was_active = g_gic_mirror_active;
+    g_gic_mirror_active = true;
+    impl_->gic_write(addr, size, value);
+    g_gic_mirror_active = was_active;
+}
+
+void p2_set_sgi_router(P2SgiRouter router, void *opaque)
+{
+    g_sgi_router = router;
+    g_sgi_opaque = opaque;
+}
+
+void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque)
+{
+    g_psci_cpu_on = cpu_on;
+    g_psci_affinity = affinity;
+    g_psci_opaque = opaque;
+}
+
+int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc)
+{
+    return g_engine != nullptr ? g_engine->handle_hypercall(regs, imm, pc, false) : 0;
+}
+
+bool p2_sysreg_read(uint32_t reg, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->sysreg_read(reg, value);
+}
+
+ExclusiveMonitor *xlt_engine_exclusive_monitor()
+{
+    return g_engine != nullptr ? &g_engine->excl() : nullptr;
+}
+
+bool p2_sysreg_write(uint32_t reg, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->sysreg_write(reg, value);
+}
+
+bool p2_pstate_write(uint32_t pstate, uint64_t immediate)
+{
+    return g_engine != nullptr && g_engine->pstate_write(pstate, immediate);
+}
+
+void p2_fpsr_or(uint32_t value)
+{
+    if (g_engine != nullptr)
+        g_engine->fpsr_or(value);
+}
+
+void p2_sp_write(uint64_t value)
+{
+    if (g_engine != nullptr)
+        g_engine->sp_write(value);
+}
+
+bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->mmio_read(addr, size, value);
+}
+
+bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->mmio_write(addr, size, value);
+}
+
+bool p2_set_irq(unsigned intid, bool level)
+{
+    return g_engine != nullptr && g_engine->set_irq(intid, level);
+}
+
+bool p2_set_irq_level(bool fiq, bool level)
+{
+    if (g_engine == nullptr)
+        return false;
+    g_engine->set_irq_level(fiq, level);
+    return true;
+}
+
+bool P2Engine::is_device_window(uint64_t addr, unsigned size)
+{
+    return xlt_device_window(addr, size);
+}
+
+bool P2Engine::device_window(uint64_t addr, unsigned size) const
+{
+    return impl_->is_device_window(addr, size);
+}
+
+bool p2_device_window(uint64_t addr, unsigned size)
+{
+    /* The flat (MMU-off) trampolines must use the same device map as the P2 slow path:
+     * a host that installed xlt_host_ops.mmio_regions replaces the built-in -M xlt map. */
+    if (g_engine != nullptr) {
+        return g_engine->device_window(addr, size);
+    }
+    return xlt_device_window(addr, size);
+}
+
+void p2_flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write)
+{
+    if (g_engine != nullptr)
+        g_engine->flat_data_abort(addr, size, pc, write);
+}
+
+bool p2_has_pending_fault()
+{
+    return g_engine != nullptr && g_engine->has_pending_fault();
+}
+
+bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->mmu_slow_read(addr, size, pc, value);
+}
+
+bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->mmu_slow_write(addr, size, pc, value);
+}
+
+bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value)
+{
+    return g_engine != nullptr && g_engine->ram_read(addr, size, value);
+}
+
+bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value)
+{
+    return g_engine != nullptr && g_engine->ram_write(addr, size, value);
+}
+
+bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out)
+{
+    return g_engine != nullptr && g_engine->ram_window_ptr(addr, size, host_out);
+}
+
+bool p2_read_phys_u32(uint64_t pa, uint32_t *word)
+{
+    return g_engine != nullptr && g_engine->read_phys_u32(pa, word);
+}
+
+void p2_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far)
+{
+    if (g_engine != nullptr)
+        g_engine->record_sync_fault(ec, iss, elr, far, set_far);
+}
+
+void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write)
+{
+    if (g_engine != nullptr)
+        g_engine->record_align_fault(pc, addr, is_write);
+}
+
+void p2_request_step()
+{
+    if (g_engine != nullptr)
+        g_engine->request_p2_step();
+}
+
+void p2_tlbi_op(uint32_t raw)
+{
+    if (g_engine != nullptr)
+        g_engine->tlbi_op(raw);
+}
+
+void p2_tlbi()
+{
+    /* TLBI is system-wide.  Each vCPU owns a private SoftTLB epoch namespace
+     * (cpu_index << 40 | counter) so a translation cached by one vCPU survives a
+     * flush performed by another; every engine must therefore advance. */
+    for (P2Engine *engine : g_engines)
+        engine->tlbi();
+}
+
+void p2_ic_invalidate()
+{
+    /* Instruction-cache invalidation is system-wide too: translated blocks are
+     * shared through LibXlt's cache, so every vCPU's compiled-page digest has to
+     * be dropped, not just the caller's. */
+    for (P2Engine *engine : g_engines)
+        (void)engine->ic_iallu();
+}
+
+uint32_t p2_ic_ivau(uint64_t va)
+{
+    return (g_engine != nullptr && g_engine->ic_ivau(va)) ? 1u : 0u;
+}
+
+void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page)
+{
+    if (g_engine != nullptr)
+        g_engine->register_compiled_page(va_page, pa_page);
+}
+
+void p2_mmu_excl_reserve(uint64_t va, uint32_t size)
+{
+    uint64_t pa = va;
+    if (g_engine != nullptr)
+        (void)g_engine->mmu_excl_pa(va, &pa);
+    xlt_excl_reserve(pa, size);
+}
+
+uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size)
+{
+    uint64_t pa = va;
+    if (g_engine != nullptr && !g_engine->mmu_excl_pa(va, &pa))
+        return 0u;
+    return xlt_excl_claim(pa, size);
+}
+
+uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size)
+{
+    uint64_t pa = va;
+    if (g_engine != nullptr && !g_engine->mmu_excl_pa(va, &pa))
+        return 0u;
+    return xlt_excl_claim_pair(pa, size);
+}
+
+bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
+{
+    *pc_written = false;
+    const bool w = is_reg(insn, 0) && op(insn, 0).reg.width == 32;
+    const unsigned n = insn.operand_count;
+    auto read = [&](unsigned i) { return read_reg(op(insn, i).reg); };
+    auto write = [&](unsigned i, uint64_t value) { write_reg(op(insn, i).reg, value); };
+    auto carry = [&]() { return read_flag_c(); };
+
+    switch (insn.opcode) {
+    case Opcode::kNop:
+        /* HINT #0 (and unallocated HINTs) are true no-ops: they must not park the vCPU.
+         * Grouping them with WFI made every NOP a slice-terminating stall under the
+         * QEMU accel's cooperative slice mode (found in AVPBooter bring-up). */
+        return true;
+    case Opcode::kWfi:
+        wait_yield = true;
+        return true;
+    case Opcode::kWfe:
+        /* WFE only waits when the event register is clear; SEV/SEVL (or a wake-up from the
+         * GIC path) sets it. Consuming it must not change any guest-visible state. */
+        if (event_flag) {
+            event_flag = false;
+            return true;
+        }
+        wait_yield = true;
+        return true;
+    case Opcode::kSev:
+        /* SEV signals the event register of every PE in the system. */
+        P2Engine::broadcast_event();
+        return true;
+    case Opcode::kSevl:
+        event_flag = true;
+        return true;
+    case Opcode::kYield:
+    case Opcode::kIsb:
+    case Opcode::kDsb:
+    case Opcode::kDmb:
+        return true;
+
+    case Opcode::kB:
+        regs->pc = insn.target;
+        *pc_written = true;
+        return true;
+    case Opcode::kBCond:
+        regs->pc = condition(insn.cond) ? insn.target : cur_pc + 4;
+        *pc_written = true;
+        return true;
+    case Opcode::kBl:
+        regs->x[30] = cur_pc + 4;
+        regs->pc = insn.target;
+        *pc_written = true;
+        return true;
+    case Opcode::kBr:
+        regs->pc = read(0);
+        *pc_written = true;
+        return true;
+    case Opcode::kBlr:
+        regs->x[30] = cur_pc + 4;
+        regs->pc = read(0);
+        *pc_written = true;
+        return true;
+    case Opcode::kRet:
+        regs->pc = n > 0 ? read(0) : regs->x[30];
+        *pc_written = true;
+        return true;
+    case Opcode::kCbz:
+    case Opcode::kCbnz: {
+        const uint64_t value = read(0);
+        bool zero = w ? static_cast<uint32_t>(value) == 0 : value == 0;
+        if (insn.opcode == Opcode::kCbnz)
+            zero = !zero;
+        regs->pc = zero ? insn.target : cur_pc + 4;
+        *pc_written = true;
+        return true;
+    }
+    case Opcode::kTbz:
+    case Opcode::kTbnz: {
+        const uint64_t value = read(0);
+        const unsigned bit = static_cast<unsigned>(op(insn, 1).imm);
+        const bool set = ((value >> bit) & 1) != 0;
+        const bool take = insn.opcode == Opcode::kTbz ? !set : set;
+        regs->pc = take ? insn.target : cur_pc + 4;
+        *pc_written = true;
+        return true;
+    }
+    case Opcode::kAdr:
+    case Opcode::kAdrp:
+        write(0, op(insn, 1).imm);
+        return true;
+
+    case Opcode::kMov:
+        write(0, eval(op(insn, 1), w));
+        return true;
+    case Opcode::kMovz:
+    case Opcode::kMovn:
+    case Opcode::kMovk: {
+        const uint64_t imm = op(insn, 1).imm << op(insn, 1).shift_amount;
+        uint64_t value;
+        if (insn.opcode == Opcode::kMovz)
+            value = imm;
+        else if (insn.opcode == Opcode::kMovn)
+            value = ~imm;
+        else {
+            const uint64_t keep = ~(0xffffULL << op(insn, 1).shift_amount);
+            value = (read(0) & keep) | imm;
+        }
+        write(0, value);
+        return true;
+    }
+
+    case Opcode::kCmp:
+    case Opcode::kCmn: {
+        const uint64_t a = read(0);
+        const uint64_t b = eval(op(insn, 1), w);
+        uint64_t result = 0;
+        add_flags(a, b, insn.opcode == Opcode::kCmp, false, false, w, &result);
+        return true;
+    }
+    case Opcode::kAdd:
+    case Opcode::kSub: {
+        const uint64_t a = read(1);
+        const uint64_t b = eval(op(insn, 2), w);
+        uint64_t result = 0;
+        if (insn.sets_flags) {
+            add_flags(a, b, insn.opcode == Opcode::kSub, false, false, w, &result);
+        } else {
+            result = insn.opcode == Opcode::kSub ? a - b : a + b;
+            if (w)
+                result = static_cast<uint32_t>(result);
+        }
+        write(0, result);
+        return true;
+    }
+    case Opcode::kNeg: {
+        const uint64_t a = eval(op(insn, 1), w);
+        uint64_t result = 0;
+        if (insn.sets_flags)
+            add_flags(0, a, true, false, false, w, &result);
+        else
+            result = static_cast<uint64_t>(-static_cast<int64_t>(a));
+        write(0, result);
+        return true;
+    }
+    case Opcode::kAdc:
+    case Opcode::kSbc: {
+        const uint64_t a = read(1);
+        const uint64_t b = read(2);
+        const bool sub = insn.opcode == Opcode::kSbc;
+        const uint64_t result = sub ? a - b - (carry() ? 0 : 1) : a + b + (carry() ? 1 : 0);
+        if (insn.sets_flags) {
+            uint64_t flags_result = 0;
+            /* add_flags() subtracts its carry_in argument, i.e. it wants the BORROW for
+             * subtraction (borrow = !C).  Passing C here inverts it: SBC with C=1 would
+             * subtract an extra 1 and set Z wrongly.  ADC keeps the architectural carry. */
+            add_flags(a, b, sub, true, sub ? !carry() : carry(), w, &flags_result);
+        }
+        write(0, result);
+        return true;
+    }
+
+    case Opcode::kAnd:
+    case Opcode::kOrr:
+    case Opcode::kEor:
+    case Opcode::kOrn:
+    case Opcode::kBic: {
+        const uint64_t a = read(1);
+        const uint64_t b = eval(op(insn, 2), w);
+        uint64_t result;
+        switch (insn.opcode) {
+        case Opcode::kAnd:
+            result = a & b;
+            break;
+        case Opcode::kOrr:
+            result = a | b;
+            break;
+        case Opcode::kEor:
+            result = a ^ b;
+            break;
+        case Opcode::kOrn:
+            result = a | ~b;
+            break;
+        default:
+            result = a & ~b;
+            break;
+        }
+        if (insn.sets_flags)
+            set_flags(((result >> (w ? 31 : 63)) & 1) != 0, result == 0, false, false);
+        write(0, result);
+        return true;
+    }
+    case Opcode::kMvn:
+        write(0, ~read(1));
+        return true;
+    case Opcode::kTst: {
+        const uint64_t a = read(0);
+        const uint64_t b = eval(op(insn, 1), w);
+        const uint64_t result = a & b;
+        set_flags(((result >> (w ? 31 : 63)) & 1) != 0, result == 0, false, false);
+        return true;
+    }
+
+    case Opcode::kLsl:
+    case Opcode::kLsr:
+    case Opcode::kAsr:
+    case Opcode::kRor: {
+        const uint64_t a = read(1);
+        unsigned amount = static_cast<unsigned>(is_imm(insn, 2) ? op(insn, 2).imm : read(2));
+        amount &= w ? 31 : 63;
+        ShiftType type = ShiftType::kLsl;
+        if (insn.opcode == Opcode::kLsr)
+            type = ShiftType::kLsr;
+        else if (insn.opcode == Opcode::kAsr)
+            type = ShiftType::kAsr;
+        else if (insn.opcode == Opcode::kRor)
+            type = ShiftType::kRor;
+        const uint64_t result = apply_shift(a, type, amount, w);
+        if (insn.sets_flags)
+            set_flags(((result >> (w ? 31 : 63)) & 1) != 0, result == 0, false, false);
+        write(0, result);
+        return true;
+    }
+
+    case Opcode::kUbfm:
+    case Opcode::kSbfm:
+    case Opcode::kBfm: {
+        const uint64_t src = read(1);
+        const unsigned bits = w ? 32 : 64;
+        const unsigned immr = static_cast<unsigned>(op(insn, 2).imm) & (bits - 1);
+        const unsigned imms = static_cast<unsigned>(op(insn, 3).imm) & (bits - 1);
+        const uint64_t mask = bits == 32 ? 0xffffffffULL : ~0ULL;
+        uint64_t result = 0;
+        if (insn.opcode == Opcode::kBfm) {
+            /* Decode presents the BFI/BFXIL aliases as lsb/width. */
+            const uint64_t dst = read(0);
+            const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm) & (bits - 1);
+            const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
+            result = (dst & ~(mask_width(width) << lsb)) | ((src & mask_width(width)) << lsb);
+        } else if (insn.bitfield_insert) {
+            /* SBFIZ/UBFIZ/SXT*: insert a field in zeros. operands 2/3 are
+             * the alias lsb/width produced by decode. */
+            const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm) & (bits - 1);
+            const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
+            result = src & mask_width(width);
+            if (insn.opcode == Opcode::kSbfm)
+                result = sext(result, width);
+            result = (result << lsb) & mask;
+        } else {
+            unsigned width;
+            if (imms >= immr) {
+                width = imms - immr + 1;
+                result = (src >> immr) & mask_width(width);
+            } else {
+                width = imms + 1;
+                result = (src & mask_width(width)) << (bits - immr);
+            }
+            if (insn.opcode == Opcode::kSbfm)
+                result = sext(result, width);
+        }
+        write(0, result & mask);
+        return true;
+    }
+    case Opcode::kUbfx:
+    case Opcode::kSbfx: {
+        const uint64_t src = read(1);
+        const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm);
+        const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
+        uint64_t result = (src >> lsb) & mask_width(width);
+        if (insn.opcode == Opcode::kSbfx)
+            result = sext(result, width);
+        write(0, result);
+        return true;
+    }
+    case Opcode::kBfxil: {
+        const uint64_t src = read(1);
+        const uint64_t dst = read(0);
+        const unsigned lsb = static_cast<unsigned>(op(insn, 2).imm);
+        const unsigned width = static_cast<unsigned>(op(insn, 3).imm);
+        /* BFXIL places source bits [lsb+width-1:lsb] into the low width bits. */
+        write(0, (dst & ~mask_width(width)) | ((src >> lsb) & mask_width(width)));
+        return true;
+    }
+    case Opcode::kExtr: {
+        const uint64_t a = read(1);
+        const uint64_t b = read(2);
+        const unsigned lsb = static_cast<unsigned>(op(insn, 3).imm) & (w ? 31 : 63);
+        const unsigned bits = w ? 32 : 64;
+        const uint64_t mask = mask_width(bits);
+        const uint64_t result = lsb == 0 ? b : (((a & mask) >> lsb) | ((b & mask) << (bits - lsb)));
+        write(0, result & mask);
+        return true;
+    }
+
+    case Opcode::kMul: {
+        uint64_t a = read(1), b = read(2);
+        if (op(insn, 0).reg.width == 64 && op(insn, 1).reg.width == 32 && op(insn, 2).reg.width == 32 &&
+            insn.mul_signed) {
+            a = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)));
+            b = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(b)));
+        }
+        write(0, a * b);
+        return true;
+    }
+    case Opcode::kMadd:
+    case Opcode::kMsub: {
+        uint64_t a = read(1), b = read(2);
+        if (op(insn, 0).reg.width == 64 && op(insn, 1).reg.width == 32 && op(insn, 2).reg.width == 32 &&
+            insn.mul_signed) {
+            a = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)));
+            b = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(b)));
+        }
+        const uint64_t product = a * b;
+        const uint64_t add = read(3);
+        write(0, insn.opcode == Opcode::kMadd ? product + add : add - product);
+        return true;
+    }
+    case Opcode::kSmulh:
+    case Opcode::kUmulh: {
+        const int128_t product = insn.opcode == Opcode::kSmulh
+                                     ? static_cast<int128_t>(static_cast<int64_t>(read(1))) *
+                                           static_cast<int128_t>(static_cast<int64_t>(read(2)))
+                                     : static_cast<int128_t>(static_cast<uint128_t>(read(1)) *
+                                                             static_cast<uint128_t>(read(2)));
+        write(0, static_cast<uint64_t>(product >> 64));
+        return true;
+    }
+    case Opcode::kSdiv:
+    case Opcode::kUdiv: {
+        /* W-form divides the low 32 bits and writes the quotient zero-extended,
+         * X-form uses all 64; masking keeps the high halves of the source
+         * registers from changing the result. */
+        const unsigned bits = w ? 32u : 64u;
+        const uint64_t mask = mask_width(bits);
+        const uint64_t a = read(1) & mask;
+        const uint64_t b = read(2) & mask;
+        uint64_t result = 0;
+        if (b != 0) {
+            if (insn.opcode == Opcode::kUdiv) {
+                result = a / b;
+            } else {
+                const int64_t sa = static_cast<int64_t>(sext(a, bits));
+                const int64_t sb = static_cast<int64_t>(sext(b, bits));
+                const int64_t minv = bits == 32 ? std::numeric_limits<int32_t>::min()
+                                                : std::numeric_limits<int64_t>::min();
+                if (sa == minv && sb == -1)
+                    result = a;
+                else
+                    result = static_cast<uint64_t>(sa / sb) & mask;
+            }
+        }
+        write(0, result);
+        return true;
+    }
+
+    case Opcode::kCsel:
+    case Opcode::kCsinc:
+    case Opcode::kCsinv:
+    case Opcode::kCsneg: {
+        const uint64_t t = read(1);
+        uint64_t f = read(2);
+        if (!condition(insn.cond)) {
+            if (insn.opcode == Opcode::kCsinc)
+                f += 1;
+            else if (insn.opcode == Opcode::kCsinv)
+                f = ~f;
+            else if (insn.opcode == Opcode::kCsneg)
+                f = static_cast<uint64_t>(-static_cast<int64_t>(f));
+        }
+        write(0, condition(insn.cond) ? t : f);
+        return true;
+    }
+    case Opcode::kCset:
+        write(0, condition(insn.cond) ? 1 : 0);
+        return true;
+    case Opcode::kCsetm:
+        write(0, condition(insn.cond) ? ~0ULL : 0);
+        return true;
+    case Opcode::kCinc:
+    case Opcode::kCinv:
+    case Opcode::kCneg: {
+        uint64_t value = read(1);
+        if (condition(insn.cond)) {
+            if (insn.opcode == Opcode::kCinc)
+                value += 1;
+            else if (insn.opcode == Opcode::kCinv)
+                value = ~value;
+            else
+                value = static_cast<uint64_t>(-static_cast<int64_t>(value));
+        }
+        write(0, value);
+        return true;
+    }
+    case Opcode::kCcmp:
+    case Opcode::kCcmn: {
+        const uint64_t a = read(0);
+        const uint64_t b = eval(op(insn, 1), w);
+        if (condition(insn.cond)) {
+            uint64_t result = 0;
+            add_flags(a, b, insn.opcode == Opcode::kCcmp, false, false, w, &result);
+        } else if (is_imm(insn, 2)) {
+            regs->nzcv = static_cast<uint32_t>(op(insn, 2).imm & 0xfu) << 28;
+        }
+        return true;
+    }
+
+    case Opcode::kClz: {
+        uint64_t value = read(1) & (w ? 0xffffffffULL : ~0ULL);
+        unsigned count = 0;
+        const unsigned bits = w ? 32 : 64;
+        while (count < bits && ((value >> (bits - 1 - count)) & 1) == 0)
+            count++;
+        write(0, count);
+        return true;
+    }
+    case Opcode::kRbit: {
+        uint64_t value = read(1);
+        uint64_t result = 0;
+        const unsigned bits = w ? 32 : 64;
+        for (unsigned i = 0; i < bits; i++)
+            result |= ((value >> i) & 1) << (bits - 1 - i);
+        write(0, result);
+        return true;
+    }
+    case Opcode::kRev: {
+        uint64_t value = read(1);
+        uint64_t result = 0;
+        const unsigned bytes = w ? 4 : 8;
+        for (unsigned i = 0; i < bytes; i++)
+            result |= ((value >> (8 * i)) & 0xff) << (8 * (bytes - 1 - i));
+        write(0, result);
+        return true;
+    }
+    case Opcode::kRev16: {
+        const uint64_t value = read(1);
+        write(0, ((value & 0xff00ff00ff00ff00ULL) >> 8) | ((value & 0x00ff00ff00ff00ffULL) << 8));
+        return true;
+    }
+    case Opcode::kRev32: {
+        const uint64_t value = read(1);
+        const uint64_t result =
+            ((value & 0xff000000ff000000ULL) >> 24) | ((value & 0x00ff000000ff0000ULL) >> 8) |
+            ((value & 0x0000ff000000ff00ULL) << 8) | ((value & 0x000000ff000000ffULL) << 24);
+        write(0, result);
+        return true;
+    }
+
+    case Opcode::kLdxr:
+    case Opcode::kLdaxr:
+    case Opcode::kStxr:
+    case Opcode::kStlxr:
+    case Opcode::kLdxp:
+    case Opcode::kLdaxp:
+    case Opcode::kStxp:
+    case Opcode::kStlxp: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0)
+            return false;
+        const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+        const uint64_t addr = mem_addr(mem);
+        unsigned size = insn.access_width;
+        if (size == 0)
+            size = is_reg(insn, 1) && op(insn, 1).reg.width == 32 ? 4 : 8;
+        const bool load = insn.opcode == Opcode::kLdxr || insn.opcode == Opcode::kLdaxr ||
+                          insn.opcode == Opcode::kLdxp || insn.opcode == Opcode::kLdaxp;
+        const bool pair = insn.opcode == Opcode::kLdxp || insn.opcode == Opcode::kLdaxp ||
+                          insn.opcode == Opcode::kStxp || insn.opcode == Opcode::kStlxp;
+        const unsigned align = pair ? size * 2 : size;
+        if (load) {
+            if (alignment_fault(addr, align, false)) {
+                *pc_written = true;
+                return true;
+            }
+            uint64_t v0 = 0;
+            if (!read_data(addr, size, &v0)) {
+                *pc_written = true;
+                return true;
+            }
+            write_reg(op(insn, 0).reg, v0);
+            if (pair) {
+                uint64_t v1 = 0;
+                if (!read_data(addr + size, size, &v1)) {
+                    *pc_written = true;
+                    return true;
+                }
+                write_reg(op(insn, 1).reg, v1);
+                xlt_excl_reserve(excl_key(addr), size * 2);
+            } else {
+                xlt_excl_reserve(excl_key(addr), size);
+            }
+            return true;
+        }
+        const uint64_t ekey = excl_key(addr);
+        const bool ok = pair ? xlt_excl_claim_pair(ekey, size) : xlt_excl_claim(ekey, size);
+        if (ok) {
+            /* The monitor passed, so the architectural alignment fault applies. */
+            if (alignment_fault(addr, align, true)) {
+                *pc_written = true;
+                return true;
+            }
+            if (!write_data(addr, size, read(1))) {
+                *pc_written = true;
+                return true;
+            }
+            if (pair && !write_data(addr + size, size, read(2))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        write_reg(op(insn, 0).reg, ok ? 0 : 1);
+        return true;
+    }
+
+    case Opcode::kLdar:
+    case Opcode::kStlr: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0)
+            return false;
+        const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+        const uint64_t addr = mem_addr(mem);
+        unsigned size = insn.access_width;
+        if (size == 0)
+            size = is_reg(insn, 0) && op(insn, 0).reg.width == 32 ? 4 : 8;
+        if (insn.opcode == Opcode::kLdar) {
+            uint64_t value = 0;
+            if (!read_data(addr, size, &value)) {
+                *pc_written = true;
+                return true;
+            }
+            write_reg(op(insn, 0).reg, value);
+        } else {
+            xlt_excl_invalidate(addr, size);
+            if (!write_data(addr, size, read(0))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    case Opcode::kClrex:
+        xlt_excl_clrex();
+        return true;
+
+    case Opcode::kLseAt: {
+        if (n < 3)
+            return false;
+        const uint64_t addr = mem_addr(op(insn, 1));
+        const unsigned size = insn.access_width;
+        if (size == 0)
+            return false;
+        if (alignment_fault(addr, size, false)) {
+            /* LSE atomics require natural alignment: alignment fault (DFSC 0x21). */
+            *pc_written = true;
+            return true;
+        }
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        uint64_t old = 0;
+        if (!read_data(addr, size, &old)) {
+            *pc_written = true;
+            return true;
+        }
+        const uint64_t nv = xlt_lse_op(insn.lse_op, size, old, read(0));
+        xlt_excl_invalidate(addr, size);
+        if (!write_data(addr, size, nv)) {
+            *pc_written = true;
+            return true;
+        }
+        if (op(insn, 2).reg.valid() && !op(insn, 2).reg.is_zero())
+            write(2, old);
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        return true;
+    }
+    case Opcode::kLseCas: {
+        if (n < 3)
+            return false;
+        const uint64_t addr = mem_addr(op(insn, 2));
+        const unsigned size = insn.access_width;
+        if (size == 0)
+            return false;
+        if (alignment_fault(addr, size, false)) {
+            *pc_written = true;
+            return true;
+        }
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        uint64_t old = 0;
+        if (!read_data(addr, size, &old)) {
+            *pc_written = true;
+            return true;
+        }
+        if (xlt_lse_cas_match(size, old, read(0))) {
+            xlt_excl_invalidate(addr, size);
+            if (!write_data(addr, size, read(1))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        write(0, old);
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        return true;
+    }
+    case Opcode::kLseCasP: {
+        if (n != 5)
+            return false;
+        const uint64_t addr = mem_addr(op(insn, 4));
+        const unsigned size = insn.access_width; /* bytes per half: 4 or 8 */
+        if (size == 0 || size > 8)
+            return false;
+        /* CASP performs the compare read before the store, and the reference
+         * TCG model reports the alignment abort with WnR=0 (a read fault). */
+        if (alignment_fault(addr, 2 * size, false)) {
+            *pc_written = true;
+            return true;
+        }
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        uint64_t oldlo = 0;
+        uint64_t oldhi = 0;
+        if (!read_data(addr, size, &oldlo) || !read_data(addr + size, size, &oldhi)) {
+            *pc_written = true;
+            return true;
+        }
+        const uint64_t mask = size == 8 ? ~0ull : 0xffffffffull;
+        if ((oldlo & mask) == (read(0) & mask) && (oldhi & mask) == (read(1) & mask)) {
+            xlt_excl_invalidate(addr, 2 * size);
+            if (!write_data(addr, size, read(2)) || !write_data(addr + size, size, read(3))) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        write(0, oldlo);
+        write(1, oldhi);
+        if (insn.lse_order != 0)
+            xlt_lse_fence(insn.lse_order);
+        return true;
+    }
+    case Opcode::kLse:
+        xlt_lse_unsupported(regs->pc, insn.raw);
+        return true;
+
+    case Opcode::kFmov: {
+        if (n != 2)
+            return false;
+        if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kReg) {
+            write_fp(op(insn, 0), read_reg(op(insn, 1).reg));
+            return true;
+        }
+        if (op(insn, 0).kind == OperandKind::kReg && op(insn, 1).kind == OperandKind::kVec) {
+            write_reg(op(insn, 0).reg, read_fp(op(insn, 1)));
+            return true;
+        }
+        if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kImm) {
+            write_fp(op(insn, 0), xlt_fp_fmov_imm(op(insn, 1).imm, op(insn, 0).vec_width == 8));
+            return true;
+        }
+        return false;
+    }
+    case Opcode::kScvtf:
+    case Opcode::kUcvtf: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kReg)
+            return false;
+        write_fp(op(insn, 0),
+                 xlt_fp_from_int(read_reg(op(insn, 1).reg), insn.opcode == Opcode::kScvtf,
+                                 op(insn, 1).reg.width, op(insn, 0).vec_width == 8));
+        return true;
+    }
+    case Opcode::kFcvtzs:
+    case Opcode::kFcvtzu: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kReg ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        write_reg(op(insn, 0).reg,
+                  xlt_fp_to_int(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
+                                insn.opcode == Opcode::kFcvtzs, op(insn, 0).reg.width));
+        return true;
+    }
+    case Opcode::kFcvt: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        write_fp(op(insn, 0),
+                 xlt_fp_convert(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
+                                op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFadd:
+    case Opcode::kFsub:
+    case Opcode::kFmul:
+    case Opcode::kFdiv:
+    case Opcode::kFmin:
+    case Opcode::kFmax:
+    case Opcode::kFminnm:
+    case Opcode::kFmaxnm: {
+        if (n != 3 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec)
+            return false;
+        if (insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax ||
+            insn.opcode == Opcode::kFminnm || insn.opcode == Opcode::kFmaxnm) {
+            const uint32_t mmop = insn.opcode == Opcode::kFmin    ? 0u
+                                  : insn.opcode == Opcode::kFmax  ? 1u
+                                  : insn.opcode == Opcode::kFminnm ? 2u
+                                                                   : 3u;
+            write_fp(op(insn, 0),
+                     xlt_fp_minmax(mmop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
+                                   op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+            return true;
+        }
+        uint32_t fop = insn.opcode == Opcode::kFadd   ? 0
+                       : insn.opcode == Opcode::kFsub ? 1
+                       : insn.opcode == Opcode::kFmul ? 2
+                                                      : 3;
+        write_fp(op(insn, 0),
+                 xlt_fp_binary(fop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
+                               op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFabs:
+    case Opcode::kFneg:
+    case Opcode::kFsqrt:
+    case Opcode::kFrinta:
+    case Opcode::kFrintn:
+    case Opcode::kFrintp:
+    case Opcode::kFrintm:
+    case Opcode::kFrintz:
+    case Opcode::kFrintx: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        if (insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrintx) {
+            const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
+                                 : insn.opcode == Opcode::kFrintn ? 1
+                                 : insn.opcode == Opcode::kFrintp ? 2
+                                 : insn.opcode == Opcode::kFrintm ? 3
+                                 : insn.opcode == Opcode::kFrintz ? 4
+                                                                  : 5;
+            write_fp(op(insn, 0),
+                     xlt_fp_round(rop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
+                                  static_cast<uint32_t>(fpcr)));
+            return true;
+        }
+        uint32_t fop = insn.opcode == Opcode::kFabs ? 4 : insn.opcode == Opcode::kFneg ? 5 : 6;
+        write_fp(op(insn, 0), xlt_fp_unary(fop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
+                                           static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFcmp:
+    case Opcode::kFcmpe: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec)
+            return false;
+        const uint64_t flags =
+            xlt_fp_compare(read_fp(op(insn, 0)), read_fp(op(insn, 1)), op(insn, 0).vec_width == 8);
+        set_flags((flags & 8u) != 0, (flags & 4u) != 0, (flags & 2u) != 0, (flags & 1u) != 0);
+        return true;
+    }
+    case Opcode::kIns: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kVec || op(insn, 0).vec_index < 0)
+            return false;
+        const unsigned width = op(insn, 0).vec_width;
+        if (width == 0 || width > 8)
+            return false;
+        const unsigned lanes = 8 / width;
+        uint64_t src = 0;
+        if (op(insn, 1).kind == OperandKind::kVec) {
+            if (op(insn, 1).vec_index < 0 || op(insn, 1).vec_width != width)
+                return false;
+            src = static_cast<unsigned>(op(insn, 1).vec_index) < lanes ? regs->v[op(insn, 1).vec].lo
+                                                : regs->v[op(insn, 1).vec].hi;
+            src >>= (op(insn, 1).vec_index % lanes) * width * 8;
+        } else if (op(insn, 1).kind == OperandKind::kReg) {
+            src = read(1);
+        } else {
+            return false;
+        }
+        const uint64_t mask = width == 8 ? ~0ull : ((1ull << (width * 8)) - 1ull);
+        uint64_t &dst = static_cast<unsigned>(op(insn, 0).vec_index) < lanes ? regs->v[op(insn, 0).vec].lo
+                                                      : regs->v[op(insn, 0).vec].hi;
+        const unsigned shift = (op(insn, 0).vec_index % lanes) * width * 8;
+        dst = (dst & ~(mask << shift)) | ((src & mask) << shift);
+        return true;
+    }
+    case Opcode::kUmov:
+    case Opcode::kSmov: {
+        if (n != 2 || op(insn, 0).kind != OperandKind::kReg ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 1).vec_index < 0)
+            return false;
+        const unsigned width = op(insn, 1).vec_width;
+        if (width == 0 || width > 8)
+            return false;
+        const unsigned lanes = 8 / width;
+        uint64_t v = static_cast<unsigned>(op(insn, 1).vec_index) < lanes ? regs->v[op(insn, 1).vec].lo
+                                                   : regs->v[op(insn, 1).vec].hi;
+        v >>= (op(insn, 1).vec_index % lanes) * width * 8;
+        const unsigned bits = width * 8;
+        if (insn.opcode == Opcode::kSmov) {
+            if (bits < 64) {
+                const int64_t mask = 1ll << (bits - 1);
+                v &= (1ull << bits) - 1;
+                v = (v ^ static_cast<uint64_t>(mask)) - static_cast<uint64_t>(mask);
+            }
+        } else {
+            v &= bits == 64 ? ~0ull : ((1ull << bits) - 1);
+        }
+        write_reg(op(insn, 0).reg, v);
+        return true;
+    }
+    case Opcode::kDup: {
+        if (insn.vec_op == 1) {
+            if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
+                op(insn, 1).kind != OperandKind::kVec || op(insn, 1).vec_index < 0)
+                return false;
+            VecReg a = regs->v[op(insn, 1).vec], d{};
+            xlt_vec_dup_elem(insn.access_width, insn.access_count,
+                             static_cast<unsigned>(op(insn, 1).vec_index), a.lo, a.hi,
+                             &d.lo, &d.hi);
+            regs->v[op(insn, 0).vec] = d;
+            return true;
+        }
+        const unsigned eb = insn.access_width;
+        const unsigned lanes = insn.access_count;
+        if (eb == 0 || lanes == 0 || lanes * eb > 16)
+            return false;
+        const uint64_t mask = eb == 8 ? ~0ull : ((1ull << (eb * 8)) - 1ull);
+        uint64_t v = read(1) & mask;
+        if (eb == 1) {
+            v *= 0x0101010101010101ull;
+        } else if (eb == 2) {
+            v |= v << 16;
+            v |= v << 32;
+        } else if (eb == 4) {
+            v |= v << 32;
+        }
+        VecReg &dst = regs->v[op(insn, 0).vec];
+        dst.lo = v;
+        dst.hi = lanes * eb > 8 ? v : 0;
+        return true;
+    }
+    case Opcode::kVecMov:
+        if (n != 2 || !is_reg(insn, 0) || !is_vec(insn, 1))
+            return false;
+        write_reg(op(insn, 0).reg, regs->v[op(insn, 1).vec].lo);
+        return true;
+
+    case Opcode::kVecMovi:
+    case Opcode::kVecMvni:
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        {
+            VecReg &dst = regs->v[op(insn, 0).vec];
+            xlt_vec_movi_imm(&dst.lo, &dst.hi, op(insn, 1).imm, insn.access_width,
+                             insn.access_count);
+        }
+        return true;
+    case Opcode::kVecFmovImm:
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        {
+            VecReg &dst = regs->v[op(insn, 0).vec];
+            xlt_vec_fmov_imm(&dst.lo, &dst.hi, op(insn, 1).imm, insn.access_width,
+                             insn.access_count);
+        }
+        return true;
+    case Opcode::kVecBicImm:
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        {
+            VecReg &dst = regs->v[op(insn, 0).vec];
+            xlt_vec_bic_imm(&dst.lo, &dst.hi, dst.lo, dst.hi, op(insn, 1).imm,
+                            insn.access_width, insn.access_count, op(insn, 1).shift_amount);
+        }
+        return true;
+    case Opcode::kVecCopy:
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        regs->v[op(insn, 0).vec] = regs->v[op(insn, 1).vec];
+        return true;
+    case Opcode::kVecAnd:
+    case Opcode::kVecOrr:
+    case Opcode::kVecEor:
+    case Opcode::kVecBic:
+    case Opcode::kVecOrn: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        unsigned opv = 0;
+        if (insn.opcode == Opcode::kVecOrr) opv = 1;
+        else if (insn.opcode == Opcode::kVecEor) opv = 2;
+        else if (insn.opcode == Opcode::kVecBic) opv = 3;
+        else if (insn.opcode == Opcode::kVecOrn) opv = 4;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec];
+        VecReg d{};
+        xlt_vec_logic(opv, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi);
+        if (insn.access_width == 8)
+            d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecOrrImm: {
+        if (n != 2 || !is_vec(insn, 0) || op(insn, 1).kind != OperandKind::kImm)
+            return false;
+        VecReg a = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_orr_imm(&d.lo, &d.hi, a.lo, a.hi, op(insn, 1).imm, insn.access_width,
+                        insn.access_count, op(insn, 1).shift_amount);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecMul: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = insn.access_count;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_mul(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, eb, lanes);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecMulWide: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_mul_wide(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi,
+                         deb, seb, lanes, 0, so);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecWideAddSub: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 2).vas);
+        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_wide_addsub(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, deb, seb, lanes, 0, so);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecWidenShift: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || op(insn, 2).kind != OperandKind::kImm)
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_widen_shift(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, deb, seb, lanes, 0, so,
+                            static_cast<unsigned>(op(insn, 2).imm));
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecNarrow: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / seb, doff = insn.vec_upper ? (16 / deb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], d = regs->v[op(insn, 0).vec];
+        xlt_vec_narrow(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, d.lo, d.hi, deb, seb, lanes, doff);
+        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAddhn: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = 16 / seb, doff = insn.vec_upper ? (16 / deb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d = regs->v[op(insn, 0).vec];
+        xlt_vec_addhn(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, d.lo, d.hi, deb, seb, lanes, doff);
+        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecShiftImm: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || op(insn, 2).kind != OperandKind::kImm)
+            return false;
+        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
+        const bool narrow = seb > deb;
+        const unsigned lanes = narrow ? 16 / seb : 16 / deb;
+        const unsigned doff = (narrow && insn.vec_upper) ? (16 / deb) / 2 : 0;
+        VecReg a = regs->v[op(insn, 1).vec], old = regs->v[op(insn, 0).vec], d = old;
+        xlt_vec_shift_imm(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, old.lo, old.hi, deb, seb, lanes,
+                          doff, static_cast<unsigned>(op(insn, 2).imm));
+        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecShiftReg: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_shift_reg(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecSat: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_sat(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecTbl: {
+        if (n < 3 || n > 6 || !is_vec(insn, 0))
+            return false;
+        for (unsigned i = 1; i < n; ++i) {
+            if (!is_vec(insn, i))
+                return false;
+        }
+        uint64_t tlo[4] = {0, 0, 0, 0}, thi[4] = {0, 0, 0, 0};
+        const unsigned count = n - 2;
+        for (unsigned k = 0; k < count && k < 4; ++k) {
+            tlo[k] = regs->v[op(insn, 1 + k).vec].lo;
+            thi[k] = regs->v[op(insn, 1 + k).vec].hi;
+        }
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
+        VecReg idx = regs->v[op(insn, n - 1).vec], old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_tbl(insn.vec_op, width, count, idx.lo, idx.hi, old.lo, old.hi, tlo[0], thi[0],
+                    tlo[1], thi[1], tlo[2], thi[2], tlo[3], thi[3], &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecZip: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_zip(insn.vec_op, insn.access_width, insn.access_count, a.lo, a.hi, b.lo, b.hi,
+                    &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecFpMinMax: {
+        if (n != 3 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec)
+            return false;
+        const unsigned rd = op(insn, 0).vec;
+        const unsigned rn = op(insn, 1).vec;
+        const unsigned rm = op(insn, 2).vec;
+        xlt_vec_fp_minmax(insn.vec_op, insn.access_width, insn.access_count, regs->v[rn].lo,
+                          regs->v[rn].hi, regs->v[rm].lo, regs->v[rm].hi,
+                          static_cast<uint32_t>(fpcr), &regs->v[rd].lo, &regs->v[rd].hi);
+        return true;
+    }
+    case Opcode::kVecRev: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_rev(insn.vec_op, insn.access_width, insn.access_count * insn.access_width,
+                    a.lo, a.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecReduce: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_reduce(insn.vec_op, insn.access_width, insn.access_count, a.lo, a.hi, &d.lo,
+                       &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAdalp: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d = regs->v[op(insn, 0).vec], o{};
+        xlt_vec_adalp(insn.vec_op, insn.access_width, insn.access_count, a.lo, a.hi, d.lo,
+                      d.hi, &o.lo, &o.hi);
+        regs->v[op(insn, 0).vec] = o;
+        return true;
+    }
+    case Opcode::kVecLdStruct:
+    case Opcode::kVecStStruct: {
+        const bool load = insn.opcode == Opcode::kVecLdStruct;
+        int mem_index = -1;
+        unsigned nvec = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            if (is_vec(insn, i))
+                ++nvec;
+            else if (is_mem(insn, i))
+                mem_index = static_cast<int>(i);
+        }
+        if (mem_index < 0 || nvec == 0 || nvec > 4)
+            return false;
+        const uint64_t addr = mem_addr(insn.operands[mem_index]);
+        const unsigned eb = insn.access_width, lanes = insn.access_count, s = insn.vec_op;
+        const bool replicate = insn.vec_replicate;
+        int lane = -1;
+        unsigned regidx[4] = {0, 0, 0, 0};
+        unsigned nr = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            if (is_vec(insn, i)) {
+                if (nr < 4)
+                    regidx[nr++] = op(insn, i).vec;
+                if (op(insn, i).vec_index >= 0)
+                    lane = op(insn, i).vec_index;
+            }
+        }
+        if (eb == 0 || lanes == 0 || nvec * 16 > 64)
+            return false;
+        const unsigned bytes = (replicate || lane >= 0) ? nvec * eb : nvec * lanes * eb;
+        if (bytes == 0 || bytes > 64)
+            return false;
+        auto read_bytes = [&](uint64_t a, uint8_t *dst, unsigned nbytes) {
+            unsigned off = 0;
+            while (off < nbytes) {
+                unsigned chunk = 8;
+                while (chunk > nbytes - off)
+                    chunk >>= 1;
+                uint64_t v = 0;
+                if (!read_data(a + off, chunk, &v))
+                    return false;
+                for (unsigned k = 0; k < chunk; ++k)
+                    dst[off + k] = static_cast<uint8_t>(v >> (8 * k));
+                off += chunk;
+            }
+            return true;
+        };
+        auto write_bytes = [&](uint64_t a, const uint8_t *src, unsigned nbytes) {
+            unsigned off = 0;
+            while (off < nbytes) {
+                unsigned chunk = 8;
+                while (chunk > nbytes - off)
+                    chunk >>= 1;
+                uint64_t v = 0;
+                for (unsigned k = 0; k < chunk; ++k)
+                    v |= static_cast<uint64_t>(src[off + k]) << (8 * k);
+                if (!write_data(a + off, chunk, v))
+                    return false;
+                off += chunk;
+            }
+            return true;
+        };
+        uint8_t mbuf[64] = {0}, rbuf[64] = {0};
+        if (load) {
+            if (lane >= 0) {
+                for (unsigned k = 0; k < nvec; ++k) {
+                    std::memcpy(rbuf + k * 16, &regs->v[regidx[k]].lo, 8);
+                    std::memcpy(rbuf + k * 16 + 8, &regs->v[regidx[k]].hi, 8);
+                }
+            }
+            if (!read_bytes(addr, mbuf, bytes)) {
+                *pc_written = true;
+                return true;
+            }
+            xlt_vec_ld_struct(mbuf, rbuf, nvec, s, eb, lanes, replicate ? 1u : 0u, lane);
+            for (unsigned k = 0; k < nvec; ++k) {
+                std::memcpy(&regs->v[regidx[k]].lo, rbuf + k * 16, 8);
+                std::memcpy(&regs->v[regidx[k]].hi, rbuf + k * 16 + 8, 8);
+            }
+        } else {
+            for (unsigned k = 0; k < nvec; ++k) {
+                std::memcpy(rbuf + k * 16, &regs->v[regidx[k]].lo, 8);
+                std::memcpy(rbuf + k * 16 + 8, &regs->v[regidx[k]].hi, 8);
+            }
+            xlt_vec_st_struct(mbuf, rbuf, nvec, s, eb, lanes, lane);
+            xlt_excl_invalidate(addr, bytes);
+            if (!write_bytes(addr, mbuf, bytes)) {
+                *pc_written = true;
+                return true;
+            }
+        }
+        if (insn.operands[mem_index].base.valid() && insn.writeback) {
+            const uint64_t next = addr + (insn.post_index ? insn.writeback_disp : 0);
+            write_reg(insn.operands[mem_index].base, next);
+        }
+        return true;
+    }
+    case Opcode::kVecAdd:
+    case Opcode::kVecSub: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        /* AdvSIMD scalar add/sub (vas 0, one element) zero the upper bits of
+         * the destination; the scale comes from access_width, not vas. */
+        const bool scalar = op(insn, 0).vas == 0 && insn.access_count == 1;
+        const unsigned eb = scalar ? insn.access_width : vec_elem_size(op(insn, 0).vas);
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        uint64_t alo = a.lo, blo = b.lo, ahi = a.hi, bhi = b.hi;
+        if (scalar) {
+            ahi = bhi = 0;
+            if (eb == 4) {
+                alo &= 0xffffffffull;
+                blo &= 0xffffffffull;
+            }
+        }
+        xlt_vec_arith(insn.opcode == Opcode::kVecAdd ? 0 : 1, &d.lo, &d.hi, alo, ahi,
+                      blo, bhi, eb);
+        if (scalar)
+            d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecNeg:
+    case Opcode::kVecAbs: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_unary(insn.opcode == Opcode::kVecNeg ? 0 : 1, &d.lo, &d.hi, a.lo, a.hi,
+                      insn.access_width);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecCnt:
+    case Opcode::kVecRbit: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        if (insn.opcode == Opcode::kVecCnt)
+            xlt_vec_cnt(insn.access_count, a.lo, a.hi, &d.lo, &d.hi);
+        else
+            xlt_vec_rbit(insn.access_count, a.lo, a.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecSqUnary: {
+        if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], d{};
+        xlt_vec_sq_unary(static_cast<int>(insn.vec_op), insn.access_width,
+                         insn.access_count, a.lo, a.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAbdAba: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec];
+        VecReg old = regs->v[op(insn, 0).vec], d{};
+        xlt_vec_abd(static_cast<int>(insn.vec_op), insn.access_width, insn.access_count,
+                    a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecMinMax:
+    case Opcode::kVecMinMaxP: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        if (insn.opcode == Opcode::kVecMinMaxP)
+            xlt_vec_minmaxp(static_cast<int>(insn.vec_op), insn.access_width,
+                            insn.access_count, a.lo, a.hi, b.lo, b.hi, &d.lo, &d.hi);
+        else
+            xlt_vec_minmax(static_cast<int>(insn.vec_op), insn.access_width,
+                           insn.access_count, a.lo, a.hi, b.lo, b.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecAddp: {
+        if (insn.vec_op == 1) {
+            if (n != 2 || !is_vec(insn, 0) || !is_vec(insn, 1))
+                return false;
+            VecReg a = regs->v[op(insn, 1).vec], d{};
+            xlt_vec_addp_scalar(insn.access_width, a.lo, a.hi, &d.lo, &d.hi);
+            regs->v[op(insn, 0).vec] = d;
+            return true;
+        }
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        xlt_vec_addp(insn.access_width, insn.access_count, a.lo, a.hi, b.lo, b.hi, &d.lo,
+                     &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecCmp: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1))
+            return false;
+        const bool zero = op(insn, 2).kind == OperandKind::kImm;
+        if (!zero && op(insn, 2).kind != OperandKind::kVec)
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b{}, d{};
+        if (!zero)
+            b = regs->v[op(insn, 2).vec];
+        xlt_vec_cmp(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, insn.access_width,
+                    zero ? 1 : 0);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecBsl:
+    case Opcode::kVecBit:
+    case Opcode::kVecBif: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        VecReg old = regs->v[op(insn, 0).vec], vn = regs->v[op(insn, 1).vec];
+        VecReg vm = regs->v[op(insn, 2).vec], d{};
+        if (insn.opcode == Opcode::kVecBsl)
+            xlt_vec_bsl(0, &d.lo, &d.hi, vn.lo, vn.hi, vm.lo, vm.hi, old.lo, old.hi);
+        else if (insn.opcode == Opcode::kVecBit)
+            xlt_vec_bsl(1, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
+        else
+            xlt_vec_bsl(2, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecExt: {
+        if (n != 4 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2) ||
+            op(insn, 3).kind != OperandKind::kImm)
+            return false;
+        VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
+        const unsigned width = insn.access_width == 8 ? 8 : 16;
+        xlt_vec_ext(&d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, op(insn, 3).imm, width);
+        if (width == 8)
+            d.hi = 0;
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+
+    case Opcode::kVecLdrLit: {
+        int imm_index = -1;
+        for (unsigned i = 1; i < n; i++) {
+            if (is_imm(insn, i)) {
+                imm_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (imm_index < 0 || !is_vec(insn, 0) || op(insn, 0).vec >= 32)
+            return false;
+        const uint64_t addr = op(insn, static_cast<unsigned>(imm_index)).imm;
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
+        uint64_t value = 0, hi = 0;
+        if (width == 16) {
+            if (!read_data(addr, 8, &value) || !read_data(addr + 8, 8, &hi)) {
+                *pc_written = true;
+                return true;
+            }
+        } else if (!read_data(addr, width, &value)) {
+            *pc_written = true;
+            return true;
+        }
+        const unsigned v0 = op(insn, 0).vec;
+        regs->v[v0].lo = value;
+        regs->v[v0].hi = hi;
+        return true;
+    }
+    case Opcode::kVecLd:
+    case Opcode::kVecSt: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0 || !is_vec(insn, 0) || op(insn, 0).vec >= 32)
+            return false;
+        const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+        uint64_t addr = mem_addr(mem);
+        const bool pair = insn.access_count == 2;
+        const unsigned width = insn.access_width != 0 ? insn.access_width : 16;
+        if (insn.opcode == Opcode::kVecLd) {
+            uint64_t value = 0, hi = 0;
+            if (width == 16) {
+                if (!read_data(addr, 8, &value) || !read_data(addr + 8, 8, &hi)) {
+                    *pc_written = true;
+                    return true;
+                }
+            } else if (!read_data(addr, width, &value)) {
+                *pc_written = true;
+                return true;
+            }
+            const unsigned v0 = op(insn, 0).vec;
+            regs->v[v0].lo = value;
+            regs->v[v0].hi = hi;
+            if (pair && is_vec(insn, 1)) {
+                uint64_t value1 = 0, hi1 = 0;
+                const uint64_t addr2 = addr + width;
+                if (width == 16) {
+                    if (!read_data(addr2, 8, &value1) || !read_data(addr2 + 8, 8, &hi1)) {
+                        *pc_written = true;
+                        return true;
+                    }
+                } else if (!read_data(addr2, width, &value1)) {
+                    *pc_written = true;
+                    return true;
+                }
+                const unsigned v1 = op(insn, 1).vec;
+                regs->v[v1].lo = value1;
+                regs->v[v1].hi = hi1;
+            }
+        } else {
+            const unsigned v0 = op(insn, 0).vec;
+            xlt_excl_invalidate(addr, pair ? width * 2 : width);
+            if (width == 16) {
+                write_data(addr, 8, regs->v[v0].lo);
+                write_data(addr + 8, 8, regs->v[v0].hi);
+            } else {
+                write_data(addr, width, regs->v[v0].lo);
+            }
+            if (pair && is_vec(insn, 1)) {
+                const unsigned v1 = op(insn, 1).vec;
+                const uint64_t addr2 = addr + width;
+                if (width == 16) {
+                    write_data(addr2, 8, regs->v[v1].lo);
+                    write_data(addr2 + 8, 8, regs->v[v1].hi);
+                } else {
+                    write_data(addr2, width, regs->v[v1].lo);
+                }
+            }
+        }
+        if (mem.base.valid() && insn.writeback) {
+            const uint64_t next = addr + (insn.post_index ? insn.writeback_disp : 0);
+            write_reg(mem.base, next);
+            (void)next;
+        }
+        return true;
+    }
+
+    case Opcode::kStzero: {
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        if (mem_index < 0)
+            return false;
+        const uint64_t addr = mem_addr(insn.operands[mem_index]);
+        for (unsigned off = 0; off < insn.access_width; off += 8) {
+            if (!write_data(addr + off, 8, 0))
+                return true;
+        }
+        return true;
+    }
+    case Opcode::kLdr:
+    case Opcode::kStr:
+    case Opcode::kLdrb:
+    case Opcode::kStrb:
+    case Opcode::kLdrh:
+    case Opcode::kStrh:
+    case Opcode::kLdrsb:
+    case Opcode::kLdrsh:
+    case Opcode::kLdrsw:
+    case Opcode::kLdp:
+    case Opcode::kStp:
+    case Opcode::kLdpsw:
+    case Opcode::kLdur:
+    case Opcode::kStur:
+    case Opcode::kLdurb:
+    case Opcode::kSturb:
+    case Opcode::kLdurh:
+    case Opcode::kSturh:
+    case Opcode::kLdursb:
+    case Opcode::kLdursh:
+    case Opcode::kLdursw: {
+        const bool load = insn.opcode == Opcode::kLdr || insn.opcode == Opcode::kLdrb ||
+                          insn.opcode == Opcode::kLdrh || insn.opcode == Opcode::kLdrsb ||
+                          insn.opcode == Opcode::kLdrsh || insn.opcode == Opcode::kLdrsw ||
+                          insn.opcode == Opcode::kLdp || insn.opcode == Opcode::kLdpsw ||
+                          insn.opcode == Opcode::kLdur || insn.opcode == Opcode::kLdurb ||
+                          insn.opcode == Opcode::kLdurh || insn.opcode == Opcode::kLdursb ||
+                          insn.opcode == Opcode::kLdursh || insn.opcode == Opcode::kLdursw;
+        const bool pair = insn.opcode == Opcode::kLdp || insn.opcode == Opcode::kStp ||
+                          insn.opcode == Opcode::kLdpsw || insn.access_count == 2;
+        int mem_index = -1;
+        for (unsigned i = 0; i < n; i++) {
+            if (is_mem(insn, i)) {
+                mem_index = static_cast<int>(i);
+                break;
+            }
+        }
+        uint64_t addr = 0;
+        RegRef base_reg;
+        if (mem_index >= 0) {
+            const Operand &mem = op(insn, static_cast<unsigned>(mem_index));
+            base_reg = mem.base;
+            addr = mem_addr(mem);
+        } else {
+            addr = op(insn, n - 1).imm;
+        }
+        unsigned size = insn.access_width;
+        if (size == 0)
+            size = is_reg(insn, 0) && op(insn, 0).reg.width == 32 ? 4 : 8;
+        auto load_one = [&](unsigned reg_index, uint64_t address) -> bool {
+            uint64_t value = 0;
+            if (!read_data(address, size, &value))
+                return false;
+            switch (insn.opcode) {
+            case Opcode::kLdrsb:
+            case Opcode::kLdursb:
+                value = sext(value & 0xff, 8);
+                break;
+            case Opcode::kLdrsh:
+            case Opcode::kLdursh:
+                value = sext(value & 0xffff, 16);
+                break;
+            case Opcode::kLdrsw:
+            case Opcode::kLdursw:
+                value = sext(value & 0xffffffffULL, 32);
+                break;
+            case Opcode::kLdpsw:
+                value = sext(value & 0xffffffffULL, 32);
+                break;
+            default:
+                break;
+            }
+            write_reg(op(insn, reg_index).reg, value);
+            return true;
+        };
+        if (load) {
+            if (!load_one(0, addr)) {
+                *pc_written = true;
+                return true;
+            }
+            if (pair && !load_one(1, addr + size)) {
+                *pc_written = true;
+                return true;
+            }
+        } else {
+            const uint64_t v0 = read(0);
+            xlt_excl_invalidate(addr, size);
+            write_data(addr, size, v0);
+            if (regs->pc != cur_pc && has_exception) {
+                *pc_written = true;
+                return true;
+            }
+            if (pair) {
+                const uint64_t v1 = read(1);
+                xlt_excl_invalidate(addr + size, size);
+                write_data(addr + size, size, v1);
+            }
+        }
+        if (base_reg.valid() && insn.writeback) {
+            const uint64_t next = addr + (insn.post_index ? insn.writeback_disp : 0);
+            write_reg(base_reg, next);
+        }
+        return true;
+    }
+
+    case Opcode::kMrs: {
+        const uint32_t reg = op(insn, 1).sysreg;
+        uint64_t value = 0;
+        if (!sysreg_read(reg, &value)) {
+            if (host != nullptr && host->read_sysreg != nullptr)
+                value = host->read_sysreg(host->opaque, reg);
+            else
+                value = 0;
+        }
+        write(0, value);
+        return true;
+    }
+    case Opcode::kMsr: {
+        const Operand &first = op(insn, 0);
+        if (first.kind == OperandKind::kPstate) {
+            pstate_write(first.pstate, op(insn, 1).imm);
+            return true;
+        }
+        const uint32_t reg = first.sysreg;
+        const uint64_t value = is_reg(insn, 1) ? read(1) : op(insn, 1).imm;
+        if (!sysreg_write(reg, value) && host != nullptr && host->write_sysreg != nullptr)
+            host->write_sysreg(host->opaque, reg, value);
+        return true;
+    }
+    case Opcode::kHlt:
+        if (host != nullptr && host->semihost != nullptr)
+            host->semihost(host->opaque, regs);
+        return true;
+    case Opcode::kHvc:
+    case Opcode::kSmc: {
+        const uint32_t hv_imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0);
+        if (std::getenv("XLT_HVC_LOG") != nullptr) {
+            static unsigned long long hvc_no = 0;
+            std::fprintf(stderr,
+                         "xlt: HVC #%llu %s imm=0x%04x pc=%016llx el=%u pstate=%08x "
+                         "x0=%016llx x1=%016llx x2=%016llx x3=%016llx x4=%016llx x5=%016llx "
+                         "x6=%016llx x7=%016llx lr=%016llx\n",
+                         hvc_no++, insn.opcode == Opcode::kSmc ? "smc" : "hvc", hv_imm,
+                         (unsigned long long)insn.pc, current_el(), (unsigned)pstate,
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                         (unsigned long long)regs->x[4], (unsigned long long)regs->x[5],
+                         (unsigned long long)regs->x[6], (unsigned long long)regs->x[7],
+                         (unsigned long long)regs->x[30]);
+        }
+        /* M1.5c: one decoder for the JIT and the interpreter: Apple GXF/GENTER immediates,
+         * the host conduit and the engine's own PSCI implementation. */
+        const int verdict = owner->handle_hypercall(regs, hv_imm, insn.pc,
+                                                    insn.opcode == Opcode::kSmc);
+        if (verdict < 0) {
+            return false;
+        }
+        *pc_written = true;
+        return true;
+    }
+    case Opcode::kEret:
+        eret();
+        *pc_written = true;
+        return true;
+    case Opcode::kAt: {
+        /* AT performs a stage-1 translation for the requested regime and reports the
+         * result in PAR_EL1; a fault is reported only through PAR and never raises a
+         * synchronous exception.  S12E1* are identical to S1E1* here because the
+         * engine models no stage-2 translation (HCR_EL2.VM == 0). */
+        const unsigned sel = insn.at_op;
+        const bool write = (sel & 1u) != 0;
+        const bool as_el0 = (sel == 2u || sel == 3u);
+        const uint64_t va = read(1);
+        uint64_t pa = 0;
+        uint32_t fsc = 0;
+        WalkExtra extra;
+        const bool ok = translate(va, write, false, &pa, &fsc, as_el0 ? 1 : 0, &extra, false);
+        if (ok) {
+            /* Device and Normal-NC memory is always Outer Shareable in PAR_EL1; the
+             * attribute byte comes from the MAIR entry selected by the descriptor. */
+            uint32_t sh = extra.sh & 3u;
+            if ((extra.attrs & 0xf0u) == 0 || extra.attrs == 0x44u || extra.attrs == 0x40u)
+                sh = 2;
+            par_el1 = (1ULL << 11) | (pa & ~0xfffULL) | (1ULL << 9) |
+                      (static_cast<uint64_t>(extra.attrs) << 56) |
+                      (static_cast<uint64_t>(sh) << 7);
+        } else {
+            par_el1 = (1ULL << 11) | 1ULL | (static_cast<uint64_t>(fsc & 0x3fu) << 1);
+        }
+        return true;
+    }
+    case Opcode::kTlbi:
+    case Opcode::kDc:
+    case Opcode::kIc:
+        /* dc zva is architecturally a 64-byte zeroing store; firmware relies on
+         * it to clear page tables and pool memory. Other cache maintenance
+         * operations are no-ops for the single-vCPU interpreter. */
+        if (insn.opcode == Opcode::kDc && (insn.raw & 0xffffffe0u) == 0xd50b7420u) {
+            /* Capstone exposes the operation (zva) as operand 0 and the address
+             * register as operand 1. Read the register operand, not the SYS
+             * immediate, or we zero address zero. */
+            int addr_index = -1;
+            for (unsigned i = 0; i < n; i++) {
+                if (op(insn, i).kind == OperandKind::kReg) {
+                    addr_index = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (addr_index < 0)
+                return false;
+            /* DC ZVA operates on the cache line containing the VA (64-byte
+             * lines here), not on the unaligned address itself. */
+            const uint64_t addr = read(static_cast<unsigned>(addr_index)) & ~63ULL;
+            for (unsigned off = 0; off < 64; off += 8) {
+                if (!write_data(addr + off, 8, 0)) {
+                    *pc_written = true;
+                    return true;
+                }
+            }
+        }
+        if (insn.opcode == Opcode::kIc) {
+            if ((insn.raw & 0xffffffe0u) == 0xd50b7520u) {
+                const uint32_t rt = insn.raw & 0x1fu;
+                const uint64_t va = rt == 31u ? 0ULL : regs->x[rt];
+                (void)ic_ivau(va);
+            } else {
+                (void)ic_iallu();
+            }
+        }
+        if (insn.opcode == Opcode::kTlbi)
+            tlbi_op(insn.raw);
+        return true;
+    case Opcode::kSvc: {
+        const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;
+        if (std::getenv("XLT_SVC_TRACE") != nullptr && current_el() == 0) {
+            const uint64_t scno = regs->x[16];
+            if (scno == 294u || scno == 536u) {
+                svc_trace = true;
+                svc_trace_pending = true;
+                svc_trace_no = scno;
+                svc_trace_x0_in = regs->x[0];
+                svc_trace_ttbr0 = ttbr0;
+                std::fprintf(stderr,
+                             "xlt: SVC-ENTRY svc=0x%llx x0=0x%llx elr=0x%llx ttbr0=0x%llx\n",
+                             (unsigned long long)scno, (unsigned long long)regs->x[0],
+                             (unsigned long long)(cur_pc + 4), (unsigned long long)ttbr0);
+            }
+        }
+        take_exception(0x15, imm, cur_pc + 4, 0, false);
+        *pc_written = true;
+        return true;
+    }
+    case Opcode::kBrk: {
+        const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;
+        take_exception(0x3c, imm, cur_pc + 4, 0, false);
+        *pc_written = true;
+        return true;
+    }
+
+    case Opcode::kUnsupported:
+    default:
+        return false;
+    }
+}
+
+} // namespace xlt

@@ -1,0 +1,306 @@
+From cee8e1b4659a2761696d3e538fa0807c59d1a081 Mon Sep 17 00:00:00 2001
+From: lshan99q <lshan99q@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:38:13 +0800
+Subject: [PATCH] hw/arm: run the xlt machine as cooperative 4-vCPU SMP
+
+The xlt accelerator modelled a single guest vCPU: PSCI CPU_ON always
+returned INVALID_PARAMETERS, the device tree described one CPU, and the
+GIC redistributor window was a single frame, so EDK2 and any payload
+stayed uniprocessor on -M xlt -smp 4.
+
+Model up to four vCPUs cooperatively on the one existing guest thread.
+Each vCPU owns its CpuRegs, its AArch64 system registers, its GIC
+redistributor frame and its timers, while the page-translation cache, the
+compiled block cache and the IC invalidation index stay process-wide.
+xltm_guest_run() round-robins 20,000-instruction slices and honours
+per-vCPU HALT, WFI and PSCI CPU_OFF.
+
+PSCI CPU_ON resets the target vCPU to EL1h at the requested entry point
+and reports ALREADY_ON / INVALID_PARAMETERS like arm,psci-1.0;
+AFFINITY_INFO reports on, off or invalid; CPU_OFF parks the caller and
+returns 0.  The device tree gains cpu@0..N-1 with enable-method = "psci"
+and an interrupt-controller reg that covers one redistributor frame per
+vCPU; the GIC reports CPUNumber = ncpus-1 in GICD_TYPER, lets the BSP
+read a foreign frame's TYPER so firmware can enumerate the frames, and
+routes SGI target lists across vCPUs.  A guest WFI now yields the slice
+instead of sleeping, so an idle vCPU does not stall its siblings.
+
+Verified with EDK2: -smp 4 boots the firmware shell and reaches an
+800x600 ramfb console; -smp 1 keeps the previous single-CPU behaviour.
+---
+ hw/arm/xltm.c | 149 ++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 126 insertions(+), 23 deletions(-)
+
+diff --git a/hw/arm/xltm.c b/hw/arm/xltm.c
+index e9ec9bfa4..065ca0e96 100644
+--- a/hw/arm/xltm.c
++++ b/hw/arm/xltm.c
+@@ -51,6 +51,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(XltMachineState, XLT_MACHINE)
+ #define XLT_VIRTIO_SIZE 0x200ULL
+ #define XLT_VIRTIO_COUNT 32
+ #define XLT_VIRTIO_IRQ_BASE 16
++#define XLT_MAX_CPUS 4
++#define XLT_SLICE_INSNS 20000ULL
+ #define XLT_STACK_SIZE (8ULL * MiB)
+ #define XLT_DTB_LIMIT (512ULL * KiB)
+ 
+@@ -79,6 +81,16 @@ typedef struct ArmSysRegs {
+     uint64_t current_el;
+ } ArmSysRegs;
+ 
++/* One guest CPU. With the cooperative scheduler every vCPU shares the host thread, so the
++ * architectural register file and the sysreg mirror are kept per CPU. */
++typedef struct XltCpu {
++    xlt_cpu_regs regs;
++    ArmSysRegs sysregs;
++    bool present;
++    bool on;
++    bool off;
++} XltCpu;
++
+ struct XltMachineState {
+     MachineState parent;
+ 
+@@ -97,9 +109,10 @@ struct XltMachineState {
+ 
+     xlt_host_ops ops;
+     xlt_engine *engine;
+-    xlt_cpu_regs regs;
++    XltCpu cpus[XLT_MAX_CPUS];
++    unsigned ncpus;
++    unsigned cur_cpu;
+     uint64_t entry;
+-    ArmSysRegs sysregs;
+     Chardev *serial;
+     bool guest_started;
+ };
+@@ -142,7 +155,7 @@ static void xltm_write_mem(void *opaque, uint64_t addr, uint64_t value, unsigned
+ static uint64_t xltm_read_sysreg(void *opaque, uint32_t reg)
+ {
+     XltMachineState *s = opaque;
+-    const ArmSysRegs *r = &s->sysregs;
++    const ArmSysRegs *r = &s->cpus[s->cur_cpu].sysregs;
+ 
+     switch (reg) {
+     case 0xc080: return r->sctlr;
+@@ -198,7 +211,7 @@ static uint64_t xltm_read_sysreg(void *opaque, uint32_t reg)
+ static void xltm_write_sysreg(void *opaque, uint32_t reg, uint64_t value)
+ {
+     XltMachineState *s = opaque;
+-    ArmSysRegs *r = &s->sysregs;
++    ArmSysRegs *r = &s->cpus[s->cur_cpu].sysregs;
+ 
+     switch (reg) {
+     case 0xc080: r->sctlr = value; break;
+@@ -270,8 +283,35 @@ static void xltm_semihost(void *opaque, xlt_cpu_regs *regs)
+     xltm_fatal(s, "unsupported semihosting operation", 71);
+ }
+ 
++static void xltm_psci_cpu_on(XltMachineState *s, xlt_cpu_regs *regs)
++{
++    const uint64_t mpidr = regs->x[1];
++    const uint64_t entry = regs->x[2];
++    const uint64_t context = regs->x[3];
++    const unsigned target = (unsigned)(mpidr & 0xffu);
++    int64_t ret = -2; /* PSCI_INVALID_PARAMETERS */
++
++    if ((mpidr & ~0xffULL) == 0 && target < s->ncpus && target != s->cur_cpu) {
++        XltCpu *cpu = &s->cpus[target];
++
++        if (cpu->on && !cpu->off) {
++            ret = -4; /* PSCI_ALREADY_ON */
++        } else if (xlt_engine_reset_vcpu(s->engine, target) == 0) {
++            memset(&cpu->regs, 0, sizeof(cpu->regs));
++            memset(&cpu->sysregs, 0, sizeof(cpu->sysregs));
++            cpu->regs.pc = entry;
++            cpu->regs.x[0] = context;
++            cpu->on = true;
++            cpu->off = false;
++            ret = 0;
++        }
++    }
++    regs->x[0] = (uint64_t)ret;
++}
++
+ static void xltm_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
+ {
++    XltMachineState *s = opaque;
+     const uint64_t fn = regs->x[0];
+     int64_t ret = -1;
+ 
+@@ -284,6 +324,9 @@ static void xltm_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
+     case 0x8400000A: /* PSCI_FEATURES */
+         switch (regs->x[1]) {
+         case 0x84000000:
++        case 0x84000002:
++        case 0x84000003:
++        case 0x84000004:
+         case 0x84000008:
+         case 0x84000009:
+         case 0x8400000A:
+@@ -300,16 +343,27 @@ static void xltm_hvc(void *opaque, xlt_cpu_regs *regs, uint32_t imm)
+     case 0xC4000001: /* CPU_SUSPEND */
+         ret = -1;
+         break;
+-    case 0x84000002: /* CPU_OFF */
+-        ret = -1;
++    case 0x84000002: /* CPU_OFF: park the calling vCPU until the next block boundary */
++        ret = xlt_engine_stop_vcpu(s->engine, s->cur_cpu) == 0 ? 0 : -1;
+         break;
+     case 0x84000003: /* CPU_ON (32-bit) */
+     case 0xC4000003: /* CPU_ON */
+-        ret = regs->x[1] == 0 ? -4 : -2;
+-        break;
++        xltm_psci_cpu_on(s, regs);
++        return;
+     case 0x84000004: /* AFFINITY_INFO (32-bit) */
+     case 0xC4000004: /* AFFINITY_INFO */
+-        ret = (regs->x[1] == 0 && regs->x[2] == 0) ? 0 : -2;
++        {
++            const uint64_t mpidr = regs->x[1];
++            const unsigned target = (unsigned)(mpidr & 0xffu);
++
++            if ((mpidr & ~0xffULL) != 0 || target >= s->ncpus) {
++                ret = -2;
++            } else if (target == s->cur_cpu) {
++                ret = 0;
++            } else {
++                ret = (s->cpus[target].on && !s->cpus[target].off) ? 0 : 1;
++            }
++        }
+         break;
+     case 0x84000006: /* MIGRATE_INFO_TYPE */
+         ret = 2;
+@@ -334,11 +388,44 @@ static void xltm_guest_run(void *opaque)
+     XltMachineState *s = opaque;
+     char error[512] = { 0 };
+ 
+-    if (xlt_engine_run(s->engine, &s->regs, 0, error, sizeof(error)) != 0) {
+-        xltm_fatal(s, error[0] ? error : "engine run failed", 70);
++    /*
++     * Cooperative round-robin scheduling: every started vCPU gets a bounded
++     * instruction slice on this one host thread.  A vCPU that parks in WFI, is
++     * powered off, or has not been started by PSCI CPU_ON is skipped; when no
++     * vCPU can make progress the thread idles so the device model can inject an
++     * interrupt or run the main loop.
++     */
++    for (;;) {
++        bool runnable = false;
++        bool all_idle = true;
++
++        for (unsigned i = 0; i < s->ncpus; i++) {
++            XltCpu *cpu = &s->cpus[i];
++            int reason = 0;
++
++            if (!cpu->present || !cpu->on || cpu->off) {
++                continue;
++            }
++            runnable = true;
++            s->cur_cpu = i;
++            if (xlt_engine_run_vcpu(s->engine, i, XLT_SLICE_INSNS, &reason, error,
++                                    sizeof(error)) != 0) {
++                xltm_fatal(s, error[0] ? error : "engine run failed", 70);
++            }
++            if (cpu->regs.halted) {
++                fflush(NULL);
++                exit((int)cpu->regs.exit_code);
++            }
++            if (reason == 3) { /* PSCI CPU_OFF: the engine stopped at a block boundary */
++                cpu->off = true;
++            } else if (reason != 2) { /* not a WFI stall */
++                all_idle = false;
++            }
++        }
++        if (!runnable || all_idle) {
++            g_usleep(200);
++        }
+     }
+-    fflush(NULL);
+-    exit((int)s->regs.exit_code);
+ }
+ 
+ static void xltm_pl011_irq_handler(void *opaque, int n, int level)
+@@ -463,12 +550,13 @@ static void xltm_build_fdt(XltMachineState *s)
+     qemu_fdt_add_subnode(fdt, "/cpus");
+     qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
+     qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
+-    for (int i = 0; i < MACHINE(s)->smp.cpus; i++) {
+-        char *cpu = g_strdup_printf("/cpus/cpu@%d", i);
++    for (unsigned n = 0; n < s->ncpus; n++) {
++        char *cpu = g_strdup_printf("/cpus/cpu@%u", n);
+         qemu_fdt_add_subnode(fdt, cpu);
+         qemu_fdt_setprop_string(fdt, cpu, "device_type", "cpu");
+         qemu_fdt_setprop_string(fdt, cpu, "compatible", "arm,cortex-a76");
+-        qemu_fdt_setprop_cell(fdt, cpu, "reg", i);
++        qemu_fdt_setprop_cell(fdt, cpu, "reg", n);
++        qemu_fdt_setprop_string(fdt, cpu, "enable-method", "psci");
+         g_free(cpu);
+     }
+ 
+@@ -489,7 +577,7 @@ static void xltm_build_fdt(XltMachineState *s)
+     qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#size-cells", 2);
+     qemu_fdt_setprop_sized_cells(fdt, "/intc@8000000", "reg",
+                                  2, XLT_GIC_DIST_BASE, 2, 0x10000,
+-                                 2, XLT_GIC_REDIST_BASE, 2, 0x20000);
++                                 2, XLT_GIC_REDIST_BASE, 2, 0x20000ULL * s->ncpus);
+     qemu_fdt_setprop_cell(fdt, "/intc@8000000", "#redistributor-regions", 1);
+     qemu_fdt_setprop_cell(fdt, "/intc@8000000", "phandle", gic_phandle);
+ 
+@@ -635,8 +723,13 @@ static void xltm_init(MachineState *machine)
+         }
+     }
+ 
+-    s->sysregs.current_el = 4;
+-    memset(&s->regs, 0, sizeof(s->regs));
++    s->ncpus = MIN((unsigned)machine->smp.cpus, (unsigned)XLT_MAX_CPUS);
++    s->cur_cpu = 0;
++    for (unsigned i = 0; i < s->ncpus; i++) {
++        s->cpus[i].present = true;
++        s->cpus[i].sysregs.current_el = 4;
++        memset(&s->cpus[i].regs, 0, sizeof(s->cpus[i].regs));
++    }
+ 
+     if (machine->kernel_filename != NULL) {
+         if (blk0 != NULL || blk1 != NULL) {
+@@ -654,8 +747,8 @@ static void xltm_init(MachineState *machine)
+         }
+         s->entry = entry;
+         s->firmware_mode = false;
+-        s->regs.pc = entry;
+-        s->regs.sp = (s->ram_end - XLT_STACK_SIZE) & ~0xFULL;
++        s->cpus[0].regs.pc = entry;
++        s->cpus[0].regs.sp = (s->ram_end - XLT_STACK_SIZE) & ~0xFULL;
+     } else {
+         if (blk0 == NULL) {
+             error_report("xlt: -kernel <elf> is required for fixture mode; "
+@@ -664,8 +757,8 @@ static void xltm_init(MachineState *machine)
+         }
+         s->entry = 0;
+         s->firmware_mode = true;
+-        s->regs.pc = 0;
+-        s->regs.sp = (s->ram_end - XLT_STACK_SIZE) & ~0xFULL;
++        s->cpus[0].regs.pc = 0;
++        s->cpus[0].regs.sp = (s->ram_end - XLT_STACK_SIZE) & ~0xFULL;
+     }
+ 
+     s->ops = (xlt_host_ops){
+@@ -689,6 +782,16 @@ static void xltm_init(MachineState *machine)
+         exit(1);
+     }
+ 
++    /* Register every vCPU up front so the engine's index space matches the PSCI
++     * affinity (Aff0) the guest uses in CPU_ON/AFFINITY_INFO. */
++    for (unsigned i = 0; i < s->ncpus; i++) {
++        if (xlt_engine_add_vcpu(s->engine, &s->cpus[i].regs) != (int)i) {
++            error_report("xlt: cannot register vCPU %u", i);
++            exit(1);
++        }
++    }
++    s->cpus[0].on = true;
++
+     if (s->firmware_mode) {
+         xltm_build_fdt(s);
+     }
+-- 
+2.51.0
+

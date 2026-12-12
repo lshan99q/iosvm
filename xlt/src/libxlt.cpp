@@ -1,0 +1,1960 @@
+// SPDX-License-Identifier: MIT
+/*
+ * libxlt.cpp — host-neutral engine core, host callback trampolines and
+ * dispatcher.
+ *
+ * The generated code calls the fixed C symbols below. Each one forwards to the
+ * HostOps table installed by the embedding host. This keeps the engine free of
+ * stdio, QEMU and loader dependencies while preserving the M1 fast path through
+ * a host RAM pointer.
+ */
+#include "libxlt.h"
+#include "sampling.h"
+
+#include "jit.h"
+#include "p2.h"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace xlt
+{
+
+namespace
+{
+
+const HostOps *g_host = nullptr;
+
+/* M1.5a: process-wide diagnostic halt. Only the standalone CLI (SIGTERM/SIGINT handler) and
+ * tests reach it. The QEMU accelerator never installs a handler and never calls
+ * xlt_request_halt(), so a QEMU kick (SIG_IPI == SIGUSR1) can no longer stop a guest, and the
+ * per-engine flag on LibXlt keeps AP and SEP from halting each other. */
+std::atomic<int> g_halt_requested{0};
+
+/* SIGTERM/SIGINT only: SIGUSR1 is QEMU's SIG_IPI and must stay untouched. */
+extern "C" void xlt_halt_signal_handler(int /*sig*/)
+{
+    g_halt_requested.store(1, std::memory_order_relaxed);
+}
+
+/* Installed once per process, and only when the host does not own signals. The old
+ * SignalHaltGuard ran per slice and also claimed SIGUSR1, which turned every QEMU vCPU kick
+ * into "halt the guest" for every engine in the process. */
+void install_halt_signal_handlers()
+{
+    static bool installed = false;
+    if (installed) {
+        return;
+    }
+    installed = true;
+    struct sigaction sa{};
+    sa.sa_handler = xlt_halt_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+}
+
+uint64_t now_ns()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+/* M1.4a: a PC may execute from any RAM region the host marked executable, from pflash, or
+ * from the legacy single window. Regions keep data-only windows (exec == false) out of the
+ * instruction stream, which is what makes a stray branch into them a clean "bad PC" error
+ * instead of a decode of arbitrary bytes. */
+bool executable_pc(uint64_t pc, const HostOps *ops)
+{
+    /* Pflash window used by the QEMU pflash pair. */
+    if (pc < 64ULL * 1024 * 1024) {
+        return true;
+    }
+    if (ops != nullptr && ops->ram_regions != nullptr && ops->ram_region_count != 0) {
+        for (unsigned i = 0; i < ops->ram_region_count; i++) {
+            const HostOps::RamRegion &r = ops->ram_regions[i];
+            if (r.host != nullptr && r.exec && pc - r.base < r.size) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const uint64_t ram_base = ops != nullptr ? ops->ram_base : 0;
+    const uint64_t ram_size = ops != nullptr ? ops->ram_size : 0;
+    return pc >= ram_base && pc - ram_base < ram_size;
+}
+
+/* HALT-SET-* diagnostics: opt-in. Under QEMU every vCPU kick used to print one. */
+bool halt_diag()
+{
+    static const bool enabled = std::getenv("XLT_HALT_DIAG") != nullptr;
+    return enabled;
+}
+
+std::string hex_value(uint64_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    char buffer[19];
+    buffer[0] = '0';
+    buffer[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        buffer[2 + i] = digits[(value >> (60 - i * 4)) & 0xf];
+    }
+    buffer[18] = '\0';
+    return std::string(buffer);
+}
+
+[[noreturn]] void host_fatal(const std::string &message, int exit_code)
+{
+    if (g_host != nullptr && g_host->fatal != nullptr) {
+        g_host->fatal(g_host->opaque, message.c_str(), exit_code);
+    }
+    std::_Exit(exit_code);
+}
+
+} // namespace
+
+void set_host_ops(const HostOps *ops)
+{
+    g_host = ops;
+}
+
+const HostOps *host_ops()
+{
+    return g_host;
+}
+
+void request_halt()
+{
+    g_halt_requested.store(1, std::memory_order_relaxed);
+}
+
+bool halt_requested()
+{
+    return g_halt_requested.load(std::memory_order_relaxed) != 0;
+}
+
+} // namespace xlt
+
+/* Flat (MMU-off) blocks reach the host only through the machine's device windows. Any other
+ * address is a guest data abort: the translation unit (*pa = va when SCTLR.M is clear) must
+ * never hand an arbitrary address to the host address space. */
+extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc)
+{
+    uint64_t p2_value = 0;
+    /* Another RAM region (M1.4a): the block's inline fast path is bounded by its own region,
+     * so cross-region accesses land here and resolve against the host's region table. */
+    if (xlt::p2_ram_read(addr, static_cast<unsigned>(size), &p2_value))
+        return p2_value;
+    if (xlt::p2_mmio_read(addr, static_cast<unsigned>(size), &p2_value))
+        return p2_value;
+    if (xlt::p2_device_window(addr, static_cast<unsigned>(size))) {
+        const xlt::HostOps *ops = xlt::host_ops();
+        if (ops == nullptr || ops->read_mem == nullptr) {
+            xlt::host_fatal("xlt: unsupported guest MMIO read at " + xlt::hex_value(addr), 70);
+        }
+        return ops->read_mem(ops->opaque, addr, static_cast<unsigned>(size));
+    }
+    xlt::p2_flat_data_abort(addr, static_cast<unsigned>(size), pc, false);
+    return 0;
+}
+
+extern "C" uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc)
+{
+    if (xlt::p2_ram_write(addr, static_cast<unsigned>(size), value))
+        return 0;
+    if (xlt::p2_mmio_write(addr, static_cast<unsigned>(size), value))
+        return 0;
+    if (xlt::p2_device_window(addr, static_cast<unsigned>(size))) {
+        const xlt::HostOps *ops = xlt::host_ops();
+        if (ops == nullptr || ops->write_mem == nullptr) {
+            xlt::host_fatal("xlt: unsupported guest MMIO write at " + xlt::hex_value(addr), 70);
+        }
+        ops->write_mem(ops->opaque, addr, value, static_cast<unsigned>(size));
+        return 0;
+    }
+    xlt::p2_flat_data_abort(addr, static_cast<unsigned>(size), pc, true);
+    return 1;
+}
+
+/* Lift-time instruction fetch for a region outside RAM (pflash, ROM windows). This runs while
+ * a block is being compiled, so it must never record a guest fault: return 0 and let the
+ * decoder reject the region instead. */
+extern "C" uint64_t xlt_host_probe_read(uint64_t addr, uint64_t size)
+{
+    if (!xlt::p2_device_window(addr, static_cast<unsigned>(size)))
+        return 0;
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops == nullptr || ops->read_mem == nullptr)
+        return 0;
+    return ops->read_mem(ops->opaque, addr, static_cast<unsigned>(size));
+}
+
+/* Generated code checks this right after a host trampoline: a recorded data abort means the
+ * block must hand control back so the dispatcher can raise the guest exception. */
+extern "C" uint32_t xlt_flat_faulted(void)
+{
+    return xlt::p2_has_pending_fault() ? 1u : 0u;
+}
+
+extern "C" uint64_t xlt_sysreg_read(uint32_t reg)
+{
+    uint64_t value = 0;
+    if (xlt::p2_sysreg_read(reg, &value)) {
+        return value;
+    }
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops == nullptr || ops->read_sysreg == nullptr) {
+        return 0;
+    }
+    return ops->read_sysreg(ops->opaque, reg);
+}
+
+extern "C" void xlt_sysreg_write(uint32_t reg, uint64_t value)
+{
+    if (xlt::p2_sysreg_write(reg, value)) {
+        return;
+    }
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops != nullptr && ops->write_sysreg != nullptr) {
+        ops->write_sysreg(ops->opaque, reg, value);
+    }
+}
+
+extern "C" void xlt_fpsr_or(uint32_t value)
+{
+    xlt::p2_fpsr_or(value);
+}
+
+extern "C" void xlt_pstate_write(uint32_t pstate, uint64_t immediate)
+{
+    (void)xlt::p2_pstate_write(pstate, immediate);
+}
+
+extern "C" void xlt_sp_write(uint64_t value)
+{
+    xlt::p2_sp_write(value);
+}
+
+namespace {
+/* A JIT block cannot fail its slice through a return value, so the trampoline parks the error
+ * here and LibXlt::run_vcpu turns it into the slice error. */
+bool g_hvc_failed = false;
+std::string g_hvc_error;
+} // namespace
+
+extern "C" uint64_t xlt_hvc(xlt::CpuRegs *regs, uint64_t imm, uint64_t pc)
+{
+    /* M1.5c: the JIT path calls this trampoline directly, so it must be able to consume the
+     * same traps as the interpreter: Apple HVC immediates and PSCI first, then the host. */
+    const int verdict = xlt::p2_hvc_dispatch(regs, static_cast<uint32_t>(imm), pc);
+    if (verdict > 0) {
+        return regs->pc;
+    }
+    if (verdict < 0) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "xlt: unimplemented hypercall imm=0x%x at pc=0x%llx",
+                      static_cast<unsigned>(imm), static_cast<unsigned long long>(pc));
+        g_hvc_error = buf;
+        g_hvc_failed = true;
+        return pc + 4;
+    }
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops == nullptr || ops->hvc == nullptr) {
+        xlt::host_fatal("xlt: unsupported HVC/SMC at pc " + xlt::hex_value(pc), 71);
+    }
+    ops->hvc(ops->opaque, regs, static_cast<uint32_t>(imm));
+    /* A host handler that moved the PC owns the return; otherwise execution falls through. */
+    return regs->pc != pc ? regs->pc : pc + 4;
+}
+
+extern "C" void xlt_semihost(xlt::CpuRegs *regs)
+{
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops != nullptr && ops->semihost != nullptr) {
+        ops->semihost(ops->opaque, regs);
+    }
+}
+
+extern "C" uint64_t xlt_cntvct()
+{
+    const xlt::HostOps *ops = xlt::host_ops();
+    if (ops == nullptr || ops->cntvct == nullptr) {
+        return 0;
+    }
+    return ops->cntvct(ops->opaque);
+}
+
+extern "C" void xlt_bad_mem(uint64_t addr, uint64_t size)
+{
+    (void)size;
+    xlt::host_fatal("xlt: bad guest memory access at " + xlt::hex_value(addr), 70);
+}
+
+extern "C" void xlt_unsupported(uint64_t pc, uint64_t insn)
+{
+    (void)insn;
+    xlt::host_fatal("xlt: unsupported instruction at " + xlt::hex_value(pc), 71);
+}
+
+extern "C" void xlt_at_unsupported(uint64_t pc, uint64_t at_op)
+{
+    static const char *names[] = {"s1e1r", "s1e1w", "s1e0r", "s1e0w",
+                                  "s1e2r", "s1e2w", "s12e1r", "s12e1w",
+                                  "s12e0r", "s12e0w"};
+    const char *name = at_op < 10 ? names[at_op] : "?";
+    xlt::host_fatal("xlt: AT " + std::string(name) + " at " + xlt::hex_value(pc) +
+                        " needs the P2 guest walker (the flat JIT has no exception "
+                        "model); run this code with the P2 engine",
+                    70);
+}
+
+extern "C" void xlt_lse_align_fault(uint64_t pc, uint64_t addr, uint32_t size)
+{
+    /* The flat JIT has no guest exception model, so this is a host-side trap rather than a
+     * synchronous data abort.  The diagnostic carries the architectural ESR bits: EC 0x25
+     * (data abort, same EL) and DFSC 0x21 (alignment fault), matching what the P2 engine
+     * delivers to the guest vector. */
+    xlt::host_fatal("xlt: alignment fault (exclusive or atomic access, ESR 0x96000021) at " +
+                        xlt::hex_value(pc) + " addr=" + xlt::hex_value(addr) + " size=" +
+                        std::to_string(size),
+                    70);
+}
+
+extern "C" void xlt_lse_unsupported(uint64_t pc, uint64_t insn)
+{
+    (void)insn;
+    xlt::host_fatal("xlt: unsupported LSE atomic at " + xlt::hex_value(pc), 72);
+}
+
+extern "C" uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, uint64_t *out_val)
+{
+    uint64_t value = 0;
+    if (!xlt::p2_mmu_slow_ld(addr, size, pc, &value))
+        return 1u;
+    if (out_val != nullptr)
+        *out_val = value;
+    return 0u;
+}
+
+extern "C" uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc)
+{
+    return xlt::p2_mmu_slow_st(addr, size, pc, val) ? 0u : 1u;
+}
+
+extern "C" void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far,
+                                      uint32_t set_far)
+{
+    xlt::p2_record_sync_fault(ec, iss, elr, far, set_far != 0);
+}
+
+extern "C" void xlt_record_align_fault(uint64_t pc, uint64_t addr, uint32_t is_write)
+{
+    xlt::p2_record_align_fault(pc, addr, is_write != 0);
+}
+
+extern "C" void xlt_request_p2_step()
+{
+    xlt::p2_request_step();
+}
+
+extern "C" void xlt_tlbi()
+{
+    xlt::p2_tlbi();
+}
+
+extern "C" void xlt_tlbi_op(uint32_t raw)
+{
+    xlt::p2_tlbi_op(raw);
+}
+
+extern "C" void xlt_ic_invalidate()
+{
+    xlt::p2_ic_invalidate();
+}
+
+extern "C" uint32_t xlt_ic_ivau(uint64_t va)
+{
+    return xlt::p2_ic_ivau(va);
+}
+
+extern "C" void xlt_mmu_excl_reserve(uint64_t va, uint32_t size)
+{
+    xlt::p2_mmu_excl_reserve(va, size);
+}
+
+extern "C" uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size)
+{
+    return xlt::p2_mmu_excl_claim(va, size);
+}
+
+extern "C" uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size)
+{
+    return xlt::p2_mmu_excl_claim_pair(va, size);
+}
+
+namespace xlt
+{
+
+/* P3.2 keyed block cache, shared by every vCPU and persisted across scheduling slices. */
+struct BlockKey {
+    uint64_t va = std::numeric_limits<uint64_t>::max();
+    uint64_t pa = 0;
+    uint64_t code_epoch = 0;
+    uint8_t mmu_mode = 0xffu;
+    /* vCPU identity: a block's baked SoftTLB/TLB-epoch references are only meaningful for the
+     * vCPU that compiled it, so blocks are never reused across vCPUs until the engine gains a
+     * per-vCPU TLB base. */
+    uint32_t cpu = 0xffffffffu;
+    bool operator==(const BlockKey &o) const noexcept
+    {
+        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && mmu_mode == o.mmu_mode &&
+               cpu == o.cpu;
+    }
+};
+struct BlockKeyHash {
+    size_t operator()(const BlockKey &k) const noexcept
+    {
+        uint64_t h = k.va ^ (k.pa * 0x9e3779b97f4a7c15ULL);
+        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (static_cast<uint64_t>(k.mmu_mode) << 56) ^
+             (static_cast<uint64_t>(k.cpu) << 48);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return static_cast<size_t>(h);
+    }
+};
+struct CachedBlock {
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+    uint32_t exec_count = 0;
+    uint8_t tier = 0;
+};
+struct L1Slot {
+    BlockKey key{};
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+    uint32_t exec_count = 0;
+    uint8_t tier = 0;
+};
+
+struct MmuCache {
+    std::vector<L1Slot> l1;
+    std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
+    std::unordered_map<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
+    std::unordered_set<uint64_t> seen_vas;
+    std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
+    uint64_t orphan_evictions = 0;
+    uint64_t reclaimed_epoch = 0;
+    uint64_t chain_gen = 1;
+    uint64_t chain_last_cepoch = 0;
+    uint64_t chain_last_tlb_epoch = 0;
+    uint8_t chain_last_mode = 0;
+    unsigned fault_streak = 0;
+    bool started = false;
+
+    MmuCache() : l1(1u << 14) {}
+};
+
+struct LibXlt::Impl {
+    HostOps host;
+    /* M1.4a: the RAM region a block is compiled against. `baked` means the host pointer is an
+     * immediate in generated code (region table path) and the block must not read
+     * xlt_sym_ram; the legacy single window keeps the runtime symbol so its behaviour is
+     * bit-identical. */
+    struct RamMap {
+        uint8_t *host = nullptr;
+        uint64_t base = 0;
+        uint64_t size = 0;
+        bool baked = false;
+    };
+    RamMap ram_map_for(uint64_t pc) const
+    {
+        if (host.ram_regions != nullptr && host.ram_region_count != 0) {
+            for (unsigned i = 0; i < host.ram_region_count; i++) {
+                const HostOps::RamRegion &r = host.ram_regions[i];
+                if (r.host != nullptr && pc - r.base < r.size) {
+                    return {r.host, r.base, r.size, true};
+                }
+            }
+        }
+        return {host.ram, host.ram_base, host.ram_size, false};
+    }
+    std::unique_ptr<Jit> jit;
+    std::unique_ptr<JitTlbState> soft_tlb;
+    std::unique_ptr<JitChainState> chain_state;
+    struct Vcpu {
+        CpuRegs *regs = nullptr;
+        std::unique_ptr<P2Engine> p2;
+        /* M1.5a: a host kick wakes this vCPU from a WFI/WFE slice end. Never a halt. */
+        std::atomic<int> kick_pending{0};
+        /* M1.5c: PSCI power state. The boot CPU is ON; the others are OFF until CPU_ON. */
+        bool on = false;
+    };
+    std::vector<std::unique_ptr<Vcpu>> vcpus;
+
+    /* M1.5c: cooperative PSCI hooks. A host that does not provide its own callbacks (the CLI
+     * and the engine tests) gets real CPU_ON semantics inside the process: the target vCPU is
+     * reset to the PSCI entry state and marked on, and its next run_vcpu() slice starts at
+     * the entry point with x0 = context_id. */
+    static int psci_cpu_on_hook(unsigned cpu, uint64_t entry, uint64_t context, void *opaque)
+    {
+        auto *impl = static_cast<Impl *>(opaque);
+        if (impl == nullptr || cpu >= impl->vcpus.size())
+            return -6; /* PSCI_NOT_PRESENT */
+        Vcpu &vc = *impl->vcpus[cpu];
+        if (vc.on)
+            return -3; /* PSCI_ALREADY_ON */
+        if (vc.p2 != nullptr) {
+            vc.p2->reset_for_cpu_on();
+            vc.p2->set_slice_mode(true);
+        }
+        vc.regs->pc = entry;
+        vc.regs->x[0] = context;
+        vc.regs->halted = 0;
+        vc.regs->exit_code = 0;
+        vc.on = true;
+        return 0;
+    }
+
+    static int psci_affinity_hook(unsigned cpu, void *opaque)
+    {
+        auto *impl = static_cast<Impl *>(opaque);
+        if (impl == nullptr || cpu >= impl->vcpus.size())
+            return 1; /* OFF */
+        return impl->vcpus[cpu]->on ? 0 : 1;
+    }
+    P2Engine *p2 = nullptr; /* current vCPU's engine (non-owning) */
+    /* Per-engine halt flag: AP and SEP live in one process and must not stop each other. */
+    std::atomic<int> halt_requested{0};
+    std::unique_ptr<MmuCache> mmu_cache;
+    bool run_started = false;
+    bool jit_ready = false;
+    uint64_t slice_end = 0;
+    Stats stats;
+    CodeCacheStats cache_stats;
+    uint64_t wall_ns_value = 0;
+    uint64_t translate_ns_value = 0;
+    uint64_t opt_jit_ns_value = 0;
+    uint64_t dispatch_count = 0;
+    uint64_t last_pc = 0;
+    /* ENGINE_LOST_PC bookkeeping: when a block hands back no successor (or the
+     * guest stops at XLT_STOP_PC) keep the register state and a short ring of
+     * recent block transitions instead of exiting silently. */
+    struct LostPc {
+        uint64_t events = 0;
+        uint64_t pc = 0;
+        uint64_t next = 0;
+        uint64_t hist_pc[8] = {};
+        uint64_t hist_next[8] = {};
+        unsigned hist_pos = 0;
+        void note(uint64_t p, uint64_t n)
+        {
+            hist_pc[hist_pos] = p;
+            hist_next[hist_pos] = n;
+            hist_pos = (hist_pos + 1) & 7u;
+        }
+    } lost_pc;
+
+    void report_lost_pc(const char *reason, uint64_t pc, uint64_t next, const CpuRegs *regs)
+    {
+        lost_pc.events++;
+        stats.lost_pc_events++;
+        lost_pc.pc = pc;
+        lost_pc.next = next;
+        std::fprintf(stderr,
+                     "XLT ENGINE_LOST_PC reason=%s pc=%016llx next=%016llx sp=%016llx nzcv=%08x\n",
+                     reason, (unsigned long long)pc, (unsigned long long)next,
+                     (unsigned long long)regs->sp, regs->nzcv);
+        for (unsigned i = 0; i < 31; i += 4) {
+            std::fprintf(stderr, "XLT ENGINE_LOST_PC regs");
+            for (unsigned j = i; j < i + 4 && j < 31; j++)
+                std::fprintf(stderr, " x%u=%016llx", j, (unsigned long long)regs->x[j]);
+            std::fprintf(stderr, "\n");
+        }
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned slot = (lost_pc.hist_pos + i) & 7u;
+            if (lost_pc.hist_pc[slot] == 0 && lost_pc.hist_next[slot] == 0)
+                continue;
+            std::fprintf(stderr,
+                         "XLT ENGINE_LOST_PC hist[%u] pc=%016llx successor=%016llx\n", i,
+                         (unsigned long long)lost_pc.hist_pc[slot],
+                         (unsigned long long)lost_pc.hist_next[slot]);
+        }
+        std::fflush(stderr);
+    }
+
+    uint64_t run_begin_ns = 0;
+    uint64_t prev_emit_lookups = 0;
+    uint64_t prev_emit_chains = 0;
+    uint64_t prev_emit_opt_ns = 0;
+    FILE *stats_fp = nullptr;
+    bool close_stats_fp = false;
+    bool emit_final_stats = false;
+
+    static Impl *active_stats_impl;
+    static bool stats_atexit_registered;
+
+    static void emit_cache_stats(Impl *impl, uint64_t cur_pc, uint64_t now, bool is_final)
+    {
+        if (impl == nullptr || impl->stats_fp == nullptr)
+            return;
+        const CodeCacheStats &cs = impl->cache_stats;
+        const double elapsed_s = static_cast<double>(now - impl->run_begin_ns) / 1e9;
+        const uint64_t stlb_hits = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_hits : 0;
+        const uint64_t stlb_misses = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_misses : 0;
+        const uint64_t stlb_fills = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_fills : 0;
+        const uint64_t stlb_flushes = impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_flushes : 0;
+        const uint64_t stlb_selective =
+            impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_selective : 0;
+        const uint64_t ptw = impl->p2 != nullptr ? impl->p2->ptw_walks() : 0;
+        const uint64_t live = impl->jit != nullptr ? impl->jit->live_modules() : cs.live_modules;
+        const uint64_t reclaimed =
+            impl->jit != nullptr ? impl->jit->reclaimed_modules() : cs.modules_reclaimed;
+        const uint64_t chains =
+            impl->chain_state != nullptr ? impl->chain_state->chained_hops : cs.chained_hops;
+        const uint64_t chain_misses =
+            impl->chain_state != nullptr ? impl->chain_state->chain_misses : cs.chain_misses;
+        const uint64_t chain_gen =
+            impl->chain_state != nullptr ? impl->chain_state->active_epoch_mode : 0;
+        const uint64_t disk_hits =
+            impl->jit != nullptr ? impl->jit->disk_cache_hits() : cs.disk_cache_hits;
+        const uint64_t disk_writes =
+            impl->jit != nullptr ? impl->jit->disk_cache_writes() : cs.disk_cache_writes;
+        const uint64_t d_lookups = cs.lookups - impl->prev_emit_lookups;
+        const uint64_t d_chains = chains - impl->prev_emit_chains;
+        const double d_opt_ms =
+            static_cast<double>(impl->opt_jit_ns_value - impl->prev_emit_opt_ns) / 1e6;
+        impl->prev_emit_lookups = cs.lookups;
+        impl->prev_emit_chains = chains;
+        impl->prev_emit_opt_ns = impl->opt_jit_ns_value;
+        std::fprintf(
+            impl->stats_fp,
+            "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
+            "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
+            "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
+            "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
+            "chain_gen=%llu tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
+            "d_chains=%llu d_opt_ms=%.1f%s\n",
+            elapsed_s, static_cast<unsigned long long>(cur_pc),
+            static_cast<unsigned long long>(cs.lookups),
+            static_cast<unsigned long long>(cs.l1_hits),
+            static_cast<unsigned long long>(cs.l2_hits),
+            static_cast<unsigned long long>(cs.misses),
+            static_cast<unsigned long long>(cs.recompiles),
+            static_cast<unsigned long long>(cs.tier_promotions),
+            static_cast<unsigned long long>(cs.epoch_flushes),
+            static_cast<unsigned long long>(live), static_cast<unsigned long long>(reclaimed),
+            static_cast<unsigned long long>(impl->translate_ns_value),
+            static_cast<unsigned long long>(impl->opt_jit_ns_value),
+            static_cast<unsigned long long>(stlb_hits),
+            static_cast<unsigned long long>(stlb_misses),
+            static_cast<unsigned long long>(stlb_fills),
+            static_cast<unsigned long long>(stlb_flushes),
+            static_cast<unsigned long long>(stlb_selective), static_cast<unsigned long long>(ptw),
+            static_cast<unsigned long long>(cs.p2_steps),
+            static_cast<unsigned long long>(cs.sync_faults),
+            static_cast<unsigned long long>(chains),
+            static_cast<unsigned long long>(chain_misses),
+            static_cast<unsigned long long>(chain_gen),
+            static_cast<unsigned long long>(cs.tier0_blocks),
+            static_cast<unsigned long long>(disk_hits),
+            static_cast<unsigned long long>(disk_writes),
+            static_cast<unsigned long long>(d_lookups), static_cast<unsigned long long>(d_chains),
+            d_opt_ms, is_final ? " final=1" : "");
+        std::fflush(impl->stats_fp);
+    }
+
+    static void emit_at_exit()
+    {
+        Impl *impl = active_stats_impl;
+        if (impl == nullptr || !impl->emit_final_stats)
+            return;
+        impl->emit_final_stats = false;
+        active_stats_impl = nullptr;
+        emit_cache_stats(impl, impl->last_pc, now_ns(), true);
+        if (impl->close_stats_fp && impl->stats_fp != nullptr) {
+            std::fclose(impl->stats_fp);
+            impl->stats_fp = nullptr;
+            impl->close_stats_fp = false;
+        }
+    }
+};
+
+LibXlt::Impl *LibXlt::Impl::active_stats_impl = nullptr;
+bool LibXlt::Impl::stats_atexit_registered = false;
+
+LibXlt::LibXlt(const HostOps &ops) : impl_(std::make_unique<Impl>())
+{
+    impl_->host = ops;
+    set_host_ops(&impl_->host);
+    /* M1.5a: only the standalone CLI owns process signals. A QEMU accelerator kicks vCPU
+     * threads with SIGUSR1 (SIG_IPI); installing any handler there turned a kick into a guest
+     * halt for every engine in the process. */
+    if (!ops.host_owns_signals) {
+        install_halt_signal_handlers();
+    }
+}
+
+LibXlt::~LibXlt()
+{
+    if (Impl::active_stats_impl == impl_.get()) {
+        Impl::active_stats_impl = nullptr;
+    }
+    if (host_ops() == &impl_->host) {
+        set_host_ops(nullptr);
+    }
+}
+
+bool LibXlt::init(std::string *error)
+{
+    if (impl_->jit == nullptr) {
+        impl_->jit = std::make_unique<Jit>();
+    }
+    if (!impl_->jit_ready) {
+        if (!impl_->jit->init(error)) {
+            return false;
+        }
+        impl_->jit_ready = true;
+    }
+    return true;
+}
+
+BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error)
+{
+    const Impl::RamMap map = impl_->ram_map_for(pc);
+    return impl_->jit->get(pc, map.host, map.base, map.size, instruction_count, error,
+                           TranslateOptions{}, map.baked);
+}
+
+int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
+                     bool trace, Stats *stats, std::string *error, int *slice_reason)
+{
+    if (impl_->vcpus.empty()) {
+        if (add_vcpu(regs) < 0) {
+            if (error != nullptr) {
+                *error = "xlt: cannot register vCPU";
+            }
+            return -1;
+        }
+        vcpu_index = 0;
+    }
+    if (vcpu_index >= impl_->vcpus.size()) {
+        if (error != nullptr) {
+            *error = "xlt: bad vCPU index";
+        }
+        return -1;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[vcpu_index];
+    regs = vc.regs;
+    /* In slice mode the per-slice budget is enforced by slice_end so a slice can return
+     * kSliceBudget without being reported as an engine error; the per-call hard limit only
+     * applies to the top-level run(). */
+    const uint64_t max_instructions = slice_reason != nullptr ? 0 : budget_instructions;
+    /* M1.4a: several engines (e.g. an AP engine and a SEP engine) can share one host thread and
+     * interleave slices, while the JIT trampolines and the P2 engine resolve their host through
+     * process-wide state. Republish this engine's host ops and P2 context on every entry. */
+    set_host_ops(&impl_->host);
+    if (impl_->p2 != nullptr) {
+        impl_->p2->make_current();
+    }
+    if (impl_->jit == nullptr) {
+        impl_->jit = std::make_unique<Jit>();
+    }
+    if (!impl_->jit_ready) {
+        /* Jit::init() rebuilds both LLJIT instances and their ThreadSafeContext, which would
+         * orphan every module already registered in the code cache; in slice mode a vCPU
+         * re-enters run_impl thousands of times, so initialise exactly once. */
+        if (!impl_->jit->init(error)) {
+            return -1;
+        }
+        impl_->jit_ready = true;
+    }
+    sampling_init();
+    const bool top_level = !impl_->run_started;
+    if (top_level) {
+        impl_->run_started = true;
+        impl_->stats = Stats{};
+        impl_->cache_stats = CodeCacheStats{};
+        impl_->translate_ns_value = 0;
+        impl_->opt_jit_ns_value = 0;
+        impl_->dispatch_count = 0;
+    }
+
+    struct DCacheEntry {
+        uint64_t pc;
+        BlockFn fn;
+        uint64_t insns;
+        bool mmu;
+    };
+    static DCacheEntry dc[1u << 13];
+    for (auto &entry : dc) {
+        entry.pc = std::numeric_limits<uint64_t>::max();
+        entry.fn = nullptr;
+        entry.insns = 0;
+        entry.mmu = false;
+    }
+
+    if (impl_->soft_tlb == nullptr) {
+        impl_->soft_tlb = std::make_unique<JitTlbState>();
+    } else if (top_level) {
+        /* Reset counters and bump tlb_epoch so prior run's entries are O(1) invalidated
+         * while keeping the JitTlbState address stable for the lifetime of LibXlt. */
+        impl_->soft_tlb->tlb_epoch++;
+        impl_->soft_tlb->tlb_hits = 0;
+        impl_->soft_tlb->tlb_misses = 0;
+        impl_->soft_tlb->tlb_fills = 0;
+        impl_->soft_tlb->tlb_flushes = 0;
+        impl_->soft_tlb->ptw_walks = 0;
+    }
+    if (impl_->chain_state == nullptr) {
+        impl_->chain_state = std::make_unique<JitChainState>();
+        impl_->chain_state->active_epoch_mode = 1;
+    } else if (top_level) {
+        impl_->chain_state->active_epoch_mode++;
+        if (impl_->chain_state->active_epoch_mode == 0)
+            impl_->chain_state->active_epoch_mode = 1;
+        impl_->chain_state->budget = 0;
+        impl_->chain_state->chained_hops = 0;
+        impl_->chain_state->chained_insns = 0;
+        impl_->chain_state->chain_misses = 0;
+    }
+    if (vc.p2 == nullptr) {
+        vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
+        vc.p2->set_cpu(static_cast<unsigned>(vcpu_index),
+                       static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_slice_mode(slice_reason != nullptr);
+    }
+    impl_->p2 = vc.p2.get();
+    impl_->p2->make_current();
+    if (slice_reason != nullptr) {
+        impl_->slice_end = budget_instructions == 0
+                               ? std::numeric_limits<uint64_t>::max()
+                               : impl_->stats.instructions_executed + budget_instructions;
+    }
+
+    uint64_t pc = regs->pc;
+    const uint64_t begin = now_ns();
+    impl_->run_begin_ns = begin;
+    impl_->last_pc = pc;
+    impl_->prev_emit_lookups = 0;
+    impl_->prev_emit_chains = 0;
+    impl_->prev_emit_opt_ns = 0;
+
+    const char *stop_env = std::getenv("XLT_STOP_PC");
+    const uint64_t stop_pc = stop_env != nullptr ? std::strtoull(stop_env, nullptr, 0)
+                                                 : std::numeric_limits<uint64_t>::max();
+    const bool has_stop_pc = stop_env != nullptr && stop_env[0] != '\0';
+    const char *after_env = std::getenv("XLT_P2_AFTER_PC");
+    const uint64_t after_pc = after_env != nullptr ? std::strtoull(after_env, nullptr, 0)
+                                                   : std::numeric_limits<uint64_t>::max();
+    bool after_hit = false;
+
+    const char *cache_stats_env = std::getenv("XLT_CACHE_STATS");
+    const bool cache_stats_en = cache_stats_env != nullptr && cache_stats_env[0] != '\0' &&
+                                std::strcmp(cache_stats_env, "0") != 0;
+    const char *interval_env = std::getenv("XLT_STATS_INTERVAL");
+    double interval_sec = interval_env != nullptr ? std::strtod(interval_env, nullptr) : 0.0;
+    if (interval_sec < 0.0)
+        interval_sec = 0.0;
+    const uint64_t stats_interval_ns =
+        interval_sec > 0.0 ? static_cast<uint64_t>(interval_sec * 1e9) : 0ULL;
+    const char *stats_file_env = std::getenv("XLT_STATS_FILE");
+    FILE *stats_fp = stderr;
+    bool close_stats_fp = false;
+    if (stats_file_env != nullptr && stats_file_env[0] != '\0') {
+        FILE *f = std::fopen(stats_file_env, "a");
+        if (f != nullptr) {
+            stats_fp = f;
+            close_stats_fp = true;
+        }
+    }
+    uint64_t last_stats_ns = begin;
+    impl_->stats_fp = stats_fp;
+    impl_->close_stats_fp = close_stats_fp;
+    impl_->emit_final_stats = cache_stats_en || stats_interval_ns != 0;
+    if (impl_->emit_final_stats) {
+        Impl::active_stats_impl = impl_.get();
+        if (!Impl::stats_atexit_registered) {
+            Impl::stats_atexit_registered = true;
+            std::atexit(Impl::emit_at_exit);
+        }
+    }
+
+    auto emit_cache_stats_line = [&](uint64_t cur_pc, uint64_t now, bool is_final = false) {
+        impl_->last_pc = cur_pc;
+        Impl::emit_cache_stats(impl_.get(), cur_pc, now, is_final);
+        if (is_final) {
+            impl_->emit_final_stats = false;
+            if (Impl::active_stats_impl == impl_.get()) {
+                Impl::active_stats_impl = nullptr;
+            }
+        }
+    };
+
+    auto close_stats = [&]() {
+        impl_->emit_final_stats = false;
+        if (Impl::active_stats_impl == impl_.get()) {
+            Impl::active_stats_impl = nullptr;
+        }
+        if (close_stats_fp && stats_fp != nullptr) {
+            std::fclose(stats_fp);
+            stats_fp = stderr;
+            close_stats_fp = false;
+            impl_->stats_fp = nullptr;
+            impl_->close_stats_fp = false;
+        }
+    };
+
+    const char *debug_miss_env = std::getenv("XLT_JIT_DEBUG_MISS");
+    const uint64_t debug_miss_limit =
+        debug_miss_env != nullptr ? std::strtoull(debug_miss_env, nullptr, 0) : 0ULL;
+    const char *dbg_pc_start_env = std::getenv("XLT_JIT_DEBUG_PC_START");
+    const uint64_t dbg_pc_start =
+        dbg_pc_start_env != nullptr ? std::strtoull(dbg_pc_start_env, nullptr, 0) : 0ULL;
+    const char *dbg_pc_end_env = std::getenv("XLT_JIT_DEBUG_PC_END");
+    const uint64_t dbg_pc_end = dbg_pc_end_env != nullptr
+                                    ? std::strtoull(dbg_pc_end_env, nullptr, 0)
+                                    : ~0ULL;
+    uint64_t debug_dispatches = 0;
+
+    if (impl_->p2->jit_mmu_enabled()) {
+        /* P3.2/P3.3 two-level keyed code cache + 3-table Inline SoftTLB + tiered opt.
+         * L1 direct-mapped + L2 hash map keyed by (va, pa, mmu_mode, code_epoch). */
+        const char *stlb_env = std::getenv("XLT_SOFTTLB");
+        const bool soft_tlb_en =
+            stlb_env == nullptr || (stlb_env[0] != '\0' && std::strcmp(stlb_env, "0") != 0);
+        const char *tier_env = std::getenv("XLT_TIER");
+        const bool opt_override = std::getenv("XLT_OPT") != nullptr;
+        const bool tiered =
+            !opt_override &&
+            (tier_env == nullptr || (tier_env[0] != '\0' && std::strcmp(tier_env, "0") != 0));
+        const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
+        const uint32_t hot_threshold =
+            hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;
+        const char *jit_thr_env = std::getenv("XLT_JIT_THRESHOLD");
+        uint32_t jit_threshold =
+            jit_thr_env != nullptr ? static_cast<uint32_t>(std::strtoul(jit_thr_env, nullptr, 0))
+                                   : 16u;
+        if (jit_threshold == 0)
+            jit_threshold = 1u;
+        const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
+        const uint64_t raw_chain_budget =
+            chain_env != nullptr ? std::strtoull(chain_env, nullptr, 0) : 64ULL;
+        const bool chain_enabled =
+            raw_chain_budget > 0 && !has_stop_pc &&
+            after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
+            !sampling_pc_enabled;
+        const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
+        const bool count_tlb_hits = cache_stats_en;
+
+        /* The keyed block cache is shared by every vCPU and survives slice boundaries; only
+         * a new top-level run resets the epoch bookkeeping. */
+        if (impl_->mmu_cache == nullptr) {
+            impl_->mmu_cache = std::make_unique<MmuCache>();
+        }
+        MmuCache &mc = *impl_->mmu_cache;
+        if (!mc.started) {
+            mc.started = true;
+            mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.chain_gen = impl_->chain_state->active_epoch_mode;
+            mc.chain_last_cepoch = mc.reclaimed_epoch;
+            mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_mode = impl_->p2->mmu_mode();
+        } else if (top_level) {
+            /* A fresh top-level run invalidates every cached block through the epoch. */
+            mc.tier0_hits.clear();
+            mc.seen_vas.clear();
+            mc.invalid_pages.clear();
+            mc.l2.clear();
+            for (auto &slot : mc.l1) {
+                slot.fn = nullptr;
+                slot.key = BlockKey{};
+            }
+            mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.chain_last_cepoch = mc.reclaimed_epoch;
+            mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_mode = impl_->p2->mmu_mode();
+            mc.fault_streak = 0;
+        }
+        auto &l1 = mc.l1;
+        auto &l2 = mc.l2;
+        auto &tier0_hits = mc.tier0_hits;
+        auto &seen_vas = mc.seen_vas;
+        auto &invalid_pages = mc.invalid_pages;
+        auto &orphan_evictions = mc.orphan_evictions;
+        auto &reclaimed_epoch = mc.reclaimed_epoch;
+        auto &chain_gen = mc.chain_gen;
+        auto &chain_last_cepoch = mc.chain_last_cepoch;
+        auto &chain_last_tlb_epoch = mc.chain_last_tlb_epoch;
+        auto &chain_last_mode = mc.chain_last_mode;
+        auto &fault_streak = mc.fault_streak;
+
+        auto make_opts = [&](bool mmu_now, uint64_t pa, uint64_t cepoch, uint8_t mode,
+                             uint8_t tier) -> TranslateOptions {
+            TranslateOptions opts;
+            opts.jit_mmu = true;
+            opts.mmu_on = mmu_now;
+            opts.soft_tlb = soft_tlb_en && mmu_now && mode >= 1 && mode <= 3;
+            opts.opt_tier = tier;
+            opts.mmu_mode = mode;
+            opts.pa_page = pa & ~0xfffULL;
+            opts.code_epoch = cepoch;
+            if (opts.soft_tlb) {
+                opts.tlb_state = impl_->soft_tlb.get();
+                opts.tlb_table = &impl_->soft_tlb->tables[mode - 1][0];
+                opts.tlb_epoch_ptr = &impl_->soft_tlb->tlb_epoch;
+                opts.tlb_hits_ptr = count_tlb_hits ? &impl_->soft_tlb->tlb_hits : nullptr;
+            }
+            if (chain_enabled) {
+                opts.chain_state = impl_->chain_state.get();
+            }
+            opts.page_splits = &impl_->cache_stats.page_splits;
+            return opts;
+        };
+
+        auto reclaim_stale_epochs = [&](uint64_t cur_epoch) {
+            if (cur_epoch <= reclaimed_epoch)
+                return;
+            for (auto it = l2.begin(); it != l2.end();) {
+                if (it->first.code_epoch < cur_epoch) {
+                    it = l2.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto &slot : l1) {
+                if (slot.fn != nullptr && slot.key.code_epoch < cur_epoch) {
+                    slot.fn = nullptr;
+                }
+            }
+            tier0_hits.clear();
+            impl_->jit->reclaim_before(cur_epoch);
+            impl_->cache_stats.epoch_flushes++;
+            impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
+            impl_->cache_stats.live_modules = impl_->jit->live_modules();
+            reclaimed_epoch = cur_epoch;
+        };
+
+        bool diag_halted = false;
+        JitDirectEdge *patch_edge = nullptr;
+        impl_->chain_state->pending_patch_edge = nullptr;
+        while (regs->halted == 0) {
+            if (slice_reason != nullptr && impl_->p2->take_off_request()) {
+                *slice_reason = kSliceOff;
+                break;
+            }
+            if (slice_reason != nullptr && impl_->stats.instructions_executed >= impl_->slice_end) {
+                *slice_reason = kSliceBudget;
+                break;
+            }
+            if (impl_->vcpus[vcpu_index]->kick_pending.exchange(0, std::memory_order_relaxed) !=
+                0) {
+                /* M1.5a: a host kick wakes the vCPU (any WFI stall was cleared); it is never a
+                 * halt, so the guest keeps running. */
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
+            if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
+                if (has_stop_pc && pc == stop_pc)
+                    impl_->report_lost_pc("stop_pc", pc, 0, regs);
+                regs->pc = pc;
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                if (halt_diag())
+                    std::fprintf(stderr, "xlt: HALT-SET-1 pc=%016llx exit=%d\n",
+                                 (unsigned long long)regs->pc, (int)regs->exit_code);
+                diag_halted = true;
+                break;
+            }
+            if (!after_hit && after_pc != std::numeric_limits<uint64_t>::max() && pc == after_pc) {
+                impl_->p2->activate();
+                after_hit = true;
+            }
+            if (impl_->p2->p2_forced()) {
+                uint64_t executed = 0;
+                if (impl_->p2->run(max_instructions, &executed, error) != 0) {
+                    close_stats();
+                    return -1;
+                }
+                impl_->stats.instructions_executed += executed;
+                if (regs->halted != 0) {
+                    if (regs->exit_code == kDiagHaltExitCode)
+                        diag_halted = true;
+                    break;
+                }
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
+            if (impl_->p2->poll_irq((impl_->dispatch_count & 15ULL) == 0)) {
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
+            if (slice_reason != nullptr && impl_->p2->take_wfi_yield()) {
+                regs->pc = pc;
+                *slice_reason = kSliceWfi;
+                break;
+            }
+            if (impl_->p2->has_illegal_state()) {
+                regs->pc = pc;
+                if (impl_->p2->step_one(error) != 0) {
+                    return -1;
+                }
+                impl_->stats.instructions_executed++;
+                impl_->cache_stats.p2_steps++;
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
+
+            const bool mmu_now = impl_->p2->mmu_on();
+            uint64_t pa = pc;
+            if (mmu_now) {
+                if ((pc & 3ULL) != 0) {
+                    regs->pc = pc;
+                    if (impl_->p2->step_one(error) != 0) {
+                        return -1;
+                    }
+                    impl_->stats.instructions_executed++;
+                    impl_->cache_stats.p2_steps++;
+                    pc = regs->pc;
+                    patch_edge = nullptr;
+                    continue;
+                }
+                uint32_t fsc = 0;
+                if (!impl_->p2->mmu_translate_fetch(pc, &pa, &fsc)) {
+                    impl_->p2->deliver_insn_abort(pc, fsc);
+                    impl_->cache_stats.sync_faults++;
+                    if (++fault_streak > 4) {
+                        if (error != nullptr) {
+                            *error = "instruction abort loop at " + hex_value(pc);
+                        }
+                        return -1;
+                    }
+                    pc = regs->pc;
+                    patch_edge = nullptr;
+                    continue;
+                }
+                fault_streak = 0;
+            } else {
+                if (!executable_pc(pc, &impl_->host)) {
+                    if (error != nullptr) {
+                        *error = "bad PC " + hex_value(pc);
+                    }
+                    return -1;
+                }
+                fault_streak = 0;
+            }
+
+            bool had_page_invalidation = false;
+            if (impl_->p2->has_pending_invalid_pages()) {
+                had_page_invalidation = true;
+                invalid_pages.clear();
+                impl_->p2->take_pending_invalid_pages(&invalid_pages);
+                static constexpr uint64_t kNoInvalidPage = ~0ULL;
+                for (const auto &pg : invalid_pages) {
+                    const uint64_t inv_va = pg.first;
+                    const uint64_t inv_pa = pg.second;
+                    for (auto it = l2.begin(); it != l2.end();) {
+                        const bool match =
+                            (inv_va != kNoInvalidPage && (it->first.va & ~0xfffULL) == inv_va) ||
+                            (inv_pa != kNoInvalidPage && (it->first.pa & ~0xfffULL) == inv_pa);
+                        if (match) {
+                            it = l2.erase(it);
+                            orphan_evictions++;
+                        } else {
+                            ++it;
+                        }
+                    }
+                    for (auto &slot : l1) {
+                        if (slot.fn != nullptr) {
+                            const bool match =
+                                (inv_va != kNoInvalidPage && (slot.key.va & ~0xfffULL) == inv_va) ||
+                                (inv_pa != kNoInvalidPage && (slot.key.pa & ~0xfffULL) == inv_pa);
+                            if (match) {
+                                slot.fn = nullptr;
+                            }
+                        }
+                    }
+                }
+                if (orphan_evictions >= 4096) {
+                    impl_->p2->bump_code_epoch();
+                    orphan_evictions = 0;
+                }
+            }
+            const uint64_t cepoch = impl_->p2->code_epoch();
+            if (cepoch > reclaimed_epoch)
+                patch_edge = nullptr;
+            reclaim_stale_epochs(cepoch);
+
+            const uint8_t mode = impl_->p2->mmu_mode();
+            const uint64_t tlb_ep = impl_->soft_tlb->tlb_epoch;
+            if (had_page_invalidation || cepoch != chain_last_cepoch) {
+                impl_->jit->invalidate_page_digests();
+            }
+            if (had_page_invalidation || cepoch != chain_last_cepoch ||
+                tlb_ep != chain_last_tlb_epoch || mode != chain_last_mode) {
+                chain_gen++;
+                if (chain_gen == 0)
+                    chain_gen = 1;
+                impl_->chain_state->active_epoch_mode = chain_gen;
+                impl_->cache_stats.chain_flushes++;
+                chain_last_cepoch = cepoch;
+                chain_last_tlb_epoch = tlb_ep;
+                chain_last_mode = mode;
+                patch_edge = nullptr;
+            }
+            const BlockKey key{pc, pa, cepoch, mode,
+                               static_cast<uint32_t>(impl_->p2->cpu_index())};
+            const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
+            L1Slot &slot = l1[slot_idx];
+            impl_->cache_stats.lookups++;
+            BlockFn fn = nullptr;
+            uint64_t insns = 0;
+            const bool log_dispatch =
+                debug_dispatches < debug_miss_limit && pc >= dbg_pc_start && pc < dbg_pc_end;
+            const char *dbg_level = "l1hit";
+            uint64_t dbg_compile_ns = 0;
+            const bool had_evict = log_dispatch && slot.fn != nullptr && !(slot.key == key);
+            const BlockKey evicted_key = had_evict ? slot.key : BlockKey{};
+            bool was_miss = false;
+
+            if (slot.fn != nullptr && slot.key == key) {
+                impl_->cache_stats.l1_hits++;
+                if (tiered && slot.tier == 0 && hot_threshold != 0 &&
+                    ++slot.exec_count == hot_threshold) {
+                    uint64_t hot_insns = 0;
+                    TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
+                    hot_opts.page_splits = nullptr;
+                    const Impl::RamMap hot_map = impl_->ram_map_for(pc);
+                    BlockFn hot_fn =
+                        impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
+                                        &hot_insns, error, hot_opts, hot_map.baked);
+                    impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                    impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
+                    dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
+                    if (hot_fn != nullptr) {
+                        slot.fn = hot_fn;
+                        slot.insns = hot_insns;
+                        slot.tier = 2;
+                        auto it = l2.find(key);
+                        if (it != l2.end()) {
+                            it->second.fn = hot_fn;
+                            it->second.insns = hot_insns;
+                            it->second.tier = 2;
+                            it->second.exec_count = slot.exec_count;
+                        }
+                        impl_->cache_stats.tier_promotions++;
+                        impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                        if (chain_enabled) {
+                            chain_gen++;
+                            if (chain_gen == 0)
+                                chain_gen = 1;
+                            impl_->chain_state->active_epoch_mode = chain_gen;
+                        }
+                    }
+                }
+                fn = slot.fn;
+                insns = slot.insns;
+            } else {
+                auto it = l2.find(key);
+                if (it != l2.end()) {
+                    dbg_level = "l2hit";
+                    impl_->cache_stats.l2_hits++;
+                    if (tiered && it->second.tier == 0 && hot_threshold != 0 &&
+                        ++it->second.exec_count == hot_threshold) {
+                        uint64_t hot_insns = 0;
+                        TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
+                        hot_opts.page_splits = nullptr;
+                        const Impl::RamMap hot_map = impl_->ram_map_for(pc);
+                        BlockFn hot_fn =
+                            impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
+                                            &hot_insns, error, hot_opts, hot_map.baked);
+                        impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                        impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
+                        dbg_compile_ns =
+                            impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
+                        if (hot_fn != nullptr) {
+                            it->second.fn = hot_fn;
+                            it->second.insns = hot_insns;
+                            it->second.tier = 2;
+                            impl_->cache_stats.tier_promotions++;
+                            impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                            if (chain_enabled) {
+                                chain_gen++;
+                                if (chain_gen == 0)
+                                    chain_gen = 1;
+                                impl_->chain_state->active_epoch_mode = chain_gen;
+                            }
+                        }
+                    }
+                    fn = it->second.fn;
+                    insns = it->second.insns;
+                    slot.key = key;
+                    slot.fn = fn;
+                    slot.insns = insns;
+                    slot.exec_count = it->second.exec_count;
+                    slot.tier = it->second.tier;
+                } else {
+                    if (mmu_now && jit_threshold > 1u && !has_stop_pc &&
+                        after_pc == std::numeric_limits<uint64_t>::max()) {
+                        if (tier0_hits.size() >= 65536u) {
+                            tier0_hits.clear();
+                        }
+                        uint32_t &hits = tier0_hits[key];
+                        hits++;
+                        if (hits < jit_threshold) {
+                            uint64_t step_cap = 64ULL;
+                            if (max_instructions != 0) {
+                                const uint64_t rem =
+                                    max_instructions > impl_->stats.instructions_executed
+                                        ? (max_instructions - impl_->stats.instructions_executed)
+                                        : 0ULL;
+                                if (rem == 0) {
+                                    if (error != nullptr) {
+                                        *error = "instruction limit exceeded at " + hex_value(pc);
+                                    }
+                                    close_stats();
+                                    return -1;
+                                }
+                                step_cap = std::min<uint64_t>(step_cap, rem);
+                            }
+                            regs->pc = pc;
+                            uint64_t stepped = 0;
+                            if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                                close_stats();
+                                return -1;
+                            }
+                            impl_->stats.instructions_executed += stepped;
+                            impl_->stats.blocks_executed++;
+                            impl_->cache_stats.lookups--;
+                            impl_->cache_stats.tier0_blocks++;
+                            impl_->dispatch_count++;
+                            if (stats_interval_ns != 0 && (impl_->dispatch_count & 63ULL) == 0) {
+                                const uint64_t now = now_ns();
+                                if (now - last_stats_ns >= stats_interval_ns) {
+                                    emit_cache_stats_line(regs->pc, now);
+                                    last_stats_ns = now;
+                                }
+                            }
+                            if (max_instructions != 0 &&
+                                impl_->stats.instructions_executed > max_instructions) {
+                                if (error != nullptr) {
+                                    *error = "instruction limit exceeded at " + hex_value(pc);
+                                }
+                                close_stats();
+                                return -1;
+                            }
+                            if (regs->halted != 0) {
+                                break;
+                            }
+                            pc = regs->pc;
+                            patch_edge = nullptr;
+                            continue;
+                        }
+                        tier0_hits.erase(key);
+                    }
+                    dbg_level = "miss";
+                    was_miss = true;
+                    impl_->cache_stats.misses++;
+                    if (!seen_vas.insert(pc).second) {
+                        impl_->cache_stats.recompiles++;
+                    }
+                    const uint8_t init_tier = tiered ? 0 : 2;
+                    uint8_t actual_tier = init_tier;
+                    const Impl::RamMap map = impl_->ram_map_for(pc);
+                    TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
+                    opts.out_tier = &actual_tier;
+                    fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
+                                         map.baked);
+                    impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                    impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
+                    dbg_compile_ns =
+                        impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
+                    if (fn == nullptr) {
+                        if (error != nullptr && error->empty()) {
+                            *error = "cannot translate pc " + hex_value(pc);
+                        }
+                        close_stats();
+                        return -1;
+                    }
+                    if (insns == 0) {
+                        if (error != nullptr) {
+                            *error = "empty region at " + hex_value(pc);
+                        }
+                        close_stats();
+                        return -1;
+                    }
+                    l2.emplace(key, CachedBlock{fn, insns, 1u, actual_tier});
+                    slot.key = key;
+                    slot.fn = fn;
+                    slot.insns = insns;
+                    slot.exec_count = 1u;
+                    slot.tier = actual_tier;
+                    impl_->stats.blocks_translated++;
+                    impl_->stats.instructions_translated += insns;
+                    impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                }
+            }
+            if (chain_enabled) {
+                JitChainEntry &ce = impl_->chain_state->slots[slot_idx];
+                if (ce.key_va != pc || ce.key_epoch != chain_gen || ce.fn != fn) {
+                    ce.key_va = pc;
+                    ce.key_epoch = chain_gen;
+                    ce.fn = fn;
+                    ce.insns = insns;
+                }
+                if (patch_edge != nullptr) {
+                    if (patch_edge->expected_va == pc) {
+                        patch_edge->fn = fn;
+                        patch_edge->insns = insns;
+                        patch_edge->key_epoch = chain_gen;
+                    }
+                    patch_edge = nullptr;
+                }
+            } else {
+                patch_edge = nullptr;
+            }
+            if (log_dispatch) {
+                if (had_evict) {
+                    std::fprintf(
+                        stats_fp,
+                        "XLTDBG #%llu va=%016llx pa=%016llx mmu_mode=%u code_epoch=%llu "
+                        "level=%s compile_ns=%llu block_insns=%llu slot_idx=%u "
+                        "evicted_key=(va=%016llx,pa=%016llx,mode=%u,epoch=%llu)\n",
+                        static_cast<unsigned long long>(debug_dispatches),
+                        static_cast<unsigned long long>(pc), static_cast<unsigned long long>(pa),
+                        static_cast<unsigned>(mode), static_cast<unsigned long long>(cepoch),
+                        dbg_level, static_cast<unsigned long long>(dbg_compile_ns),
+                        static_cast<unsigned long long>(insns), slot_idx,
+                        static_cast<unsigned long long>(evicted_key.va),
+                        static_cast<unsigned long long>(evicted_key.pa),
+                        static_cast<unsigned>(evicted_key.mmu_mode),
+                        static_cast<unsigned long long>(evicted_key.code_epoch));
+                } else {
+                    std::fprintf(
+                        stats_fp,
+                        "XLTDBG #%llu va=%016llx pa=%016llx mmu_mode=%u code_epoch=%llu "
+                        "level=%s compile_ns=%llu block_insns=%llu slot_idx=%u\n",
+                        static_cast<unsigned long long>(debug_dispatches),
+                        static_cast<unsigned long long>(pc), static_cast<unsigned long long>(pa),
+                        static_cast<unsigned>(mode), static_cast<unsigned long long>(cepoch),
+                        dbg_level, static_cast<unsigned long long>(dbg_compile_ns),
+                        static_cast<unsigned long long>(insns), slot_idx);
+                }
+                std::fflush(stats_fp);
+                debug_dispatches++;
+            }
+            if (stats_interval_ns != 0 && (was_miss || (impl_->dispatch_count & 63ULL) == 0)) {
+                const uint64_t now = now_ns();
+                if (now - last_stats_ns >= stats_interval_ns) {
+                    emit_cache_stats_line(pc, now);
+                    last_stats_ns = now;
+                }
+            }
+
+            uint64_t b_init = 0;
+            if (chain_enabled) {
+                /* Occasionally step budget by -1 so even-length call/return cycles do not
+                 * phase-lock on a single block while keeping 87.5% BPU alignment. */
+                uint64_t b = (chain_budget > 1 && (impl_->dispatch_count & 7ULL) == 7ULL)
+                                 ? (chain_budget - 1ULL)
+                                 : chain_budget;
+                if (max_instructions != 0) {
+                    const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                             ? (max_instructions - impl_->stats.instructions_executed)
+                                             : 0ULL;
+                    b = rem < 1024ULL ? 0ULL : std::min<uint64_t>(b, rem / 256ULL);
+                }
+                b_init = b;
+                impl_->chain_state->budget = b;
+            } else {
+                impl_->chain_state->budget = 0;
+            }
+            impl_->last_pc = pc;
+            const uint64_t cinsns_before = impl_->chain_state->chained_insns;
+            impl_->chain_state->pending_patch_edge = nullptr;
+            impl_->p2->note_block_pc(pc);
+            impl_->p2->clear_exit_reason();
+            const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            impl_->lost_pc.note(pc, next);
+            if (g_hvc_failed) {
+                g_hvc_failed = false;
+                if (error != nullptr) {
+                    *error = g_hvc_error;
+                }
+                return -1;
+            }
+            const uint64_t b_after = impl_->chain_state->budget;
+            const uint64_t hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;
+            impl_->chain_state->chained_hops += hops_done;
+            JitDirectEdge *returned_patch_edge = impl_->chain_state->pending_patch_edge;
+            impl_->chain_state->pending_patch_edge = nullptr;
+            const uint64_t cinsns_done = impl_->chain_state->chained_insns - cinsns_before;
+            impl_->stats.blocks_executed += 1ULL + hops_done;
+            impl_->cache_stats.chained_hops += hops_done;
+            if (sampling_enabled)
+                sampling_jit(pc, insns + cinsns_done);
+            const JitExitReason reason = impl_->p2->exit_reason();
+            if (reason == JitExitReason::kSyncFault) {
+                impl_->stats.instructions_executed += cinsns_done;
+                impl_->p2->commit_pending_fault();
+                impl_->cache_stats.sync_faults++;
+                impl_->dispatch_count++;
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
+            if (reason == JitExitReason::kStepInP2) {
+                impl_->stats.instructions_executed += cinsns_done;
+                impl_->p2->clear_exit_reason();
+                regs->pc = next;
+                if (impl_->p2->step_one(error) != 0) {
+                    return -1;
+                }
+                impl_->stats.instructions_executed++;
+                impl_->cache_stats.p2_steps++;
+                impl_->dispatch_count++;
+                if (regs->halted != 0) {
+                    break;
+                }
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
+            impl_->stats.instructions_executed += insns + cinsns_done;
+            if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {
+                if (error != nullptr) {
+                    *error = "instruction limit exceeded at " + hex_value(pc);
+                }
+                return -1;
+            }
+            if (regs->halted != 0) {
+                break;
+            }
+            if (next == 0) {
+                /* The engine lost the guest thread. Preserve the state on stderr,
+                 * stop the guest cleanly and count it; do not hand back a bare -1. */
+                impl_->report_lost_pc("lost_successor", pc, next, regs);
+                regs->pc = pc;
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                if (halt_diag())
+                    std::fprintf(stderr, "xlt: HALT-SET-2 pc=%016llx exit=%d\n",
+                                 (unsigned long long)regs->pc, (int)regs->exit_code);
+                diag_halted = true;
+                break;
+            }
+            impl_->dispatch_count++;
+            pc = next;
+            regs->pc = pc;
+            patch_edge = returned_patch_edge;
+            (void)trace;
+        }
+
+        /* A CPU_OFF executed inside a block halts the vCPU; report the slice reason the
+         * caller keys on, not a plain halt. */
+        if (regs->halted != 0 && slice_reason != nullptr && impl_->p2->take_off_request()) {
+            *slice_reason = kSliceOff;
+        }
+        reclaim_stale_epochs(impl_->p2->code_epoch());
+        impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
+        impl_->cache_stats.live_modules = impl_->jit->live_modules();
+        impl_->cache_stats.softtlb_hits = impl_->soft_tlb->tlb_hits;
+        impl_->cache_stats.softtlb_misses = impl_->soft_tlb->tlb_misses;
+        impl_->cache_stats.softtlb_fills = impl_->soft_tlb->tlb_fills;
+        impl_->cache_stats.softtlb_flushes = impl_->soft_tlb->tlb_flushes;
+        impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
+        impl_->jit->flush_disk_cache();
+        impl_->cache_stats.disk_cache_hits = impl_->jit->disk_cache_hits();
+        impl_->cache_stats.disk_cache_writes = impl_->jit->disk_cache_writes();
+        impl_->cache_stats.chain_misses = impl_->chain_state->chain_misses;
+        const uint64_t end_ns = now_ns();
+        impl_->wall_ns_value = end_ns - begin;
+        /* Sliced vCPU runs end thousands of times per boot; only the top-level run (no slice
+         * reason) and the atexit hook print a final line. */
+        if ((cache_stats_en || stats_interval_ns != 0 || diag_halted) && slice_reason == nullptr) {
+            emit_cache_stats_line(pc, end_ns, true);
+        }
+        close_stats();
+        if (stats != nullptr) {
+            *stats = impl_->stats;
+        }
+        return 0;
+    }
+
+    bool prev_mmu = impl_->p2->mmu_on();
+    bool legacy_diag_halted = false;
+    while (regs->halted == 0) {
+        if (slice_reason != nullptr && impl_->p2->take_off_request()) {
+            *slice_reason = kSliceOff;
+            break;
+        }
+        if (slice_reason != nullptr && impl_->stats.instructions_executed >= impl_->slice_end) {
+            *slice_reason = kSliceBudget;
+            break;
+        }
+        if (impl_->vcpus[vcpu_index]->kick_pending.exchange(0, std::memory_order_relaxed) != 0) {
+            pc = regs->pc;
+            continue;
+        }
+        if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
+            if (has_stop_pc && pc == stop_pc)
+                impl_->report_lost_pc("stop_pc", pc, 0, regs);
+            regs->pc = pc;
+            regs->halted = 1;
+            regs->exit_code = kDiagHaltExitCode;
+            if (halt_diag())
+                std::fprintf(stderr, "xlt: HALT-SET-L1 pc=%016llx exit=%d\n",
+                             (unsigned long long)regs->pc, (int)regs->exit_code);
+            legacy_diag_halted = true;
+            break;
+        }
+        if (!after_hit && after_pc != std::numeric_limits<uint64_t>::max() && pc == after_pc) {
+            impl_->p2->activate();
+            after_hit = true;
+        }
+        if (impl_->p2->enabled()) {
+            uint64_t executed = 0;
+            if (impl_->p2->run(max_instructions, &executed, error) != 0) {
+                close_stats();
+                return -1;
+            }
+            impl_->stats.instructions_executed += executed;
+            if (regs->halted != 0) {
+                if (regs->exit_code == kDiagHaltExitCode)
+                    legacy_diag_halted = true;
+                break;
+            }
+            pc = regs->pc;
+            continue;
+        }
+        if (!executable_pc(pc, &impl_->host)) {
+            if (error != nullptr) {
+                *error = "bad PC " + hex_value(pc);
+            }
+            return -1;
+        }
+        const bool mmu_now = impl_->p2->mmu_on();
+        if (mmu_now != prev_mmu) {
+            for (auto &entry : dc)
+                entry.fn = nullptr;
+            prev_mmu = mmu_now;
+        }
+        DCacheEntry &slot = dc[(pc ^ (pc >> 12)) & 0x1fffu];
+        if (slot.pc != pc || slot.fn == nullptr || slot.mmu != mmu_now) {
+            uint64_t insns = 0;
+            const uint64_t t0 = now_ns();
+            const BlockFn fn = get(pc, &insns, error);
+            const uint64_t t1 = now_ns();
+            impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+            impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
+            if (fn == nullptr) {
+                if (error != nullptr && error->empty()) {
+                    *error = "cannot translate pc " + hex_value(pc);
+                }
+                return -1;
+            }
+            if (insns == 0) {
+                if (error != nullptr) {
+                    *error = "empty region at " + hex_value(pc);
+                }
+                return -1;
+            }
+            if (sampling_enabled)
+                sampling_jit(pc, insns);
+            slot.pc = pc;
+            slot.fn = fn;
+            slot.mmu = mmu_now;
+            slot.insns = insns;
+            impl_->stats.blocks_translated++;
+            impl_->stats.instructions_translated += insns;
+            if (trace) {
+                (void)t0;
+                (void)t1;
+            }
+        }
+
+        const BlockFn fn = slot.fn;
+        const uint64_t insns = slot.insns;
+        impl_->p2->note_block_pc(pc);
+        impl_->p2->clear_exit_reason();
+        const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+        if (g_hvc_failed) {
+            /* The block called xlt_hvc() and the engine could not implement the hypercall. */
+            g_hvc_failed = false;
+            if (error != nullptr) {
+                *error = g_hvc_error;
+            }
+            return -1;
+        }
+        impl_->lost_pc.note(pc, next);
+        if (impl_->p2->exit_reason() == JitExitReason::kSyncFault) {
+            impl_->p2->commit_pending_fault();
+            impl_->cache_stats.sync_faults++;
+            impl_->dispatch_count++;
+            pc = regs->pc;
+            continue;
+        }
+        impl_->stats.blocks_executed++;
+        impl_->stats.instructions_executed += insns;
+        if (max_instructions != 0 && impl_->stats.instructions_executed > max_instructions) {
+            if (error != nullptr) {
+                *error = "instruction limit exceeded at " + hex_value(pc);
+            }
+            return -1;
+        }
+        if (regs->halted != 0) {
+            break;
+        }
+        if (next == 0) {
+            impl_->report_lost_pc("lost_successor", pc, next, regs);
+            regs->pc = pc;
+            regs->halted = 1;
+            regs->exit_code = kDiagHaltExitCode;
+            if (halt_diag())
+                std::fprintf(stderr, "xlt: HALT-SET-L2 pc=%016llx exit=%d\n",
+                             (unsigned long long)regs->pc, (int)regs->exit_code);
+            legacy_diag_halted = true;
+            break;
+        }
+        impl_->dispatch_count++;
+        pc = next;
+        regs->pc = pc;
+    }
+
+    if (regs->halted != 0 && slice_reason != nullptr && impl_->p2->take_off_request()) {
+        *slice_reason = kSliceOff;
+    }
+    impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
+    const uint64_t end_ns = now_ns();
+    impl_->wall_ns_value = end_ns - begin;
+    if ((cache_stats_en || stats_interval_ns != 0 || legacy_diag_halted) &&
+        slice_reason == nullptr) {
+        emit_cache_stats_line(pc, end_ns, true);
+    }
+    close_stats();
+    if (stats != nullptr) {
+        *stats = impl_->stats;
+    }
+    return 0;
+}
+
+int LibXlt::run(CpuRegs *regs, uint64_t max_instructions, bool trace, Stats *stats,
+                std::string *error)
+{
+    return run_impl(0, regs, max_instructions, trace, stats, error, nullptr);
+}
+
+int LibXlt::add_vcpu(CpuRegs *regs)
+{
+    if (regs == nullptr) {
+        return -1;
+    }
+    auto vc = std::make_unique<Impl::Vcpu>();
+    vc->regs = regs;
+    /* M1.5c: the first registered vCPU is the boot CPU and starts powered on. */
+    vc->on = impl_->vcpus.empty();
+    impl_->vcpus.push_back(std::move(vc));
+    return static_cast<int>(impl_->vcpus.size() - 1);
+}
+
+std::size_t LibXlt::vcpu_count() const
+{
+    return impl_->vcpus.size();
+}
+
+int LibXlt::reset_vcpu(std::size_t index)
+{
+    if (index >= impl_->vcpus.size()) {
+        return -1;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    if (vc.p2 == nullptr) {
+        if (impl_->soft_tlb == nullptr) {
+            impl_->soft_tlb = std::make_unique<JitTlbState>();
+        }
+        vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_slice_mode(true);
+    }
+    vc.p2->reset_for_cpu_on();
+    vc.regs->halted = 0;
+    vc.regs->exit_code = 0;
+    vc.regs->nzcv = 0;
+    return 0;
+}
+
+int LibXlt::stop_vcpu(std::size_t index)
+{
+    if (index >= impl_->vcpus.size()) {
+        return -1;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    if (vc.p2 != nullptr) {
+        vc.p2->request_off();
+    }
+    return 0;
+}
+
+void LibXlt::request_halt()
+{
+    impl_->halt_requested.store(1, std::memory_order_relaxed);
+    for (auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            vc->p2->request_halt();
+        }
+    }
+}
+
+bool LibXlt::halt_requested() const
+{
+    if (impl_->halt_requested.load(std::memory_order_relaxed) != 0) {
+        return true;
+    }
+    for (const auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr && vc->p2->halt_requested()) {
+            return true;
+        }
+    }
+    /* Standalone CLI / tests: the legacy process-wide flag (SIGTERM, SIGINT). */
+    return xlt::halt_requested();
+}
+
+void LibXlt::kick(std::size_t index)
+{
+    if (index >= impl_->vcpus.size()) {
+        return;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    vc.kick_pending.store(1, std::memory_order_relaxed);
+    /* A kick wakes a vCPU parked on WFI/WFE; it never sets the halted flag, so a guest that
+     * was kicked by its host keeps running. */
+    if (vc.p2 != nullptr) {
+        vc.p2->clear_wfi_stall();
+    }
+}
+
+void LibXlt::inject_sgi(std::size_t index, unsigned intid)
+{
+    if (index >= impl_->vcpus.size()) {
+        return;
+    }
+    Impl::Vcpu &vc = *impl_->vcpus[index];
+    if (vc.p2 == nullptr) {
+        if (impl_->soft_tlb == nullptr) {
+            impl_->soft_tlb = std::make_unique<JitTlbState>();
+        }
+        vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->make_current();
+    }
+    vc.p2->inject_sgi(intid);
+}
+
+void LibXlt::set_irq_level(bool fiq, bool level)
+{
+    /* Target this engine, not whatever engine happens to be current on the calling host
+     * thread: QEMU injects a line from its own (BQL) thread while the vCPU thread runs. */
+    if (impl_->p2 != nullptr) {
+        impl_->p2->set_irq_level(fiq, level);
+        return;
+    }
+    p2_set_irq_level(fiq, level);
+}
+
+void LibXlt::set_irq_all(unsigned intid, bool level)
+{
+    for (auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            vc->p2->set_irq(intid, level);
+        }
+    }
+    if (impl_->vcpus.empty()) {
+        p2_set_irq(intid, level);
+    }
+}
+
+int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error)
+{
+    /* M1.5c: make this engine's cooperative PSCI hooks current (the p2 hook table is
+     * process-wide like the SGI router; the engine being run owns the answer). A host that
+     * installed HostOps::psci_cpu_on keeps precedence inside P2Engine. */
+    p2_set_psci_hooks(&Impl::psci_cpu_on_hook, &Impl::psci_affinity_hook, impl_.get());
+    if (impl_->vcpus.size() > 1) {
+        /* The distributor is one piece of hardware: replay cpu0's GICD_* programming into
+         * every other vCPU's register copy so the secondary cores see the same groups,
+         * enables, priorities and SPI routing as the boot CPU. */
+        p2_set_gic_mirror(
+            +[](unsigned cpu, uint64_t addr, unsigned size, uint32_t value, void *opaque) {
+                auto *impl = static_cast<LibXlt::Impl *>(opaque);
+                for (std::size_t i = 0; i < impl->vcpus.size(); i++) {
+                    if (i == cpu || impl->vcpus[i]->p2 == nullptr)
+                        continue;
+                    impl->vcpus[i]->p2->mirror_gic_write(addr, size, value);
+                }
+            },
+            impl_.get());
+        /* Route cross-CPU SGIs into the target vCPU's redistributor. */
+        p2_set_sgi_router(
+            +[](unsigned cpu, unsigned intid, void *opaque) {
+                auto *impl = static_cast<LibXlt::Impl *>(opaque);
+                if (cpu < impl->vcpus.size() && impl->vcpus[cpu]->p2 != nullptr) {
+                    impl->vcpus[cpu]->p2->inject_sgi(intid);
+                }
+            },
+            impl_.get());
+    }
+    if (reason != nullptr) {
+        *reason = kSliceHalted;
+    }
+    CpuRegs *regs = index < impl_->vcpus.size() ? impl_->vcpus[index]->regs : nullptr;
+    return run_impl(index, regs, budget, false, nullptr, error, reason);
+}
+
+const Stats &LibXlt::stats() const
+{
+    return impl_->stats;
+}
+
+const CodeCacheStats &LibXlt::cache_stats() const
+{
+    return impl_->cache_stats;
+}
+
+uint64_t LibXlt::wall_ns() const
+{
+    return impl_->wall_ns_value;
+}
+
+uint64_t LibXlt::translate_ns() const
+{
+    return impl_->translate_ns_value;
+}
+
+uint64_t LibXlt::opt_jit_ns() const
+{
+    return impl_->opt_jit_ns_value;
+}
+
+uint64_t LibXlt::dispatches() const
+{
+    return impl_->dispatch_count;
+}
+
+} // namespace xlt

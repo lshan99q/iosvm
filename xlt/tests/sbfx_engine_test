@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SBFX sign extension from a nonzero lsb: lift.cpp used to shift left by
+# bits-lsb-width, so an extracted field that starts above bit 0 came back
+# zero-extended (Darwin zone_early_scramble_rr, vm_kern.c:1259 panic).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+elf="$root/build/fixtures/p2/sbfx.elf"
+"$here/fixtures/p2/sbfx/build.sh" "$elf" >/dev/null
+expected="$(sha256sum "$here/fixtures/p2/sbfx/expected.txt" | cut -d' ' -f1)"
+jit="$("$root/build/xlt" run "$elf" 2>/dev/null)"
+p2="$(XLT_P2_AFTER_PC=0x40080000 "$root/build/xlt" run "$elf" 2>/dev/null)"
+jitsha="$(printf '%s\n' "$jit" | sha256sum | cut -d' ' -f1)"
+p2sha="$(printf '%s\n' "$p2" | sha256sum | cut -d' ' -f1)"
+if [ "$jitsha" != "$expected" ] || [ "$p2sha" != "$expected" ]; then
+    echo "sbfx engine mismatch: jit=$jitsha p2=$p2sha expected=$expected" >&2
+    exit 1
+fi
+echo "SBFX nonzero-lsb sign extension (JIT and P2) passed"

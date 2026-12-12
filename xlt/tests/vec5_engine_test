@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SIMD&FP PC-relative literal loads (t167): the fixture output must match on
+# the JIT engine and on the P2 interpreter. The expected digest covers aligned
+# and unaligned q/d/s literal targets, a literal crossing a 4 KiB page
+# boundary, a negative-offset literal pool and scalar literal loads.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+elf="$root/build/fixtures/p2/vec5.elf"
+"$here/fixtures/p2/vec5/build.sh" "$elf" >/dev/null
+expected=286f409ac89173f0e6e14dd03b8fd9419009f7339c3905359f0065116ff89be9
+jit="$("$root/build/xlt" run "$elf" 2>/dev/null | grep -v '^xlt: wall')"
+p2="$(XLT_P2_AFTER_PC=0x40080020 "$root/build/xlt" run "$elf" 2>/dev/null | grep -v '^xlt: wall')"
+jitsha="$(printf '%s\n' "$jit" | sha256sum | cut -d' ' -f1)"
+p2sha="$(printf '%s\n' "$p2" | sha256sum | cut -d' ' -f1)"
+if [ "$jitsha" != "$expected" ] || [ "$p2sha" != "$expected" ]; then
+    echo "vec5 engine mismatch: jit=$jitsha p2=$p2sha expected=$expected" >&2
+    exit 1
+fi
+echo "SIMD literal load (JIT and P2) passed"

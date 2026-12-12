@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# aliases: MNEG (= MSUB Ra=XZR), NGC/NGCS (SBC with Rn=XZR), MADD/MSUB/MUL/NEG,
+# 32/64-bit, XZR destination, carry-sensitive flags; JIT, P2 and -M xlt must match
+# expected.txt.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+fixture="$here/fixtures/p2/aliases"
+elf="$root/build/fixtures/p2/aliases.elf"
+"$fixture/build.sh" >/dev/null
+expected="$fixture/expected.txt"
+got_jit=$(mktemp); got_p2=$(mktemp); got_xlt=$(mktemp)
+trap 'rm -f "$got_jit" "$got_p2" "$got_xlt"' EXIT
+"$root/build/xlt" run "$elf" 2>/dev/null >"$got_jit"
+XLT_P2_AFTER_PC=0x40080000 "$root/build/xlt" run "$elf" 2>/dev/null >"$got_p2"
+diff -u "$expected" "$got_jit" >/dev/null || { echo "aliases JIT output mismatch" >&2; diff -u "$expected" "$got_jit" >&2; exit 1; }
+diff -u "$expected" "$got_p2" >/dev/null || { echo "aliases P2 output mismatch" >&2; diff -u "$expected" "$got_p2" >&2; exit 1; }
+qemu=${XLT_XLT_QEMU:-/home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64}
+if [ -x "$qemu" ]; then
+    timeout 60 "$qemu" -M xlt -accel xlt -cpu cortex-a76 -smp 1 -m 256M -kernel "$elf" \
+        -display none -monitor none -no-reboot -serial file:"$got_xlt" >/dev/null 2>&1 || true
+    diff -u "$expected" "$got_xlt" >/dev/null || { echo "aliases -M xlt output mismatch" >&2; diff -u "$expected" "$got_xlt" >&2; exit 1; }
+fi
+echo "aliases MNEG/MSUB/MADD/NGC/NGCS (JIT, P2 and -M xlt) passed"

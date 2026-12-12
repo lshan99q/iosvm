@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+"$repo/xlt/tests/fixtures/vec/build.sh"
+out=$("$repo/xlt/build/xlt" run "$repo/xlt/build/fixtures/vec/simd.elf" 2>&1) || {
+    echo "$out" >&2
+    exit 1
+}
+if ! grep -q 'exit=0' <<<"$out"; then
+    echo "$out" >&2
+    exit 1
+fi
+echo "vector_engine_test: q load/store smoke passed"

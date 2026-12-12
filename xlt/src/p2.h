@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+/*
+ * p2.h — stage-1 MMU and synchronous exception support for the P2 engine.
+ *
+ * This is deliberately a separate execution path from the flat JIT used by M1: when
+ * SCTLR_EL1.M is set the engine interprets guest instructions using the same neutral decoder and
+ * routes every fetch and data access through the page-table walker. Flat-RAM blocks keep using the
+ * JIT and are entered again as soon as M is cleared.
+ */
+#ifndef XLT_P2_H
+#define XLT_P2_H
+
+#include "exclusive.h"
+#include "libxlt.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace xlt
+{
+
+enum class JitExitReason : uint8_t {
+    kNormal = 0,
+    kSyncFault = 1,
+    kStepInP2 = 2,
+};
+
+/* P3.3 3-table Inline SoftTLB (indexed by mmu_mode - 1: 0=El1Pan0, 1=El1Pan1, 2=El0).
+ * Every entry is 32 bytes (2 entries per 64B cache line) and carries the tlb_epoch at fill time
+ * so TLBI / SCTLR / TTBR / TCR / MAIR invalidation is O(1) (tlb_epoch++ with zero memset). */
+constexpr uint32_t kSoftTlbBits = 11;
+constexpr uint32_t kSoftTlbEntries = 1u << kSoftTlbBits;
+constexpr uint64_t kSoftTlbMask = kSoftTlbEntries - 1;
+constexpr uint64_t kSoftTlbInvalid = 1ULL; /* low bit 1 never matches a 4 KiB aligned va_page */
+
+struct alignas(32) JitTlbEntry {
+    uint64_t tag_r = kSoftTlbInvalid;
+    uint64_t tag_w = kSoftTlbInvalid;
+    int64_t addend = 0;
+    uint64_t gen = 0;
+};
+static_assert(sizeof(JitTlbEntry) == 32, "JitTlbEntry must be 32 bytes for shift-indexed GEP");
+static_assert(std::is_standard_layout<JitTlbEntry>::value, "JIT computes offsets on JitTlbEntry");
+
+struct JitTlbState {
+    JitTlbEntry tables[3][kSoftTlbEntries];
+    uint64_t tlb_epoch = 1;
+    uint64_t tlb_hits = 0;    /* populated when XLT_CACHE_STATS=1 */
+    uint64_t tlb_misses = 0;  /* slow-path data accesses */
+    uint64_t tlb_fills = 0;   /* RAM entries inserted into Inline SoftTLB */
+    uint64_t tlb_flushes = 0; /* O(1) tlb_epoch increments */
+    uint64_t tlb_selective = 0; /* per-VA/ASID slot drops (TLBI VAE1/ASIDE1) */
+    uint64_t asid_shift = 0;    /* low-half (TTBR0) ASID << 52, for the JIT tag probe */
+    uint64_t asid_shift_hi = 0; /* high-half (TTBR1) ASID << 52 */
+    uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
+};
+static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
+
+/* P3.4 direct block-chaining tail-call table.
+ * Hot translated blocks probe slots[((next_pc >> 2) ^ (next_pc >> 16)) & kChainMask] and
+ * match (key_va == next_pc && key_epoch == active_epoch_mode) before executing a `musttail`
+ * indirect jump directly into the target block without returning to the C++ dispatcher.
+ * Any epoch, TLB, IC, or privilege/mode change increments active_epoch_mode for O(1) flush. */
+constexpr uint32_t kChainBits = 14;
+constexpr uint32_t kChainEntries = 1u << kChainBits;
+constexpr uint64_t kChainMask = kChainEntries - 1;
+constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
+
+struct alignas(32) JitChainEntry {
+    uint64_t key_va = kChainInvalidVa;
+    uint64_t key_epoch = 0;
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+};
+static_assert(sizeof(JitChainEntry) == 32, "JitChainEntry must be 32 bytes for shift-indexed GEP");
+static_assert(std::is_standard_layout<JitChainEntry>::value, "JIT computes offsets on JitChainEntry");
+
+/* P3.5/t249 self-contained direct patchable jump slot embedded in each compiled object's
+ * own .data section (RIP-relative, position-independent, zero pool limit across restarts). */
+struct alignas(32) JitDirectEdge {
+    uint64_t key_epoch = 0;
+    uint64_t expected_va = kChainInvalidVa;
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+};
+static_assert(sizeof(JitDirectEdge) == 32, "JitDirectEdge must be 32 bytes");
+static_assert(std::is_standard_layout<JitDirectEdge>::value, "JIT computes offsets on JitDirectEdge");
+
+struct alignas(64) JitChainState {
+    uint64_t active_epoch_mode = 0;
+    uint64_t budget = 0;
+    uint64_t chained_hops = 0;
+    uint64_t chained_insns = 0;
+    uint64_t chain_misses = 0;
+    JitDirectEdge *pending_patch_edge = nullptr;
+    uint64_t pad[2] = {};
+    JitChainEntry slots[kChainEntries];
+};
+static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
+
+class P2Engine
+{
+  public:
+    P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb = nullptr);
+    ~P2Engine();
+    P2Engine(const P2Engine &) = delete;
+    P2Engine &operator=(const P2Engine &) = delete;
+
+    bool enabled() const;
+    bool p2_forced() const;
+    void activate();
+    bool mmu_on() const;
+    bool jit_mmu_enabled() const;
+    uint8_t mmu_mode() const;
+    uint64_t code_epoch() const;
+    void bump_code_epoch();
+    void register_compiled_page(uint64_t va_page, uint64_t pa_page);
+    bool ic_ivau(uint64_t va);
+    bool ic_iallu();
+    bool has_pending_invalid_pages() const;
+    void take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64_t>> *out);
+    void tlbi();
+    /* Stage 2A-1 selective invalidation (TLBI VAE1/VALE1/ASIDE1). */
+    uint64_t tlb_flushes() const;
+    uint64_t tlb_selective() const;
+    void tlbi_va(uint64_t va, uint64_t asid, bool all_asids);
+    void tlbi_asid(uint64_t asid);
+    void tlbi_op(uint32_t raw);
+
+    /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
+    bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
+    bool mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
+    bool mmu_fetch(uint64_t pc, uint32_t *word);
+    uint64_t epoch() const;
+
+    /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
+     * mutating architectural exception state mid-block, plus exact fault/step handoff. */
+    bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
+    bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
+    bool mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc);
+    bool read_phys_u32(uint64_t pa, uint32_t *word) const;
+    /* M1.4a region-aware RAM access (any region, no GIC/device side effects). */
+    bool ram_read(uint64_t addr, unsigned size, uint64_t *value) const;
+    bool ram_write(uint64_t addr, unsigned size, uint64_t value);
+    bool ram_window_ptr(uint64_t addr, unsigned size, const uint8_t **host_out) const;
+    void deliver_insn_abort(uint64_t pc, uint32_t fsc);
+
+    JitExitReason exit_reason() const;
+    void clear_exit_reason();
+    /* XLT_SYSREG_TRACE_PC_START/END: the JIT dispatcher notes the block PC so MRS/MSR
+     * tracing can report a useful address for compiled code too. */
+    void note_block_pc(uint64_t pc);
+    void request_p2_step();
+    void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
+    void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
+    void commit_pending_fault();
+    int step_one(std::string *error);
+    int step_block(uint64_t max_steps, uint64_t *executed, std::string *error);
+
+    bool has_illegal_state() const;
+    bool poll_irq(bool check_timer = true);
+
+    /* Cooperative SMP support (single host thread, N guest CPUs).
+     * make_current() rebinds the process-wide trampoline target (g_engine) before a slice
+     * executes; the constructor only claims it when no other engine owns it. */
+    void make_current();
+    void set_cpu(unsigned index, unsigned count);
+    unsigned cpu_index() const;
+    unsigned cpu_count() const;
+    /* Reset architectural state for a CPU brought up through PSCI CPU_ON. */
+    void reset_for_cpu_on();
+    /* Deliver SGI `intid` into this CPU's redistributor pending set. */
+    void inject_sgi(unsigned intid);
+    /* Replay a GICD register write into this vCPU's distributor copy (no re-broadcast). */
+    void mirror_gic_write(uint64_t addr, unsigned size, uint32_t value);
+    /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
+    void set_slice_mode(bool enabled);
+    bool take_wfi_yield();
+    /* Per-vCPU architectural state that must never be shared between slices: the exclusive
+     * monitor (keyed by PA) and the event register used by SEV/WFE. */
+    xlt::ExclusiveMonitor &excl();
+    void set_event();
+    bool consume_event();
+    /* SEV broadcasts to every registered vCPU, like the real event signal. */
+    static void broadcast_event();
+    void request_off();
+    bool take_off_request();
+
+    /* M1.5a: per-engine halt (a slice ends cleanly at the next block boundary). The AP and
+     * SEP engines share one QEMU process, so this must never be a process-wide flag; a host
+     * kick calls clear_wfi_stall() instead, which wakes the vCPU without halting it. */
+    void request_halt();
+    bool halt_requested() const;
+    void clear_wfi_stall();
+
+    /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
+    bool mmu_excl_pa(uint64_t va, uint64_t *pa);
+    uint64_t ptw_walks() const;
+
+    /* M1.5c PSCI 0.2/1.0 conduit: SMC #0 (or HVC #0) with x0 = function id.  The engine
+     * decodes the call, performs the local state transitions (CPU_OFF, SYSTEM_OFF,
+     * AFFINITY_INFO of the calling CPU) and asks the host only for cross-CPU actions through
+     * HostOps::psci_cpu_on / psci_affinity_info.  x0 is left holding the PSCI return value. */
+    bool psci_call(uint64_t function);
+
+    /* M1.5c Apple hypervisor HVC ABI (apple-virt): GENTER/GEXIT, SPRR/GXF system-register
+     * access and TLBI, decoded from the 16-bit HVC immediate.  Returns true when the call was
+     * consumed.  Unsupported operations print a diagnostic instead of silently doing nothing. */
+    bool apple_hvc(uint32_t imm);
+
+    /* True while the vCPU runs in the Apple guarded world (GENTER entered, GEXIT not yet). */
+    bool guarded() const;
+
+    /* JIT-path entry point: xlt_hvc() must decode the trap whichever engine produced the call.
+     * Handles Apple HVC immediates and PSCI, leaves regs->pc at the next instruction (or at
+     * the GENTER/GEXIT target) and returns 1 when consumed, 0 when the host conduit owns the
+     * trap and -1 when nothing can implement it (already reported).  `is_smc` selects the SMC
+     * encoding: Apple HVC immediates never travel on SMC. */
+    int handle_hypercall(CpuRegs *regs, uint32_t imm, uint64_t pc, bool is_smc = false);
+
+    /* Execute until halted or until SCTLR_EL1.M is cleared. Returns 0, or -1 with error set. */
+    int run(uint64_t max_instructions, uint64_t *executed, std::string *error);
+
+    /* System-register model shared with the JIT path through the xlt_sysreg_* trampolines. */
+    bool sysreg_read(uint32_t reg, uint64_t *value) const;
+    bool sysreg_write(uint32_t reg, uint64_t value);
+    bool pstate_write(uint32_t pstate, uint64_t immediate);
+    void sp_write(uint64_t value);
+    void fpsr_or(uint32_t value);
+
+    /* Used by the ERET trap helper from generated code. */
+    void eret();
+
+    /* GIC MMIO intercepted on the flat JIT path (MMU off) as well as in the interpreter. */
+    bool mmio_read(uint64_t addr, unsigned size, uint64_t *value) const;
+    bool mmio_write(uint64_t addr, unsigned size, uint64_t value);
+
+    /* Device IRQ input: level-sensitive INTID injection from the machine model. */
+    bool set_irq(unsigned intid, bool level);
+
+    /* M1.2 external GIC: latch the host-driven CPU line level.  fiq selects FIQ (else IRQ);
+     * the exception is taken at the next block boundary when PSTATE.DAIF allows, through the
+     * same ELR/SPSR/vector entry as the internal GIC path.  Only external_gic engines consume
+     * these levels; internal mode keeps using its embedded controller. */
+    void set_irq_level(bool fiq, bool level);
+
+    /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
+    static bool is_device_window(uint64_t addr, unsigned size);
+    /* Host-provided MMIO windows (xlt_host_ops.mmio_regions) when the embedding machine
+     * installed them; falls back to the built-in -M xlt map otherwise.  The flat (MMU-off)
+     * JIT trampolines route through this so an embedding accelerator can hand the engine a
+     * machine-specific device map. */
+    bool device_window(uint64_t addr, unsigned size) const;
+    void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
+    bool has_pending_fault() const;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/* Process-wide hooks called by libxlt.cpp. The engine is single-threaded in this milestone. */
+/* SGI routing across vCPUs: LibXlt registers a router that injects into the target engine. */
+using P2SgiRouter = void (*)(unsigned cpu, unsigned intid, void *opaque);
+void p2_set_sgi_router(P2SgiRouter router, void *opaque);
+
+/* Broadcast of distributor (GICD) register writes to the sibling vCPUs.  The distributor is
+ * global hardware but the cooperative engine keeps a register-granular copy per vCPU; the
+ * hook lets LibXlt replay cpu0's GICD_* programming into every other engine. */
+using P2GicMirror = void (*)(unsigned cpu, uint64_t addr, unsigned size, uint32_t value, void *opaque);
+void p2_set_gic_mirror(P2GicMirror mirror, void *opaque);
+
+/* M1.5c: LibXlt registers the cooperative PSCI hooks so an engine without a host provider can
+ * still bring CPUs up (the standalone xlt CLI and the engine tests).  A host-installed
+ * HostOps::psci_cpu_on takes precedence. */
+using P2PsciCpuOn = int (*)(unsigned cpu, uint64_t entry, uint64_t context, void *opaque);
+using P2PsciAffinity = int (*)(unsigned cpu, void *opaque);
+void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque);
+
+/* JIT trampoline entry: dispatch an HVC/SMC to the currently bound engine (g_engine).
+ * 1 = the engine consumed the trap and set regs->pc; 0 = not the engine's business (the host
+ * conduit owns it); -1 = the engine saw a hypercall it cannot implement (reported loudly). */
+int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc);
+
+bool p2_sysreg_read(uint32_t reg, uint64_t *value);
+bool p2_sysreg_write(uint32_t reg, uint64_t value);
+bool p2_pstate_write(uint32_t pstate, uint64_t immediate);
+void p2_sp_write(uint64_t value);
+void p2_fpsr_or(uint32_t value);
+bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value);
+bool p2_mmio_write(uint64_t addr, unsigned size, uint64_t value);
+/* True only for the -M xlt device windows; every other address is guest memory or a fault. */
+bool p2_device_window(uint64_t addr, unsigned size);
+/* Record a guest data abort (EC 0x25/0x24, DFSC 6, FAR=addr) for a flat-block access that does
+ * not resolve to RAM or a device. The block must exit so the dispatcher can take the exception. */
+void p2_flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
+bool p2_has_pending_fault();
+bool p2_set_irq(unsigned intid, bool level);
+/* External GIC line injection (M1.2) on the current engine: fiq=1 drives the FIQ line. */
+bool p2_set_irq_level(bool fiq, bool level);
+bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
+bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
+bool p2_read_phys_u32(uint64_t pa, uint32_t *word);
+/* M1.4a: resolve a guest physical range against the engine's RAM region table. */
+bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value);
+bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value);
+bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out);
+void p2_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
+void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
+void p2_request_step();
+void p2_tlbi();
+void p2_tlbi_op(uint32_t raw);
+void p2_ic_invalidate();
+uint32_t p2_ic_ivau(uint64_t va);
+void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page);
+void p2_mmu_excl_reserve(uint64_t va, uint32_t size);
+uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size);
+uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+
+} // namespace xlt
+
+#endif /* XLT_P2_H */

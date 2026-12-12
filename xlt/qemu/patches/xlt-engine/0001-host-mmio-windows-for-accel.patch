@@ -1,0 +1,71 @@
+diff --git a/xlt/Makefile b/xlt/Makefile
+index ce8eaab..e767d43 100644
+--- a/xlt/Makefile
++++ b/xlt/Makefile
+@@ -27,6 +27,8 @@ LDLIBS := -lLLVM-18 -lcapstone -lpthread -ldl -lz -ltinfo
+ 
+ BUILD := build
+ BIN   := $(BUILD)/xlt
++LIB   := $(BUILD)/libxlt.a
++AR    ?= ar
+ 
+ SRCS := $(wildcard src/*.cpp)
+ OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRCS))
+@@ -39,9 +41,16 @@ TEST_SRCS := $(wildcard tests/*_test.cpp)
+ TEST_BINS := $(patsubst tests/%.cpp,$(BUILD)/tests/%,$(TEST_SRCS))
+ 
+ .DEFAULT_GOAL := all
+-.PHONY: all test clean
++.PHONY: all test clean lib
+ 
+-all: $(BIN)
++lib: $(LIB)
++
++all: $(BIN) $(LIB)
++
++# Static engine library consumed by the QEMU accelerator (qemu/patches/qemu-10.2).  Kept
++# separate from $(BIN) so a host that only embeds the engine does not need src/main.cpp.
++$(LIB): $(LIB_OBJS) | $(BUILD)
++	$(AR) rcs $@ $(LIB_OBJS)
+ 
+ $(BIN): $(OBJS) | $(BUILD)
+ 	$(CXX) $(LLVM_LDFLAGS) -Wl,-rpath,$(LLVM_LIBDIR) -o $@ $(OBJS) $(LDLIBS)
+diff --git a/xlt/src/p2.cpp b/xlt/src/p2.cpp
+index 8226f27..3303d8d 100644
+--- a/xlt/src/p2.cpp
++++ b/xlt/src/p2.cpp
+@@ -3833,8 +3833,18 @@ bool P2Engine::is_device_window(uint64_t addr, unsigned size)
+     return xlt_device_window(addr, size);
+ }
+ 
++bool P2Engine::device_window(uint64_t addr, unsigned size) const
++{
++    return impl_->is_device_window(addr, size);
++}
++
+ bool p2_device_window(uint64_t addr, unsigned size)
+ {
++    /* The flat (MMU-off) trampolines must use the same device map as the P2 slow path:
++     * a host that installed xlt_host_ops.mmio_regions replaces the built-in -M xlt map. */
++    if (g_engine != nullptr) {
++        return g_engine->device_window(addr, size);
++    }
+     return xlt_device_window(addr, size);
+ }
+ 
+diff --git a/xlt/src/p2.h b/xlt/src/p2.h
+index 0457cf4..f1b34b7 100644
+--- a/xlt/src/p2.h
++++ b/xlt/src/p2.h
+@@ -214,6 +214,11 @@ class P2Engine
+ 
+     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
+     static bool is_device_window(uint64_t addr, unsigned size);
++    /* Host-provided MMIO windows (xlt_host_ops.mmio_regions) when the embedding machine
++     * installed them; falls back to the built-in -M xlt map otherwise.  The flat (MMU-off)
++     * JIT trampolines route through this so an embedding accelerator can hand the engine a
++     * machine-specific device map. */
++    bool device_window(uint64_t addr, unsigned size) const;
+     void flat_data_abort(uint64_t addr, unsigned size, uint64_t pc, bool write);
+     bool has_pending_fault() const;
+ 

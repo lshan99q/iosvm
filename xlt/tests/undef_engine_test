@@ -1,0 +1,34 @@
+#!/bin/bash
+# Undefined Instruction delivery: P2 must raise the architectural exception
+# (ESR EC 0x00, ELR = faulting instruction) to the guest vector, matching TCG.
+# The flat JIT has no exception model and host-traps instead; that limitation
+# is asserted separately so it is not mistaken for parity.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+xlt="$repo/build/xlt"
+out="$repo/build/fixtures/p2/undef.elf"
+expected="$here/fixtures/p2/undef/expected.txt"
+
+bash "$here/fixtures/p2/undef/build.sh" "$out" >/dev/null
+
+XLT_P2_AFTER_PC=0x40080000 "$xlt" run "$out" >"$repo/build/undef-p2.out" 2>"$repo/build/undef-p2.err"
+if ! diff -u "$expected" "$repo/build/undef-p2.out"; then
+    echo "undef_engine_test: P2 output differs from TCG reference" >&2
+    exit 1
+fi
+
+set +e
+"$xlt" run "$out" >"$repo/build/undef-jit.out" 2>"$repo/build/undef-jit.err"
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then
+    echo "undef_engine_test: JIT unexpectedly completed an undefined instruction" >&2
+    exit 1
+fi
+if ! grep -q "unsupported instruction at 0x0000000040080030" "$repo/build/undef-jit.err"; then
+    echo "undef_engine_test: JIT host-trap message changed" >&2
+    cat "$repo/build/undef-jit.err" >&2
+    exit 1
+fi
+echo "undef_engine_test: PASS (P2 delivers EC 0x00 like TCG; JIT host-traps)"

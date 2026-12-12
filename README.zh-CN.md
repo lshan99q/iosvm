@@ -169,6 +169,7 @@ python3 tools/glwire/webview.py --port 6083 --crop 1624   # 然后访问 http://
 | [`docs/zh/multicore.md`](docs/zh/multicore.md) | 多核测量与现状 |
 | [`docs/architecture.md`](docs/architecture.md) | 各部件如何配合 |
 | [`docs/phases.md`](docs/phases.md) | 里程碑，每个都有一条验收命令 |
+| [`docs/xlt-translator.md`](docs/xlt-translator.md) | xlt：本项目自己的 AArch64→x86-64 翻译器：M1 相对 TCG 的实测，以及接入 QEMU 的路线 |
 | [`docs/adr/`](docs/adr) | 决策及其依据 |
 | [`docs/research/linux-kernel-build.md`](docs/research/linux-kernel-build.md) | 长篇笔记：每一次测量与所犯的错误 |
 | [`docs/zh/`](docs/zh) | 中文译文 |
