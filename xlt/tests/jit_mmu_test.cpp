@@ -1593,7 +1593,7 @@ void test_direct_block_chaining_and_invalidation()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -1740,7 +1740,7 @@ void test_tier0_cold_filter_and_boot_storm()
     unsetenv("XLT_JIT_MMU");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
     setenv("XLT_CACHE", "off", 1);
@@ -1856,7 +1856,7 @@ void test_p35_stlb_dedup_and_vec_coalesce()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -2007,7 +2007,7 @@ void test_p35_direct_static_chaining()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -2118,7 +2118,7 @@ void test_p35_lazy_flags_and_reg_passing()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -2214,7 +2214,7 @@ void test_t249_persistent_code_cache()
     unsetenv("XLT_JIT_MMU");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
     setenv("XLT_CACHE_DIR", cache_dir.c_str(), 1);
@@ -2344,7 +2344,7 @@ void test_flat_bad_phys_data_abort()
 {
     setenv("XLT_JIT_MMU", "0", 1);
     unsetenv("XLT_P2_FORCE");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_CHAIN_BUDGET");
 
     GuestFixture f;

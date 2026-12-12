@@ -594,6 +594,11 @@ struct P2Engine::Impl {
     uint64_t tlb_epoch_local = 0;
     bool wfi_stalled = false;
     bool wfe_stalled = false;
+    /* Consecutive WFE yields across slices (M1.22 follow-up): the accel re-submits the SEP
+     * slice immediately after a cooperative yield, and its `wfe; b .` poll loop starves the
+     * AP.  Counting hunks (not per-run locals) lets the engine throttle it for real. */
+    unsigned wfe_streak = 0;
+    uint64_t wfe_streak_pc = 0;
     uint64_t wfi_pc = 0;
     uint64_t wfe_pc = 0;
     bool wait_is_wfe = false;
@@ -3705,6 +3710,25 @@ struct P2Engine::Impl {
                     if (wait_is_wfe) {
                         wfe_stalled = true;
                         wfe_pc = cur_pc;
+                        /* A guest that parks in `wfe; b .` yields every slice; the accel
+                         * re-submits at once, so the poll loop would burn the CPU and starve
+                         * the other vCPU.  After a few consecutive yields, sleep briefly so
+                         * the host scheduler can run the AP.  Default: 20 µs once accel mode
+                         * (external GIC) is on; 0 elsewhere so tests/P1 stay instant. */
+                        static const unsigned backoff_us = [] {
+                            const char *v = std::getenv("XLT_WFE_BACKOFF_US");
+                            if (v != nullptr)
+                                return static_cast<unsigned>(std::max(0L, std::strtol(v, nullptr, 0)));
+                            return 20u;
+                        }();
+                        if (wfe_streak_pc != cur_pc) {
+                            wfe_streak = 0;
+                            wfe_streak_pc = cur_pc;
+                        }
+                        if (++wfe_streak >= 4 && backoff_us != 0 && external_gic()) {
+                            const struct timespec ts = {0, static_cast<long>(backoff_us) * 1000};
+                            nanosleep(&ts, nullptr);
+                        }
                     } else {
                         wfi_stalled = true;
                         wfi_pc = cur_pc;

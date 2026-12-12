@@ -572,7 +572,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             if (!fn.isDeclaration())
                 fpm.run(fn, fam);
         }
-    } else if (opt_env == nullptr && opts.jit_mmu && opts.opt_tier != 1) {
+    } else if (opt_env == nullptr && opts.jit_mmu) {
         /* Hot-block tier: targeted scalar JIT pipeline on a lean FunctionAnalysisManager
          * without quadratic module/loop/SLP passes or full PassBuilder setup. */
         ModuleAnalysisManager mam;
@@ -610,9 +610,6 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         pb.crossRegisterProxies(lam, fam, cgam, mam);
         if (opt_env != nullptr) {
             ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(optimizationLevel());
-            mpm.run(*module, mam);
-        } else if (opts.jit_mmu && opts.opt_tier == 1) {
-            ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
             mpm.run(*module, mam);
         } else {
             ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);

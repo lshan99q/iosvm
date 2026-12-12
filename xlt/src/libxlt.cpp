@@ -652,7 +652,7 @@ struct LibXlt::Impl {
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
             "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
-            "chain_gen=%llu tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
+            "chain_gen=%llu chain_flushes=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
@@ -675,6 +675,10 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(chains),
             static_cast<unsigned long long>(chain_misses),
             static_cast<unsigned long long>(chain_gen),
+            static_cast<unsigned long long>(impl->cache_stats.chain_flushes),
+            static_cast<unsigned long long>(impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_epoch : 0),
+            static_cast<unsigned long long>(impl->p2->code_epoch()),
+            static_cast<unsigned>(impl->p2->mmu_mode()),
             static_cast<unsigned long long>(cs.tier0_blocks),
             static_cast<unsigned long long>(disk_hits),
             static_cast<unsigned long long>(disk_writes),
@@ -1069,9 +1073,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             stlb_env == nullptr || (stlb_env[0] != '\0' && std::strcmp(stlb_env, "0") != 0);
         const char *tier_env = std::getenv("XLT_TIER");
         const bool opt_override = std::getenv("XLT_OPT") != nullptr;
+        /* Tier promotion is opt-in (XLT_TIER=1): a promoted block is recompiled from
+         * scratch, and on real firmware the second compile dominated the run (15 s of a
+         * 25 s boot, 755 promotions x ~20 ms) while the measured throughput gain was
+         * negative.  Non-tiered blocks are compiled once with the lean hot pipeline. */
         const bool tiered =
-            !opt_override &&
-            (tier_env == nullptr || (tier_env[0] != '\0' && std::strcmp(tier_env, "0") != 0));
+            !opt_override && tier_env != nullptr && tier_env[0] != '\0' &&
+            std::strcmp(tier_env, "0") != 0;
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
         const uint32_t hot_threshold =
             hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;

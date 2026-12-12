@@ -236,6 +236,39 @@ void test_wfi_slice_rewinds_and_parks()
     CHECK(f.read_u64(kData) == 0);
 }
 
+/* Accel mode (external GIC): a guest stuck in `wfe; b .` must not spin the host.  After a
+ * few consecutive yields the engine sleeps briefly, so 24 yields take measurable time even
+ * though each slice ends immediately.  Non-accel runs must stay instant (see 1..3 above). */
+void test_wfe_streak_throttles_in_accel_mode()
+{
+    Fixture f;
+    f.fill_nops();
+    f.put32(kCode + 0x00, kWfe);      /* wfe */
+    f.put32(kCode + 0x04, 0x17ffffffu); /* b .-4: back to the WFE, like the SEP poll loop */
+    f.ops.external_gic = true;          /* accel mode: WFE back-off armed (20 µs, streak>=4) */
+    CpuRegs regs{};
+    regs.pc = kCode;
+    P2Engine engine(&f.ops, &regs);
+    engine.activate();
+    engine.set_slice_mode(true);
+    std::string err;
+    struct timespec t0 {};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 24; i++) {
+        uint64_t executed = 0;
+        CHECK(engine.run(4, &executed, &err) == 0);
+        if (!err.empty())
+            std::fprintf(stderr, "wfe throttle err: %s\n", err.c_str());
+        CHECK(err.empty());
+        CHECK(engine.take_wfe_yield());
+    }
+    struct timespec t1 {};
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const long long ns = (long long)(t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+    std::fprintf(stderr, "wfe throttle: 24 yields took %lld ns\n", ns);
+    CHECK(ns > 200000); /* 20 sleeps x 20 µs = 400 µs; 200 µs is a safe lower bound */
+}
+
 void test_reason_values_distinct()
 {
     CHECK(kSliceHalted == 0);
@@ -254,6 +287,7 @@ int main()
     test_event_makes_wfe_noop();
     test_wfe_slice_does_not_rewind();
     test_wfi_slice_rewinds_and_parks();
+    test_wfe_streak_throttles_in_accel_mode();
     test_reason_values_distinct();
     std::printf("p2_wfe_yield_test: %s (%d checks, %d failures)\n",
                 g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
