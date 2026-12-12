@@ -1916,6 +1916,10 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        /* Exception entry clears the local exclusive monitor (Arm ARM D5.4.4): a reservation
+         * armed in the interrupted context must not be claimable by an STXR in the handler or
+         * after ERET, or a stale reservation turns into a false-successful store. */
+        xlt_excl_clrex();
         el0_exc_log(ec, iss, trap_pc);
         if (std::getenv("XLT_EXC_DUMP") != nullptr && current_el() == 0 && exc_dump_count < 40) {
             std::fprintf(stderr,
