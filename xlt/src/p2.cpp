@@ -6224,6 +6224,35 @@ void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
     impl_->note_dispatch(pc, next);
 }
 
+bool P2Engine::insn_trace_off_active() const {
+    static const bool on = [] {
+        const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return on;
+}
+
+bool P2Engine::insn_trace_off_in_window(uint64_t pc) const {
+    if (!insn_trace_off_active()) {
+        return false;
+    }
+    static const uint64_t lo = [] {
+        const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+        return e != nullptr ? (std::strtoull(e, nullptr, 0) & 0x3fffull) : 0ull;
+    }();
+    static const uint64_t hi = [] {
+        const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+        if (e == nullptr) return 0ull;
+        const char *c = std::strchr(e, ':');
+        return c != nullptr ? (std::strtoull(c + 1, nullptr, 0) & 0x3fffull) : 0ull;
+    }();
+    if (hi == 0) {
+        return false;
+    }
+    const uint64_t page_off = pc & 0x3fffull;
+    return page_off >= lo && page_off < hi;
+}
+
 void P2Engine::clear_exit_reason()
 {
     impl_->exit_reason = JitExitReason::kNormal;

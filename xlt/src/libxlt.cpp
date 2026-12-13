@@ -2030,6 +2030,38 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 ++watch_hits;
                 dump_gprs("WATCH", pc, impl_->last_pc, regs);
             }
+            /* XLT_INSN_TRACE_PC_OFF: the per-instruction trace lives in the interpreter
+             * (step_one), so a window block is executed there instead of through the JIT
+             * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
+             * dispatcher at the next pc, where the window check runs again. */
+            if (impl_->p2->insn_trace_off_active() &&
+                impl_->p2->insn_trace_off_in_window(pc)) {
+                uint64_t step_cap = 64ULL;
+                if (max_instructions != 0) {
+                    const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                             ? (max_instructions - impl_->stats.instructions_executed)
+                                             : 0ULL;
+                    if (rem == 0) {
+                        if (error != nullptr) {
+                            *error = "instruction limit exceeded at " + hex_value(pc);
+                        }
+                        close_stats();
+                        return -1;
+                    }
+                    step_cap = std::min<uint64_t>(step_cap, rem);
+                }
+                regs->pc = pc;
+                uint64_t stepped = 0;
+                if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                    close_stats();
+                    return -1;
+                }
+                impl_->stats.instructions_executed += stepped;
+                impl_->stats.blocks_executed++;
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
             watch_block(pc, watch_before, true);
             const uint64_t prof_t_post = disp_prof ? now_ns() : 0;

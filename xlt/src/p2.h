@@ -177,6 +177,11 @@ class P2Engine
     void note_block_pc(uint64_t pc);
     /* M1.22 diagnostics: record one JIT block transition (pc -> successor). */
     void note_dispatch(uint64_t pc, uint64_t next);
+    /* XLT_INSN_TRACE_PC_OFF window (pc & 0x3fff): the JIT dispatch asks these to run a
+     * window block through the interpreter, which is the only place the per-instruction
+     * trace exists (the trace inside step_one is a no-op for JIT blocks). */
+    bool insn_trace_off_active() const;
+    bool insn_trace_off_in_window(uint64_t pc) const;
     void request_p2_step();
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
     void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
