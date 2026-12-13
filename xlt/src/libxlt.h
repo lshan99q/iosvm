@@ -263,6 +263,11 @@ class LibXlt
      * takes the exception at the next block boundary subject to PSTATE.DAIF (external-GIC mode). */
     void set_irq_level(bool fiq, bool level);
 
+    /* M1.27: identification registers supplied by the host's CPU model (XLT_ID_* order:
+     * ISAR0, ISAR1, PFR0, MIDR, REVIDR, CTR_EL0, DCZID_EL0).  Applied to every vCPU engine
+     * that exists now or is created later; a later call replaces the values. */
+    void set_id_regs(const uint64_t *regs, unsigned n);
+
     /* Deliver a level-sensitive INTID to every vCPU (each one's GIC filters by routing). */
     void set_irq_all(unsigned intid, bool level);
     void inject_sgi(std::size_t index, unsigned intid);

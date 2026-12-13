@@ -612,6 +612,9 @@ struct LibXlt::Impl {
     P2Engine *p2 = nullptr; /* current vCPU's engine (non-owning) */
     /* Per-engine halt flag: AP and SEP live in one process and must not stop each other. */
     std::atomic<int> halt_requested{0};
+    /* M1.27: host CPU-model identification registers (XLT_ID_* order). */
+    uint64_t host_id_regs[7] = {};
+    bool host_id_regs_valid = false;
     std::unique_ptr<MmuCache> mmu_cache;
     bool run_started = false;
     bool jit_ready = false;
@@ -955,6 +958,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     }
     if (vc.p2 == nullptr) {
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
+        if (impl_->host_id_regs_valid)
+            vc.p2->set_id_regs(impl_->host_id_regs, 7);
         vc.p2->set_cpu(static_cast<unsigned>(vcpu_index),
                        static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->set_slice_mode(slice_reason != nullptr);
@@ -2289,6 +2294,8 @@ int LibXlt::reset_vcpu(std::size_t index)
             impl_->soft_tlb = std::make_unique<JitTlbState>();
         }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        if (impl_->host_id_regs_valid)
+            vc.p2->set_id_regs(impl_->host_id_regs, 7);
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->set_slice_mode(true);
     }
@@ -2360,6 +2367,8 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
             impl_->soft_tlb = std::make_unique<JitTlbState>();
         }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        if (impl_->host_id_regs_valid)
+            vc.p2->set_id_regs(impl_->host_id_regs, 7);
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->make_current();
     }
@@ -2375,6 +2384,21 @@ void LibXlt::set_irq_level(bool fiq, bool level)
         return;
     }
     p2_set_irq_level(fiq, level);
+}
+
+void LibXlt::set_id_regs(const uint64_t *regs, unsigned n)
+{
+    if (regs == nullptr || n != 7)
+        return;
+    for (unsigned i = 0; i < 7; i++)
+        impl_->host_id_regs[i] = regs[i];
+    impl_->host_id_regs_valid = true;
+    if (impl_->p2 != nullptr)
+        impl_->p2->set_id_regs(impl_->host_id_regs, 7);
+    for (auto &vc : impl_->vcpus) {
+        if (vc != nullptr && vc->p2 != nullptr)
+            vc->p2->set_id_regs(impl_->host_id_regs, 7);
+    }
 }
 
 void LibXlt::set_irq_all(unsigned intid, bool level)

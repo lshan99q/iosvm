@@ -2584,9 +2584,14 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             write(0,
                   b.CreateCall(Intrinsic::getDeclaration(r.M, Intrinsic::bswap, {i32T(r)}), {a}));
         } else {
+            /* rev32 reverses the bytes inside each 32-bit half (the halves stay put). */
             Value *lo = b.CreateAnd(a, c64(r, 0xffffffffull));
-            Value *hi = b.CreateAnd(b.CreateLShr(a, c64(r, 32)), c64(r, 0xffffffffull));
-            write(0, b.CreateOr(b.CreateShl(lo, c64(r, 32)), hi));
+            Value *hi = b.CreateLShr(a, c64(r, 32));
+            Function *sw32 = Intrinsic::getDeclaration(r.M, Intrinsic::bswap, {i32T(r)});
+            Value *rlo = b.CreateCall(sw32, {b.CreateTrunc(lo, i32T(r))});
+            Value *rhi = b.CreateCall(sw32, {b.CreateTrunc(hi, i32T(r))});
+            write(0, b.CreateOr(b.CreateZExt(rlo, i64T(r)),
+                                b.CreateShl(b.CreateZExt(rhi, i64T(r)), c64(r, 32))));
         }
         return false;
     }
@@ -3014,6 +3019,24 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             v = b.CreateCall(f, {c32(r, fop), readFp(r, op(1)), c32(r, op(0).vec_width == 8),
                                  b.CreateTrunc(fpcr, i32T(r))});
         }
+        writeFp(r, op(0), v);
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kFmadd:
+    case Opcode::kFmsub: {
+        /* FP 4-register form: d = n*m +/- a (single rounding). */
+        if (n != 4 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec || op(3).kind != OperandKind::kVec)
+            return true;
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
+        Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Function *f = declFn(r, "xlt_fp_fma", i64T(r),
+                             {i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});
+        Value *v = b.CreateCall(f, {readFp(r, op(1)), readFp(r, op(2)), readFp(r, op(3)),
+                                    c32(r, op(0).vec_width == 8),
+                                    c32(r, insn.opcode == Opcode::kFmsub),
+                                    b.CreateTrunc(fpcr, i32T(r))});
         writeFp(r, op(0), v);
         flushFpFlags(r);
         return false;

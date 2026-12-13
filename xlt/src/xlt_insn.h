@@ -345,6 +345,8 @@ enum class Opcode : uint16_t {
     kFminnm, /* fminnm (scalar) */
     kFmaxnm, /* fmaxnm (scalar) */
     kFmul,
+    kFmadd,
+    kFmsub,
     kFdiv,
     kFabs,
     kFneg,

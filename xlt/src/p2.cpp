@@ -3677,6 +3677,19 @@ struct P2Engine::Impl {
 
     /* M1.22: consult the host's cpreg access rules before the model answers.  A non-zero
      * return means the access must trap; the caller raises EC=0x00 and performs nothing. */
+    /* M1.27: host-provided identification registers, in XLT_ID_* order (see libxlt_c.h). */
+    uint64_t host_id_regs_[7] = {};
+    bool host_id_regs_valid_ = false;
+
+    void set_id_regs(const uint64_t *regs, unsigned n)
+    {
+        if (regs == nullptr || n != 7)
+            return;
+        for (unsigned i = 0; i < 7; i++)
+            host_id_regs_[i] = regs[i];
+        host_id_regs_valid_ = true;
+    }
+
     bool sysreg_trap_check(uint32_t reg, int is_write, uint64_t pc)
     {
         if (host == nullptr || host->sysreg_trap == nullptr)
@@ -3702,6 +3715,20 @@ struct P2Engine::Impl {
 
     bool sysreg_read_raw(uint32_t reg, uint64_t *value) const
     {
+        /* M1.27: the host's CPU model owns the identification registers; the guest selects
+         * its crypto/feature code paths from them, so they must match the TCG model. */
+        if (host_id_regs_valid_) {
+            switch (reg) {
+            case 0xc030: *value = host_id_regs_[0]; return true; /* ID_AA64ISAR0_EL1 */
+            case 0xc031: *value = host_id_regs_[1]; return true; /* ID_AA64ISAR1_EL1 */
+            case 0xc020: *value = host_id_regs_[2]; return true; /* ID_AA64PFR0_EL1 */
+            case 0xc000: *value = host_id_regs_[3]; return true; /* MIDR_EL1 */
+            case 0xc006: *value = host_id_regs_[4]; return true; /* REVIDR_EL1 */
+            case 0xd801: *value = host_id_regs_[5]; return true; /* CTR_EL0 */
+            case 0xd807: *value = host_id_regs_[6]; return true; /* DCZID_EL0 */
+            default: break;
+            }
+        }
         if (!guarded && ((reg >= 0xf7d0u && reg <= 0xf7d7u) || (reg >= 0xf500u && reg <= 0xf507u))) {
             const uint32_t idx = reg >= 0xf7d0u ? reg - 0xf7d0u : reg - 0xf500u;
             switch (idx) {
@@ -3864,10 +3891,10 @@ struct P2Engine::Impl {
             *value = 0x0000100000210120ull;
             return true;
         case 0xc031: /* ID_AA64ISAR1_EL1: DP (bits 3:0) cleared, not implemented. */
-            *value = 0x100000;
+            *value = 0x100000ull;
             return true;
         case 0xc038: /* ID_AA64MMFR0_EL1: PARange 40-bit */
-            *value = 0x101122;
+            *value = 0x101122ull;
             return true;
         case 0xc039: /* ID_AA64MMFR1_EL1 */
             *value = 0x10212122;
@@ -5107,6 +5134,11 @@ void P2Engine::set_p2_forced(bool forced)
 void P2Engine::set_watch_reg(int reg)
 {
     impl_->watch_reg = (reg >= 0 && reg <= 30) ? reg : -1;
+}
+
+void P2Engine::set_id_regs(const uint64_t *regs, unsigned n)
+{
+    impl_->set_id_regs(regs, n);
 }
 
 int P2Engine::watch_reg() const
@@ -7252,6 +7284,19 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         write_fp(op(insn, 0),
                  xlt_fp_binary(fop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
                                op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+        return true;
+    }
+    case Opcode::kFmadd:
+    case Opcode::kFmsub: {
+        /* FP 4-register form: d = n*m +/- a (single rounding). */
+        if (n != 4 || op(insn, 0).kind != OperandKind::kVec ||
+            op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec ||
+            op(insn, 3).kind != OperandKind::kVec)
+            return false;
+        write_fp(op(insn, 0),
+                 xlt_fp_fma(read_fp(op(insn, 1)), read_fp(op(insn, 2)), read_fp(op(insn, 3)),
+                            op(insn, 0).vec_width == 8, insn.opcode == Opcode::kFmsub,
+                            static_cast<uint32_t>(fpcr)));
         return true;
     }
     case Opcode::kFabs:

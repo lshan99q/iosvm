@@ -720,6 +720,10 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFmaxnm;
     case ARM64_INS_FMUL:
         return Opcode::kFmul;
+    case ARM64_INS_FMADD:
+        return Opcode::kFmadd;
+    case ARM64_INS_FMSUB:
+        return Opcode::kFmsub;
     case ARM64_INS_FDIV:
         return Opcode::kFdiv;
     case ARM64_INS_FABS:
@@ -1711,6 +1715,34 @@ Insn decode(uint64_t pc, uint32_t word)
         out.operand_count = 0;
         return out;
     }
+    /* INS (element), scalar-destination form `mov <sD|dD>, <Vn>.<T>[i]`
+     * (0x5e000400 | imm5<<16 | Rn<<5 | Rd).  capstone reports it as a plain
+     * `mov` between registers, so it decoded as a full 16-byte vector copy and
+     * every SHA-1/SHA-256 sequence that moves a lane into the scalar accumulator
+     * (e.g. `mov s0, v1.s[3]`) silently read lane 0 instead. */
+    if ((word & 0xffe0fc00u) == 0x5e000400u) {
+        const unsigned imm5 = (word >> 16) & 0x1fu;
+        unsigned size = 0;
+        while (size < 4 && ((imm5 >> size) & 1u) == 0)
+            size++;
+        const unsigned width = 1u << size;
+        if (width == 4 || width == 8) {
+            out.opcode = Opcode::kIns;
+            out.mnemonic = "ins";
+            out.operand_count = 2;
+            out.operands[0].kind = OperandKind::kVec;
+            out.operands[0].vec = static_cast<uint8_t>(word & 0x1fu);
+            out.operands[0].vec_width = static_cast<uint8_t>(width);
+            out.operands[0].vec_index = 0;
+            out.operands[1].kind = OperandKind::kVec;
+            out.operands[1].vec = static_cast<uint8_t>((word >> 5) & 0x1fu);
+            out.operands[1].vec_width = static_cast<uint8_t>(width);
+            out.operands[1].vec_index = static_cast<int8_t>(imm5 >> (size + 1));
+            out.access_width = static_cast<uint8_t>(width);
+            out.access_count = 1;
+            return out;
+        }
+    }
     /* Capstone 4.0.2 fails to decode SVC/HVC/SMC immediate forms.  Decode
      * them from the encoding to keep EL0 SVC and PSCI usable. */
     if ((word & 0xffe0001fu) == 0xd4000001u || (word & 0xffe0001fu) == 0xd4000002u ||
@@ -2252,6 +2284,22 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
         ++out.operand_count;
+    }
+
+    /* M1.22: FMADD/FMSUB scalar (S/D) four-register form.  capstone reports the
+     * operands as S/D registers; the P2 model needs d,n,m,a plus the element width. */
+    if (out.opcode == Opcode::kFmadd || out.opcode == Opcode::kFmsub) {
+        if (out.operand_count != 4 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec ||
+            out.operands[2].kind != OperandKind::kVec ||
+            out.operands[3].kind != OperandKind::kVec ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        out.unsupported = false;
+        return out;
     }
 
     /* Mnemonic aliases whose XZR operand capstone omits.  MNEG Rd,Rn,Rm is

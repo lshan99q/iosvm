@@ -136,6 +136,23 @@ int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index);
 /* PSCI CPU_OFF: stop the calling vCPU at the next block boundary. */
 int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index);
 
+/* M1.27: identification registers supplied by the host's CPU model.  The guest selects its
+ * crypto/feature code paths from these, so the accelerator must pass the same values its
+ * TCG model exposes.  `regs` holds XLT_ID_REG_COUNT entries in the order of xlt_id_reg. */
+enum {
+    XLT_ID_AA64ISAR0_EL1 = 0,
+    XLT_ID_AA64ISAR1_EL1 = 1,
+    XLT_ID_AA64PFR0_EL1 = 2,
+    XLT_ID_MIDR_EL1 = 3,
+    XLT_ID_REVIDR_EL1 = 4,
+    XLT_ID_CTR_EL0 = 5,
+    XLT_ID_DCZID_EL0 = 6,
+    XLT_ID_REG_COUNT = 7,
+};
+/* Copies XLT_ID_REG_COUNT values; n != XLT_ID_REG_COUNT is rejected.  Call before the first
+ * run; a later call replaces the values. */
+void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n);
+
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 /* M1.2 external GIC: drive one CPU's level-sensitive IRQ (fiq = 0) or FIQ (fiq = 1) line.
  * QEMU owns the controller (xlt_host_ops.external_gic), so the engine only latches the

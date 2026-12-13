@@ -267,7 +267,23 @@ extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, ui
     return generate(result, dbl, fpcr);
 }
 
-extern "C" uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
+extern "C" uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t sub,
+                     uint32_t fpcr)
+{
+    (void)fpcr;
+    if (is_double) {
+        const double da = bits_to_double(a), db = bits_to_double(b), dc = bits_to_double(c);
+        const long double p = (long double)da * (long double)db;
+        const long double r = sub ? p - (long double)dc : p + (long double)dc;
+        return double_to_bits((double)r);
+    }
+    const float fa = bits_to_float(a), fb = bits_to_float(b), fc = bits_to_float(c);
+    const long double p = (long double)fa * (long double)fb;
+    const long double r = sub ? p - (long double)fc : p + (long double)fc;
+    return float_to_bits((float)r);
+}
+
+uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
 {
     const bool dbl = is_double != 0;
     const double x = load(a, dbl);

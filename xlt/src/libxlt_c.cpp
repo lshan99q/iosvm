@@ -302,6 +302,13 @@ extern "C" int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index)
     return engine->lib->stop_vcpu(index);
 }
 
+extern "C" void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n)
+{
+    if (engine == nullptr || engine->lib == nullptr || regs == nullptr || n != XLT_ID_REG_COUNT)
+        return;
+    engine->lib->set_id_regs(regs, n);
+}
+
 extern "C" void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level)
 {
     if (engine != nullptr && engine->lib != nullptr) {

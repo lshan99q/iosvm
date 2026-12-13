@@ -284,6 +284,12 @@ class P2Engine
      * these levels; internal mode keeps using its embedded controller. */
     void set_irq_level(bool fiq, bool level);
 
+    /* M1.27: host-provided identification registers (XLT_ID_* order).  The accelerator owns
+     * the CPU model, so the guest's feature detection (and therefore its crypto code paths)
+     * must see the same values it sees under TCG.  Values are copied; a later call replaces
+     * them.  n must be 7 (XLT_ID_REG_COUNT). */
+    void set_id_regs(const uint64_t *regs, unsigned n);
+
     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
     static bool is_device_window(uint64_t addr, unsigned size);
     /* Host-provided MMIO windows (xlt_host_ops.mmio_regions) when the embedding machine
