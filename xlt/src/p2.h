@@ -287,7 +287,7 @@ class P2Engine
     /* M1.27: host-provided identification registers (XLT_ID_* order).  The accelerator owns
      * the CPU model, so the guest's feature detection (and therefore its crypto code paths)
      * must see the same values it sees under TCG.  Values are copied; a later call replaces
-     * them.  n must be 7 (XLT_ID_REG_COUNT). */
+     * them.  n must be 16 (XLT_ID_REG_COUNT). */
     void set_id_regs(const uint64_t *regs, unsigned n);
 
     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */

@@ -68,6 +68,15 @@ BlockTraceCfg &bt_cfg()
     return c;
 }
 
+bool last_pcs_on()
+{
+    static const bool on = [] {
+        const char *e = std::getenv("XLT_LAST_PCS");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return on;
+}
+
 bool block_trace_on()
 {
     static const bool on = [] {
@@ -4339,6 +4348,12 @@ void buildEntry(Region &r, uint64_t entry_pc)
                                           Align(4));
         r.B.CreateCall(tr, {c64(r, entry_pc), r.F->getArg(1), r.F->getArg(2), r.F->getArg(3),
                             r.F->getArg(4), r.F->getArg(5), nz});
+    }
+    /* M1.27: last-PC ring — record the block entry so a fatal dump shows the block stream. */
+    if (last_pcs_on()) {
+        FunctionType *lpt = FunctionType::get(Type::getVoidTy(r.C), {i64T(r), i32T(r)}, false);
+        FunctionCallee lp = r.M->getOrInsertFunction("xlt_last_pcs_record", lpt);
+        r.B.CreateCall(lp, {c64(r, entry_pc), c32(r, 0)});
     }
     /* All guest register allocas (x0-x30, v0-v31, sp, nzcv, slow_val, loop_budget) are
      * materialized lazily into entry_bb before its terminator on first use. */

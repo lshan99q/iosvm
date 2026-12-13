@@ -32,6 +32,47 @@ namespace xlt
 
 namespace
 {
+/* M1.27: the last guest PCs (pc + instruction word + vCPU) recorded by the interpreter
+ * and the JIT block prologue when XLT_LAST_PCS is set.  A panic or a halt dumps the
+ * window, which locates the failing KAT entry without a full P2 trace. */
+struct LastPcEntry {
+    uint64_t pc;
+    uint32_t word;
+    uint32_t vcpu;
+};
+constexpr unsigned kLastPcCount = 4096;
+LastPcEntry g_last_pcs[kLastPcCount];
+std::atomic<unsigned> g_last_pcs_head{0};
+std::atomic<unsigned> g_last_pcs_vcpu{0};
+} // namespace
+
+extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word)
+{
+    const unsigned i = g_last_pcs_head.fetch_add(1, std::memory_order_relaxed) & (kLastPcCount - 1);
+    g_last_pcs[i] = LastPcEntry{pc, word, g_last_pcs_vcpu.load(std::memory_order_relaxed)};
+}
+
+extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
+{
+    g_last_pcs_vcpu.store(vcpu, std::memory_order_relaxed);
+}
+
+extern "C" void xlt_last_pcs_dump()
+{
+    const unsigned head = g_last_pcs_head.load(std::memory_order_relaxed);
+    const unsigned n = head < kLastPcCount ? head : kLastPcCount;
+    std::fprintf(stderr, "xlt: LAST-PCS %u entries (newest last):\n", n);
+    for (unsigned k = 0; k < n; ++k) {
+        const unsigned i = (head - n + k) & (kLastPcCount - 1);
+        const LastPcEntry &e = g_last_pcs[i];
+        std::fprintf(stderr, "xlt:   pc=%016llx w=%08x vcpu=%u\n",
+                     static_cast<unsigned long long>(e.pc), e.word, e.vcpu);
+    }
+}
+
+
+namespace
+{
 
 /* M1.6: the host ops belong to the engine, and one host thread executes one engine's slice at a
  * time, so this slot is thread-local exactly like p2's g_engine.  Two vCPUs running on two host
@@ -613,7 +654,7 @@ struct LibXlt::Impl {
     /* Per-engine halt flag: AP and SEP live in one process and must not stop each other. */
     std::atomic<int> halt_requested{0};
     /* M1.27: host CPU-model identification registers (XLT_ID_* order). */
-    uint64_t host_id_regs[7] = {};
+    uint64_t host_id_regs[16] = {};
     bool host_id_regs_valid = false;
     std::unique_ptr<MmuCache> mmu_cache;
     bool run_started = false;
@@ -959,7 +1000,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     if (vc.p2 == nullptr) {
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
         if (impl_->host_id_regs_valid)
-            vc.p2->set_id_regs(impl_->host_id_regs, 7);
+            vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(static_cast<unsigned>(vcpu_index),
                        static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->set_slice_mode(slice_reason != nullptr);
@@ -2295,7 +2336,7 @@ int LibXlt::reset_vcpu(std::size_t index)
         }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
         if (impl_->host_id_regs_valid)
-            vc.p2->set_id_regs(impl_->host_id_regs, 7);
+            vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->set_slice_mode(true);
     }
@@ -2368,7 +2409,7 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
         if (impl_->host_id_regs_valid)
-            vc.p2->set_id_regs(impl_->host_id_regs, 7);
+            vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->make_current();
     }
@@ -2386,18 +2427,23 @@ void LibXlt::set_irq_level(bool fiq, bool level)
     p2_set_irq_level(fiq, level);
 }
 
+void LibXlt::last_pcs_dump()
+{
+    xlt_last_pcs_dump();
+}
+
 void LibXlt::set_id_regs(const uint64_t *regs, unsigned n)
 {
-    if (regs == nullptr || n != 7)
+    if (regs == nullptr || n != 16)
         return;
-    for (unsigned i = 0; i < 7; i++)
+    for (unsigned i = 0; i < 16; i++)
         impl_->host_id_regs[i] = regs[i];
     impl_->host_id_regs_valid = true;
     if (impl_->p2 != nullptr)
-        impl_->p2->set_id_regs(impl_->host_id_regs, 7);
+        impl_->p2->set_id_regs(impl_->host_id_regs, 16);
     for (auto &vc : impl_->vcpus) {
         if (vc != nullptr && vc->p2 != nullptr)
-            vc->p2->set_id_regs(impl_->host_id_regs, 7);
+            vc->p2->set_id_regs(impl_->host_id_regs, 16);
     }
 }
 

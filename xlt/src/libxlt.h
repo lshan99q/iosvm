@@ -233,6 +233,12 @@ enum SliceReason : int {
 };
 
 /* A host-neutral translation engine over one flat guest RAM window. */
+/* M1.27: last-PC ring (XLT_LAST_PCS): the interpreter and the JIT block prologue record
+ * (pc, instruction word, vCPU); a fatal dump or the host calls xlt_last_pcs_dump(). */
+extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word);
+extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu);
+extern "C" void xlt_last_pcs_dump();
+
 class LibXlt
 {
   public:
@@ -267,6 +273,8 @@ class LibXlt
      * ISAR0, ISAR1, PFR0, MIDR, REVIDR, CTR_EL0, DCZID_EL0).  Applied to every vCPU engine
      * that exists now or is created later; a later call replaces the values. */
     void set_id_regs(const uint64_t *regs, unsigned n);
+    /* M1.27: dump the XLT_LAST_PCS ring (also done automatically on a fatal exception). */
+    void last_pcs_dump();
 
     /* Deliver a level-sensitive INTID to every vCPU (each one's GIC filters by routing). */
     void set_irq_all(unsigned intid, bool level);

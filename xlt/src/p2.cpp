@@ -3298,6 +3298,12 @@ struct P2Engine::Impl {
      * its thread), plus x8/x9.  Off by default: bring-up triage only. */
     void dump_fatal_context(uint64_t fault_pc)
     {
+        /* M1.27: the XLT_LAST_PCS ring is the quickest way to see what the POST ran. */
+        {
+            const char *lp = getenv("XLT_LAST_PCS");
+            if (lp != nullptr && lp[0] != '\0')
+                xlt_last_pcs_dump();
+        }
         const char *env = getenv("XLT_FATAL_DUMP");
         if (env == nullptr || env[0] == '\0' || strcmp(env, "0") == 0)
             return;
@@ -3678,14 +3684,14 @@ struct P2Engine::Impl {
     /* M1.22: consult the host's cpreg access rules before the model answers.  A non-zero
      * return means the access must trap; the caller raises EC=0x00 and performs nothing. */
     /* M1.27: host-provided identification registers, in XLT_ID_* order (see libxlt_c.h). */
-    uint64_t host_id_regs_[7] = {};
+    uint64_t host_id_regs_[16] = {};
     bool host_id_regs_valid_ = false;
 
     void set_id_regs(const uint64_t *regs, unsigned n)
     {
         if (regs == nullptr || n != 7)
             return;
-        for (unsigned i = 0; i < 7; i++)
+        for (unsigned i = 0; i < 16; i++)
             host_id_regs_[i] = regs[i];
         host_id_regs_valid_ = true;
     }
@@ -3726,6 +3732,15 @@ struct P2Engine::Impl {
             case 0xc006: *value = host_id_regs_[4]; return true; /* REVIDR_EL1 */
             case 0xd801: *value = host_id_regs_[5]; return true; /* CTR_EL0 */
             case 0xd807: *value = host_id_regs_[6]; return true; /* DCZID_EL0 */
+            case 0xc021: *value = host_id_regs_[7]; return true; /* ID_AA64PFR1_EL1 */
+            case 0xc022: *value = host_id_regs_[8]; return true; /* ID_AA64PFR2_EL1 */
+            case 0xc032: *value = host_id_regs_[9]; return true; /* ID_AA64ISAR2_EL1 */
+            case 0xc038: *value = host_id_regs_[10]; return true; /* ID_AA64MMFR0_EL1 */
+            case 0xc039: *value = host_id_regs_[11]; return true; /* ID_AA64MMFR1_EL1 */
+            case 0xc03a: *value = host_id_regs_[12]; return true; /* ID_AA64MMFR2_EL1 */
+            case 0xc03b: *value = host_id_regs_[13]; return true; /* ID_AA64MMFR3_EL1 */
+            case 0xc024: *value = host_id_regs_[14]; return true; /* ID_AA64ZFR0_EL1 */
+            case 0xc025: *value = host_id_regs_[15]; return true; /* ID_AA64SMFR0_EL1 */
             default: break;
             }
         }
@@ -4844,6 +4859,15 @@ struct P2Engine::Impl {
         if (!fetch(cur_pc, &word)) {
             return 0;
         }
+        /* M1.27: XLT_LAST_PCS ring — the last executed instructions, dumped on a fatal. */
+        {
+            static const bool last_pcs_on = [] {
+                const char *e = std::getenv("XLT_LAST_PCS");
+                return e != nullptr && e[0] != '\0';
+            }();
+            if (last_pcs_on)
+                xlt_last_pcs_record(cur_pc, word);
+        }
         /* XLT_INSN_TRACE_PC=<pc>: instruction-level counterpart of XLT_PA_LOG_PC.  The JIT
          * dispatcher only sees block starts, so a stale-looking instruction that executes
          * mid-block (interpreter fall-through) never shows up there; this reports the exact
@@ -5315,6 +5339,7 @@ void P2Engine::set_cpu(unsigned index, unsigned count)
     impl_->cpu_index = index;
     impl_->cpu_count = count == 0 ? 1 : count;
     impl_->publish_tlb_epoch();
+    xlt_last_pcs_set_vcpu(index);
 }
 
 unsigned P2Engine::cpu_index() const

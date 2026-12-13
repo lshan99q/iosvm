@@ -147,7 +147,16 @@ enum {
     XLT_ID_REVIDR_EL1 = 4,
     XLT_ID_CTR_EL0 = 5,
     XLT_ID_DCZID_EL0 = 6,
-    XLT_ID_REG_COUNT = 7,
+    XLT_ID_AA64PFR1_EL1 = 7,
+    XLT_ID_AA64PFR2_EL1 = 8,
+    XLT_ID_AA64ISAR2_EL1 = 9,
+    XLT_ID_AA64MMFR0_EL1 = 10,
+    XLT_ID_AA64MMFR1_EL1 = 11,
+    XLT_ID_AA64MMFR2_EL1 = 12,
+    XLT_ID_AA64MMFR3_EL1 = 13,
+    XLT_ID_AA64ZFR0_EL1 = 14,
+    XLT_ID_AA64SMFR0_EL1 = 15,
+    XLT_ID_REG_COUNT = 16,
 };
 /* Copies XLT_ID_REG_COUNT values; n != XLT_ID_REG_COUNT is rejected.  Call before the first
  * run; a later call replaces the values. */
