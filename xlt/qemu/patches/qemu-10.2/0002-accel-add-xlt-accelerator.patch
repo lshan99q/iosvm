@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..595b133
+index 0000000..d68019c
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2009 @@
+@@ -0,0 +1,2024 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1332,12 +1332,27 @@ index 0000000..595b133
 +        ids[XLT_ID_CTR_EL0] = cpu->ctr;
 +        /* DZP is bit 4; the engine resets SCTLR_EL1 with DZ set, so DC ZVA is allowed. */
 +        ids[XLT_ID_DCZID_EL0] = cpu->dcz_blocksize & 0xf;
++        ids[XLT_ID_AA64PFR1_EL1] = cpu->isar.idregs[ID_AA64PFR1_EL1_IDX];
++        /* ID_AA64PFR2_EL1 is not modelled by this QEMU release (reserved, reads 0). */
++        ids[XLT_ID_AA64PFR2_EL1] = 0;
++        ids[XLT_ID_AA64ISAR2_EL1] = cpu->isar.idregs[ID_AA64ISAR2_EL1_IDX];
++        ids[XLT_ID_AA64MMFR0_EL1] = cpu->isar.idregs[ID_AA64MMFR0_EL1_IDX];
++        ids[XLT_ID_AA64MMFR1_EL1] = cpu->isar.idregs[ID_AA64MMFR1_EL1_IDX];
++        ids[XLT_ID_AA64MMFR2_EL1] = cpu->isar.idregs[ID_AA64MMFR2_EL1_IDX];
++        ids[XLT_ID_AA64MMFR3_EL1] = cpu->isar.idregs[ID_AA64MMFR3_EL1_IDX];
++        ids[XLT_ID_AA64ZFR0_EL1] = cpu->isar.idregs[ID_AA64ZFR0_EL1_IDX];
++        ids[XLT_ID_AA64SMFR0_EL1] = cpu->isar.idregs[ID_AA64SMFR0_EL1_IDX];
 +        xlt_engine_set_id_regs(vc->engine, ids, XLT_ID_REG_COUNT);
 +        if (getenv("XLT_QEMU_DEBUG") || getenv("XLT_ID_DEBUG")) {
 +            info_report("xlt: vCPU %u ID regs ISAR0=%016" PRIx64 " ISAR1=%016" PRIx64
 +                        " PFR0=%016" PRIx64 " MIDR=%016" PRIx64 " REVIDR=%016" PRIx64
-+                        " CTR=%016" PRIx64 " DCZID=%016" PRIx64, vc->index,
-+                        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
++                        " CTR=%016" PRIx64 " DCZID=%016" PRIx64 " PFR1=%016" PRIx64
++                        " PFR2=%016" PRIx64 " ISAR2=%016" PRIx64 " MMFR0=%016" PRIx64
++                        " MMFR1=%016" PRIx64 " MMFR2=%016" PRIx64 " MMFR3=%016" PRIx64
++                        " ZFR0=%016" PRIx64 " SMFR=%016" PRIx64, vc->index,
++                        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
++                        ids[8], ids[9], ids[10], ids[11], ids[12], ids[13], ids[14],
++                        ids[15]);
 +        }
 +    }
 +    if (xlt_engine_add_vcpu(vc->engine, regs) != 0) {
