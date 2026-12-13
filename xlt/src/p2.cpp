@@ -2495,6 +2495,8 @@ struct P2Engine::Impl {
                      cpu_index, (unsigned long long)va, (unsigned long long)ttbr0,
                      (unsigned long long)ttbr1, (unsigned long long)tcr,
                      (unsigned long long)sctlr, current_el(), first, (unsigned long long)table);
+        uint64_t leaf_desc = 0;
+        bool leaf_valid = false;
         for (int level = first; level <= 3; level++) {
             const unsigned shift = level_shift(page_shift, index_bits, level);
             unsigned walk_index_bits = index_bits;
@@ -2511,10 +2513,49 @@ struct P2Engine::Impl {
                          (unsigned long long)desc, got != 8 ? " (unreadable)" : "");
             if (got != 8 || (desc & 1u) == 0)
                 break;
+            leaf_desc = desc;
+            leaf_valid = true;
             if (level == 3 || (desc & 3u) == 1u)
                 break;
             table = desc & 0x0000ffffffffffffULL & ~page_mask;
         }
+        /* M1.22: the SPRR/guarded permission view of the same leaf.  A permission fault on a
+         * leaf whose AP bits say EL1-RW is an SPRR-table or world-bank divergence, so print
+         * the tables and both decodes (guarded and unguarded) next to the walk. */
+        if (leaf_valid) {
+            const bool ro = ((leaf_desc >> 7) & 1u) != 0;
+            const bool user = ((leaf_desc >> 6) & 1u) != 0;
+            const bool uxn = ((leaf_desc >> 54) & 1u) != 0;
+            const bool pxn = ((leaf_desc >> 53) & 1u) != 0;
+            const bool af = ((leaf_desc >> 10) & 1u) != 0;
+            const unsigned ap = ((ro ? 1u : 0u) << 1) | (user ? 1u : 0u);
+            const unsigned idx = ((ap << 2) | ((uxn ? 1u : 0u) << 1) | (pxn ? 1u : 0u)) & 0xfu;
+            const uint64_t t_el1 = gxf_regs[kVregSprrStatus];
+            const uint64_t t_el0 = gxf_regs[kVregSprrConfig];
+            const unsigned attr_el1 = static_cast<unsigned>((t_el1 >> (idx * 4u)) & 0xfu);
+            const unsigned attr_el0 = static_cast<unsigned>((t_el0 >> (idx * 4u)) & 0xfu);
+            std::fprintf(stderr,
+                         "xlt:   perms el=%u guarded=%d sprr_en=%d ap=%u idx=%u attr_el1=%x "
+                         "attr_el0=%x c1_0=%016llx c1_5=%016llx c1_6=%016llx\n",
+                         current_el(), guarded ? 1 : 0, sprr_enabled() ? 1 : 0, ap, idx,
+                         attr_el1, attr_el0, (unsigned long long)gxf_regs[kVregSprrConfigEl1],
+                         (unsigned long long)t_el0, (unsigned long long)t_el1);
+            const SprrProt gl = sprr_decode_prot(t_el1, idx, true);
+            const SprrProt un = sprr_decode_prot(t_el1, idx, false);
+            std::fprintf(stderr,
+                         "xlt:   sprr_el1 guarded(r=%d w=%d x=%d) unguarded(r=%d w=%d x=%d)\n",
+                         gl.read_ok, gl.write_ok, gl.exec_ok, un.read_ok, un.write_ok,
+                         un.exec_ok);
+        }
+        const unsigned slot = (va >> page_shift) & 511u;
+        const TlbEntry &te = tlb[slot];
+        std::fprintf(stderr,
+                     "xlt:   tlb slot=%u valid=%d gen=%u/%u ps=%u va=%016llx pa=%016llx "
+                     "af=%d ro=%d user=%d uxn=%d pxn=%d asid=%u\n",
+                     slot, te.valid ? 1 : 0, te.generation, generation, te.page_shift,
+                     (unsigned long long)te.va_page, (unsigned long long)te.pa_page, te.af ? 1 : 0,
+                     te.ap_readonly ? 1 : 0, te.ap_user ? 1 : 0, te.uxn ? 1 : 0, te.pxn ? 1 : 0,
+                     te.asid);
     }
 
     /* Ring of recent guest PCs: an instruction abort at PC 0 is otherwise untraceable once
@@ -2725,6 +2766,16 @@ struct P2Engine::Impl {
                          (unsigned long long)fault_addr, (unsigned long long)vbar,
                          (unsigned long long)sctlr, (unsigned long long)elr,
                          (unsigned long long)regs->sp, in_exc_kind, nested_exceptions);
+            std::fprintf(stderr,
+                         "xlt:   banks el=%u guarded=%d spsel=%d sp_el0=%016llx sp_el1=%016llx "
+                         "sp_gl1=%016llx gxf_status=%016llx ttbr0=%016llx ttbr1=%016llx "
+                         "tcr=%016llx pstate=%08x\n",
+                         current_el(), guarded ? 1 : 0, uses_sp_elx() ? 1 : 0,
+                         (unsigned long long)sp_el0, (unsigned long long)sp_el1,
+                         (unsigned long long)gxf_regs[kVregSpGl11],
+                         (unsigned long long)gxf_regs[kVregGxfStatus],
+                         (unsigned long long)ttbr0, (unsigned long long)ttbr1,
+                         (unsigned long long)tcr, pstate);
             for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
                 const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
                 std::fprintf(stderr,
@@ -2732,6 +2783,18 @@ struct P2Engine::Impl {
                              r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
             }
             dump_fault_walk(fault_addr);
+            {
+                uint64_t ipa = 0;
+                uint32_t ifsc = 0;
+                if (translate(trap_pc, false, false, &ipa, &ifsc) && host->read_mem) {
+                    const uint64_t w0 = host->read_mem(host->opaque, ipa, 4);
+                    const uint64_t w1 = host->read_mem(host->opaque, ipa + 4, 4);
+                    std::fprintf(stderr,
+                                 "xlt:   nested insn pc=%016llx pa=%016llx w0=%08llx w1=%08llx\n",
+                                 (unsigned long long)trap_pc, (unsigned long long)ipa,
+                                 (unsigned long long)w0, (unsigned long long)w1);
+                }
+            }
             if (nested_exceptions >= kNestedExceptionLimit) {
                 regs->halted = 1;
                 if (halt_diag())
@@ -2822,6 +2885,14 @@ struct P2Engine::Impl {
             pstate |= kPstatePan;
         load_active_sp();
         const uint64_t vec = to_guarded ? gxf_regs[kVregVbarGl11] : vbar;
+        if (getenv("XLT_VEC_TRACE") != nullptr || nested_exceptions != 0)
+            std::fprintf(stderr,
+                         "xlt: vec pc=%016llx base=%016llx off=%03llx guarded=%d gl=%d "
+                         "vbar=%016llx vbar_gl1=%016llx\n",
+                         (unsigned long long)((vec & ~0x7ffULL) + offset),
+                         (unsigned long long)(vec & ~0x7ffULL), (unsigned long long)offset,
+                         to_guarded ? 1 : 0, guarded ? 1 : 0, (unsigned long long)vbar,
+                         (unsigned long long)gxf_regs[kVregVbarGl11]);
         regs->pc = (vec & ~0x7ffULL) + offset;
         has_exception = true;
         in_exception = true;
