@@ -5606,7 +5606,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
         const bool narrow = seb > deb;
-        const unsigned lanes = narrow ? 16 / seb : 16 / deb;
+        const unsigned lanes = narrow ? 16 / seb : (vec_is_64(op(insn, 0).vas) ? 8 / deb : 16 / deb);
         const unsigned doff = (narrow && insn.vec_upper) ? (16 / deb) / 2 : 0;
         VecReg a = regs->v[op(insn, 1).vec], old = regs->v[op(insn, 0).vec], d = old;
         xlt_vec_shift_imm(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, old.lo, old.hi, deb, seb, lanes,
@@ -5618,18 +5618,24 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecShiftReg: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas);
+        const bool is64 = vec_is_64(op(insn, 0).vas);
+        const unsigned lanes = is64 ? 8 / eb : 16 / eb;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
         xlt_vec_shift_reg(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
+        if (is64) d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
     case Opcode::kVecSat: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = 16 / eb;
+        const unsigned eb = vec_elem_size(op(insn, 0).vas);
+        const bool is64 = vec_is_64(op(insn, 0).vas);
+        const unsigned lanes = is64 ? 8 / eb : 16 / eb;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
         xlt_vec_sat(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
+        if (is64) d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
@@ -5828,7 +5834,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         }
         xlt_vec_arith(insn.opcode == Opcode::kVecAdd ? 0 : 1, &d.lo, &d.hi, alo, ahi,
                       blo, bhi, eb);
-        if (scalar)
+        if (scalar || vec_is_64(op(insn, 0).vas))
             d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
@@ -5840,6 +5846,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         VecReg a = regs->v[op(insn, 1).vec], d{};
         xlt_vec_unary(insn.opcode == Opcode::kVecNeg ? 0 : 1, &d.lo, &d.hi, a.lo, a.hi,
                       insn.access_width);
+        if (vec_is_64(op(insn, 0).vas) || (op(insn, 0).vas == 0 && insn.access_count == 1))
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }

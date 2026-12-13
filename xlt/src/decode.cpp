@@ -2553,7 +2553,7 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if ((out.opcode == Opcode::kMvn || out.opcode == Opcode::kVecNot) &&
                        out.operand_count == 2 && v1) {
                 out.opcode = Opcode::kVecNot;
-                out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                out.access_width = static_cast<uint8_t>(((word >> 30) & 1u) ? 16 : 8);
                 out.access_count = static_cast<uint8_t>(lanes);
                 return out;
             } else if (out.opcode == Opcode::kVecSqUnary) {
@@ -2613,12 +2613,12 @@ Insn decode(uint64_t pc, uint32_t word)
                     for (unsigned i = 0; i < 5; ++i)
                         if (out.opcode == base[i])
                             out.opcode = map[i];
-                    out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                    out.access_width = static_cast<uint8_t>(((word >> 30) & 1u) ? 16 : 8);
                     return out;
                 }
                 if (out.opcode == Opcode::kOrr && out.operand_count == 2 && v1) {
                     out.opcode = Opcode::kVecCopy;
-                    out.access_width = 16;
+                    out.access_width = static_cast<uint8_t>(((word >> 30) & 1u) ? 16 : 8);
                     return out;
                 }
                 if (out.opcode == Opcode::kOrr && out.operand_count == 2 && !v1 &&
@@ -2631,7 +2631,7 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if (out.opcode == Opcode::kMov && out.operand_count == 2 && v1 &&
                        out.operands[0].vec_width == 16) {
                 out.opcode = Opcode::kVecCopy;
-                out.access_width = 16;
+                out.access_width = static_cast<uint8_t>(((word >> 30) & 1u) ? 16 : 8);
                 return out;
             } else if (out.opcode == Opcode::kVecCmp) {
                 if (out.operand_count == 3 && ((v1 && v2) ||
@@ -2664,7 +2664,7 @@ Insn decode(uint64_t pc, uint32_t word)
         if (out.opcode == Opcode::kVecBsl || out.opcode == Opcode::kVecBit ||
             out.opcode == Opcode::kVecBif) {
             if (out.operand_count == 3 && v0 && v1 && v2) {
-                out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                out.access_width = static_cast<uint8_t>(((word >> 30) & 1u) ? 16 : 8);
                 return out;
             }
         }
