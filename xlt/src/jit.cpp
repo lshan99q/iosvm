@@ -99,6 +99,8 @@ struct Jit::Impl {
     static constexpr size_t kPinnedModules = 8192; /* disk hits kept across epoch flushes */
     static constexpr uint64_t kPinnedEpoch = ~static_cast<uint64_t>(0);
     std::unordered_map<uint64_t, EpochTracker> epoch_trackers;
+    std::unordered_map<uint64_t, EpochTracker> page_trackers;
+    std::unordered_map<uint64_t, std::vector<std::string>> page_syms;
     ResourceTrackerSP pinned_rt;
     std::unordered_set<std::string> pinned_syms;
     std::unordered_map<std::string, uint64_t> loaded_syms;
@@ -212,9 +214,11 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_pstate_write", &xlt_pstate_write);
         add_symbol("xlt_sp_write", &xlt_sp_write);
         add_symbol("xlt_fp_binary", &xlt_fp_binary);
+        add_symbol("xlt_fp_fma", &xlt_fp_fma);
         add_symbol("xlt_fp_unary", &xlt_fp_unary);
         add_symbol("xlt_fp_minmax", &xlt_fp_minmax);
         add_symbol("xlt_vec_fp_minmax", &xlt_vec_fp_minmax);
+        add_symbol("xlt_vec_fp_unary", &xlt_vec_fp_unary);
         add_symbol("xlt_vec_cnt", &xlt_vec_cnt);
         add_symbol("xlt_vec_rbit", &xlt_vec_rbit);
         add_symbol("xlt_vec_sq_unary", &xlt_vec_sq_unary);
@@ -230,6 +234,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_fp_compare", &xlt_fp_compare);
         add_symbol("xlt_fp_from_int", &xlt_fp_from_int);
         add_symbol("xlt_fp_to_int", &xlt_fp_to_int);
+        add_symbol("xlt_fp_to_int_rm", &xlt_fp_to_int_rm);
         add_symbol("xlt_fp_convert", &xlt_fp_convert);
         add_symbol("xlt_vec_logic", &xlt_vec_logic);
         add_symbol("xlt_vec_arith", &xlt_vec_arith);
@@ -256,6 +261,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_rev", &xlt_vec_rev);
         add_symbol("xlt_vec_reduce", &xlt_vec_reduce);
         add_symbol("xlt_vec_adalp", &xlt_vec_adalp);
+        add_symbol("xlt_vec_crypto", &xlt_vec_crypto);
         add_symbol("xlt_lse_op", &xlt_lse_op);
         add_symbol("xlt_lse_cas_match", &xlt_lse_cas_match);
         add_symbol("xlt_lse_fence", &xlt_lse_fence);
@@ -282,6 +288,8 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_excl_claim_pair", &xlt_excl_claim_pair);
         add_symbol("xlt_excl_invalidate", &xlt_excl_invalidate);
         add_symbol("xlt_excl_clrex", &xlt_excl_clrex);
+        add_symbol("xlt_pcrec_enter", &xlt_pcrec_enter);
+        add_symbol("xlt_pcrec_exit", &xlt_pcrec_exit);
         symbols[target.mangleAndIntern("xlt_excl_active")] =
             ExecutorSymbolDef(ExecutorAddr::fromPtr(&xlt_excl_active), JITSymbolFlags::Exported);
         if (auto err = target.getMainJITDylib().define(absoluteSymbols(std::move(symbols)))) {
@@ -438,6 +446,21 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             impl_->pinned_syms.insert(sym_name);
             impl_->live_module_count++;
             impl_->loaded_syms[sym_name] = Impl::kPinnedEpoch;
+        } else if (opts.jit_mmu && opts.code_epoch == Jit::kContentValidatedEpoch) {
+            const uint64_t pg = opts.pa_page & ~0xfffULL;
+            auto &tracker = impl_->page_trackers[pg];
+            if (!tracker.rt) {
+                tracker.rt = impl_->jit->getMainJITDylib().createResourceTracker();
+            }
+            if (auto err = impl_->jit->addObjectFile(tracker.rt, std::move(obj_buf))) {
+                if (error)
+                    *error = "addObjectFile: " + toString(std::move(err));
+                return nullptr;
+            }
+            tracker.modules++;
+            impl_->live_module_count++;
+            impl_->loaded_syms[sym_name] = Jit::kContentValidatedEpoch;
+            impl_->page_syms[pg].push_back(sym_name);
         } else if (opts.jit_mmu) {
             auto &tracker = impl_->epoch_trackers[opts.code_epoch];
             if (!tracker.rt) {
@@ -704,6 +727,30 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     impl_->timing.translate_ns = t1 - t0;
     impl_->timing.opt_jit_ns = t2 - t1;
     return fn;
+}
+
+uint64_t Jit::reclaim_page(uint64_t pa_page)
+{
+    const uint64_t pg = pa_page & ~0xfffULL;
+    auto it = impl_->page_trackers.find(pg);
+    if (it == impl_->page_trackers.end())
+        return 0;
+    const uint64_t freed = it->second.modules;
+    if (it->second.rt) {
+        if (auto err = it->second.rt->remove()) {
+            consumeError(std::move(err));
+        }
+    }
+    impl_->live_module_count -= freed;
+    impl_->reclaimed_module_count += freed;
+    impl_->page_trackers.erase(it);
+    auto sit = impl_->page_syms.find(pg);
+    if (sit != impl_->page_syms.end()) {
+        for (const auto &sym : sit->second)
+            impl_->loaded_syms.erase(sym);
+        impl_->page_syms.erase(sit);
+    }
+    return freed;
 }
 
 uint64_t Jit::reclaim_before(uint64_t min_live_epoch)

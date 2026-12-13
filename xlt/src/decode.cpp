@@ -358,6 +358,13 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kVecCmp;
     case ARM64_INS_CMLE:
     case ARM64_INS_CMLT:
+    case ARM64_INS_FCMEQ:
+    case ARM64_INS_FCMGE:
+    case ARM64_INS_FCMGT:
+    case ARM64_INS_FCMLE:
+    case ARM64_INS_FCMLT:
+    case ARM64_INS_FACGE:
+    case ARM64_INS_FACGT:
         return Opcode::kVecCmp;
     case ARM64_INS_CNT:
         return Opcode::kVecCnt;
@@ -518,6 +525,23 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_ST3:
     case ARM64_INS_ST4:
         return Opcode::kVecStStruct;
+    case ARM64_INS_SHA256SU0:
+    case ARM64_INS_SHA256SU1:
+    case ARM64_INS_SHA256H:
+    case ARM64_INS_SHA256H2:
+    case ARM64_INS_SHA1C:
+    case ARM64_INS_SHA1P:
+    case ARM64_INS_SHA1M:
+    case ARM64_INS_SHA1H:
+    case ARM64_INS_SHA1SU0:
+    case ARM64_INS_SHA1SU1:
+    case ARM64_INS_AESE:
+    case ARM64_INS_AESD:
+    case ARM64_INS_AESMC:
+    case ARM64_INS_AESIMC:
+    case ARM64_INS_PMULL:
+    case ARM64_INS_PMULL2:
+        return Opcode::kVecCrypto;
     case ARM64_INS_MOV:
         return Opcode::kMov;
     case ARM64_INS_MOVZ:
@@ -579,10 +603,14 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kEor;
     case ARM64_INS_ORN:
         return Opcode::kOrn;
+    case ARM64_INS_EON:
+        return Opcode::kEon;
     case ARM64_INS_BIC:
         return Opcode::kBic;
     case ARM64_INS_MVN:
         return Opcode::kMvn;
+    case ARM64_INS_NOT:
+        return Opcode::kVecNot;
     case ARM64_INS_TST:
         return Opcode::kTst;
 
@@ -674,11 +702,26 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_UCVTF:
         return Opcode::kUcvtf;
     case ARM64_INS_FCVTZS:
+    case ARM64_INS_FCVTNS:
+    case ARM64_INS_FCVTAS:
+    case ARM64_INS_FCVTPS:
+    case ARM64_INS_FCVTMS:
         return Opcode::kFcvtzs;
     case ARM64_INS_FCVTZU:
+    case ARM64_INS_FCVTNU:
+    case ARM64_INS_FCVTAU:
+    case ARM64_INS_FCVTPU:
+    case ARM64_INS_FCVTMU:
         return Opcode::kFcvtzu;
     case ARM64_INS_FCVT:
         return Opcode::kFcvt;
+    case ARM64_INS_FCVTL:
+    case ARM64_INS_FCVTL2:
+    case ARM64_INS_FCVTN:
+    case ARM64_INS_FCVTN2:
+    case ARM64_INS_FCVTXN:
+    case ARM64_INS_FCVTXN2:
+        return Opcode::kVecFpUnary;
     case ARM64_INS_FADD:
         return Opcode::kFadd;
     case ARM64_INS_FSUB:
@@ -691,6 +734,16 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFminnm;
     case ARM64_INS_FMAXNM:
         return Opcode::kFmaxnm;
+    case ARM64_INS_FMLA:
+    case ARM64_INS_FMLS:
+    case ARM64_INS_FMULX:
+    case ARM64_INS_FADDP:
+    case ARM64_INS_FABD:
+    case ARM64_INS_FMINP:
+    case ARM64_INS_FMAXP:
+    case ARM64_INS_FMINNMP:
+    case ARM64_INS_FMAXNMP:
+        return Opcode::kVecFpMinMax;
     case ARM64_INS_FMUL:
         return Opcode::kFmul;
     case ARM64_INS_FDIV:
@@ -724,6 +777,19 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFcmp;
     case ARM64_INS_FCMPE:
         return Opcode::kFcmpe;
+    case ARM64_INS_FCSEL:
+        return Opcode::kFcsel;
+    case ARM64_INS_FCCMP:
+        return Opcode::kFccmp;
+    case ARM64_INS_FCCMPE:
+        return Opcode::kFccmpe;
+    case ARM64_INS_FMADD:
+    case ARM64_INS_FMSUB:
+    case ARM64_INS_FNMADD:
+    case ARM64_INS_FNMSUB:
+        return Opcode::kFmadd;
+    case ARM64_INS_FNMUL:
+        return Opcode::kFnmul;
     case ARM64_INS_TBNZ:
         return Opcode::kTbnz;
     case ARM64_INS_ADR:
@@ -1604,9 +1670,7 @@ bool decode_vec_imm(uint32_t word, Insn *out)
         return true;
     }
 
-    /* MOVI/MVNI.  MVNI only exists for the 32-bit lane encodings. */
-    if (op && (cmode == 8 || cmode == 10))
-        return unsupported();
+    /* MOVI/MVNI (both 16-bit cmode 8/10 and 32-bit cmode 0/2/4/6/12/13). */
     uint32_t v = imm8;
     switch (cmode) {
     case 2:
@@ -1778,8 +1842,15 @@ Insn decode(uint64_t pc, uint32_t word)
     case ARM64_INS_CMHI: out.vec_op = 3; break;
     case ARM64_INS_CMHS: out.vec_op = 4; break;
     case ARM64_INS_CMTST: out.vec_op = 5; break;
-    case ARM64_INS_CMLE: out.vec_op = 6; break;
-    case ARM64_INS_CMLT: out.vec_op = 7; break;
+    case ARM64_INS_CMLE:  out.vec_op = 6; break;
+    case ARM64_INS_CMLT:  out.vec_op = 7; break;
+    case ARM64_INS_FCMEQ: out.vec_op = 8; break;
+    case ARM64_INS_FCMGE: out.vec_op = 9; break;
+    case ARM64_INS_FCMGT: out.vec_op = 10; break;
+    case ARM64_INS_FCMLE: out.vec_op = 11; break;
+    case ARM64_INS_FCMLT: out.vec_op = 12; break;
+    case ARM64_INS_FACGE: out.vec_op = 13; break;
+    case ARM64_INS_FACGT: out.vec_op = 14; break;
     case ARM64_INS_SQABS: out.vec_op = 0; break;
     case ARM64_INS_SQNEG: out.vec_op = 1; break;
     case ARM64_INS_SABD: out.vec_op = 0; break;
@@ -2170,6 +2241,57 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
 
+        if (out.opcode == Opcode::kVecCrypto) {
+            switch (ci->id) {
+            case ARM64_INS_SHA256SU0: out.vec_op = 0; break;
+            case ARM64_INS_SHA256SU1: out.vec_op = 1; break;
+            case ARM64_INS_SHA256H:   out.vec_op = 2; break;
+            case ARM64_INS_SHA256H2:  out.vec_op = 3; break;
+            case ARM64_INS_SHA1C:     out.vec_op = 4; break;
+            case ARM64_INS_SHA1P:     out.vec_op = 5; break;
+            case ARM64_INS_SHA1M:     out.vec_op = 6; break;
+            case ARM64_INS_SHA1H:     out.vec_op = 7; break;
+            case ARM64_INS_SHA1SU0:   out.vec_op = 8; break;
+            case ARM64_INS_SHA1SU1:   out.vec_op = 9; break;
+            case ARM64_INS_AESE:      out.vec_op = 10; break;
+            case ARM64_INS_AESD:      out.vec_op = 11; break;
+            case ARM64_INS_AESMC:     out.vec_op = 12; break;
+            case ARM64_INS_AESIMC:    out.vec_op = 13; break;
+            case ARM64_INS_PMULL:
+            case ARM64_INS_PMULL2: {
+                const unsigned sz = (word >> 22) & 3u;
+                const bool q = ((word >> 30) & 1u) != 0;
+                if (sz == 0)
+                    out.vec_op = q ? 15u : 14u;
+                else if (sz == 3)
+                    out.vec_op = q ? 17u : 16u;
+                else {
+                    out.unsupported = true;
+                    return out;
+                }
+                break;
+            }
+            default:
+                out.unsupported = true;
+                return out;
+            }
+            const bool two_operand = out.vec_op == 0 || out.vec_op == 7 || out.vec_op == 9 ||
+                                     (out.vec_op >= 10 && out.vec_op <= 13);
+            bool ok = out.operand_count == (two_operand ? 2u : 3u);
+            for (unsigned i = 0; ok && i < out.operand_count; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_width != 0 && o.vec_index < 0;
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.access_width = 16;
+            out.access_count = 1;
+            out.vec_upper = false;
+            return out;
+        }
+
         if (out.opcode == Opcode::kVecMulWide || out.opcode == Opcode::kVecWideAddSub ||
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
@@ -2293,7 +2415,15 @@ Insn decode(uint64_t pc, uint32_t word)
         /* `mov vD,vN` is encoded as ORR but capstone reports it as MOV without a VAS. */
         if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1) {
             out.opcode = Opcode::kVecCopy;
-            out.access_width = 16;
+            out.access_width = ((word >> 30) & 1u) ? 16 : 8;
+            return out;
+        }
+        /* `not/mvn vD.<8b|16b>, vN.<8b|16b>` is also reported without a VAS by capstone 4. */
+        if ((out.opcode == Opcode::kMvn || out.opcode == Opcode::kVecNot) &&
+            out.operand_count == 2 && v0 && v1 && (word & 0xbffffc00u) == 0x2e205800u) {
+            out.opcode = Opcode::kVecNot;
+            out.access_width = ((word >> 30) & 1u) ? 16 : 8;
+            out.access_count = out.access_width;
             return out;
         }
         if (v0 && eb != 0 && lanes != 0) {
@@ -2333,6 +2463,12 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if (out.opcode == Opcode::kRbit && v1) {
                 out.opcode = Opcode::kVecRbit;
                 out.access_width = 1;
+                out.access_count = static_cast<uint8_t>(lanes);
+                return out;
+            } else if ((out.opcode == Opcode::kMvn || out.opcode == Opcode::kVecNot) &&
+                       out.operand_count == 2 && v1) {
+                out.opcode = Opcode::kVecNot;
+                out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
                 out.access_count = static_cast<uint8_t>(lanes);
                 return out;
             } else if (out.opcode == Opcode::kVecSqUnary) {
@@ -2490,6 +2626,10 @@ Insn decode(uint64_t pc, uint32_t word)
             out.access_width = a.vec_width;
             return out;
         }
+        if (a_vec && c_vec && a.vec_width == c.vec_width) {
+            out.access_width = a.vec_width;
+            return out;
+        }
         if ((a_vec && c.kind == OperandKind::kReg && (c.reg.width == 32 || c.reg.width == 64)) ||
             (a.kind == OperandKind::kReg && (a.reg.width == 32 || a.reg.width == 64) && c_vec)) {
             out.access_width = a_vec ? a.vec_width : c.vec_width;
@@ -2498,32 +2638,134 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
+    if (out.opcode == Opcode::kVecFpUnary) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec || out.operands[0].vas == 0 ||
+            out.operands[1].vas == 0) {
+            out.unsupported = true;
+            return out;
+        }
+        const unsigned deb = vec_elem_size(out.operands[0].vas);
+        const unsigned seb = vec_elem_size(out.operands[1].vas);
+        if (ci->id == ARM64_INS_FCVTL && deb == 8 && seb == 4) out.vec_op = 21;
+        else if (ci->id == ARM64_INS_FCVTL2 && deb == 8 && seb == 4) out.vec_op = 22;
+        else if (ci->id == ARM64_INS_FCVTN && deb == 4 && seb == 8) out.vec_op = 23;
+        else if (ci->id == ARM64_INS_FCVTN2 && deb == 4 && seb == 8) out.vec_op = 24;
+        else if (ci->id == ARM64_INS_FCVTXN && deb == 4 && seb == 8) out.vec_op = 25;
+        else if (ci->id == ARM64_INS_FCVTXN2 && deb == 4 && seb == 8) out.vec_op = 26;
+        else if (ci->id == ARM64_INS_FCVTL && deb == 4 && seb == 2) out.vec_op = 27;
+        else if (ci->id == ARM64_INS_FCVTL2 && deb == 4 && seb == 2) out.vec_op = 28;
+        else if (ci->id == ARM64_INS_FCVTN && deb == 2 && seb == 4) out.vec_op = 29;
+        else if (ci->id == ARM64_INS_FCVTN2 && deb == 2 && seb == 4) out.vec_op = 30;
+        else {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = static_cast<uint8_t>(deb);
+        out.access_count = static_cast<uint8_t>(vec_lanes(out.operands[0].vas));
+        return out;
+    }
+    if ((out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf ||
+         out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu ||
+         out.opcode == Opcode::kFabs || out.opcode == Opcode::kFneg ||
+         out.opcode == Opcode::kFsqrt || out.opcode == Opcode::kFrinta ||
+         out.opcode == Opcode::kFrintn || out.opcode == Opcode::kFrintp ||
+         out.opcode == Opcode::kFrintm || out.opcode == Opcode::kFrintz ||
+         out.opcode == Opcode::kFrintx) &&
+        (out.operand_count == 2 ||
+         (out.operand_count == 3 && out.operands[2].kind == OperandKind::kImm)) &&
+        out.operands[0].kind == OperandKind::kVec &&
+        out.operands[1].kind == OperandKind::kVec && out.operands[0].vas != 0 &&
+        out.operands[0].vas == out.operands[1].vas) {
+        const unsigned eb = vec_elem_size(out.operands[0].vas);
+        const unsigned lanes = vec_lanes(out.operands[0].vas);
+        if ((eb == 4 || eb == 8) && (lanes * eb == 8 || lanes * eb == 16)) {
+            unsigned op = 0;
+            if (out.opcode == Opcode::kScvtf) op = 0;
+            else if (out.opcode == Opcode::kUcvtf) op = 1;
+            else if (out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
+                unsigned rm = 0;
+                switch (ci->id) {
+                case ARM64_INS_FCVTNS: case ARM64_INS_FCVTNU: rm = 1; break;
+                case ARM64_INS_FCVTAS: case ARM64_INS_FCVTAU: rm = 2; break;
+                case ARM64_INS_FCVTPS: case ARM64_INS_FCVTPU: rm = 3; break;
+                case ARM64_INS_FCVTMS: case ARM64_INS_FCVTMU: rm = 4; break;
+                default: rm = 0; break;
+                }
+                op = (out.opcode == Opcode::kFcvtzs ? 2u : 7u) + rm;
+            } else if (out.opcode == Opcode::kFabs) op = 12;
+            else if (out.opcode == Opcode::kFneg) op = 13;
+            else if (out.opcode == Opcode::kFsqrt) op = 14;
+            else if (out.opcode == Opcode::kFrinta) op = 15;
+            else if (out.opcode == Opcode::kFrintn) op = 16;
+            else if (out.opcode == Opcode::kFrintp) op = 17;
+            else if (out.opcode == Opcode::kFrintm) op = 18;
+            else if (out.opcode == Opcode::kFrintz) op = 19;
+            else op = 20;
+            if (out.operand_count == 3)
+                op |= static_cast<unsigned>(out.operands[2].imm & 0x7fu) << 8;
+            out.opcode = Opcode::kVecFpUnary;
+            out.vec_op = op;
+            out.access_width = static_cast<uint8_t>(eb);
+            out.access_count = static_cast<uint8_t>(lanes);
+            return out;
+        }
+        out.unsupported = true;
+        return out;
+    }
     if (out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf ||
         out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
-        if (out.operand_count != 2 || !((out.operands[0].kind == OperandKind::kVec &&
-                                         out.operands[1].kind == OperandKind::kReg) ||
-                                        (out.operands[0].kind == OperandKind::kReg &&
-                                         out.operands[1].kind == OperandKind::kVec))) {
+        const bool has_fbits =
+            out.operand_count == 3 && out.operands[2].kind == OperandKind::kImm;
+        const bool vec_reg = (out.operand_count == 2 || has_fbits) &&
+                             ((out.operands[0].kind == OperandKind::kVec &&
+                               out.operands[1].kind == OperandKind::kReg) ||
+                              (out.operands[0].kind == OperandKind::kReg &&
+                               out.operands[1].kind == OperandKind::kVec));
+        const bool vec_vec = (out.operand_count == 2 || has_fbits) &&
+                             out.operands[0].kind == OperandKind::kVec &&
+                             out.operands[1].kind == OperandKind::kVec &&
+                             out.operands[0].vec_index < 0 && out.operands[1].vec_index < 0 &&
+                             out.operands[0].vec_width == out.operands[1].vec_width &&
+                             (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8);
+        if (!vec_reg && !vec_vec) {
             out.unsupported = true;
             return out;
         }
         const Operand &vec =
             out.operands[0].kind == OperandKind::kVec ? out.operands[0] : out.operands[1];
-        const Operand &reg =
-            out.operands[0].kind == OperandKind::kReg ? out.operands[0] : out.operands[1];
-        if ((vec.vec_width != 4 && vec.vec_width != 8) ||
-            (reg.reg.width != 32 && reg.reg.width != 64)) {
-            out.unsupported = true;
-            return out;
+        if (vec_reg) {
+            const Operand &reg =
+                out.operands[0].kind == OperandKind::kReg ? out.operands[0] : out.operands[1];
+            if ((vec.vec_width != 4 && vec.vec_width != 8) ||
+                (reg.reg.width != 32 && reg.reg.width != 64)) {
+                out.unsupported = true;
+                return out;
+            }
         }
+        if (out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
+            switch (ci->id) {
+            case ARM64_INS_FCVTNS:
+            case ARM64_INS_FCVTNU: out.vec_op = 1; break;
+            case ARM64_INS_FCVTAS:
+            case ARM64_INS_FCVTAU: out.vec_op = 2; break;
+            case ARM64_INS_FCVTPS:
+            case ARM64_INS_FCVTPU: out.vec_op = 3; break;
+            case ARM64_INS_FCVTMS:
+            case ARM64_INS_FCVTMU: out.vec_op = 4; break;
+            default:               out.vec_op = 0; break;
+            }
+        }
+        if (has_fbits)
+            out.vec_op |= static_cast<unsigned>(out.operands[2].imm & 0x7fu) << 8;
         out.access_width = vec.vec_width;
         return out;
     }
     if (out.opcode == Opcode::kFcvt) {
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
             out.operands[1].kind != OperandKind::kVec ||
-            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
-            (out.operands[1].vec_width != 4 && out.operands[1].vec_width != 8) ||
+            (out.operands[0].vec_width != 2 && out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
+            (out.operands[1].vec_width != 2 && out.operands[1].vec_width != 4 && out.operands[1].vec_width != 8) ||
             out.operands[0].vec_width == out.operands[1].vec_width) {
             out.unsupported = true;
             return out;
@@ -2532,20 +2774,44 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     if ((out.opcode == Opcode::kFmin || out.opcode == Opcode::kFmax ||
-         out.opcode == Opcode::kFminnm || out.opcode == Opcode::kFmaxnm) &&
+         out.opcode == Opcode::kFminnm || out.opcode == Opcode::kFmaxnm ||
+         out.opcode == Opcode::kFadd || out.opcode == Opcode::kFsub ||
+         out.opcode == Opcode::kFmul || out.opcode == Opcode::kFdiv ||
+         out.opcode == Opcode::kVecFpMinMax) &&
         out.operand_count == 3 &&
         out.operands[0].kind == OperandKind::kVec &&
         out.operands[1].kind == OperandKind::kVec &&
         out.operands[2].kind == OperandKind::kVec && out.operands[0].vas != 0 &&
         out.operands[0].vas == out.operands[1].vas &&
-        out.operands[0].vas == out.operands[2].vas) {
+        (out.operands[2].vas == out.operands[0].vas || out.operands[2].vec_index >= 0)) {
         const unsigned eb = vec_elem_size(out.operands[0].vas);
         const unsigned lanes = vec_lanes(out.operands[0].vas);
         if ((eb == 4 || eb == 8) && (lanes * eb == 8 || lanes * eb == 16)) {
-            const unsigned op = out.opcode == Opcode::kFmin    ? 0u
-                                : out.opcode == Opcode::kFmax  ? 1u
-                                : out.opcode == Opcode::kFminnm ? 2u
-                                                                : 3u;
+            unsigned op = 0;
+            if (out.opcode == Opcode::kFmin) op = 0;
+            else if (out.opcode == Opcode::kFmax) op = 1;
+            else if (out.opcode == Opcode::kFminnm) op = 2;
+            else if (out.opcode == Opcode::kFmaxnm) op = 3;
+            else if (out.opcode == Opcode::kFadd) op = 4;
+            else if (out.opcode == Opcode::kFsub) op = 5;
+            else if (out.opcode == Opcode::kFmul) op = 6;
+            else if (out.opcode == Opcode::kFdiv) op = 7;
+            else if (ci->id == ARM64_INS_FMLA) op = 8;
+            else if (ci->id == ARM64_INS_FMLS) op = 9;
+            else if (ci->id == ARM64_INS_FMULX) op = 10;
+            else if (ci->id == ARM64_INS_FADDP) op = 11;
+            else if (ci->id == ARM64_INS_FABD) op = 12;
+            else if (ci->id == ARM64_INS_FMINP) op = 13;
+            else if (ci->id == ARM64_INS_FMAXP) op = 14;
+            else if (ci->id == ARM64_INS_FMINNMP) op = 15;
+            else if (ci->id == ARM64_INS_FMAXNMP) op = 16;
+            else {
+                out.unsupported = true;
+                return out;
+            }
+            if (out.operands[2].vec_index >= 0) {
+                op |= static_cast<unsigned>(out.operands[2].vec_index + 1) << 8;
+            }
             out.opcode = Opcode::kVecFpMinMax;
             out.vec_op = op;
             out.access_width = static_cast<uint8_t>(eb);
@@ -2553,6 +2819,38 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
         out.unsupported = true;
+        return out;
+    }
+    if (out.opcode == Opcode::kVecFpMinMax && out.operand_count == 3 &&
+        out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec &&
+        out.operands[2].kind == OperandKind::kVec && out.operands[0].vas == 0 &&
+        (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8) &&
+        out.operands[1].vec_width == out.operands[0].vec_width &&
+        out.operands[2].vec_width == out.operands[0].vec_width &&
+        (ci->id == ARM64_INS_FABD || ci->id == ARM64_INS_FMULX)) {
+        out.vec_op = ci->id == ARM64_INS_FABD ? 12u : 10u;
+        out.access_width = out.operands[0].vec_width;
+        out.access_count = 1;
+        return out;
+    }
+    if (out.opcode == Opcode::kVecFpMinMax && out.operand_count == 2 &&
+        out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec &&
+        out.operands[0].vas == 0 && out.operands[1].vas != 0 &&
+        (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8) &&
+        vec_elem_size(out.operands[1].vas) == out.operands[0].vec_width &&
+        vec_lanes(out.operands[1].vas) == 2) {
+        if (ci->id == ARM64_INS_FADDP) out.vec_op = 31;
+        else if (ci->id == ARM64_INS_FMINP) out.vec_op = 32;
+        else if (ci->id == ARM64_INS_FMAXP) out.vec_op = 33;
+        else if (ci->id == ARM64_INS_FMINNMP) out.vec_op = 34;
+        else if (ci->id == ARM64_INS_FMAXNMP) out.vec_op = 35;
+        else {
+            out.unsupported = true;
+            return out;
+        }
+        out.opcode = Opcode::kVecFpUnary;
+        out.access_width = out.operands[0].vec_width;
+        out.access_count = 1;
         return out;
     }
     if (out.opcode == Opcode::kFadd || out.opcode == Opcode::kFsub || out.opcode == Opcode::kFmul ||
@@ -2586,10 +2884,70 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     if (out.opcode == Opcode::kFcmp || out.opcode == Opcode::kFcmpe) {
+        const bool rhs_vec = out.operand_count == 2 && out.operands[1].kind == OperandKind::kVec &&
+                             out.operands[0].vec_width == out.operands[1].vec_width;
+        const bool rhs_zero = out.operand_count == 2 && out.operands[1].kind == OperandKind::kImm &&
+                              out.operands[1].imm == 0;
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
-            out.operands[1].kind != OperandKind::kVec ||
-            out.operands[0].vec_width != out.operands[1].vec_width ||
+            (!rhs_vec && !rhs_zero) ||
             (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.sets_flags = true;
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFcsel) {
+        if (out.operand_count != 3 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec || out.operands[2].kind != OperandKind::kVec ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
+            out.operands[1].vec_width != out.operands[0].vec_width ||
+            out.operands[2].vec_width != out.operands[0].vec_width) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFmadd) {
+        if (out.operand_count != 4 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec || out.operands[2].kind != OperandKind::kVec ||
+            out.operands[3].kind != OperandKind::kVec ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
+            out.operands[1].vec_width != out.operands[0].vec_width ||
+            out.operands[2].vec_width != out.operands[0].vec_width ||
+            out.operands[3].vec_width != out.operands[0].vec_width) {
+            out.unsupported = true;
+            return out;
+        }
+        switch (ci->id) {
+        case ARM64_INS_FMADD:  out.vec_op = 0; break;
+        case ARM64_INS_FMSUB:  out.vec_op = 1; break;
+        case ARM64_INS_FNMADD: out.vec_op = 2; break;
+        case ARM64_INS_FNMSUB: out.vec_op = 3; break;
+        default: out.unsupported = true; return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFnmul) {
+        if (out.operand_count != 3 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec || out.operands[2].kind != OperandKind::kVec ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
+            out.operands[1].vec_width != out.operands[0].vec_width ||
+            out.operands[2].vec_width != out.operands[0].vec_width) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFccmp || out.opcode == Opcode::kFccmpe) {
+        if (out.operand_count != 3 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec || out.operands[2].kind != OperandKind::kImm ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
+            out.operands[1].vec_width != out.operands[0].vec_width) {
             out.unsupported = true;
             return out;
         }
@@ -2890,6 +3248,8 @@ const char *opcode_name(Opcode opcode)
         return "eor";
     case Opcode::kOrn:
         return "orn";
+    case Opcode::kEon:
+        return "eon";
     case Opcode::kBic:
         return "bic";
     case Opcode::kMvn:
@@ -3049,6 +3409,16 @@ const char *opcode_name(Opcode opcode)
         return "fcmp";
     case Opcode::kFcmpe:
         return "fcmpe";
+    case Opcode::kFcsel:
+        return "fcsel";
+    case Opcode::kFccmp:
+        return "fccmp";
+    case Opcode::kFccmpe:
+        return "fccmpe";
+    case Opcode::kFmadd:
+        return "fmadd";
+    case Opcode::kFnmul:
+        return "fnmul";
     case Opcode::kLdp:
         return "ldp";
     case Opcode::kStp:
@@ -3061,10 +3431,16 @@ const char *opcode_name(Opcode opcode)
         return "vecst";
     case Opcode::kVecFpMinMax:
         return "vecfpminmax";
+    case Opcode::kVecFpUnary:
+        return "vec_fp_unary";
     case Opcode::kVecCnt:
         return "cnt";
     case Opcode::kVecRbit:
         return "vrbit";
+    case Opcode::kVecNot:
+        return "not";
+    case Opcode::kVecCrypto:
+        return "crypto";
     case Opcode::kVecSqUnary:
         return "vecsqunary";
     case Opcode::kVecAbdAba:

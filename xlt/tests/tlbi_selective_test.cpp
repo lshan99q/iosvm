@@ -43,14 +43,22 @@ int g_failures = 0;
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 4ULL << 20;
 constexpr uint64_t kVa = 0x40000000ULL; /* level-1 index 1, L2[0], L3[0] */
+constexpr uint64_t kPteNg = 1ULL << 11;
 constexpr uint64_t kPteAf = 1ULL << 10;
 constexpr uint64_t kPteShInner = 3ULL << 8;
 constexpr uint64_t kPtePage = 3ULL;
 constexpr uint64_t kPteTable = 3ULL;
 
-constexpr uint32_t kTlbiVae1 = 0xd5088720u;   /* tlbi vae1, x0 */
+constexpr uint32_t kTlbiVae1 = 0xd5088720u;    /* tlbi vae1, x0 */
+constexpr uint32_t kTlbiVaae1is = 0xd5088360u; /* tlbi vaae1is, x0 */
+constexpr uint32_t kTlbiVaale1is = 0xd50883e0u;/* tlbi vaale1is, x0 */
 constexpr uint32_t kTlbiVmalle1 = 0xd508871fu; /* tlbi vmalle1 */
 constexpr uint32_t kTlbiAside1 = 0xd5088740u;  /* tlbi aside1, x0 */
+
+constexpr uint64_t encode_tlbi_va(uint64_t va, uint64_t asid = 0)
+{
+    return (asid << 48) | ((va >> 12) & 0x00000fffffffffffULL);
+}
 
 uint64_t dummy_read(void *, uint64_t, unsigned)
 {
@@ -90,7 +98,7 @@ struct Fixture {
         const uint64_t l2 = root + 0x1000;
         w64(root + ((va >> 30) & 0xff) * 8, l2 | kPteTable);
         w64(l2 + 0, l3 | kPteTable);
-        w64(l3 + ((va >> 12) & 0x1ff) * 8, pa | kPteAf | kPteShInner | kPtePage);
+        w64(l3 + ((va >> 12) & 0x1ff) * 8, pa | kPteNg | kPteAf | kPteShInner | kPtePage);
     }
 
     void enable_mmu(P2Engine &engine, uint64_t ttbr0)
@@ -129,7 +137,7 @@ void test_vae1_is_selective()
 
     const uint64_t flushes0 = engine.tlb_flushes();
     const uint64_t sel0 = engine.tlb_selective();
-    f.regs.x[0] = kVa;
+    f.regs.x[0] = encode_tlbi_va(kVa, asid);
     engine.tlbi_op(kTlbiVae1);
     CHECK(engine.tlb_flushes() == flushes0);       /* no full flush */
     CHECK(engine.tlb_selective() > sel0);          /* at least one slot dropped */
@@ -274,7 +282,7 @@ void test_user_kernel_switch_keeps_kernel_cache()
         const bool second = (i & 1) != 0;
         CHECK(engine.sysreg_write(0xc100, (second ? user_root_b : user_root_a) |
                                              ((second ? 6ULL : 5ULL) << 48)));
-        f.regs.x[0] = kVa;
+        f.regs.x[0] = encode_tlbi_va(kVa, second ? 6ULL : 5ULL);
         engine.tlbi_op(kTlbiVae1);
         CHECK(engine.mmu_read(kVa, 8, 0x1000, &v));
         CHECK(v == (second ? 0xbbbbbbbbbbbbbbbbULL : 0xaaaaaaaaaaaaaaaaULL));
@@ -294,6 +302,51 @@ void test_user_kernel_switch_keeps_kernel_cache()
 
 } // namespace
 
+/* 6. High-half TTBR1 global VA (e.g. XNU UPL window 0xfffffffa9ce6c000):
+ *    TLBI VAAE1IS/VAALE1IS takes VA[55:12] in Xt[43:0] (shifted >> 12, sign-extended).
+ *    Remapping that VA to a new PA and issuing TLBI VAAE1IS must immediately observe the new PA. */
+void test_high_va_vaae1is_and_global()
+{
+    Fixture f;
+    const uint64_t kern_root = kRamBase + 0x70000;
+    const uint64_t l2 = kern_root + 0x1000;
+    const uint64_t kern_l3 = kRamBase + 0x80000;
+    const uint64_t pa1 = kRamBase + 0x90000;
+    const uint64_t pa2 = kRamBase + 0x94000;
+    const uint64_t pa3 = kRamBase + 0x98000;
+    const uint64_t kHighVa = 0xffffff8000101000ULL;
+
+    f.w64(kern_root + ((kHighVa >> 30) & 0xff) * 8, l2 | kPteTable);
+    f.w64(l2 + ((kHighVa >> 21) & 0x1ff) * 8, kern_l3 | kPteTable);
+    f.w64(kern_l3 + ((kHighVa >> 12) & 0x1ff) * 8, pa1 | kPteAf | kPteShInner | kPtePage); /* nG=0 global */
+    f.w64(pa1, 0x1111222233334444ULL);
+    f.w64(pa2, 0x5555666677778888ULL);
+    f.w64(pa3, 0x9999aaaabbbbccccULL);
+
+    P2Engine engine(&f.ops, &f.regs);
+    CHECK(engine.sysreg_write(0xc102, (26ULL << 16) | 26ULL));
+    CHECK(engine.sysreg_write(0xc080, 1ULL));
+    CHECK(engine.sysreg_write(0xc101, kern_root));
+
+    uint64_t v = 0;
+    CHECK(engine.mmu_read(kHighVa, 8, 0x1000, &v));
+    CHECK(v == 0x1111222233334444ULL);
+
+    /* Remap high VA -> pa2, flush with TLBI VAAE1IS (VA >> 12, bits 43:0). */
+    f.w64(kern_l3 + ((kHighVa >> 12) & 0x1ff) * 8, pa2 | kPteAf | kPteShInner | kPtePage);
+    f.regs.x[0] = encode_tlbi_va(kHighVa, 0);
+    engine.tlbi_op(kTlbiVaae1is);
+    CHECK(engine.mmu_read(kHighVa, 8, 0x1000, &v));
+    CHECK(v == 0x5555666677778888ULL);
+
+    /* Remap high VA -> pa3, flush with TLBI VAALE1IS (VA >> 12, bits 43:0). */
+    f.w64(kern_l3 + ((kHighVa >> 12) & 0x1ff) * 8, pa3 | kPteAf | kPteShInner | kPtePage);
+    f.regs.x[0] = encode_tlbi_va(kHighVa, 0);
+    engine.tlbi_op(kTlbiVaale1is);
+    CHECK(engine.mmu_read(kHighVa, 8, 0x1000, &v));
+    CHECK(v == 0x9999aaaabbbbccccULL);
+}
+
 int main()
 {
     test_vae1_is_selective();
@@ -301,6 +354,7 @@ int main()
     test_vmalle1_full_flush();
     test_aside1_by_asid();
     test_user_kernel_switch_keeps_kernel_cache();
+    test_high_va_vaae1is_and_global();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "tlbi_selective_test: %d/%d checks failed\n", g_failures, g_checks);

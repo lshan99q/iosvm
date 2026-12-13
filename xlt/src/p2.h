@@ -53,8 +53,8 @@ struct JitTlbState {
     uint64_t tlb_fills = 0;   /* RAM entries inserted into Inline SoftTLB */
     uint64_t tlb_flushes = 0; /* O(1) tlb_epoch increments */
     uint64_t tlb_selective = 0; /* per-VA/ASID slot drops (TLBI VAE1/ASIDE1) */
-    uint64_t asid_shift = 0;    /* low-half (TTBR0) ASID << 52, for the JIT tag probe */
-    uint64_t asid_shift_hi = 0; /* high-half (TTBR1) ASID << 52 */
+    uint64_t asid_shift = 0;    /* low-half (TTBR0) (tlb_epoch << 16) | asid */
+    uint64_t asid_shift_hi = 0; /* high-half (TTBR1) (tlb_epoch << 16) | asid */
     uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
@@ -126,9 +126,11 @@ class P2Engine
     /* Stage 2A-1 selective invalidation (TLBI VAE1/VALE1/ASIDE1). */
     uint64_t tlb_flushes() const;
     uint64_t tlb_selective() const;
+    uint64_t tlb_invalidation_seq() const;
     void tlbi_va(uint64_t va, uint64_t asid, bool all_asids);
     void tlbi_asid(uint64_t asid);
     void tlbi_op(uint32_t raw);
+    void tlbi_op_val(uint32_t raw, uint64_t operand);
 
     /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
     bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
@@ -266,7 +268,7 @@ void p2_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far,
 void p2_record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
 void p2_request_step();
 void p2_tlbi();
-void p2_tlbi_op(uint32_t raw);
+void p2_tlbi_op(uint32_t raw, uint64_t operand);
 void p2_ic_invalidate();
 uint32_t p2_ic_ivau(uint64_t va);
 void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page);

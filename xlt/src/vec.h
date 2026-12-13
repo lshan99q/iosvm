@@ -175,3 +175,7 @@ void xlt_vec_fmov_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned e
 /* BIC (vector, immediate): dest = dest & ~((imm8 & 0xff) << shift) per lane. */
 void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
                      unsigned eb, unsigned lanes, unsigned shift);
+
+/* ARMv8 Crypto (SHA-1, SHA-256, AES, PMULL/PMULL2). dlo/dhi is in/out. */
+void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                    uint64_t mlo, uint64_t mhi);

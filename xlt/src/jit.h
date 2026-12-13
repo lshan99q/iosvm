@@ -35,9 +35,15 @@ class Jit
                 uint64_t *instruction_count, std::string *error,
                 const TranslateOptions &opts = TranslateOptions{});
 
+    /* Sentinel code_epoch for MMU blocks tracked per 4 KiB physical page so unchanged
+     * pages survive IC IALLU while modified pages are reclaimed individually. */
+    static constexpr uint64_t kContentValidatedEpoch = ~static_cast<uint64_t>(0) - 2ULL;
+
     /* Reclaim all ORC JIT modules bound to code_epoch < min_live_epoch via ResourceTracker.
      * Must only be called when no translated block from those epochs is on the call stack. */
     uint64_t reclaim_before(uint64_t min_live_epoch);
+    /* Reclaim all content-validated ORC JIT modules bound to a modified 4 KiB physical page. */
+    uint64_t reclaim_page(uint64_t pa_page);
     uint64_t live_modules() const;
     uint64_t reclaimed_modules() const;
     uint64_t reclaimed_epochs() const;

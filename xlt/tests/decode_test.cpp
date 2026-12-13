@@ -1589,9 +1589,9 @@ static void test_vecimm()
     // The scalar FMOV (immediate) encodings stay on the FP path.
     Insn t = decode(0x40080000, 0x1e2e1000u); // fmov s0, #1.0
     CHECK(t.opcode == Opcode::kFmov && t.access_width == 4);
-    // Unallocated: MVNI with 16-bit lanes and FMOV half with op=1.
+    // Valid ARMv8: MVNI with 16-bit lanes (cmode=1000/1010, op=1).
     Insn u = decode(0x40080000, 0x6f008640u);
-    CHECK(u.unsupported);
+    CHECK(!u.unsupported && u.opcode == Opcode::kVecMvni && u.access_width == 2);
     Insn v = decode(0x40080000, 0x6f03fe00u); // fmov v0.8h with op=1
     CHECK(v.unsupported);
 }

@@ -200,6 +200,7 @@ enum class Opcode : uint16_t {
     kOrr,
     kEor,
     kOrn,
+    kEon,
     kBic,
     kMvn,
     kTst,
@@ -308,8 +309,11 @@ enum class Opcode : uint16_t {
                      * lanes, vec_op = structure count, lane index in the last vector operand */
     kVecStStruct,   /* st1..st4, same encoding of access_width/access_count/vec_op */
     kVecFpMinMax,   /* fmin/fmax/fminnm/fmaxnm (vector), vec_op 0..3 */
+    kVecFpUnary,    /* vector scvtf/ucvtf/fcvt/fabs/fneg/fsqrt/frint, vec_op 0..20 */
     kVecCnt,        /* cnt: per-byte population count; access_width 1, access_count 8/16 */
     kVecRbit,       /* rbit (vector): per-byte bit reversal; access_width 1 */
+    kVecNot,        /* not/mvn (vector): bitwise invert; access_width 8 or 16 */
+    kVecCrypto,     /* ARMv8 crypto: 0..9 SHA256/SHA1, 10..13 AESE/AESD/AESMC/AESIMC, 14..17 PMULL/PMULL2 */
     kVecSqUnary,    /* sqabs/sqneg, vec_op 0/1 */
     kVecAbdAba,     /* sabd/uabd/saba/uaba, vec_op 0..3 */
     kVecAddp,       /* addp; vec_op 0 = vector pairwise, 1 = scalar pairwise */
@@ -342,6 +346,11 @@ enum class Opcode : uint16_t {
     kFrintx,
     kFcmp,
     kFcmpe,
+    kFcsel,
+    kFccmp,
+    kFccmpe,
+    kFmadd, /* fmadd/fmsub/fnmadd/fnmsub (vec_op 0..3) */
+    kFnmul,
 
     kLdpsw,
     kLdur,

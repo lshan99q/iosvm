@@ -183,3 +183,6 @@ class LibXlt
 } // namespace xlt
 
 #endif /* XLT_LIBXLT_H */
+
+extern "C" void xlt_pcrec_enter(uint64_t va, uint64_t pa);
+extern "C" void xlt_pcrec_exit(uint64_t va, uint64_t insn_pc, uint64_t word, uint64_t next);
