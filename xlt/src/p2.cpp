@@ -3210,11 +3210,13 @@ struct P2Engine::Impl {
         case 0xc029: /* ID_AA64DFR1_EL1 */
             *value = 0;
             return true;
-        case 0xc030: /* ID_AA64ISAR0_EL1 */
-            *value = 0x0000100010211120ull;
+        case 0xc030: /* ID_AA64ISAR0_EL1: only the crypto extensions decode() implements are
+                      * advertised (SHA1=2, SHA2=1).  CRC32/SM3 are cleared: a guest that used
+                      * them would take an illegal-instruction abort instead. */
+            *value = 0x0000100000210120ull;
             return true;
-        case 0xc031: /* ID_AA64ISAR1_EL1 */
-            *value = 0x100001;
+        case 0xc031: /* ID_AA64ISAR1_EL1: DP (bits 3:0) cleared, not implemented. */
+            *value = 0x100000;
             return true;
         case 0xc038: /* ID_AA64MMFR0_EL1: PARange 40-bit */
             *value = 0x101122;
