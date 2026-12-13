@@ -359,6 +359,11 @@ struct P2Engine::Impl {
     P2Engine *owner = nullptr;
     CpuRegs *regs = nullptr;
 
+    /* M1.27: period-2 panic-loop detection for the per-vCPU LAST-PCS ring. */
+    uint64_t last_pcs_hist[2] = {0, 0};
+    uint64_t last_pcs_dumped = 0;
+    unsigned last_pcs_n = 0;
+
     /* System registers. */
     uint64_t sctlr = 0x30c50838ULL;
     uint64_t ttbr0 = 0;
@@ -5012,6 +5017,7 @@ struct P2Engine::Impl {
 
     int step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
     {
+        xlt_last_pcs_install_signal_flush();
         uint64_t steps = 0;
         const uint64_t start_page = regs->pc & ~0xfffULL;
         const uint64_t start_cepoch = code_epoch;
@@ -5032,6 +5038,18 @@ struct P2Engine::Impl {
                 break;
             if (code_epoch != start_cepoch || mmu_mode() != start_mode)
                 break;
+            /* M1.27: the XNU panic path parks the CPU on a two-instruction loop
+             * (wfe; udf), so a plain "same PC twice" test never fires.  Count period-2
+             * repeats of a kernel PC and dump the per-vCPU ring on the first one. */
+            if (last_pcs_n >= 2 && regs->pc == last_pcs_hist[0] &&
+                regs->pc >= 0xfffffe0000000000ULL && last_pcs_dumped != regs->pc) {
+                last_pcs_dumped = regs->pc;
+                xlt_last_pcs_dump();
+            }
+            last_pcs_hist[0] = last_pcs_hist[1];
+            last_pcs_hist[1] = regs->pc;
+            if (last_pcs_n < 2)
+                last_pcs_n++;
         }
         if (executed != nullptr)
             *executed = steps;

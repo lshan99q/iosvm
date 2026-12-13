@@ -32,24 +32,27 @@ namespace xlt
 
 namespace
 {
-/* M1.27: the last guest PCs (pc + instruction word + vCPU) recorded by the interpreter
- * and the JIT block prologue when XLT_LAST_PCS is set.  A panic or a halt dumps the
- * window, which locates the failing KAT entry without a full P2 trace. */
+/* M1.27: per-vCPU last-PC rings.  The SEP mailbox traffic floods a single global ring, so
+ * each vCPU keeps its own 4096-entry (pc, word) window; the dump groups by vCPU and
+ * XLT_LAST_PCS_VCPU=<n> restricts it to one. */
 struct LastPcEntry {
     uint64_t pc;
     uint32_t word;
-    uint32_t vcpu;
+    uint32_t pad;
 };
 constexpr unsigned kLastPcCount = 4096;
-LastPcEntry g_last_pcs[kLastPcCount];
-std::atomic<unsigned> g_last_pcs_head{0};
+constexpr unsigned kLastPcVcpus = 8;
+LastPcEntry g_last_pcs[kLastPcVcpus][kLastPcCount];
+std::atomic<unsigned> g_last_pcs_head[kLastPcVcpus];
 std::atomic<unsigned> g_last_pcs_vcpu{0};
+std::atomic<bool> g_last_pcs_signal_ready{false};
 } // namespace
 
 extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word)
 {
-    const unsigned i = g_last_pcs_head.fetch_add(1, std::memory_order_relaxed) & (kLastPcCount - 1);
-    g_last_pcs[i] = LastPcEntry{pc, word, g_last_pcs_vcpu.load(std::memory_order_relaxed)};
+    const unsigned v = g_last_pcs_vcpu.load(std::memory_order_relaxed) % kLastPcVcpus;
+    const unsigned i = g_last_pcs_head[v].fetch_add(1, std::memory_order_relaxed) & (kLastPcCount - 1);
+    g_last_pcs[v][i] = LastPcEntry{pc, word, 0};
 }
 
 extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
@@ -59,16 +62,43 @@ extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
 
 extern "C" void xlt_last_pcs_dump()
 {
-    const unsigned head = g_last_pcs_head.load(std::memory_order_relaxed);
-    const unsigned n = head < kLastPcCount ? head : kLastPcCount;
-    std::fprintf(stderr, "xlt: LAST-PCS %u entries (newest last):\n", n);
-    for (unsigned k = 0; k < n; ++k) {
-        const unsigned i = (head - n + k) & (kLastPcCount - 1);
-        const LastPcEntry &e = g_last_pcs[i];
-        std::fprintf(stderr, "xlt:   pc=%016llx w=%08x vcpu=%u\n",
-                     static_cast<unsigned long long>(e.pc), e.word, e.vcpu);
+    const char *only = std::getenv("XLT_LAST_PCS_VCPU");
+    const int only_vcpu = only != nullptr ? std::atoi(only) : -1;
+    for (unsigned v = 0; v < kLastPcVcpus; ++v) {
+        if (only_vcpu >= 0 && static_cast<int>(v) != only_vcpu)
+            continue;
+        const unsigned head = g_last_pcs_head[v].load(std::memory_order_relaxed);
+        if (head == 0)
+            continue;
+        const unsigned n = head < kLastPcCount ? head : kLastPcCount;
+        std::fprintf(stderr, "xlt: LAST-PCS vcpu=%u %u entries (newest last):\n", v, n);
+        for (unsigned k = 0; k < n; ++k) {
+            const unsigned i = (head - n + k) & (kLastPcCount - 1);
+            const LastPcEntry &e = g_last_pcs[v][i];
+            std::fprintf(stderr, "xlt:   vcpu=%u pc=%016llx w=%08x\n", v,
+                         static_cast<unsigned long long>(e.pc), e.word);
+        }
     }
 }
+
+/* Async-signal-safe-ish flush for SIGINT/SIGTERM: the ring dump is best-effort. */
+extern "C" void xlt_last_pcs_flush()
+{
+    xlt_last_pcs_dump();
+}
+
+extern "C" void xlt_last_pcs_install_signal_flush()
+{
+    if (g_last_pcs_signal_ready.exchange(true))
+        return;
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = [](int) { xlt_last_pcs_flush(); };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
 
 
 namespace

@@ -238,6 +238,8 @@ enum SliceReason : int {
 extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word);
 extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu);
 extern "C" void xlt_last_pcs_dump();
+extern "C" void xlt_last_pcs_flush();
+extern "C" void xlt_last_pcs_install_signal_flush();
 
 class LibXlt
 {
