@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..e0149a1
+index 0000000..7c25810
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1867 @@
+@@ -0,0 +1,1973 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -465,6 +465,80 @@ index 0000000..e0149a1
 +    }
 +    xlt_bql_unlock_if_needed(took);
 +    return value;
++}
++
++
++/*
++ * M1.24: QEMU's access_check_cp_reg() semantics for the delegated system-register path.
++ *
++ * The engine calls this for every guest MRS/MSR before it consults its own model, the ICC
++ * delegation or read_sysreg()/write_sysreg().  A non-zero answer means the instruction must
++ * take the architectural Undefined Instruction exception (ESR EC 0x00) instead of reaching
++ * the register.
++ *
++ * This mirrors target/arm/tcg/op_helper.c:HELPER(access_check_cp_reg)() plus the
++ * cp_access_ok() check translate-a64.c performs before it:
++ *  - an unallocated encoding is undefined;
++ *  - a register whose PLx access mask excludes the current EL is undefined;
++ *  - a non-OK accessfn() result is a trap.  vresearch101 implements neither EL2 nor EL3, so
++ *    the only architecturally reachable syndrome here is EC 0x00; a trap that QEMU would
++ *    deliver to a real EL2/EL3 cannot happen on this machine.
++ *
++ * Without this check the delegated path answered PL2-only probes (SCTLR_EL2, HCR_EL2, ...)
++ * with 0 and swallowed writes, so the guest concluded EL2 existed and fell into its
++ * HVC/GL0 polling loop instead of taking the UNDEF that TCG raises.
++ */
++static int xlt_accel_sysreg_trap(void *opaque, uint32_t reg, int is_write, uint64_t pc,
++                                 int el)
++{
++    XltVcpuState *vc = opaque;
++    CPUState *cs = vc->cs;
++    CPUARMState *env;
++    const ARMCPRegInfo *ri;
++    const int isread = is_write ? 0 : 1;
++    uint32_t saved_pstate;
++    bool trap;
++    bool took;
++
++    if (cs == NULL) {
++        return 1;
++    }
++    env = cpu_env(cs);
++    ri = ARMCPRegTable_cget(ARM_CPU(cs)->cp_regs, xlt_sysreg_key(reg));
++
++    xlt_bql_lock_if_needed(&took);
++    if (current_cpu != cs) {
++        current_cpu = cs;
++    }
++    /*
++     * The engine owns PSTATE (CpuRegs has no pstate field); the caller passes the guest's
++     * current EL so this check does not depend on env->pstate.  accessfn() implementations
++     * read arm_current_el(env) themselves, so publish the EL for the duration of the call
++     * and restore the host-side value afterwards.
++     */
++    saved_pstate = env->pstate;
++    env->pstate = (env->pstate & ~0xfu) | ((uint32_t)(el & 3) << 2) | (env->pstate & 1u);
++    if (ri == NULL) {
++        trap = true;
++    } else if (!cp_access_ok(el, ri, isread)) {
++        trap = true;
++    } else if (ri->accessfn != NULL && ri->accessfn(env, ri, isread) != CP_ACCESS_OK) {
++        trap = true;
++    } else {
++        trap = false;
++    }
++    env->pstate = saved_pstate;
++    xlt_bql_unlock_if_needed(took);
++
++    if (trap) {
++        static unsigned long long traps;
++        if (++traps <= 64 || (traps % 4096) == 0) {
++            info_report("xlt-dbg: vCPU %u sysreg %s 0x%04x traps (EC=0) at pc 0x%" PRIx64
++                        " el=%d (#%llu)", vc->index, is_write ? "MSR" : "MRS", reg, pc, el,
++                        traps);
++        }
++    }
++    return trap;
 +}
 +
 +static void xlt_accel_write_sysreg(void *opaque, uint32_t reg, uint64_t value)
@@ -1179,6 +1253,7 @@ index 0000000..e0149a1
 +    vc->cops.write_mem = xlt_accel_write_mem;
 +    vc->cops.read_sysreg = xlt_accel_read_sysreg;
 +    vc->cops.write_sysreg = xlt_accel_write_sysreg;
++    vc->cops.sysreg_trap = xlt_accel_sysreg_trap;
 +    vc->cops.semihost = xlt_accel_semihost;
 +    vc->cops.hvc = xlt_accel_hvc;
 +    vc->cops.cntvct = xlt_accel_cntvct;
@@ -1256,6 +1331,21 @@ index 0000000..e0149a1
 +    xlt_load_regs(vc);
 +
 +    vc->engine_ready = true;
++    if (getenv("XLT_SYSREG_TRAP_SELFTEST") && vc->index == 0) {
++        static const struct { const char *name; uint32_t reg; } t[] = {
++            { "SCTLR_EL1", 0xc080 }, { "SCTLR_EL2", 0xe080 }, { "HCR_EL2", 0xe088 },
++            { "TPIDR_EL0", 0xde82 }, { "ICC_SRE_EL1", 0xc665 },
++            { "S3_1_C15_C2_7", 0xcf97 },
++        };
++        size_t i;
++        for (i = 0; i < ARRAY_SIZE(t); i++) {
++            int r1 = xlt_accel_sysreg_trap(vc, t[i].reg, 0, 0x100040, 1);
++            int r0 = xlt_accel_sysreg_trap(vc, t[i].reg, 0, 0x100c88, 0);
++            info_report("xlt-selftest: %-14s reg 0x%04x EL1 %s EL0 %s",
++                        t[i].name, t[i].reg, r1 ? "TRAP" : "allow",
++                        r0 ? "TRAP" : "allow");
++        }
++    }
 +    info_report("xlt: vCPU %u engine ready%s: %u RAM region(s), %u MMIO window(s), "
 +                "entry 0x%" PRIx64 ", gt_cntfrq %" PRIu64 " (engine timer 62.5 MHz)",
 +                vc->index, xlt_vcpu_is_sep(s, vc) ? " (SEP)" : "",
@@ -1717,6 +1807,22 @@ index 0000000..e0149a1
 +     * Our chunk is one bounded slice (default 200k instructions), and the loop re-checks
 +     * halt/exit_request after every slice, so there is nothing to interrupt. */
 +    qatomic_set(&cs->exit_request, true);
++
++    /*
++     * M1.21: a host signal (SIGTERM/SIGINT) only sets QEMU's shutdown state; the engine's
++     * interpreter loop cannot see it, so with XLT_P2_FORCE=1 a long slice kept the vCPU
++     * thread inside xlt_engine_run_vcpu() and `timeout 60` hung for minutes.  do_vm_stop()
++     * sets RUN_STATE_SHUTDOWN and then pause_all_vcpus() kicks every vCPU, which is the
++     * point where the shutdown request can be forwarded into the engine's halt flag.
++     */
++    if (runstate_check(RUN_STATE_SHUTDOWN)) {
++        XltAccelState *s = xlt_state();
++
++        if (s != NULL && cs->cpu_index < XLT_MAX_VCPUS &&
++            s->vcpu[cs->cpu_index].engine != NULL) {
++            xlt_engine_request_halt(s->vcpu[cs->cpu_index].engine);
++        }
++    }
 +}
 +
 +static void xlt_cpu_reset_hold(CPUState *cs)
