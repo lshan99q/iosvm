@@ -52,13 +52,13 @@ constexpr uint64_t kVec = kRamBase + 0x80000ULL;
 constexpr uint32_t kMsrGxfStatus = 0xf788; /* C1_0 */
 constexpr uint32_t kMsrGxfConfig = 0xf78a; /* C1_2 */
 constexpr uint32_t kMsrSprrEl0 = 0xf78d;   /* C1_5 */
-constexpr uint32_t kMsrSprrStatus = 0xf78e;/* C1_6 (read-only) */
-constexpr uint32_t kMsrSprrMask = 0xf189;  /* C3_1 */
+constexpr uint32_t kMsrSprrStatus = 0xf78e;/* C1_6: SPRR status (RW, reset table) */
+constexpr uint32_t kMsrSprrMask = 0xf799;  /* C3_1 (Apple guarded-world encoding) */
 constexpr uint32_t kMsrGxfEnter = 0xf7c1;  /* C8_1 */
 constexpr uint32_t kMsrGxfAbort = 0xf7c2;  /* C8_2 */
-constexpr uint32_t kMsrSpGl1 = 0xf500;     /* C10_0 */
-constexpr uint32_t kMsrVbarGl1 = 0xf502;   /* C10_2 */
-constexpr uint32_t kMsrSpsrGl1 = 0xf504;   /* C10_4 */
+constexpr uint32_t kMsrSpGl1 = 0xf7d0;     /* C10_0 */
+constexpr uint32_t kMsrVbarGl1 = 0xf7d2;   /* C10_2 */
+constexpr uint32_t kMsrSpsrGl1 = 0xf7d3;   /* C10_3: SPSR_GL11 (index 3) */
 constexpr uint32_t kMsrEsrGl1 = 0xf505;    /* C10_5 */
 constexpr uint32_t kMsrElrGl1 = 0xf506;    /* C10_6 */
 
@@ -148,10 +148,13 @@ void test_msr_bank()
     CHECK(engine.sysreg_read(kMsrGxfConfig, &v));
     CHECK(v == 1u);
 
-    /* C1_6 is read-only and reads back zero. */
+    /* C1_6 is the SPRR status word: it powers up with the machine's el1_perm_reset value
+     * (the guest compares MRS against it and spins forever if it reads zero), and is RW. */
+    CHECK(engine.sysreg_read(kMsrSprrStatus, &v));
+    CHECK(v == 0x2020a52a302abaf5ULL);
     CHECK(engine.sysreg_write(kMsrSprrStatus, 0xdead));
     CHECK(engine.sysreg_read(kMsrSprrStatus, &v));
-    CHECK(v == 0u);
+    CHECK(v == 0xdeadu);
 
     /* Guarded-world bank (C10_*). */
     CHECK(engine.sysreg_write(kMsrElrGl1, 0x1234));

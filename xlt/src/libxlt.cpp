@@ -462,6 +462,12 @@ struct MmuCache {
     uint64_t orphan_evictions = 0;
     uint64_t reclaimed_epoch = 0;
     uint64_t chain_gen = 1;
+    /* One chain epoch per MMU mode: a mode switch (EL0/EL1 translation on/off) only selects a
+     * different set of blocks, it does not invalidate the edges compiled for the other mode.
+     * A single global epoch made every EL0<->EL1 flip flush the whole chain graph (~1.4k/s in
+     * the real VM, 95% chain misses).  Real invalidations (code pages, recompiles) still bump
+     * every mode. */
+    uint64_t chain_gen_by_mode[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     uint64_t chain_bump_page = 0;
     uint64_t chain_bump_cep = 0;
     uint64_t chain_bump_tlbep = 0;
@@ -949,6 +955,22 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     const uint64_t pa_log_pc = pa_log_env != nullptr && pa_log_env[0] != '\0'
                                    ? std::strtoull(pa_log_env, nullptr, 0)
                                    : 0ULL;
+    /* A value shorter than 16 hex digits is a *prefix* pattern (XLT_PA_LOG_PC=0xfffffe00),
+     * because hot PCs in the real VM keep a fixed page offset but randomise the high bits. */
+    uint64_t pa_log_mask = ~0ULL;
+    if (pa_log_env != nullptr && pa_log_env[0] != '\0') {
+        const char *digits = pa_log_env;
+        if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
+            digits += 2;
+        unsigned n = 0;
+        while (digits[n] != '\0')
+            n++;
+        if (n > 0 && n < 16)
+            pa_log_mask = ~((1ULL << (4u * (16u - n))) - 1ULL);
+    }
+    auto pa_log_match = [&](uint64_t addr) {
+        return pa_log_pc != 0 && (addr & pa_log_mask) == (pa_log_pc & pa_log_mask);
+    };
     bool pa_logged = false;
     const char *br_env = std::getenv("XLT_BR_TRACE");
     const bool br_trace = br_env != nullptr && br_env[0] != '\0' && br_env[0] != '0';
@@ -1531,9 +1553,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         impl_->cache_stats.tier_promotions++;
                         impl_->cache_stats.live_modules = impl_->jit->live_modules();
                         if (chain_enabled) {
-                            chain_gen++;
-                            if (chain_gen == 0)
-                                chain_gen = 1;
+                            if (++mc.chain_gen_by_mode[mode] == 0)
+                                mc.chain_gen_by_mode[mode] = 1;
+                            chain_gen = mc.chain_gen_by_mode[mode];
                             impl_->chain_state->active_epoch_mode = chain_gen;
                         }
                     }
@@ -1565,9 +1587,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             impl_->cache_stats.tier_promotions++;
                             impl_->cache_stats.live_modules = impl_->jit->live_modules();
                             if (chain_enabled) {
-                                chain_gen++;
-                                if (chain_gen == 0)
-                                    chain_gen = 1;
+                                if (++mc.chain_gen_by_mode[mode] == 0)
+                                    mc.chain_gen_by_mode[mode] = 1;
+                                chain_gen = mc.chain_gen_by_mode[mode];
                                 impl_->chain_state->active_epoch_mode = chain_gen;
                             }
                         }
@@ -1770,7 +1792,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
             if (disp_prof && prof_loop_ts != 0)
                 prof_pre += prof_t_call - prof_loop_ts;
-            if (pa_log_pc != 0 && !pa_logged && pc == pa_log_pc) {
+            if (!pa_logged && pa_log_match(pc)) {
                 pa_logged = true;
                 impl_->p2->log_translation(pc);
             }
@@ -2026,7 +2048,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             return -1;
         }
-        if (pa_log_pc != 0 && !pa_logged && pc == pa_log_pc) {
+        if (!pa_logged && pa_log_match(pc)) {
             pa_logged = true;
             impl_->p2->log_translation(pc);
         }

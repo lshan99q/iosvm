@@ -423,6 +423,9 @@ struct P2Engine::Impl {
         gicd_igroupr[0] = 0;
         for (unsigned i = 1; i < kGicWords; i++)
             gicd_igroupr[i] = 0xffffffffu;
+        /* SPRR status (S3_6_C15_C1_6) powers up with the machine's el1_perm_reset value;
+         * the guarded world polls it and spins forever on a zero. */
+        gxf_regs[6 /* kVregSprrStatus */] = 0x2020a52a302abaf5ull;
     }
 
     bool gic_pending(unsigned id) const
@@ -4167,6 +4170,8 @@ struct P2Engine::Impl {
             return 0;
         if (current_el() == 0)
             return 3;
+        /* PAN keeps its own mode: the jit_mmu_test PAN-isolation case proves blocks bake the
+         * PAN table selection.  The chain-churn fix is per-mode epochs instead (libxlt.cpp). */
         return (pstate & kPstatePan) != 0 ? 2 : 1;
     }
 
@@ -4535,6 +4540,7 @@ enum : unsigned {
     kVregGxfConfig = 1,
     kVregSprrMask = 5, /* S3_6_C15_C3_1: SPRR mask, MSR-programmed on the in-band path */
     kVregSprrStatus = 6,
+    kVregSprrConfigEl1 = 7, /* S3_6_C15_C1_0 in the SPRR view: NOT the GXF status word */
     kVregGxfStatus = 2,
     kVregGxfEnter = 3,
     kVregGxfAbort = 4,
@@ -4563,16 +4569,16 @@ static int gxf_msr_vreg(uint32_t reg, bool *read_only)
 {
     *read_only = false;
     switch (reg) {
-    case 0xf788: /* S3_6_C15_C1_0: GXF_STATUS_EL1 */
-        return kVregGxfStatus;
+    case 0xf788: /* S3_6_C15_C1_0: SPRR_CONFIG_EL1 (guarded-world config, not GXF status) */
+        return kVregSprrConfigEl1;
     case 0xf78a: /* S3_6_C15_C1_2: GXF config */
         return kVregGxfConfig;
     case 0xf78d: /* S3_6_C15_C1_5: SPRR EL0 table */
         return kVregSprrConfig;
-    case 0xf78e: /* S3_6_C15_C1_6: SPRR status (read-only) */
-        *read_only = true;
+    case 0xf78e: /* S3_6_C15_C1_6: SPRR status -- the guest polls it against the reset value */
         return kVregSprrStatus;
-    case 0xf189: /* S3_6_C15_C3_1: SPRR mask */
+    case 0xf798: /* S3_6_C15_C3_0 */
+    case 0xf799: /* S3_6_C15_C3_1: SPRR mask */
         return kVregSprrMask;
     case 0xf7c0: /* S3_6_C15_C8_0: read-only GXF status mirror */
         *read_only = true;
@@ -4584,10 +4590,18 @@ static int gxf_msr_vreg(uint32_t reg, bool *read_only)
     default:
         break;
     }
-    /* S3_6_C15_C10_0..C10_7: guarded-world bank (SP/TPIDR/VBAR/ASPSR/SPSR/ESR/ELR/FAR). */
+    /* S3_6_C15_C10_0..C10_7 (Apple encodes them as 0xf7d0..0xf7d7 in the guarded world):
+     * SP/TPIDR/VBAR/SPSR/ASPSR/ESR/ELR/FAR.  The older 0xf500..0xf507 encoding is kept as an
+     * alias because early probes used it. */
+    if (reg >= 0xf7d0u && reg <= 0xf7d7u) {
+        static const unsigned kVregs[8] = {kVregSpGl11, kVregTpidrGl11, kVregVbarGl11,
+                                           kVregSpsrGl11, kVregAspsrGl11, kVregEsrGl11,
+                                           kVregElrGl11, kVregFarGl11};
+        return static_cast<int>(kVregs[reg - 0xf7d0u]);
+    }
     if (reg >= 0xf500u && reg <= 0xf507u) {
         static const unsigned kVregs[8] = {kVregSpGl11, kVregTpidrGl11, kVregVbarGl11,
-                                           kVregAspsrGl11, kVregSpsrGl11, kVregEsrGl11,
+                                           kVregSpsrGl11, kVregAspsrGl11, kVregEsrGl11,
                                            kVregElrGl11, kVregFarGl11};
         return static_cast<int>(kVregs[reg - 0xf500u]);
     }
@@ -4799,9 +4813,13 @@ void P2Engine::Impl::gxf_enter(unsigned syndrome)
  * EL -- so unlike the apple-virt HVC path nothing is swapped here. */
 bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
 {
+    /* The guarded world boots with the SPRR reset table of the machine model
+     * (vresearch101.c: sprr_cfg.el1_perm_reset).  The guest polls S3_6_C15_C1_6 until it
+     * reads exactly this value, so a zero-initialised status word spins forever. */
     if (guarded || ((pstate >> 2) & 3u) != 1u)
         return false; /* UNDEF: GENTER is only valid at EL1 in the unguarded world */
-    gxf_regs[kVregSpGl11] = regs->sp;
+    gxf_regs[kVregSpGl11] = regs->sp;         /* GENTER records the entry SP */
+    gxf_regs[kVregAspsrGl11] &= ~1ull;        /* the guarded world starts unguarded-on-exit */
     gxf_regs[kVregElrGl11] = regs->pc + 4;
     gxf_regs[kVregSpsrGl11] = pstate;
     gxf_regs[kVregEsrGl11] = 0xfe010000ull | tag;
