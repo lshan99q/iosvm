@@ -1815,6 +1815,15 @@ struct P2Engine::Impl {
     {
         if (gxf_exec_abort != nullptr)
             *gxf_exec_abort = false;
+        /* Temporary discriminator: with XLT_GL0_PERMISSIVE set, guarded EL0 skips the
+         * AP/SPRR permission test (the walk still runs) so a run can tell a permission
+         * semantics bug from a register/data divergence. */
+        if (el0 && current_guarded() && std::getenv("XLT_GL0_PERMISSIVE") != nullptr) {
+            *read_ok = af;
+            *write_ok = af;
+            *exec_ok = af;
+            return;
+        }
         if (sprr_enabled()) {
             const unsigned ap = ((ap_readonly ? 1u : 0u) << 1) | (ap_user ? 1u : 0u);
             const unsigned sprr_idx =
@@ -2898,10 +2907,22 @@ struct P2Engine::Impl {
             dump_fault_walk(address);
             uint64_t ipa = 0;
             uint32_t ifsc = 0;
-            if (translate(fault_pc, false, true, &ipa, &ifsc) && host->read_mem)
+            std::fprintf(stderr,
+                         "xlt: GXFFAULT regs x0=%016llx x1=%016llx x2=%016llx x3=%016llx "
+                         "pstate=%08x sctlr=%016llx sprr_en=%u\n",
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[3], pstate,
+                         (unsigned long long)sctlr, sprr_enabled() ? 1u : 0u);
+            if (translate(fault_pc, false, true, &ipa, &ifsc) && host->read_mem) {
                 std::fprintf(stderr, "xlt: GXFFAULT insn pc=%016llx pa=%016llx word=%08llx\n",
                              (unsigned long long)fault_pc, (unsigned long long)ipa,
                              (unsigned long long)host->read_mem(host->opaque, ipa, 4));
+                for (unsigned i = 0; i < 8; i++) {
+                    const uint64_t w = host->read_mem(host->opaque, ipa + 4 * i, 4);
+                    std::fprintf(stderr, "xlt: GXFFAULT code[%u] %08llx\n", i,
+                                 (unsigned long long)w);
+                }
+            }
         }
         take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
     }
@@ -3460,6 +3481,18 @@ struct P2Engine::Impl {
          * gxf_status_el[0] (helper-a64.c:743-749). */
         if (target_el == 0)
             guarded_el0 = from_guarded;
+        if (target_el == 0 && from_guarded && std::getenv("XLT_GL0_ENTRY_LOG") != nullptr) {
+            std::fprintf(stderr,
+                         "xlt: GL0ENTRY elr=%016llx spsr=%08x x0=%016llx x1=%016llx "
+                         "x2=%016llx x3=%016llx elr_gl1=%016llx sp_gl1=%016llx "
+                         "ttbr0=%016llx ttbr1=%016llx\n",
+                         (unsigned long long)ret_elr, saved,
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                         (unsigned long long)gxf_regs[kVregElrGl11],
+                         (unsigned long long)gxf_regs[kVregSpGl11],
+                         (unsigned long long)ttbr0, (unsigned long long)ttbr1);
+        }
         /* EL1t resumes on SP_EL0, so its saved user bank must be reloaded.
          * EL1h resumes on the same SP_EL1 that the handler epilogue restored.
          * Guarded returns reload SP_GL1 instead of SP_EL1. */
