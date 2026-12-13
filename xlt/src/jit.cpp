@@ -157,8 +157,19 @@ bool Jit::init(std::string *error)
     }
     jtmb->setRelocationModel(Reloc::PIC_);
     jtmb->setCodeModel(CodeModel::Small);
-    jtmb->setCodeGenOptLevel(std::getenv("XLT_OPT") != nullptr ? CodeGenOptLevel::Default
-                                                               : CodeGenOptLevel::Less);
+    {
+        /* Default stays Less (t47 measured None 4.5x faster in the QEMU accel binary, but in
+         * this tree None is slower and fails the page-attribute regression, so it is opt-in
+         * via XLT_CODEGEN_OPT=none until that is understood). */
+        const char *cg = std::getenv("XLT_CODEGEN_OPT");
+        CodeGenOptLevel level = std::getenv("XLT_OPT") != nullptr ? CodeGenOptLevel::Default
+                                                                 : CodeGenOptLevel::Less;
+        if (cg != nullptr && std::strcmp(cg, "none") == 0)
+            level = CodeGenOptLevel::None;
+        else if (cg != nullptr && std::strcmp(cg, "default") == 0)
+            level = CodeGenOptLevel::Default;
+        jtmb->setCodeGenOptLevel(level);
+    }
     auto hot_tm = jtmb->createTargetMachine();
     if (!hot_tm) {
         if (error)
@@ -497,7 +508,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     const bool cache_active =
         impl_->disk_cache.is_open() && std::getenv("XLT_DUMP_IR") == nullptr &&
-        std::getenv("XLT_VERIFY_IR") == nullptr;
+        std::getenv("XLT_VERIFY_IR") == nullptr &&
+        opts.stop_split_pc == ~static_cast<uint64_t>(0);
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;
@@ -505,6 +517,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
      * holds an absolute address that goes stale when the host re-maps its RAM (ASLR), and
      * a warm hit would execute stale pointers.  (Remove the baking and this restriction
      * can go away; see the multi-region note in translate_region.) */
+    /* A region split at a debug PC (XLT_STOP_PC / XLT_WATCH_PC) disables the disk cache above:
+     * cached objects were built without that split, so the PC would stay inside a block and
+     * the stop/watch hook would never fire. */
     if (cache_active && hash_guest_page(code_page, &page_digest)) {
         can_cache = true;
         req_key = make_cache_key(page_digest, req_tier);

@@ -249,6 +249,9 @@ class P2Engine
     /* Execute until halted or until SCTLR_EL1.M is cleared. Returns 0, or -1 with error set. */
     int run(uint64_t max_instructions, uint64_t *executed, std::string *error);
 
+    /* XLT_PA_LOG_PC: dump how the PC translates and its next 64 instruction bytes. */
+    void log_translation(uint64_t pc);
+
     /* System-register model shared with the JIT path through the xlt_sysreg_* trampolines. */
     bool sysreg_read(uint32_t reg, uint64_t *value) const;
     bool sysreg_write(uint32_t reg, uint64_t value);

@@ -462,6 +462,10 @@ struct MmuCache {
     uint64_t orphan_evictions = 0;
     uint64_t reclaimed_epoch = 0;
     uint64_t chain_gen = 1;
+    uint64_t chain_bump_page = 0;
+    uint64_t chain_bump_cep = 0;
+    uint64_t chain_bump_tlbep = 0;
+    uint64_t chain_bump_mode = 0;
     uint64_t chain_last_cepoch = 0;
     uint64_t chain_last_tlb_epoch = 0;
     uint8_t chain_last_mode = 0;
@@ -550,6 +554,10 @@ struct LibXlt::Impl {
     uint64_t slice_end = 0;
     Stats stats;
     CodeCacheStats cache_stats;
+    uint64_t chain_bump_page = 0;
+    uint64_t chain_bump_cep = 0;
+    uint64_t chain_bump_tlbep = 0;
+    uint64_t chain_bump_mode = 0;
     uint64_t wall_ns_value = 0;
     uint64_t translate_ns_value = 0;
     uint64_t pass_ns_value = 0;
@@ -659,7 +667,7 @@ struct LibXlt::Impl {
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
             "translate_ns=%llu pass_ns=%llu codegen_ns=%llu obj_ns=%llu load_ns=%llu diskput_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
-            "chain_gen=%llu chain_flushes=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
+            "chain_gen=%llu chain_flushes=%llu bump_page=%llu bump_cep=%llu bump_tlbep=%llu bump_mode=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
@@ -688,6 +696,10 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(chain_misses),
             static_cast<unsigned long long>(chain_gen),
             static_cast<unsigned long long>(impl->cache_stats.chain_flushes),
+            static_cast<unsigned long long>(impl->chain_bump_page),
+            static_cast<unsigned long long>(impl->chain_bump_cep),
+            static_cast<unsigned long long>(impl->chain_bump_tlbep),
+            static_cast<unsigned long long>(impl->chain_bump_mode),
             static_cast<unsigned long long>(impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_epoch : 0),
             static_cast<unsigned long long>(impl->p2->code_epoch()),
             static_cast<unsigned>(impl->p2->mmu_mode()),
@@ -930,6 +942,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             ? std::strtoull(watch_limit_env, nullptr, 0)
             : 200ULL;
     uint64_t watch_hits = 0;
+    /* XLT_PA_LOG_PC: JIT-path counterpart of the P2 XLT_FETCH_LOG_PC.  Chaining is disabled
+     * so the PC reaches the dispatcher, and the engine reports VA->PA plus 64 instruction
+     * bytes through the live mapping. */
+    const char *pa_log_env = std::getenv("XLT_PA_LOG_PC");
+    const uint64_t pa_log_pc = pa_log_env != nullptr && pa_log_env[0] != '\0'
+                                   ? std::strtoull(pa_log_env, nullptr, 0)
+                                   : 0ULL;
+    bool pa_logged = false;
     const char *br_env = std::getenv("XLT_BR_TRACE");
     const bool br_trace = br_env != nullptr && br_env[0] != '\0' && br_env[0] != '0';
 
@@ -1445,6 +1465,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             if (had_page_invalidation || cepoch != chain_last_cepoch ||
                 tlb_ep != chain_last_tlb_epoch || mode != chain_last_mode) {
+                if (had_page_invalidation)
+                    impl_->chain_bump_page++;
+                if (cepoch != chain_last_cepoch)
+                    impl_->chain_bump_cep++;
+                if (tlb_ep != chain_last_tlb_epoch)
+                    impl_->chain_bump_tlbep++;
+                if (mode != chain_last_mode)
+                    impl_->chain_bump_mode++;
                 chain_gen++;
                 if (chain_gen == 0)
                     chain_gen = 1;
@@ -1742,6 +1770,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
             if (disp_prof && prof_loop_ts != 0)
                 prof_pre += prof_t_call - prof_loop_ts;
+            if (pa_log_pc != 0 && !pa_logged && pc == pa_log_pc) {
+                pa_logged = true;
+                impl_->p2->log_translation(pc);
+            }
             if (watch_pc != 0 && pc == watch_pc && watch_hits < watch_limit) {
                 ++watch_hits;
                 dump_gprs("WATCH", pc, impl_->last_pc, regs);
@@ -1993,6 +2025,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 *error = g_hvc_error;
             }
             return -1;
+        }
+        if (pa_log_pc != 0 && !pa_logged && pc == pa_log_pc) {
+            pa_logged = true;
+            impl_->p2->log_translation(pc);
         }
         impl_->lost_pc.note(pc, next);
         if (impl_->p2->exit_reason() == JitExitReason::kSyncFault) {

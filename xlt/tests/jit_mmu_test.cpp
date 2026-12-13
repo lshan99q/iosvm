@@ -2251,6 +2251,13 @@ void test_t249_persistent_code_cache()
     setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
+    /* Debug-PC hooks disable the disk cache (their split is not part of the cache key), so a
+     * leftover env from an earlier subtest would silently turn caching off here. */
+    unsetenv("XLT_STOP_PC");
+    unsetenv("XLT_WATCH_PC");
+    unsetenv("XLT_PA_LOG_PC");
+    unsetenv("XLT_P2_AFTER_PC");
+    unsetenv("XLT_P2_AFTER_PC_OFF");
     setenv("XLT_CACHE_DIR", cache_dir.c_str(), 1);
     setenv("XLT_CACHE", "on", 1);
     setenv("XLT_JIT_THRESHOLD", "1", 1); /* compile all 200 cold funcs + 1 hot loop */

@@ -3564,6 +3564,45 @@ struct P2Engine::Impl {
         }
     }
 
+    /* XLT_PA_LOG_PC support: report how the given PC translates (PA, SCTLR/TCR/TTBR, EL)
+     * and dump the next 64 instruction bytes through the same mapping, so a JIT-hot PC can
+     * be identified without a live guest-RAM dump.  Safe on the dispatch path. */
+    void log_translation(uint64_t pc)
+    {
+        uint64_t pa0 = 0;
+        uint32_t fsc = 0;
+        if (!translate(pc, false, true, &pa0, &fsc)) {
+            std::fprintf(stderr, "xlt: PALOG pc=%llx fault fsc=%x\n",
+                         (unsigned long long)pc, fsc);
+            return;
+        }
+        std::fprintf(stderr,
+                     "xlt: PALOG pc=%llx pa=%llx sctlr=%llx ttbr0=%llx ttbr1=%llx tcr=%llx "
+                     "el=%u sp=%llx\n",
+                     (unsigned long long)pc, (unsigned long long)pa0,
+                     (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                     (unsigned long long)ttbr1, (unsigned long long)tcr, current_el(),
+                     (unsigned long long)regs->sp);
+        for (unsigned j = 0; j < 64; j += 4) {
+            uint8_t b[4];
+            bool ok = true;
+            for (unsigned k = 0; k < 4; k++) {
+                uint64_t p2 = 0;
+                uint32_t f2 = 0;
+                if (!translate(pc + j + k, false, true, &p2, &f2)) {
+                    ok = false;
+                    break;
+                }
+                read_phys(p2, 1, &b[k]);
+            }
+            if (ok)
+                std::fprintf(stderr, "xlt: PALOG+%02u %08x\n", j,
+                             (unsigned)(b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)));
+            else
+                std::fprintf(stderr, "xlt: PALOG+%02u -------- (unmapped)\n", j);
+        }
+    }
+
     bool run(uint64_t max_instructions, uint64_t *executed, std::string *error)
     {
         uint64_t count = 0;
@@ -4257,6 +4296,11 @@ int P2Engine::watch_reg() const
 int P2Engine::run(uint64_t max_instructions, uint64_t *executed, std::string *error)
 {
     return impl_->run(max_instructions, executed, error);
+}
+
+void P2Engine::log_translation(uint64_t pc)
+{
+    impl_->log_translation(pc);
 }
 
 bool P2Engine::sysreg_read(uint32_t reg, uint64_t *value) const
