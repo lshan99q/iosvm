@@ -1798,6 +1798,7 @@ struct P2Engine::Impl {
      * alone, so unrelated entries survive a user/kernel address-space switch. */
     void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
     {
+        bump_code_gen();
         const uint64_t va_page = va & ~0xfffULL;
         for (auto &entry : tlb) {
             if (entry.valid && entry.va_page == va_page &&
@@ -1826,6 +1827,7 @@ struct P2Engine::Impl {
 
     void invalidate_tlb_asid(uint64_t asid)
     {
+        bump_code_gen();
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
@@ -1854,6 +1856,7 @@ struct P2Engine::Impl {
      * (a safe upper bound, like the other unrecognised TLBI forms). */
     void invalidate_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
+        bump_code_gen();
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -1961,8 +1964,19 @@ struct P2Engine::Impl {
         }
     }
 
+    /* M1.22b: a TLBI is the guest's statement that translations (and therefore possibly the
+     * code bytes those translations pointed at) changed.  Bumping code_gen makes the JIT
+     * dispatcher flush its direct-chain table and persistent-cache page digests; the block
+     * cache itself is re-keyed by the code fingerprint computed from the translated PA. */
+    void bump_code_gen()
+    {
+        if (soft_tlb != nullptr)
+            soft_tlb->code_gen++;
+    }
+
     void invalidate_tlb()
     {
+        bump_code_gen();
         generation++;
         epoch++;
         for (auto &entry : tlb)

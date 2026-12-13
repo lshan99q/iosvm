@@ -416,6 +416,12 @@ struct BlockKey {
     uint64_t va = std::numeric_limits<uint64_t>::max();
     uint64_t pa = 0;
     uint64_t code_epoch = 0;
+    /* M1.22b: fingerprint of the guest bytes at `pa` when the block was translated (0 = the
+     * page is not host-backed RAM).  iBoot/iLLB rewrite code pages in place and then issue
+     * `tlbi vmalle1; dsb; isb`; without this a block translated from the old contents kept
+     * executing (`msr elr_el1, xzr` -> ERET to 0).  A content change re-keys the block, so
+     * the stale translation can never be hit again. */
+    uint64_t code_fp = 0;
     uint8_t mmu_mode = 0xffu;
     /* vCPU identity: a block's baked SoftTLB/TLB-epoch references are only meaningful for the
      * vCPU that compiled it, so blocks are never reused across vCPUs until the engine gains a
@@ -423,22 +429,53 @@ struct BlockKey {
     uint32_t cpu = 0xffffffffu;
     bool operator==(const BlockKey &o) const noexcept
     {
-        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && mmu_mode == o.mmu_mode &&
-               cpu == o.cpu;
+        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && code_fp == o.code_fp &&
+               mmu_mode == o.mmu_mode && cpu == o.cpu;
     }
 };
 struct BlockKeyHash {
     size_t operator()(const BlockKey &k) const noexcept
     {
         uint64_t h = k.va ^ (k.pa * 0x9e3779b97f4a7c15ULL);
-        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (static_cast<uint64_t>(k.mmu_mode) << 56) ^
-             (static_cast<uint64_t>(k.cpu) << 48);
+        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (k.code_fp * 0x94d049bb133111ebULL) ^
+             (static_cast<uint64_t>(k.mmu_mode) << 56) ^ (static_cast<uint64_t>(k.cpu) << 48);
         h ^= h >> 30;
         h *= 0xbf58476d1ce4e5b9ULL;
         h ^= h >> 27;
         return static_cast<size_t>(h);
     }
 };
+
+/* M1.22b: fingerprint of the guest code that a block starts with.  The MMU dispatcher already
+ * has the translated PA, so this reads the same host bytes the lifter will read.  It covers the
+ * first 128 bytes (or up to the page end), which is where the prologue/head of a self-modifying
+ * routine lives; a change anywhere in that window invalidates the cached block.  Returns 0 for
+ * pages that are not host-backed RAM (MMIO/ROM windows), which is stable across dispatches. */
+constexpr uint64_t kCodeFpBytes = 128;
+uint64_t code_page_fingerprint(const P2Engine *p2, uint64_t pa)
+{
+    if (p2 == nullptr)
+        return 0;
+    const uint64_t page_left = 4096ULL - (pa & 0xfffULL);
+    const unsigned len = static_cast<unsigned>(std::min<uint64_t>(kCodeFpBytes, page_left));
+    const uint8_t *code = nullptr;
+    if (!p2->ram_window_ptr(pa, len, &code) || code == nullptr)
+        return 0;
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    unsigned i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, code + i, sizeof(w));
+        h ^= w;
+        h *= 0x100000001b3ULL;
+        h ^= h >> 29;
+    }
+    for (; i < len; i++) {
+        h ^= code[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h == 0 ? 1 : h;
+}
 struct CachedBlock {
     BlockFn fn = nullptr;
     uint64_t insns = 0;
@@ -474,6 +511,8 @@ struct MmuCache {
     uint64_t chain_bump_mode = 0;
     uint64_t chain_last_cepoch = 0;
     uint64_t chain_last_tlb_epoch = 0;
+    /* M1.22b: last JitTlbState::code_gen observed by the dispatcher (bumped by every TLBI). */
+    uint64_t chain_last_code_gen = 0;
     uint8_t chain_last_mode = 0;
     unsigned fault_streak = 0;
     bool started = false;
@@ -785,7 +824,15 @@ bool LibXlt::init(std::string *error)
 
 BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error)
 {
-    const Impl::RamMap map = impl_->ram_map_for(pc);
+    Impl::RamMap map = impl_->ram_map_for(pc);
+    /* CLI / single-RAM embedders never call set_ram_region_table(); translated code still
+     * reads the region table through xlt_sym_ram_regions, so publish a one-entry fallback
+     * instead of letting the generated code load from a null table. */
+    if (impl_->ram_region_hosts.empty() && map.host != nullptr) {
+        impl_->ram_region_hosts.push_back(map.host);
+        impl_->jit->set_ram_region_table(impl_->ram_region_hosts.data(), 1);
+        map.index = 0;
+    }
     return impl_->jit->get(pc, map.host, map.base, map.size, instruction_count, error,
                            TranslateOptions{}, map.index);
 }
@@ -1215,6 +1262,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_gen = impl_->chain_state->active_epoch_mode;
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
             mc.chain_last_mode = impl_->p2->mmu_mode();
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
@@ -1229,6 +1277,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.reclaimed_epoch = impl_->p2->code_epoch();
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
             mc.chain_last_mode = impl_->p2->mmu_mode();
             mc.fault_streak = 0;
         }
@@ -1242,9 +1291,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         auto &chain_gen = mc.chain_gen;
         auto &chain_last_cepoch = mc.chain_last_cepoch;
         auto &chain_last_tlb_epoch = mc.chain_last_tlb_epoch;
+        auto &chain_last_code_gen = mc.chain_last_code_gen;
         auto &chain_last_mode = mc.chain_last_mode;
         auto &fault_streak = mc.fault_streak;
 
+        /* M1.22b: fingerprint of the block's first guest bytes, recomputed per dispatch and
+         * folded into the block key (and the persistent-cache key via make_opts). */
+        uint64_t cur_code_fp = 0;
         auto make_opts = [&](bool mmu_now, uint64_t pa, uint64_t cepoch, uint8_t mode,
                              uint8_t tier) -> TranslateOptions {
             TranslateOptions opts;
@@ -1255,6 +1308,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             opts.mmu_mode = mode;
             opts.pa_page = pa & ~0xfffULL;
             opts.code_epoch = cepoch;
+            opts.code_fp = cur_code_fp;
             if (opts.soft_tlb) {
                 opts.tlb_state = impl_->soft_tlb.get();
                 opts.tlb_table = &impl_->soft_tlb->tables[mode - 1][0];
@@ -1458,6 +1512,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 fault_streak = 0;
             }
+            /* M1.22b: the guest may have rewritten this code page since it was translated
+             * (iBoot/iLLB zero a page and issue TLBI).  Fold the current content into the
+             * block key so the stale translation is a different key and is never executed. */
+            cur_code_fp = code_page_fingerprint(impl_->p2, pa);
 
             bool had_page_invalidation = false;
             if (impl_->p2->has_pending_invalid_pages()) {
@@ -1499,13 +1557,28 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (cepoch > reclaimed_epoch)
                 patch_edge = nullptr;
             reclaim_stale_epochs(cepoch);
+            if (l2.size() >= (1u << 17)) {
+                /* Safety valve for the extra keys introduced by M1.22b: a guest that rewrites
+                 * executable pages very often would otherwise grow the hash map without bound.
+                 * One epoch bump reclaims every module and forces a clean re-key; the next
+                 * iteration's reclaim_stale_epochs() clears l1/l2/tier0 and the chain is
+                 * flushed because chain_last_cepoch is left stale. */
+                impl_->p2->bump_code_epoch();
+                patch_edge = nullptr;
+                continue;
+            }
 
             const uint8_t mode = impl_->p2->mmu_mode();
             const uint64_t tlb_ep = impl_->soft_tlb->tlb_epoch;
-            if (had_page_invalidation || cepoch != chain_last_cepoch) {
+            const uint64_t code_gen = impl_->soft_tlb->code_gen;
+            const bool code_gen_changed = code_gen != chain_last_code_gen;
+            if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed) {
+                /* A TLBI/IC may have changed guest code bytes in place; drop the per-page
+                 * SHA-256 digests so the next compile re-hashes and re-keys the persistent
+                 * cache instead of loading an object built from the old contents. */
                 impl_->jit->invalidate_page_digests();
             }
-            if (had_page_invalidation || cepoch != chain_last_cepoch ||
+            if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
                 tlb_ep != chain_last_tlb_epoch || mode != chain_last_mode) {
                 if (had_page_invalidation)
                     impl_->chain_bump_page++;
@@ -1522,10 +1595,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 impl_->cache_stats.chain_flushes++;
                 chain_last_cepoch = cepoch;
                 chain_last_tlb_epoch = tlb_ep;
+                chain_last_code_gen = code_gen;
                 chain_last_mode = mode;
                 patch_edge = nullptr;
             }
-            const BlockKey key{pc, pa, cepoch, mode,
+            const BlockKey key{pc, pa, cepoch, cur_code_fp, mode,
                                static_cast<uint32_t>(impl_->p2->cpu_index())};
             const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
             L1Slot &slot = l1[slot_idx];

@@ -1480,6 +1480,61 @@ void test_ic_ivau_selective_and_smc()
     }
 }
 
+/* M1.22b: iBoot2 clears/rewrites a code page and only issues TLBI VMALLE1 (no IC IVAU at all,
+ * exactly like the 0xaca000e4 cache-clear helper).  The stale JIT translation must not be
+ * re-entered: the dispatcher keys blocks on the guest code bytes, so the second call has to
+ * recompile from RAM and observe the new instruction.  An untouched page must stay cached. */
+void test_tlbi_invalidates_stale_translation()
+{
+    unsetenv("XLT_JIT_MMU");
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+
+    GuestFixture f;
+    f.setup_tables();
+    const uint64_t target_pa = GuestFixture::kBase + 0x60000ULL; /* rewritten code page */
+    const uint64_t other_pc = GuestFixture::kBase + 0x61000ULL;  /* untouched code page */
+
+    f.write_code(target_pa, {enc_movz(0, 0x11, 0), kInsnRet});
+    f.write_code(other_pc, {enc_movz(0, 0x55, 0), kInsnRet});
+
+    std::vector<uint32_t> c;
+    f.emit_enable_mmu(c);
+    emit_mov64(c, 19, target_pa);
+    emit_mov64(c, 20, other_pc);
+
+    c.push_back(enc_blr(19));              /* compile + run target: x0 = 0x11 */
+    c.push_back(0xaa0003f6u);              /* mov x22, x0 */
+    c.push_back(enc_blr(20));              /* compile + run other: x0 = 0x55 */
+    c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0x66 */
+
+    /* Rewrite the target to movz x0, #0x22, then TLBI VMALLE1; DSB; ISB (no IC IVAU). */
+    emit_mov64(c, 1, enc_movz(0, 0x22, 0));
+    c.push_back(enc_str_uoff32(1, 19, 0));
+    c.push_back(kInsnTlbiVmalle1);
+    c.push_back(kInsnDsbSy);
+    c.push_back(kInsnIsb);
+    c.push_back(enc_blr(19));              /* must run the NEW instruction (x0 = 0x22) */
+    c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0x88 */
+    c.push_back(enc_blr(20));              /* untouched page: still cached (x0 = 0x55) */
+    c.push_back(enc_add_reg64(0, 22, 0));  /* x0 = 0xdd */
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    CpuRegs regs{};
+    Stats stats{};
+    CodeCacheStats cs{};
+    std::string err;
+    const int rc = f.run(&regs, &stats, &err, &cs, 200000);
+    CHECK(rc == 0);
+    if (rc != 0)
+        std::fprintf(stderr, "test_tlbi_invalidates_stale_translation err: %s\n", err.c_str());
+    CHECK(regs.exit_code == 0xdd);
+    CHECK(cs.recompiles == 1);                          /* only the rewritten page re-translated */
+    CHECK(cs.l1_hits + cs.chained_hops >= 1);           /* the untouched page was not recompiled */
+}
+
 /* t236: Reprogramming CNTV_CVAL_EL0 to an already-elapsed deadline inside a JIT timer IRQ
  * handler must re-arm the virtual timer line so subsequent timer IRQs are never permanently lost. */
 void test_timer_rearm_past_deadline()
@@ -2459,6 +2514,7 @@ int main()
     test_exclusive_pa_aliasing();
     test_softtlb_mmu_throughput_bench();
     test_ic_ivau_selective_and_smc();
+    test_tlbi_invalidates_stale_translation();
     test_timer_rearm_past_deadline();
     test_diag_stop_pc_and_halt();
     test_diag_stop_pc_inside_block();

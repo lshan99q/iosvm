@@ -444,6 +444,11 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         const std::string ver = code_cache_version_tag();
         h.update(ver.data(), ver.size());
         h.update_u64(pc);
+        /* M1.22b: mix in the dispatcher's code-page fingerprint.  page_digests caches one
+         * SHA-256 per 4 KiB page, so without this a page rewritten mid-run (self-modifying
+         * iBoot/iLLB code) would still key the disk cache with the *old* digest and could
+         * load the stale object back. */
+        h.update_u64(opts.code_fp);
         h.update_u8(tier);
         const uint32_t cfg = (opts.jit_mmu ? 1u : 0u) | (mmu_on ? 2u : 0u) | (soft_tlb ? 4u : 0u) |
                              (opts.tlb_hits_ptr != nullptr ? 8u : 0u) |

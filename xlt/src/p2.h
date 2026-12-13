@@ -64,6 +64,12 @@ struct JitTlbState {
     uint64_t asid_shift = 0;    /* low-half (TTBR0) ASID << 52, for the JIT tag probe */
     uint64_t asid_shift_hi = 0; /* high-half (TTBR1) ASID << 52 */
     uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
+    /* M1.22b: bumped by every TLBI (full or selective) that may have observed changed guest
+     * code bytes.  The JIT dispatcher compares it against its last-seen value and then flushes
+     * the direct-chain table and the persistent-cache page digests, so a stale block can never
+     * be reached through the chain fast path.  (The block cache itself is keyed by the
+     * dispatcher's code fingerprint, which detects the content change directly.) */
+    uint64_t code_gen = 0;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 

@@ -38,6 +38,11 @@ struct TranslateOptions {
     uint8_t mmu_mode = 0;              /* 1=EL1/PAN0, 2=EL1/PAN1, 3=EL0 (selects SoftTLB table) */
     uint64_t pa_page = 0;              /* translated physical page of entry_pc when mmu_on */
     uint64_t code_epoch = 0;           /* current code_epoch for ORC ResourceTracker binding */
+    /* M1.22b: fingerprint of the first bytes of the guest code page (computed by the MMU
+     * dispatcher from the translated PA).  Self-modifying code changes it, which both
+     * re-keys the dispatcher's block cache and the persistent (disk) cache, so a block
+     * translated from stale page contents can never be executed again. */
+    uint64_t code_fp = 0;
     void *tlb_state = nullptr;         /* &JitTlbState (symbolized as xlt_sym_tlb_state) */
     void *tlb_table = nullptr;         /* &JitTlbState::tables[mmu_mode - 1][0] */
     uint64_t *tlb_epoch_ptr = nullptr; /* &JitTlbState::tlb_epoch */
