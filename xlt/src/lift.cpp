@@ -4353,7 +4353,12 @@ void buildEntry(Region &r, uint64_t entry_pc)
     if (last_pcs_on()) {
         FunctionType *lpt = FunctionType::get(Type::getVoidTy(r.C), {i64T(r), i32T(r)}, false);
         FunctionCallee lp = r.M->getOrInsertFunction("xlt_last_pcs_record", lpt);
-        r.B.CreateCall(lp, {c64(r, entry_pc), c32(r, 0)});
+        /* The block's first instruction word, not a placeholder: a dump then shows what the
+         * block starts with even when the guest later patched the page. */
+        uint32_t entry_word = 0;
+        if (r.ram != nullptr && entry_pc >= r.page_base && entry_pc + 4 <= r.page_end)
+            std::memcpy(&entry_word, r.ram + (entry_pc - r.page_base), sizeof(entry_word));
+        r.B.CreateCall(lp, {c64(r, entry_pc), c32(r, entry_word)});
     }
     /* All guest register allocas (x0-x30, v0-v31, sp, nzcv, slow_val, loop_budget) are
      * materialized lazily into entry_bb before its terminator on first use. */
