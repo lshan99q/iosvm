@@ -2704,7 +2704,8 @@ struct P2Engine::Impl {
             std::fprintf(stderr,
                          "xlt: EXC ec=%x iss=%x pc=%llx far=%llx el=%u guarded=%d "
                          "vec=%llx entry=%llx spsel=%d sp=%llx sp_el0=%llx sp_el1=%llx "
-                         "sp_gl1=%llx elr=%llx spsr=%llx\n",
+                         "sp_gl1=%llx elr=%llx spsr=%llx "
+                         "x0=%llx x1=%llx x2=%llx x3=%llx x16=%llx x30=%llx\n",
                          ec, iss, (unsigned long long)trap_pc,
                          (unsigned long long)fault_addr, current_el(), gl ? 1 : 0,
                          (unsigned long long)vec,
@@ -2714,7 +2715,10 @@ struct P2Engine::Impl {
                          uses_sp_elx() ? 1 : 0, (unsigned long long)regs->sp,
                          (unsigned long long)sp_el0, (unsigned long long)sp_el1,
                          (unsigned long long)gxf_regs[kVregSpGl11],
-                         (unsigned long long)elr, (unsigned long long)spsr);
+                         (unsigned long long)elr, (unsigned long long)spsr,
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                         (unsigned long long)regs->x[16], (unsigned long long)regs->x[30]);
         }
         {
             ExcRec &r = exc_ring[exc_pos++ & 7u];
