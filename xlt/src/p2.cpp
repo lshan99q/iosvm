@@ -633,6 +633,15 @@ struct P2Engine::Impl {
     uint64_t block_pc_hint = 0;
     std::atomic<uint64_t> epoch{0};
     unsigned exc_prints = 0;
+    /* XLT_DUMP_AT_PC=<pc> XLT_DUMP_VA=<va>[,<va>...] XLT_DUMP_LEN=<n>: when execution
+     * reaches <pc> (a kernelcache link address or a full vm address), dump the first <n>
+     * (default 16) bytes of each <va> to stderr as `XLTD vcpu=.. pc=.. va=.. bytes=..`.
+     * Debug-only, default off. */
+    uint64_t dump_at_pc_ = 0;
+    std::vector<uint64_t> dump_vas_;
+    unsigned dump_len_ = 16;
+    bool dump_parsed_ = false;
+
     /* XLT_INSN_TRACE_PC: instruction-level fetch report (see step_one). */
     unsigned insn_trace_hits = 0;
     /* XLT_EXC_TRACE=1: log every exception delivery (vector, SP bank, ELR). */
@@ -2703,6 +2712,78 @@ struct P2Engine::Impl {
      * first pc >= 0xfffffe0000000000 (the kernel entry).  Unlike the low-14-bit window this
      * cannot collide with unrelated kernel functions. */
     static constexpr uint64_t kKernelEntryLink = 0xfffffe000951c000ull;
+    void parse_dump_knob()
+    {
+        if (dump_parsed_) {
+            return;
+        }
+        dump_parsed_ = true;
+        const char *pc_s = std::getenv("XLT_DUMP_AT_PC");
+        if (pc_s == nullptr) {
+            return;
+        }
+        dump_at_pc_ = std::strtoull(pc_s, nullptr, 0);
+        if (const char *va_s = std::getenv("XLT_DUMP_VA")) {
+            const char *p = va_s;
+            while (*p != '\0') {
+                char *end = nullptr;
+                const unsigned long long v = std::strtoull(p, &end, 0);
+                if (end == p) {
+                    break;
+                }
+                dump_vas_.push_back(v);
+                p = end;
+                if (*p == ',') {
+                    ++p;
+                }
+            }
+        }
+        if (const char *len_s = std::getenv("XLT_DUMP_LEN")) {
+            const unsigned n = static_cast<unsigned>(std::strtoul(len_s, nullptr, 0));
+            if (n > 0 && n <= 4096) {
+                dump_len_ = n;
+            }
+        }
+    }
+
+    bool dump_pc_matches(uint64_t pc) const
+    {
+        if (dump_at_pc_ == 0) {
+            return false;
+        }
+        if (dump_at_pc_ >= 0xfffffe0000000000ull) {
+            return pc == dump_at_pc_;
+        }
+        if (kernel_anchor_ == 0) {
+            return false;
+        }
+        const uint64_t slide = kernel_anchor_ - kKernelEntryLink;
+        const uint64_t vm = pc - slide;
+        if (vm < 0xfffffe0000000000ull) {
+            return false;
+        }
+        return (vm - 0xfffffe0000000000ull - 0x7004000ull) == dump_at_pc_;
+    }
+
+    void maybe_dump(uint64_t pc)
+    {
+        parse_dump_knob();
+        if (dump_vas_.empty() || !dump_pc_matches(pc)) {
+            return;
+        }
+        for (uint64_t va : dump_vas_) {
+            std::fprintf(stderr, "XLTD vcpu=%u pc=%#llx va=%#llx bytes=", cpu_index,
+                         (unsigned long long)pc, (unsigned long long)va);
+            for (unsigned off = 0; off < dump_len_; off += 8) {
+                const uint64_t w = fetch_word(va + off);
+                for (unsigned b = 0; b < 8 && off + b < dump_len_; ++b) {
+                    std::fprintf(stderr, "%02x", static_cast<unsigned>((w >> (8 * b)) & 0xffu));
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     /* The kernel entry (kernelcache link 0xfffffe000951c000) starts with
      * `mov x8, #4; cmp x0, x8` (0xd2800088, 0xeb08001f).  Anchoring on that exact pair lets
      * the trace windows be expressed as kernelcache link addresses without a host-provided
@@ -4989,6 +5070,7 @@ struct P2Engine::Impl {
          * local build): the window is compared on the low 14 bits (pc & 0x3fff), so a window
          * must stay inside one 16K page.  Prints the full pc plus the architectural state the
          * FIPS POST failure needs (el/sp/lr/x0..x3). */
+        maybe_dump(cur_pc);
         if (in_insn_trace_window(cur_pc) && insn_trace_hits < 400000u) {
             std::fprintf(stderr,
                          "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
@@ -6287,6 +6369,7 @@ void P2Engine::note_block_pc(uint64_t pc)
             }
         }
     }
+    impl_->maybe_dump(pc);
     if (impl_->kernel_anchor_ == 0 && impl_->is_kernel_entry_pc(pc)) {
         impl_->kernel_anchor_ = pc;
         if (std::getenv("XLT_INSN_TRACE_LINK") != nullptr) {
