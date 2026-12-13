@@ -2262,14 +2262,30 @@ struct P2Engine::Impl {
                 const bool pxn = (desc & (1ULL << 53)) != 0;
                 const bool el0 = el0_override >= 0 ? el0_override != 0 : current_el() == 0;
                 const bool user_rw = ap_user && !ap_readonly;
-                /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
-                 * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
-                 * EL1 execution also honours PXN and EL0 execution honours UXN. */
-                const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && ap_user;
-                read_ok = af && (!el0 || ap_user) && !pan_denied;
-                write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
-                const bool xn = el0 ? uxn : (pxn || user_rw);
-                exec_ok = af && !xn;
+                /* The permission bits the TLB will remember; SPRR replaces them. */
+                bool eff_ap_readonly = ap_readonly, eff_ap_user = ap_user;
+                bool eff_uxn = uxn, eff_pxn = pxn;
+                if (sprr_enabled()) {
+                    /* The AP/XN bits only index the permission word; PAN's user-RW rule
+                     * does not apply either (QEMU ptw.c skips it under unified_perms). */
+                    const uint32_t prot = sprr_prot(ap_readonly, ap_user, uxn, pxn);
+                    read_ok = (prot & 1u) != 0;
+                    write_ok = (prot & 2u) != 0;
+                    exec_ok = (prot & 4u) != 0;
+                    eff_ap_user = read_ok;
+                    eff_ap_readonly = !write_ok;
+                    eff_uxn = !exec_ok;
+                    eff_pxn = !exec_ok;
+                } else {
+                    /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
+                     * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
+                     * EL1 execution also honours PXN and EL0 execution honours UXN. */
+                    const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && ap_user;
+                    read_ok = af && (!el0 || ap_user) && !pan_denied;
+                    write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
+                    const bool xn = el0 ? uxn : (pxn || user_rw);
+                    exec_ok = af && !xn;
+                }
                 if (!af) {
                     /* Access Flag fault (Arm ARM D8.2.3): L1=0x09, L2=0x0a, L3=0x0b. */
                     fault = 0x08 + static_cast<uint32_t>(level);
@@ -2285,7 +2301,8 @@ struct P2Engine::Impl {
                     valid = false;
                 }
                 if (valid) {
-                    tlb_store(va, result, af, ap_readonly, ap_user, uxn, pxn, page_shift);
+                    tlb_store(va, result, af, eff_ap_readonly, eff_ap_user, eff_uxn, eff_pxn,
+                              page_shift);
                     if (extra != nullptr) {
                         const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
                         extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
@@ -2308,6 +2325,41 @@ struct P2Engine::Impl {
         *pa = result;
         *fsc = 0;
         return true;
+    }
+
+    /* Apple SPRR in the M1 "unified_perms" layout: AP[2:1], UXN and PXN no longer grant
+     * anything on their own -- they select one of the 16 nibbles of the permission word
+     * (C1_6, which unified_perms also uses for EL0) and the nibble's [GL:2][EL:2] fields say
+     * what the page allows in each world.  Mirrors QEMU's ptw.c
+     * pte_to_sprr_prot_is_guarded(); returns read=1, write=2, exec=4. */
+    bool sprr_enabled() const { return (gxf_regs[kVregSprrConfigEl1] & 1) != 0; }
+
+    uint32_t sprr_prot(bool ap_readonly, bool ap_user, bool uxn, bool pxn) const
+    {
+        /* QEMU apple-virt.c: the SPRR words are decoded into 16 rwx classes, and the guest
+         * PTE's permission bits then *select* one of them (gxf_mirror_desc).  The SPRR
+         * nibble is picked by the PTE permission index, not by the page. */
+        static const uint8_t el_rwx[16] = {0, 5, 4, 6, 0, 5, 4, 0, 0, 1, 4, 6, 0, 5, 4, 6};
+        static const uint8_t gl_rwx[16] = {0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 6, 6, 6, 6};
+        const uint8_t *rwx = current_guarded() ? gl_rwx : el_rwx;
+        const uint64_t perm_el0 = gxf_regs[kVregSprrConfig];  /* C1_5: EL0 permission word */
+        const uint64_t perm_el1 = gxf_regs[kVregSprrStatus];  /* C1_6: EL1 permission word */
+        const unsigned index = (ap_readonly ? 8u : 0u) | (ap_user ? 4u : 0u) |
+                               (uxn ? 2u : 0u) | (pxn ? 1u : 0u);
+        const uint8_t k = rwx[(perm_el1 >> (4u * index)) & 0xfu];
+        const uint8_t u = rwx[(perm_el0 >> (4u * index)) & 0xfu];
+        if (k == 0 && u == 0)
+            return 0;
+        /* Back to permission bits, then through the normal EL0/EL1 rules: AP_EL0 from the
+         * EL0 class, AP_RO only when neither class may write, XN from each class's X. */
+        uint32_t prot = 0;
+        if ((u & 4u) != 0)
+            prot |= 1u; /* readable at EL0 */
+        if (((k | u) & 2u) != 0)
+            prot |= 2u; /* writable */
+        if ((u & 1u) != 0)
+            prot |= 4u; /* executable at EL0 */
+        return prot;
     }
 
     uint32_t pack_spsr() const
@@ -3687,8 +3739,22 @@ struct P2Engine::Impl {
             bool read_only = false;
             const int vreg = gxf_msr_vreg(reg, &read_only);
             if (vreg >= 0) {
-                if (!read_only)
+                if (!read_only) {
                     gxf_regs[static_cast<unsigned>(vreg)] = value;
+                    /* The TLB caches the permissions SPRR derives, so a word change
+                     * (or the config that enables the whole mechanism) drops it. */
+                    if (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
+                        vreg == kVregSprrMask || vreg == kVregSprrConfigEl1) {
+                        invalidate_tlb();
+                        if (std::getenv("XLT_GXF_FAULT") != nullptr)
+                            std::fprintf(stderr, "xlt: SPRR vreg=%d val=%016llx c1_5=%016llx "
+                                                 "c1_6=%016llx c1_0=%016llx\n",
+                                         vreg, (unsigned long long)value,
+                                         (unsigned long long)gxf_regs[kVregSprrConfig],
+                                         (unsigned long long)gxf_regs[kVregSprrStatus],
+                                         (unsigned long long)gxf_regs[kVregSprrConfigEl1]);
+                    }
+                }
                 return true;
             }
         }
