@@ -129,7 +129,7 @@ void test_vae1_is_selective()
 
     const uint64_t flushes0 = engine.tlb_flushes();
     const uint64_t sel0 = engine.tlb_selective();
-    f.regs.x[0] = kVa;
+    f.regs.x[0] = (asid << 48) | ((kVa >> 12) & 0xfffffffffffULL);
     engine.tlbi_op(kTlbiVae1);
     CHECK(engine.tlb_flushes() == flushes0);       /* no full flush */
     CHECK(engine.tlb_selective() > sel0);          /* at least one slot dropped */
@@ -272,9 +272,9 @@ void test_user_kernel_switch_keeps_kernel_cache()
     const uint64_t sel0 = engine.tlb_selective();
     for (int i = 0; i < 1000; i++) {
         const bool second = (i & 1) != 0;
-        CHECK(engine.sysreg_write(0xc100, (second ? user_root_b : user_root_a) |
-                                             ((second ? 6ULL : 5ULL) << 48)));
-        f.regs.x[0] = kVa;
+        const uint64_t asid = second ? 6ULL : 5ULL;
+        CHECK(engine.sysreg_write(0xc100, (second ? user_root_b : user_root_a) | (asid << 48)));
+        f.regs.x[0] = (asid << 48) | ((kVa >> 12) & 0xfffffffffffULL);
         engine.tlbi_op(kTlbiVae1);
         CHECK(engine.mmu_read(kVa, 8, 0x1000, &v));
         CHECK(v == (second ? 0xbbbbbbbbbbbbbbbbULL : 0xaaaaaaaaaaaaaaaaULL));

@@ -607,7 +607,7 @@ struct P2Engine::Impl {
      * instruction; compiled blocks call into the sysreg helpers with no PC argument, so the
      * trace reports the block PC instead (stage-1 bring-up diffing only needs the address). */
     uint64_t block_pc_hint = 0;
-    uint64_t epoch = 0;
+    std::atomic<uint64_t> epoch{0};
     unsigned exc_prints = 0;
     /* XLT_INSN_TRACE_PC: instruction-level fetch report (see step_one). */
     unsigned insn_trace_hits = 0;
@@ -1731,6 +1731,118 @@ struct P2Engine::Impl {
         bool write_ok = false;
     };
 
+    /* Internal flag carried in translate() fsc above the 6-bit AArch64 IFSC/DFSC
+     * field to tell deliver_fault() that an unguarded fetch hit a GL-executable page
+     * (QEMU ARMFault_GXF_Abort -> EXCP_GXF_ABORT). */
+    static constexpr uint32_t kFscGxfAbortFlag = 1u << 16;
+
+    struct SprrProt {
+        bool read_ok = false;
+        bool write_ok = false;
+        bool exec_ok = false;
+    };
+
+    bool sprr_enabled() const
+    {
+        return (gxf_regs[0 /* kVregSprrConfig */] & 1ULL) != 0;
+    }
+
+    uint64_t sprr_perm_table(bool el0) const
+    {
+        const uint32_t reg = el0 ? 0xf78du /* S3_6_C15_C1_5 */ : 0xf78eu /* S3_6_C15_C1_6 */;
+        bool ro = false;
+        const int vreg = gxf_msr_vreg(reg, &ro);
+        /* Pre-fix gxf_msr_vreg() aliased C1_5 (0xf78d) onto kVregSprrConfig (0); fall back
+         * to APPLE_VIRT_VREG_SPRR_UPERM_BR0_EL0 (5) until the bank mapping is updated. */
+        if (el0 && vreg == 0)
+            return gxf_regs[5];
+        uint64_t perm = 0;
+        if (sysreg_read_raw(reg, &perm))
+            return perm;
+        if (host != nullptr && host->read_sysreg != nullptr)
+            return host->read_sysreg(host->opaque, reg);
+        return 0;
+    }
+
+    /* Decode a 4-bit SPRR entry per QEMU target/arm/ptw.c:pte_to_sprr_prot_is_guarded(). */
+    static SprrProt sprr_decode_prot(uint64_t sprr_perm, unsigned sprr_idx, bool is_guarded)
+    {
+        const unsigned attr =
+            static_cast<unsigned>((sprr_perm >> ((sprr_idx & 0xfu) * 4u)) & 0xfu);
+        SprrProt prot{};
+        if (is_guarded) {
+            switch (attr >> 2) {
+            case 0:
+                break;
+            case 1:
+                prot.read_ok = true;
+                prot.exec_ok = true;
+                break;
+            case 2:
+                prot.read_ok = true;
+                break;
+            case 3:
+                prot.read_ok = true;
+                prot.write_ok = true;
+                break;
+            }
+        } else {
+            switch (attr & 3u) {
+            case 0:
+                break;
+            case 1:
+                prot.read_ok = ((attr >> 2) != 2u);
+                prot.exec_ok = true;
+                break;
+            case 2:
+                prot.read_ok = true;
+                break;
+            case 3:
+                if ((attr >> 2) != 1u) {
+                    /* No R/W in unguarded EL if RX in GXF. */
+                    prot.read_ok = true;
+                    prot.write_ok = true;
+                }
+                break;
+            }
+        }
+        return prot;
+    }
+
+    void eval_stage1_perms(bool af, bool ap_readonly, bool ap_user, bool uxn, bool pxn, bool el0,
+                           bool *read_ok, bool *write_ok, bool *exec_ok,
+                           bool *gxf_exec_abort = nullptr) const
+    {
+        if (gxf_exec_abort != nullptr)
+            *gxf_exec_abort = false;
+        if (sprr_enabled()) {
+            const unsigned ap = ((ap_readonly ? 1u : 0u) << 1) | (ap_user ? 1u : 0u);
+            const unsigned sprr_idx =
+                ((ap << 2) | ((uxn ? 1u : 0u) << 1) | (pxn ? 1u : 0u)) & 0xfu;
+            const uint64_t sprr_perm = sprr_perm_table(el0);
+            const SprrProt sp = sprr_decode_prot(sprr_perm, sprr_idx, current_guarded());
+            *read_ok = af && sp.read_ok;
+            *write_ok = af && sp.write_ok;
+            *exec_ok = af && sp.exec_ok;
+            if (gxf_exec_abort != nullptr && af && !current_guarded() && !sp.exec_ok) {
+                const SprrProt gl = sprr_decode_prot(sprr_perm, sprr_idx, true);
+                *gxf_exec_abort = gl.exec_ok;
+            }
+            return;
+        }
+        /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
+         * PSTATE.PAN blocks EL1 data accesses to mappings that are accessible at
+         * EL0 (AP[1] == 1), producing a permission fault.
+         * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
+         * EL1 execution also honours PXN and EL0 execution honours UXN. */
+        const bool user_rw = ap_user && !ap_readonly;
+        const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && ap_user;
+        *read_ok = af && (!el0 || ap_user) && !pan_denied;
+        *write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
+        const bool xn = el0 ? uxn : (pxn || user_rw);
+        *exec_ok = af && !xn;
+    }
+
     bool tlb_lookup(uint64_t va, bool write, bool execute, uint64_t *pa,
                     WalkExtra *extra = nullptr) const
     {
@@ -1742,13 +1854,11 @@ struct P2Engine::Impl {
             entry.asid != asid_for_va(va))
             return false;
         const bool el0 = current_el() == 0;
-        /* PSTATE.PAN blocks EL1 data accesses to mappings that are accessible at
-         * EL0 (AP[1] == 1), producing a permission fault. */
-        const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && entry.ap_user;
-        const bool read_ok = entry.af && (!el0 || entry.ap_user) && !pan_denied;
-        const bool write_ok = entry.af && !entry.ap_readonly && (!el0 || entry.ap_user) && !pan_denied;
-        const bool xn = el0 ? entry.uxn : (entry.pxn || (entry.ap_user && !entry.ap_readonly));
-        const bool exec_ok = entry.af && !xn;
+        bool read_ok = false;
+        bool write_ok = false;
+        bool exec_ok = false;
+        eval_stage1_perms(entry.af, entry.ap_readonly, entry.ap_user, entry.uxn, entry.pxn, el0,
+                          &read_ok, &write_ok, &exec_ok);
         if (write && !write_ok)
             return false;
         if (execute && !exec_ok)
@@ -1830,6 +1940,7 @@ struct P2Engine::Impl {
      * changes: the other half's translations (kernel text/data) stay cached. */
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
     {
+        epoch.fetch_add(1, std::memory_order_release);
         for (auto &entry : tlb) {
             if (!entry.valid || ((entry.va_page >> 63) != 0) != high_half)
                 continue;
@@ -1857,40 +1968,67 @@ struct P2Engine::Impl {
         }
     }
 
-    /* Stage 2A-1: drop only the slots whose (VA page, ASID) matches. The epoch is left
-     * alone, so unrelated entries survive a user/kernel address-space switch. */
+    /* Decode a TLBI VA operand per Arm ARM / QEMU tlb-insns.c:
+     * VA = sign_extend(operand[43:0]) << 12 (i.e. sextract64(operand << 12, 0, 56)). */
+    static uint64_t decode_tlbi_va(uint64_t operand)
+    {
+        const uint64_t shifted = (operand & 0x00000fffffffffffULL) << 12;
+        return (shifted & (1ULL << 55)) != 0 ? (shifted | 0xff00000000000000ULL) : shifted;
+    }
+
+    /* Stage 2A-1: drop only the slots whose (VA granule, ASID) matches. The SoftTLB epoch
+     * is left alone so unrelated data entries survive, while P2Engine::epoch advances so
+     * JitDirectEdge / JitChainEntry cannot keep chaining to a remapped PA. */
     void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
     {
         bump_code_gen();
-        const uint64_t va_page = va & ~0xfffULL;
+        epoch.fetch_add(1, std::memory_order_release);
+        const bool use_ttbr1 = ((va >> 55) & 1ULL) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const uint64_t granule_mask = mask_width(page_shift);
+        const uint64_t va_base = va & ~granule_mask;
         for (auto &entry : tlb) {
-            if (entry.valid && entry.va_page == va_page &&
-                (all_asids || entry.asid == static_cast<uint16_t>(asid)))
+            if (!entry.valid)
+                continue;
+            if (!all_asids && entry.asid != static_cast<uint16_t>(asid))
+                continue;
+            const unsigned match_shift =
+                entry.page_shift > page_shift ? entry.page_shift : page_shift;
+            const uint64_t align_mask = ~mask_width(match_shift);
+            if ((entry.va_page & align_mask) == (va_base & align_mask))
                 entry.valid = false;
         }
-        /* (soft table below) */
+        /* Clear every 4 KiB SoftTLB sub-slot covered by the granule (4 slots for 16 KiB,
+         * 16 slots for 64 KiB, 1 slot for 4 KiB). */
         if (soft_tlb == nullptr)
             return;
-        for (unsigned m = 0; m < 3; m++) {
-            JitTlbEntry &e = soft_tlb->tables[m][(va >> 12) & kSoftTlbMask];
-            auto drop = [&](uint64_t &tag) {
-                if (tag == kSoftTlbInvalid)
-                    return;
-                if ((tag & kSoftTlbVaMask) != (va_page & kSoftTlbVaMask))
-                    return;
-                if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                    return;
-                tag = kSoftTlbInvalid;
-                soft_tlb->tlb_selective++;
-            };
-            drop(e.tag_r);
-            drop(e.tag_w);
+        const unsigned subpages = 1u << (page_shift - 12u);
+        for (unsigned sub = 0; sub < subpages; sub++) {
+            const uint64_t sub_va = va_base + (static_cast<uint64_t>(sub) << 12);
+            const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
+            const uint64_t expect_va = sub_va & kSoftTlbVaMask;
+            for (unsigned m = 0; m < 3; m++) {
+                JitTlbEntry &e = soft_tlb->tables[m][slot];
+                auto drop = [&](uint64_t &tag) {
+                    if (tag == kSoftTlbInvalid)
+                        return;
+                    if ((tag & kSoftTlbVaMask) != expect_va)
+                        return;
+                    if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                        return;
+                    tag = kSoftTlbInvalid;
+                    soft_tlb->tlb_selective++;
+                };
+                drop(e.tag_r);
+                drop(e.tag_w);
+            }
         }
     }
 
     void invalidate_tlb_asid(uint64_t asid)
     {
         bump_code_gen();
+        epoch.fetch_add(1, std::memory_order_release);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
@@ -1926,6 +2064,7 @@ struct P2Engine::Impl {
             invalidate_tlb();
             return;
         }
+        epoch.fetch_add(1, std::memory_order_release);
         const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
         const unsigned num = static_cast<unsigned>((range_descriptor >> 39) & 0x1fu);
         const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
@@ -1965,35 +2104,38 @@ struct P2Engine::Impl {
         }
     }
 
-    /* Decode a TLBI instruction. Only the single-VA/single-ASID forms are selective;
-     * anything else (VMALLE1/ALLE1/VAAE1-IS/OS variants, unknown encodings) keeps the
-     * conservative full flush. */
+    /* Decode a TLBI instruction. Only the single-VA/single-ASID/range forms are selective;
+     * anything else (VMALLE1/ALLE1/OS variants, unknown encodings) keeps the conservative
+     * full flush. */
     void tlbi_op(uint32_t raw)
     {
         const uint32_t op = raw & 0xffffffe0u;
         const unsigned rt = raw & 0x1fu;
         const uint64_t operand = rt == 31u ? 0 : regs->x[rt];
-        const uint64_t asid = asid_for_va(operand);
+        const uint64_t va = decode_tlbi_va(operand);
+        const uint64_t asid = (operand >> 48) & 0xffffULL;
         switch (op) {
         case 0xd5088720: /* tlbi vae1, Xt */
         case 0xd50887a0: /* tlbi vale1, Xt */
-            invalidate_tlb_va(operand, asid, false);
+            invalidate_tlb_va(va, asid, false);
             return;
         case 0xd5088760: /* tlbi vaae1, Xt: every ASID */
-            invalidate_tlb_va(operand, 0, true);
+        case 0xd50887e0: /* tlbi vaale1, Xt: every ASID */
+            invalidate_tlb_va(va, 0, true);
             return;
         case 0xd5088740: /* tlbi aside1, Xt: ASID = Xt<63:48> */
-            invalidate_tlb_asid((operand >> 48) & 0xffffULL);
+            invalidate_tlb_asid(asid);
             return;
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
-            for_each_engine([&](P2Engine *e) { e->tlbi_va(operand, asid, false); });
+            for_each_engine([&](P2Engine *e) { e->tlbi_va(va, asid, false); });
             return;
         case 0xd5088360: /* tlbi vaae1is */
-            for_each_engine([&](P2Engine *e) { e->tlbi_va(operand, 0, true); });
+        case 0xd50883e0: /* tlbi vaale1is */
+            for_each_engine([&](P2Engine *e) { e->tlbi_va(va, 0, true); });
             return;
         case 0xd5088340: /* tlbi aside1is */
-            for_each_engine([&](P2Engine *e) { e->tlbi_asid((operand >> 48) & 0xffffULL); });
+            for_each_engine([&](P2Engine *e) { e->tlbi_asid(asid); });
             return;
         /* FEAT_TLBIRANGE: range by VA.  The register holds a range descriptor, not
          * an address.  QEMU handles RVAE1/RVAAE1/RVALE1/RVAALE1 identically ("we
@@ -2041,7 +2183,7 @@ struct P2Engine::Impl {
     {
         bump_code_gen();
         generation++;
-        epoch++;
+        epoch.fetch_add(1, std::memory_order_release);
         for (auto &entry : tlb)
             entry.valid = false;
         if (soft_tlb != nullptr) {
@@ -2261,37 +2403,18 @@ struct P2Engine::Impl {
                 const bool uxn = (desc & (1ULL << 54)) != 0;
                 const bool pxn = (desc & (1ULL << 53)) != 0;
                 const bool el0 = el0_override >= 0 ? el0_override != 0 : current_el() == 0;
-                const bool user_rw = ap_user && !ap_readonly;
-                /* The permission bits the TLB will remember; SPRR replaces them. */
-                bool eff_ap_readonly = ap_readonly, eff_ap_user = ap_user;
-                bool eff_uxn = uxn, eff_pxn = pxn;
-                if (sprr_enabled()) {
-                    /* The AP/XN bits only index the permission word; PAN's user-RW rule
-                     * does not apply either (QEMU ptw.c skips it under unified_perms). */
-                    const uint32_t prot = sprr_prot(ap_readonly, ap_user, uxn, pxn);
-                    read_ok = (prot & 1u) != 0;
-                    write_ok = (prot & 2u) != 0;
-                    exec_ok = (prot & 4u) != 0;
-                    eff_ap_user = read_ok;
-                    eff_ap_readonly = !write_ok;
-                    eff_uxn = !exec_ok;
-                    eff_pxn = !exec_ok;
-                } else {
-                    /* AP[1] gates all EL0 accesses; AP[2] removes EL0 write permission.
-                     * In the EL1&0 regime a user-RW mapping is execute-never at EL1;
-                     * EL1 execution also honours PXN and EL0 execution honours UXN. */
-                    const bool pan_denied = !el0 && (pstate & kPstatePan) != 0 && ap_user;
-                    read_ok = af && (!el0 || ap_user) && !pan_denied;
-                    write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
-                    const bool xn = el0 ? uxn : (pxn || user_rw);
-                    exec_ok = af && !xn;
-                }
+                /* SPRR (when enabled) replaces the AP/XN-derived permissions, so the raw
+                 * PTE bits go into the TLB and tlb_lookup() re-evaluates them. */
+                bool gxf_exec_abort = false;
+                eval_stage1_perms(af, ap_readonly, ap_user, uxn, pxn, el0,
+                                  &read_ok, &write_ok, &exec_ok, &gxf_exec_abort);
                 if (!af) {
                     /* Access Flag fault (Arm ARM D8.2.3): L1=0x09, L2=0x0a, L3=0x0b. */
                     fault = 0x08 + static_cast<uint32_t>(level);
                     valid = false;
                 } else if (execute && !exec_ok) {
-                    fault = 0x0c + static_cast<uint32_t>(level);
+                    fault = (gxf_exec_abort ? kFscGxfAbortFlag : 0u) |
+                            (0x0cu + static_cast<uint32_t>(level));
                     valid = false;
                 } else if (write && !write_ok) {
                     fault = 0x0c + static_cast<uint32_t>(level);
@@ -2301,8 +2424,7 @@ struct P2Engine::Impl {
                     valid = false;
                 }
                 if (valid) {
-                    tlb_store(va, result, af, eff_ap_readonly, eff_ap_user, eff_uxn, eff_pxn,
-                              page_shift);
+                    tlb_store(va, result, af, ap_readonly, ap_user, uxn, pxn, page_shift);
                     if (extra != nullptr) {
                         const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
                         extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
@@ -2325,41 +2447,6 @@ struct P2Engine::Impl {
         *pa = result;
         *fsc = 0;
         return true;
-    }
-
-    /* Apple SPRR in the M1 "unified_perms" layout: AP[2:1], UXN and PXN no longer grant
-     * anything on their own -- they select one of the 16 nibbles of the permission word
-     * (C1_6, which unified_perms also uses for EL0) and the nibble's [GL:2][EL:2] fields say
-     * what the page allows in each world.  Mirrors QEMU's ptw.c
-     * pte_to_sprr_prot_is_guarded(); returns read=1, write=2, exec=4. */
-    bool sprr_enabled() const { return (gxf_regs[kVregSprrConfigEl1] & 1) != 0; }
-
-    uint32_t sprr_prot(bool ap_readonly, bool ap_user, bool uxn, bool pxn) const
-    {
-        /* QEMU apple-virt.c: the SPRR words are decoded into 16 rwx classes, and the guest
-         * PTE's permission bits then *select* one of them (gxf_mirror_desc).  The SPRR
-         * nibble is picked by the PTE permission index, not by the page. */
-        static const uint8_t el_rwx[16] = {0, 5, 4, 6, 0, 5, 4, 0, 0, 1, 4, 6, 0, 5, 4, 6};
-        static const uint8_t gl_rwx[16] = {0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 6, 6, 6, 6};
-        const uint8_t *rwx = current_guarded() ? gl_rwx : el_rwx;
-        const uint64_t perm_el0 = gxf_regs[kVregSprrConfig];  /* C1_5: EL0 permission word */
-        const uint64_t perm_el1 = gxf_regs[kVregSprrStatus];  /* C1_6: EL1 permission word */
-        const unsigned index = (ap_readonly ? 8u : 0u) | (ap_user ? 4u : 0u) |
-                               (uxn ? 2u : 0u) | (pxn ? 1u : 0u);
-        const uint8_t k = rwx[(perm_el1 >> (4u * index)) & 0xfu];
-        const uint8_t u = rwx[(perm_el0 >> (4u * index)) & 0xfu];
-        if (k == 0 && u == 0)
-            return 0;
-        /* Back to permission bits, then through the normal EL0/EL1 rules: AP_EL0 from the
-         * EL0 class, AP_RO only when neither class may write, XN from each class's X. */
-        uint32_t prot = 0;
-        if ((u & 4u) != 0)
-            prot |= 1u; /* readable at EL0 */
-        if (((k | u) & 2u) != 0)
-            prot |= 2u; /* writable */
-        if ((u & 1u) != 0)
-            prot |= 4u; /* executable at EL0 */
-        return prot;
     }
 
     uint32_t pack_spsr() const
@@ -2739,9 +2826,49 @@ struct P2Engine::Impl {
         in_exception = true;
     }
 
+    /* QEMU EXCP_GXF_ABORT entry (target/arm/helper.c:arm_cpu_do_interrupt_aarch64):
+     * unguarded fetch of a GL-executable page enters the guarded world at GXF_ABORT_EL1
+     * with IFSC = (level & 3) | (0x3 << 2) (ARMFault_GXF_Abort). */
+    void deliver_gxf_abort(uint64_t fault_pc, uint64_t address, uint32_t fsc)
+    {
+        const bool from_el0 = current_el() == 0;
+        const uint32_t ec = from_el0 ? 0x20u : 0x21u;
+        const uint32_t iss = fsc & 0x3fu;
+        const uint64_t syn = (static_cast<uint64_t>(ec) << 26) | (1ULL << 25) | iss;
+        save_active_sp();
+        gxf_regs[15 /* kVregElrGl11 */] = fault_pc;
+        gxf_regs[13 /* kVregSpsrGl11 */] = pack_spsr();
+        gxf_regs[9 /* kVregAspsrGl11 */] &= ~1ULL;
+        esr = syn;
+        far = address;
+        gxf_regs[14 /* kVregEsrGl11 */] = syn;
+        gxf_regs[16 /* kVregFarGl11 */] = address;
+        const uint32_t old_pstate = pstate;
+        pstate = 0x3c5u; /* EL1h, DAIF masked, IL clear */
+        pstate |= old_pstate & kPstatePan;
+        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+            pstate |= kPstatePan;
+        gxf_regs[2 /* kVregGxfStatus */] |= 1ULL;
+        guarded = true;
+        regs->sp = gxf_regs[10 /* kVregSpGl11 */];
+        regs->pc = gxf_regs[4 /* kVregGxfAbort */];
+        invalidate_tlb();
+        has_exception = true;
+    }
+
     void deliver_fault(bool instruction, uint64_t fault_pc, uint64_t address, bool write,
                        uint32_t fsc)
     {
+        if (instruction && (fsc & kFscGxfAbortFlag) != 0) {
+            if (getenv("XLT_P2_FAULT") != nullptr) {
+                fprintf(stderr,
+                        "P2FAULT gxf_abort pc=%llx far=%llx fsc=%x el=%u abort_vec=%llx\n",
+                        (unsigned long long)fault_pc, (unsigned long long)address, fsc & 0x3fu,
+                        current_el(), (unsigned long long)gxf_regs[4 /* kVregGxfAbort */]);
+            }
+            deliver_gxf_abort(fault_pc, address, fsc);
+            return;
+        }
         const bool from_el0 = current_el() == 0;
         const uint32_t ec = instruction ? (from_el0 ? 0x20 : 0x21) : (from_el0 ? 0x24 : 0x25);
         if (getenv("XLT_P2_FAULT") != nullptr) {
@@ -3802,19 +3929,25 @@ struct P2Engine::Impl {
              * part of the table base (16 KiB tables are 16 KiB aligned). */
             const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(false));
             const bool base_changed = ((ttbr0 ^ value) & base_mask) != 0;
+            const bool changed = ttbr0 != value;
             ttbr0 = value;
             /* Only the low half can change with TTBR0; kernel (high-half) entries stay. */
             if (base_changed)
                 invalidate_tlb_half(false, true, 0);
+            else if (changed)
+                epoch.fetch_add(1, std::memory_order_release);
             publish_tlb_epoch();
             return true;
         }
         case 0xc101: {
             const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(true));
             const bool base_changed = ((ttbr1 ^ value) & base_mask) != 0;
+            const bool changed = ttbr1 != value;
             ttbr1 = value;
             if (base_changed)
                 invalidate_tlb_half(true, true, 0);
+            else if (changed)
+                epoch.fetch_add(1, std::memory_order_release);
             publish_tlb_epoch();
             return true;
         }
@@ -5535,7 +5668,7 @@ void P2Engine::reset_for_cpu_on()
     std::memset(s.active, 0, sizeof(s.active));
     std::memset(s.active_priority, 0, sizeof(s.active_priority));
     s.off_requested = false;
-    s.epoch++;
+    s.epoch.fetch_add(1, std::memory_order_release);
     s.invalidate_tlb();
     s.pending_invalid_pages.clear();
     s.exit_reason = JitExitReason::kNormal;
@@ -5603,7 +5736,7 @@ bool P2Engine::mmu_fetch(uint64_t pc, uint32_t *word)
 
 uint64_t P2Engine::epoch() const
 {
-    return impl_->epoch;
+    return impl_->epoch.load(std::memory_order_acquire);
 }
 
 bool P2Engine::jit_mmu_enabled() const

@@ -513,6 +513,7 @@ struct MmuCache {
     uint64_t chain_last_tlb_epoch = 0;
     /* M1.22b: last JitTlbState::code_gen observed by the dispatcher (bumped by every TLBI). */
     uint64_t chain_last_code_gen = 0;
+    uint64_t chain_last_p2_epoch = 0;
     uint8_t chain_last_mode = 0;
     unsigned fault_streak = 0;
     bool started = false;
@@ -1263,6 +1264,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
+            mc.chain_last_p2_epoch = impl_->p2->epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
@@ -1278,6 +1280,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
+            mc.chain_last_p2_epoch = impl_->p2->epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
             mc.fault_streak = 0;
         }
@@ -1292,6 +1295,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         auto &chain_last_cepoch = mc.chain_last_cepoch;
         auto &chain_last_tlb_epoch = mc.chain_last_tlb_epoch;
         auto &chain_last_code_gen = mc.chain_last_code_gen;
+        auto &chain_last_p2_epoch = mc.chain_last_p2_epoch;
         auto &chain_last_mode = mc.chain_last_mode;
         auto &fault_streak = mc.fault_streak;
 
@@ -1597,6 +1601,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t tlb_ep = impl_->soft_tlb->tlb_epoch;
             const uint64_t code_gen = impl_->soft_tlb->code_gen;
             const bool code_gen_changed = code_gen != chain_last_code_gen;
+            const uint64_t p2_ep = impl_->p2->epoch();
             if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed) {
                 /* A TLBI/IC may have changed guest code bytes in place; drop the per-page
                  * SHA-256 digests so the next compile re-hashes and re-keys the persistent
@@ -1604,12 +1609,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 impl_->jit->invalidate_page_digests();
             }
             if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
-                tlb_ep != chain_last_tlb_epoch || mode != chain_last_mode) {
+                tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
+                mode != chain_last_mode) {
                 if (had_page_invalidation)
                     impl_->chain_bump_page++;
                 if (cepoch != chain_last_cepoch)
                     impl_->chain_bump_cep++;
-                if (tlb_ep != chain_last_tlb_epoch)
+                if (tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch)
                     impl_->chain_bump_tlbep++;
                 if (mode != chain_last_mode)
                     impl_->chain_bump_mode++;
@@ -1621,6 +1627,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 chain_last_cepoch = cepoch;
                 chain_last_tlb_epoch = tlb_ep;
                 chain_last_code_gen = code_gen;
+                chain_last_p2_epoch = p2_ep;
                 chain_last_mode = mode;
                 patch_edge = nullptr;
             }
