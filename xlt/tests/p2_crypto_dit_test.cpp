@@ -289,6 +289,22 @@ void test_crc32()
     }
 }
 
+/* sha1su0: QEMU folds the 64-bit words (d.l[0] = d.l[1]^d.l[0]^m.l[0];
+ * d.l[1] = n.l[0]^d.l[1]^m.l[1]).  The 32-bit-lane form produced a wrong schedule and
+ * left the high word untouched, which the kernel's SHA-1 KAT catches. */
+void test_sha1su0()
+{
+    constexpr uint32_t kSha1su0 = 0x5e023020u; /* sha1su0 v0.4s, v1.4s, v2.4s */
+    Machine m;
+    m.setv(0, 0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    m.setv(1, 0x1111222233334444ULL, 0x5555666677778888ULL);
+    m.setv(2, 0x9999aaaabbbbccccULL, 0xddddeeeeffff0000ULL);
+    m.w32(kCode, kSha1su0);
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0x6666555544443333ULL);
+    CHECK(m.regs.v[0].hi == 0x32107654ba987654ULL);
+}
+
 void test_jit_parity()
 {
     /* The same block through the JIT (non-slice mode) must produce the same state. */
@@ -314,6 +330,7 @@ int main()
     test_sha512();
     test_sha3();
     test_crc32();
+    test_sha1su0();
     test_jit_parity();
     if (g_failures == 0)
         std::printf("p2_crypto_dit_test: %d checks passed\n", g_checks);

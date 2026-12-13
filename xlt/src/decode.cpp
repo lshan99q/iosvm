@@ -1756,6 +1756,43 @@ Insn decode(uint64_t pc, uint32_t word)
         out.operands[1].imm = (word >> 8) & 1u;
         return out;
     }
+    /* FEAT_CRC32: capstone 4.0.2 reports crc32x/crc32cx as undefined and never sets the
+     * variant for the rest, so decode all eight here.  Wd = crc(Wd, Wn, Wm/Xm). */
+    {
+        const uint32_t key = word & 0xffe0fc00u;
+        unsigned variant = 8;
+        switch (key) {
+        case 0x1ac24000u: variant = 0; break; /* crc32b */
+        case 0x1ac24400u: variant = 1; break; /* crc32h */
+        case 0x1ac24800u: variant = 2; break; /* crc32w */
+        case 0x9ac24c00u: variant = 3; break; /* crc32x (sf=1) */
+        case 0x1ac25000u: variant = 4; break; /* crc32cb */
+        case 0x1ac25400u: variant = 5; break; /* crc32ch */
+        case 0x1ac25800u: variant = 6; break; /* crc32cw */
+        case 0x9ac25c00u: variant = 7; break; /* crc32cx */
+        default: break;
+        }
+        if (variant < 8u) {
+            static const char *const kCrcNames[8] = {"crc32b", "crc32h", "crc32w", "crc32x",
+                                                    "crc32cb", "crc32ch", "crc32cw", "crc32cx"};
+            const unsigned rd = word & 0x1fu, rn = (word >> 5) & 0x1fu,
+                           rm = (word >> 16) & 0x1fu;
+            const bool wide = (word >> 31) & 1u;
+            out.opcode = Opcode::kCrc32;
+            out.vec_op = variant;
+            out.mnemonic = kCrcNames[variant];
+            out.operand_count = 3;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg = RegRef{rd == 31 ? Gpr::kZr : static_cast<Gpr>(rd),
+                                         static_cast<uint8_t>(wide ? 64 : 32)};
+            out.operands[1].kind = OperandKind::kReg;
+            out.operands[1].reg = RegRef{rn == 31 ? Gpr::kZr : static_cast<Gpr>(rn), 32};
+            out.operands[2].kind = OperandKind::kReg;
+            out.operands[2].reg = RegRef{rm == 31 ? Gpr::kZr : static_cast<Gpr>(rm),
+                                         static_cast<uint8_t>(wide ? 64 : 32)};
+            return out;
+        }
+    }
     /* FEAT_SHA512 and FEAT_SHA3: capstone 4.0.2 predates both and reports the encodings
      * as undefined, so decode them here.  The Q bit (bit 30) selects 16B/8B for the
      * three-register SHA3 forms; the SHA-512 forms always use Q registers. */

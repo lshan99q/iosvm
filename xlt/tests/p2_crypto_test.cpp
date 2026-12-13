@@ -294,11 +294,21 @@ V4 ref_sha1h(V4 m)
 
 V4 ref_sha1su0(V4 d, V4 n, V4 m)
 {
-    /* Only lanes 0 and 1 are rewritten; lanes 2 and 3 are preserved. */
-    const uint32_t d0 = d.w[1] ^ d.w[0] ^ m.w[0];
-    const uint32_t d1 = n.w[0] ^ d.w[1] ^ m.w[1];
-    d.w[0] = d0;
-    d.w[1] = d1;
+    /* QEMU (crypto_helper.c crypto_sha1su0) folds the 64-bit words:
+     *   d.l[0] = d.l[1] ^ d.l[0] ^ m.l[0];
+     *   d.l[1] = n.l[0] ^ d.l[1] ^ m.l[1];
+     * A 32-bit-lane form leaves the high word untouched and schedules wrongly. */
+    const uint64_t d0 = (static_cast<uint64_t>(d.w[1]) << 32) | d.w[0];
+    const uint64_t d1 = (static_cast<uint64_t>(d.w[3]) << 32) | d.w[2];
+    const uint64_t n0 = (static_cast<uint64_t>(n.w[1]) << 32) | n.w[0];
+    const uint64_t m0 = (static_cast<uint64_t>(m.w[1]) << 32) | m.w[0];
+    const uint64_t m1 = (static_cast<uint64_t>(m.w[3]) << 32) | m.w[2];
+    const uint64_t out0 = d1 ^ d0 ^ m0;
+    const uint64_t out1 = n0 ^ d1 ^ m1;
+    d.w[0] = static_cast<uint32_t>(out0);
+    d.w[1] = static_cast<uint32_t>(out0 >> 32);
+    d.w[2] = static_cast<uint32_t>(out1);
+    d.w[3] = static_cast<uint32_t>(out1 >> 32);
     return d;
 }
 

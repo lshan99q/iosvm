@@ -260,6 +260,8 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_minmax", &xlt_vec_minmax);
         add_symbol("xlt_vec_minmaxp", &xlt_vec_minmaxp);
         add_symbol("xlt_vec_crypto", &xlt_vec_crypto);
+        add_symbol("xlt_vec_crypto4", &xlt_vec_crypto4);
+        add_symbol("xlt_crc32", &xlt_crc32);
         add_symbol("xlt_vec_dup_elem", &xlt_vec_dup_elem);
         add_symbol("xlt_fp_round", &xlt_fp_round);
         add_symbol("xlt_fp_take_flags", &xlt_fp_take_flags);

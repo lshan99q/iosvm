@@ -1158,12 +1158,15 @@ void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
         d[2] = 0;
         d[3] = 0;
         break;
-    case 8: { /* sha1su0 */
-        const uint32_t d0 = d[0] ^ d[1] ^ m[0];
-        const uint32_t d1 = n[0] ^ d[1] ^ m[1];
-        d[0] = d0;
-        d[1] = d1;
-        break;
+    case 8: { /* sha1su0: QEMU folds the 64-bit words, not the 32-bit lanes:
+                 d.l[0] = d.l[1] ^ d.l[0] ^ m.l[0];  d.l[1] = n.l[0] ^ d.l[1] ^ m.l[1].
+                 (The 32-bit form here produced the wrong schedule and left d1
+                 untouched, which a kernel SHA-1 KAT detects.) */
+        const uint64_t d0 = *dhi ^ *dlo ^ mlo;
+        const uint64_t d1 = nlo ^ *dhi ^ mhi;
+        *dlo = d0;
+        *dhi = d1;
+        return;
     }
     case 9: /* sha1su1: note that d[3] folds in the already-rotated d[0]. */
         d[0] = sha_rol32(d[0] ^ m[1], 1);
@@ -1234,8 +1237,9 @@ void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
     sha_store(d, dlo, dhi);
 }
 
-void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
-                     uint64_t mlo, uint64_t mhi, uint64_t alo, uint64_t ahi)
+extern "C" void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
+                                  uint64_t nhi, uint64_t mlo, uint64_t mhi, uint64_t alo,
+                                  uint64_t ahi)
 {
     if (op == 0) { /* eor3: d = n ^ m ^ a */
         *dlo = nlo ^ mlo ^ alo;
@@ -1273,7 +1277,7 @@ const CrcTables &crc_tables()
 }
 } // namespace
 
-uint64_t xlt_crc32(unsigned op, uint64_t acc, uint64_t val)
+extern "C" uint64_t xlt_crc32(unsigned op, uint64_t acc, uint64_t val)
 {
     const CrcTables &t = crc_tables();
     const bool castagnoli = op >= 4;
