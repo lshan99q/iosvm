@@ -200,18 +200,60 @@ void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
     *dhi = (eb * lanes < 16) ? 0 : (ahi | phi);
 }
 
+__extension__ using i128 = __int128;
+
+static inline int64_t sat_signed_128(i128 v, unsigned bits)
+{
+    const i128 lo = -(static_cast<i128>(1) << (bits - 1));
+    const i128 hi = (static_cast<i128>(1) << (bits - 1)) - 1;
+    if (v < lo) return static_cast<int64_t>(lo);
+    if (v > hi) return static_cast<int64_t>(hi);
+    return static_cast<int64_t>(v);
+}
+
+static inline i128 asr_floor_128(i128 v, unsigned shift)
+{
+    if (v >= 0) return v >> shift;
+    const i128 mask = (static_cast<i128>(1) << shift) - 1;
+    return -((-v + mask) >> shift);
+}
+
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
                  unsigned lanes)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
+    const int base_op = op & 0xff;
+    const int elem_idx = (op >> 8) - 1;
+    const unsigned bits = eb * 8;
     for (unsigned i = 0; i < lanes; ++i) {
-        const uint64_t x = lane(a, i, eb), y = lane(b, i, eb);
-        uint64_t r = x * y;
-        if (op == 1)
-            r += lane(old, i, eb);
-        else if (op == 2)
-            r = lane(old, i, eb) - r;
+        const uint64_t x = lane(a, i, eb);
+        const uint64_t y = lane(b, elem_idx >= 0 ? static_cast<unsigned>(elem_idx) : i, eb);
+        uint64_t r = 0;
+        if (base_op <= 2) {
+            r = x * y;
+            if (base_op == 1)
+                r += lane(old, i, eb);
+            else if (base_op == 2)
+                r = lane(old, i, eb) - r;
+        } else {
+            const i128 sx = sext(x, eb);
+            const i128 sy = sext(y, eb);
+            const i128 prod = static_cast<i128>(2) * sx * sy;
+            const i128 round = static_cast<i128>(1) << (bits - 1);
+            if (base_op == 3) {
+                /* SQDMULH */
+                r = static_cast<uint64_t>(sat_signed_128(asr_floor_128(prod, bits), bits));
+            } else if (base_op == 4) {
+                /* SQRDMULH */
+                r = static_cast<uint64_t>(sat_signed_128(asr_floor_128(prod + round, bits), bits));
+            } else {
+                /* SQRDMLAH (5) / SQRDMLSH (6) */
+                const i128 acc_base = static_cast<i128>(sext(lane(old, i, eb), eb)) << bits;
+                const i128 acc = base_op == 5 ? (acc_base + prod + round) : (acc_base - prod + round);
+                r = static_cast<uint64_t>(sat_signed_128(asr_floor_128(acc, bits), bits));
+            }
+        }
         put_lane(d, i, eb, r);
     }
     *dlo = d.lo;
@@ -224,18 +266,36 @@ void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64
                       unsigned src_off)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
-    const bool sgn = op == 0 || op == 2 || op == 4;
-    const bool acc = op >= 2;
-    const bool sub = op >= 4;
+    const int base_op = op & 0xff;
+    const int elem_idx = (op >> 8) - 1;
+    const unsigned dst_bits = dst_eb * 8;
+    const bool sgn = base_op == 0 || base_op == 2 || base_op == 4;
+    const bool acc = base_op >= 2 && base_op <= 5;
+    const bool sub = base_op == 4 || base_op == 5;
     for (unsigned i = 0; i < lanes; ++i) {
         const unsigned si = src_off + i;
-        const uint64_t ax = lane(a, si, src_eb), bx = lane(b, si, src_eb);
-        uint64_t r = sgn ? (uint64_t)(sext(ax, src_eb) * sext(bx, src_eb))
-                         : (uint64_t)(ax * bx);
-        if (acc) {
-            const unsigned di = dst_off + i;
-            uint64_t o = lane(old, di, dst_eb);
-            r = sub ? o - r : o + r;
+        const uint64_t ax = lane(a, si, src_eb);
+        const uint64_t bx = lane(b, elem_idx >= 0 ? static_cast<unsigned>(elem_idx) : si, src_eb);
+        uint64_t r = 0;
+        if (base_op <= 5) {
+            r = sgn ? (uint64_t)(sext(ax, src_eb) * sext(bx, src_eb))
+                    : (uint64_t)(ax * bx);
+            if (acc) {
+                const unsigned di = dst_off + i;
+                uint64_t o = lane(old, di, dst_eb);
+                r = sub ? o - r : o + r;
+            }
+        } else {
+            const i128 prod = static_cast<i128>(2) * sext(ax, src_eb) * sext(bx, src_eb);
+            if (base_op == 6) {
+                /* SQDMULL */
+                r = static_cast<uint64_t>(sat_signed_128(prod, dst_bits));
+            } else {
+                /* SQDMLAL (7) / SQDMLSL (8) */
+                const i128 o = sext(lane(old, dst_off + i, dst_eb), dst_eb);
+                const i128 v = base_op == 7 ? (o + prod) : (o - prod);
+                r = static_cast<uint64_t>(sat_signed_128(v, dst_bits));
+            }
         }
         put_lane(d, dst_off + i, dst_eb, r);
     }

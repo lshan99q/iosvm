@@ -5541,7 +5541,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecMul: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = insn.access_count;
+        const unsigned eb = insn.access_width, lanes = insn.access_count;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
         xlt_vec_mul(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, eb, lanes);
         regs->v[op(insn, 0).vec] = d;
@@ -5550,8 +5550,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecMulWide: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
-        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        const unsigned deb = insn.access_width, seb = deb / 2;
+        const unsigned lanes = insn.access_count, so = insn.vec_upper ? (16 / seb) / 2 : 0;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
         xlt_vec_mul_wide(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi,
                          deb, seb, lanes, 0, so);

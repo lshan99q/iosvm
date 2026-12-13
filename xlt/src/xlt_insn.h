@@ -291,8 +291,8 @@ enum class Opcode : uint16_t {
     kVecBit,
     kVecBif,
     kVecExt,
-    kVecMul,        /* vector multiply, vec_op 0=mul,1=mla,2=mls */
-    kVecMulWide,    /* widening multiply, vec_op 0..5; vec_upper for *2 */
+    kVecMul,        /* vector/scalar multiply, vec_op 0=mul,1=mla,2=mls,3=sqdmulh,4=sqrdmulh,5=sqrdmlah,6=sqrdmlsh; bits 8..15=(idx+1) */
+    kVecMulWide,    /* widening multiply, vec_op 0..5, 6=sqdmull,7=sqdmlal,8=sqdmlsl; bits 8..15=(idx+1); vec_upper for *2 */
     kVecWideAddSub, /* widening add/sub, vec_op 0..7; vec_upper for *2 */
     kVecWidenShift, /* sshll/ushll, vec_op 0=signed,1=unsigned; vec_upper */
     kVecNarrow,     /* xtn/sqxtn/sqxtun, vec_op 0..2; vec_upper */
@@ -433,7 +433,7 @@ struct Insn {
     /* Memory access size: bytes per element (1/2/4/8) and number of registers (1 or 2). */
     uint8_t access_width = 0;
     uint8_t access_count = 0;
-    uint8_t vec_op = 0; /* vector operation selector */
+    uint16_t vec_op = 0; /* vector operation selector (bits 8..15 carry lane idx+1 or fbits) */
     bool vec_upper = false; /* *2 half-register form */
     bool vec_replicate = false; /* ld1r/ld2r/ld3r/ld4r replicate form */
     bool mul_signed = false; /* scalar SMULL/SMLAL family sign-extends W sources */

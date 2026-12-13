@@ -1656,6 +1656,43 @@ void test_vector_saturating_shift()
     CHECK(!i.unsupported && i.opcode == Opcode::kVecShiftReg && i.vec_op == 4);
 }
 
+static void test_vec_sat_mul()
+{
+    /* sqrdmulh v5.8h, v19.8h, v0.h[0] (exact PosterBoard instruction) */
+    Insn i1 = decode(0x1000, 0x4f40d265u);
+    CHECK(!i1.unsupported);
+    CHECK(i1.opcode == Opcode::kVecMul);
+    CHECK(i1.vec_op == ((1u << 8) | 4u));
+    CHECK(i1.access_width == 2 && i1.access_count == 8);
+
+    /* sqdmulh v0.8h, v1.8h, v2.8h */
+    Insn i2 = decode(0x1004, 0x4e62b420u);
+    CHECK(!i2.unsupported);
+    CHECK(i2.opcode == Opcode::kVecMul);
+    CHECK(i2.vec_op == 3u);
+
+    /* sqrdmulh h0, h1, v0.h[0] (scalar by element) */
+    Insn i3 = decode(0x1008, 0x5f40d020u);
+    CHECK(!i3.unsupported);
+    CHECK(i3.opcode == Opcode::kVecMul);
+    CHECK(i3.vec_op == ((1u << 8) | 4u));
+    CHECK(i3.access_width == 2 && i3.access_count == 1);
+
+    /* sqdmull v0.4s, v1.4h, v0.h[0] & sqdmull2 v0.4s, v1.8h, v0.h[0] */
+    Insn i4 = decode(0x100c, 0x0f40b020u);
+    CHECK(!i4.unsupported && i4.opcode == Opcode::kVecMulWide && i4.vec_op == ((1u << 8) | 6u) && !i4.vec_upper);
+    Insn i5 = decode(0x1010, 0x4f40b020u);
+    CHECK(!i5.unsupported && i5.opcode == Opcode::kVecMulWide && i5.vec_op == ((1u << 8) | 6u) && i5.vec_upper);
+
+    /* sqdmull s0, h1, h2 (scalar) */
+    Insn i6 = decode(0x1014, 0x5e62d020u);
+    CHECK(!i6.unsupported && i6.opcode == Opcode::kVecMulWide && i6.vec_op == 6u && i6.access_width == 4 && i6.access_count == 1);
+
+    /* mul v0.8h, v1.8h, v0.h[0] */
+    Insn i8 = decode(0x101c, 0x4f408020u);
+    CHECK(!i8.unsupported && i8.opcode == Opcode::kVecMul && i8.vec_op == ((1u << 8) | 0u));
+}
+
 int main()
 {
     test_arithmetic();
@@ -1690,6 +1727,7 @@ int main()
     test_adalp();
     test_pair_addl();
     test_undefined_encoding();
+    test_vec_sat_mul();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

@@ -409,6 +409,12 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_UMLAL2:
     case ARM64_INS_SMLSL2:
     case ARM64_INS_UMLSL2:
+    case ARM64_INS_SQDMULL:
+    case ARM64_INS_SQDMULL2:
+    case ARM64_INS_SQDMLAL:
+    case ARM64_INS_SQDMLAL2:
+    case ARM64_INS_SQDMLSL:
+    case ARM64_INS_SQDMLSL2:
         return Opcode::kVecMulWide;
     case ARM64_INS_SADDL:
     case ARM64_INS_UADDL:
@@ -572,6 +578,9 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_MLA:
     case ARM64_INS_MLS:
         return Opcode::kMul;
+    case ARM64_INS_SQDMULH:
+    case ARM64_INS_SQRDMULH:
+        return Opcode::kVecMul;
     case ARM64_INS_UMADDL:
     case ARM64_INS_SMADDL:
         return Opcode::kMadd;
@@ -2054,6 +2063,7 @@ Insn decode(uint64_t pc, uint32_t word)
         switch (ci->id) {
         case ARM64_INS_SMULL2: case ARM64_INS_UMULL2: case ARM64_INS_SMLAL2:
         case ARM64_INS_UMLAL2: case ARM64_INS_SMLSL2: case ARM64_INS_UMLSL2:
+        case ARM64_INS_SQDMULL2: case ARM64_INS_SQDMLAL2: case ARM64_INS_SQDMLSL2:
         case ARM64_INS_SADDL2: case ARM64_INS_UADDL2: case ARM64_INS_SSUBL2:
         case ARM64_INS_USUBL2: case ARM64_INS_SADDW2: case ARM64_INS_UADDW2:
         case ARM64_INS_SSUBW2: case ARM64_INS_USUBW2: case ARM64_INS_SSHLL2:
@@ -2332,6 +2342,24 @@ Insn decode(uint64_t pc, uint32_t word)
                 }
                 return out;
             }
+            if (!shape_ok && out.opcode == Opcode::kVecMulWide && v0 && v1 && v2 &&
+                out.operand_count == 3 && out.operands[0].vas == 0 &&
+                (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8) &&
+                out.operands[1].vec_width == out.operands[0].vec_width / 2) {
+                switch (ci->id) {
+                case ARM64_INS_SQDMULL: out.vec_op = 6; break;
+                case ARM64_INS_SQDMLAL: out.vec_op = 7; break;
+                case ARM64_INS_SQDMLSL: out.vec_op = 8; break;
+                default: out.unsupported = true; return out;
+                }
+                if (out.operands[2].vec_index >= 0) {
+                    out.vec_op |= static_cast<uint16_t>(out.operands[2].vec_index + 1) << 8;
+                }
+                out.vec_upper = false;
+                out.access_width = out.operands[0].vec_width;
+                out.access_count = 1;
+                return out;
+            }
             if (!shape_ok) {
                 out.unsupported = true;
                 return out;
@@ -2344,6 +2372,13 @@ Insn decode(uint64_t pc, uint32_t word)
                 case ARM64_INS_UMLAL: case ARM64_INS_UMLAL2: out.vec_op = 3; break;
                 case ARM64_INS_SMLSL: case ARM64_INS_SMLSL2: out.vec_op = 4; break;
                 case ARM64_INS_UMLSL: case ARM64_INS_UMLSL2: out.vec_op = 5; break;
+                case ARM64_INS_SQDMULL: case ARM64_INS_SQDMULL2: out.vec_op = 6; break;
+                case ARM64_INS_SQDMLAL: case ARM64_INS_SQDMLAL2: out.vec_op = 7; break;
+                case ARM64_INS_SQDMLSL: case ARM64_INS_SQDMLSL2: out.vec_op = 8; break;
+                default: out.unsupported = true; return out;
+                }
+                if (out.operands[2].vec_index >= 0) {
+                    out.vec_op |= static_cast<uint16_t>(out.operands[2].vec_index + 1) << 8;
                 }
             } else if (out.opcode == Opcode::kVecWideAddSub) {
                 switch (ci->id) {
@@ -2426,11 +2461,37 @@ Insn decode(uint64_t pc, uint32_t word)
             out.access_count = out.access_width;
             return out;
         }
+        if (out.opcode == Opcode::kVecMul && out.operand_count == 3 && v0 && v1 && v2 &&
+            out.operands[0].vas == 0 &&
+            (out.operands[0].vec_width == 2 || out.operands[0].vec_width == 4) &&
+            out.operands[1].vec_width == out.operands[0].vec_width) {
+            switch (ci->id) {
+            case ARM64_INS_SQDMULH:  out.vec_op = 3; break;
+            case ARM64_INS_SQRDMULH: out.vec_op = 4; break;
+            default: out.unsupported = true; return out;
+            }
+            if (out.operands[2].vec_index >= 0) {
+                out.vec_op |= static_cast<uint16_t>(out.operands[2].vec_index + 1) << 8;
+            }
+            out.access_width = out.operands[0].vec_width;
+            out.access_count = 1;
+            return out;
+        }
         if (v0 && eb != 0 && lanes != 0) {
-            if (out.opcode == Opcode::kMul && out.operand_count == 3 && v1 && v2) {
+            if ((out.opcode == Opcode::kMul || out.opcode == Opcode::kVecMul) &&
+                out.operand_count == 3 && v1 && v2) {
                 out.opcode = Opcode::kVecMul;
-                /* vec_op: 0 MUL, 1 MLA (accumulate), 2 MLS (accumulate subtract). */
-                out.vec_op = ci->id == ARM64_INS_MLA ? 1u : ci->id == ARM64_INS_MLS ? 2u : 0u;
+                /* vec_op: 0 MUL, 1 MLA, 2 MLS, 3 SQDMULH, 4 SQRDMULH. */
+                switch (ci->id) {
+                case ARM64_INS_MLA:      out.vec_op = 1; break;
+                case ARM64_INS_MLS:      out.vec_op = 2; break;
+                case ARM64_INS_SQDMULH:  out.vec_op = 3; break;
+                case ARM64_INS_SQRDMULH: out.vec_op = 4; break;
+                default:                 out.vec_op = 0; break;
+                }
+                if (out.operands[2].vec_index >= 0) {
+                    out.vec_op |= static_cast<uint16_t>(out.operands[2].vec_index + 1) << 8;
+                }
                 out.access_width = static_cast<uint8_t>(eb);
                 out.access_count = lanes;
                 return out;

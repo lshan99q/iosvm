@@ -3059,7 +3059,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
             op(2).kind != OperandKind::kVec)
             return false;
-        const unsigned eb = vec_elem_size(op(0).vas), lanes = insn.access_count;
+        const unsigned eb = insn.access_width, lanes = insn.access_count;
         Function *f = declFn(r, "xlt_vec_mul", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
@@ -3070,8 +3070,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kVecMulWide: {
-        const unsigned deb = vec_elem_size(op(0).vas), seb = vec_elem_size(op(1).vas);
-        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        const unsigned deb = insn.access_width, seb = deb / 2;
+        const unsigned lanes = insn.access_count, so = insn.vec_upper ? (16 / seb) / 2 : 0;
         Function *f = declFn(r, "xlt_vec_mul_wide", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
