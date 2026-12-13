@@ -235,14 +235,14 @@ void setup_sprr(Fixture &f, P2Engine &engine, uint64_t scratch_pc, uint64_t el0_
     engine.sysreg_write(0xf78du, el0_table); /* S3_6_C15_C1_5 */
     engine.sysreg_write(0xf78eu, el1_table); /* S3_6_C15_C1_6 */
     engine.sysreg_write(0xf7c2u, gxf_abort_vec);
-    /* Also populate HVC vreg slots (5=EL0, 6=legacy C1_6, 7=PPERM_BR0_EL1, 4=GXF_ABORT,
-     * 10=SP_GL11), then enable SPRR_CONFIG_EL1 (vreg 0) last. */
-    write_vreg_via_hvc(f, engine, scratch_pc, 5, el0_table);
+    /* HVC vreg slots: 0 = C1_5 (EL0 table), 6 = C1_6 (EL1 table), 7 = SPRR_CONFIG_EL1
+     * (C1_0, the enable -- apple-virt.c:1119 / internals.h:511), 4 = GXF_ABORT,
+     * 10 = SP_GL11. */
+    write_vreg_via_hvc(f, engine, scratch_pc, 0, el0_table);
     write_vreg_via_hvc(f, engine, scratch_pc, 6, el1_table);
-    write_vreg_via_hvc(f, engine, scratch_pc, 7, el1_table);
     write_vreg_via_hvc(f, engine, scratch_pc, 4, gxf_abort_vec);
     write_vreg_via_hvc(f, engine, scratch_pc, 10, sp_gl11);
-    write_vreg_via_hvc(f, engine, scratch_pc, 0, 1ULL);
+    write_vreg_via_hvc(f, engine, scratch_pc, 7, 1ULL);
 }
 
 /* --------------------------------------------------------------------------
@@ -836,9 +836,9 @@ void test_gxf_abort_delivery_interp_and_jit()
         /* Bootstrap: configure SPRR + GXF_ABORT_EL1 + SP_GL11 + MMU, jump to va_el1. */
         uint64_t p = boot_pa;
         p = f.emit_mov64(p, 5, kEl1Table);
-        f.w32(p, hvc_vreg_write(6, 5));
+        f.w32(p, hvc_vreg_write(0, 5)); /* C1_5: EL0 permission table */
         p += 4;
-        f.w32(p, hvc_vreg_write(7, 5));
+        f.w32(p, hvc_vreg_write(6, 5)); /* C1_6: EL1 permission table */
         p += 4;
         p = f.emit_mov64(p, 5, va_gxf_abort);
         f.w32(p, hvc_vreg_write(4, 5));
@@ -847,7 +847,7 @@ void test_gxf_abort_delivery_interp_and_jit()
         f.w32(p, hvc_vreg_write(10, 5));
         p += 4;
         p = f.emit_mov64(p, 5, 1ULL);
-        f.w32(p, hvc_vreg_write(0, 5)); /* SPRR_CONFIG_EL1 = 1 */
+        f.w32(p, hvc_vreg_write(7, 5)); /* SPRR_CONFIG_EL1 = 1 */
         p += 4;
         p = f.emit_mov64(p, 5, kTcr16K47);
         f.w32(p, 0xd5182045u); /* msr tcr_el1, x5 */

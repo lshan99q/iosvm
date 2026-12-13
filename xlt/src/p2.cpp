@@ -1742,26 +1742,18 @@ struct P2Engine::Impl {
         bool exec_ok = false;
     };
 
+    /* apple-virt.c:1119/1124/1125: the enable flag is SPRR_CONFIG_EL1 (C1_0, our vreg 7;
+     * unified_perms makes EL0 share it) and the two permission words are
+     * SPRR_UPERM_BR0_EL0 (C1_5, vreg 0) for EL0 and SPRR_UPERM_BR1_EL0 (C1_6, vreg 6) for
+     * EL1 -- ptw.c:1033 picks sprr_el_br_el1[el][el] by the *access* EL. */
     bool sprr_enabled() const
     {
-        return (gxf_regs[0 /* kVregSprrConfig */] & 1ULL) != 0;
+        return (gxf_regs[kVregSprrConfigEl1] & 1ULL) != 0;
     }
 
     uint64_t sprr_perm_table(bool el0) const
     {
-        const uint32_t reg = el0 ? 0xf78du /* S3_6_C15_C1_5 */ : 0xf78eu /* S3_6_C15_C1_6 */;
-        bool ro = false;
-        const int vreg = gxf_msr_vreg(reg, &ro);
-        /* Pre-fix gxf_msr_vreg() aliased C1_5 (0xf78d) onto kVregSprrConfig (0); fall back
-         * to APPLE_VIRT_VREG_SPRR_UPERM_BR0_EL0 (5) until the bank mapping is updated. */
-        if (el0 && vreg == 0)
-            return gxf_regs[5];
-        uint64_t perm = 0;
-        if (sysreg_read_raw(reg, &perm))
-            return perm;
-        if (host != nullptr && host->read_sysreg != nullptr)
-            return host->read_sysreg(host->opaque, reg);
-        return 0;
+        return gxf_regs[el0 ? kVregSprrConfig : kVregSprrStatus];
     }
 
     /* Decode a 4-bit SPRR entry per QEMU target/arm/ptw.c:pte_to_sprr_prot_is_guarded(). */
