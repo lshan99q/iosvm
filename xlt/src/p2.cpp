@@ -611,6 +611,22 @@ struct P2Engine::Impl {
     unsigned exc_prints = 0;
     /* XLT_INSN_TRACE_PC: instruction-level fetch report (see step_one). */
     unsigned insn_trace_hits = 0;
+    /* XLT_EXC_TRACE=1: log every exception delivery (vector, SP bank, ELR). */
+    bool exc_trace_enabled() {
+        static const bool on = [] {
+            const char *e = std::getenv("XLT_EXC_TRACE");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        return on;
+    }
+    /* XLT_BRANCH_TRACE=1: log every interpreted conditional branch. */
+    bool branch_trace_enabled() {
+        static const bool on = [] {
+            const char *e = std::getenv("XLT_BRANCH_TRACE");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        return on;
+    }
     /* XLT_SVC_TRACE: record the next EL0->EL1 SVC for syscall 294/536 so the
      * return (ERET) can be checked against the kernel's x0/C contract. */
     bool svc_trace = false;
@@ -2682,6 +2698,24 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        if (exc_trace_enabled()) {
+            const bool gl = current_guarded();
+            const uint64_t vec = gl ? gxf_regs[kVregVbarGl11] : vbar;
+            std::fprintf(stderr,
+                         "xlt: EXC ec=%x iss=%x pc=%llx far=%llx el=%u guarded=%d "
+                         "vec=%llx entry=%llx spsel=%d sp=%llx sp_el0=%llx sp_el1=%llx "
+                         "sp_gl1=%llx elr=%llx spsr=%llx\n",
+                         ec, iss, (unsigned long long)trap_pc,
+                         (unsigned long long)fault_addr, current_el(), gl ? 1 : 0,
+                         (unsigned long long)vec,
+                         (unsigned long long)((vec & ~0x7ffull) +
+                                              (current_el() == 0 ? 0x400ull
+                                                                 : (uses_sp_elx() ? 0x200ull : 0ull))),
+                         uses_sp_elx() ? 1 : 0, (unsigned long long)regs->sp,
+                         (unsigned long long)sp_el0, (unsigned long long)sp_el1,
+                         (unsigned long long)gxf_regs[kVregSpGl11],
+                         (unsigned long long)elr, (unsigned long long)spsr);
+        }
         {
             ExcRec &r = exc_ring[exc_pos++ & 7u];
             r.ec = ec;
@@ -4762,7 +4796,24 @@ struct P2Engine::Impl {
                 const char *e = std::getenv("XLT_INSN_TRACE_PC");
                 return e != nullptr && e[0] != '\0' ? std::strtoull(e, nullptr, 0) : 0ull;
             }();
-            if (insn_trace_pc != 0 && cur_pc == insn_trace_pc && insn_trace_hits < 16) {
+            /* XLT_INSN_TRACE_PC also accepts "start:end" to stream every instruction of a
+             * window, which is what a PC-stream diff against TCG's -d exec needs. */
+            static const uint64_t insn_trace_lo = [] {
+                const char *e = std::getenv("XLT_INSN_TRACE_PC");
+                if (e == nullptr) return 0ull;
+                return std::strtoull(e, nullptr, 0);
+            }();
+            static const uint64_t insn_trace_hi = [] {
+                const char *e = std::getenv("XLT_INSN_TRACE_PC");
+                if (e == nullptr) return 0ull;
+                const char *c = std::strchr(e, ':');
+                return c != nullptr ? std::strtoull(c + 1, nullptr, 0) : 0ull;
+            }();
+            const bool in_window =
+                insn_trace_hi != 0 && cur_pc >= insn_trace_lo && cur_pc < insn_trace_hi;
+            if ((in_window || (insn_trace_pc != 0 && insn_trace_hi == 0 &&
+                               cur_pc == insn_trace_pc)) &&
+                insn_trace_hits < (in_window ? 400000u : 16u)) {
                 uint64_t pa = 0;
                 uint32_t fsc = 0;
                 const bool mapped = translate(cur_pc, false, true, &pa, &fsc);
@@ -6384,10 +6435,24 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         regs->pc = insn.target;
         *pc_written = true;
         return true;
-    case Opcode::kBCond:
-        regs->pc = condition(insn.cond) ? insn.target : cur_pc + 4;
+    case Opcode::kBCond: {
+        const bool taken = condition(insn.cond);
+        if (branch_trace_enabled()) {
+            const uint64_t nzcv = (regs->nzcv & 0xf0000000u);
+            std::fprintf(stderr,
+                         "xlt: BR pc=%llx cond=%u nzcv=%llx taken=%d target=%llx "
+                         "x0=%016llx x1=%016llx x2=%016llx x29=%016llx x30=%016llx\n",
+                         (unsigned long long)cur_pc, static_cast<unsigned>(insn.cond),
+                         (unsigned long long)nzcv, taken ? 1 : 0,
+                         (unsigned long long)insn.target,
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[29],
+                         (unsigned long long)regs->x[30]);
+        }
+        regs->pc = taken ? insn.target : cur_pc + 4;
         *pc_written = true;
         return true;
+    }
     case Opcode::kBl:
         regs->x[30] = cur_pc + 4;
         regs->pc = insn.target;
