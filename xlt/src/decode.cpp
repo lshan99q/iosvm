@@ -525,7 +525,15 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SHA1H:
     case ARM64_INS_SHA1SU0:
     case ARM64_INS_SHA1SU1:
+    /* Armv8 crypto extensions: AES round instructions (16-byte state in Q). */
+    case ARM64_INS_AESE:
+    case ARM64_INS_AESD:
+    case ARM64_INS_AESMC:
+    case ARM64_INS_AESIMC:
         return Opcode::kVecCrypto;
+    case ARM64_INS_PMULL:
+    case ARM64_INS_PMULL2:
+        return Opcode::kVecPmull;
     case ARM64_INS_MOV:
         return Opcode::kMov;
     case ARM64_INS_MOVZ:
@@ -2007,6 +2015,12 @@ Insn decode(uint64_t pc, uint32_t word)
     case ARM64_INS_SHA1H: out.vec_op = 7; break;
     case ARM64_INS_SHA1SU0: out.vec_op = 8; break;
     case ARM64_INS_SHA1SU1: out.vec_op = 9; break;
+    case ARM64_INS_AESE: out.vec_op = 10; break;
+    case ARM64_INS_AESD: out.vec_op = 11; break;
+    case ARM64_INS_AESMC: out.vec_op = 12; break;
+    case ARM64_INS_AESIMC: out.vec_op = 13; break;
+    case ARM64_INS_PMULL: out.vec_op = 0; break;
+    case ARM64_INS_PMULL2: out.vec_op = 1; break;
     default: break;
     }
     if (opcode == Opcode::kNop) {
@@ -2387,6 +2401,41 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
 
+        if (out.opcode == Opcode::kVecPmull) {
+            /* pmull: three vector operands; .1d/.2d (64x64 -> 128) or .8b (8x8 -> 16). */
+            bool ok = out.operand_count == 3;
+            for (unsigned i = 0; ok && i < 3; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_index < 0 &&
+                     (o.vec_width == 16 || o.vec_width == 8);
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            /* The source element size comes from the arrangement (1d/2d vs 8b). */
+            const unsigned eb = vec_elem_bytes(static_cast<uint8_t>(out.operands[1].vas));
+            out.access_width = static_cast<uint8_t>(eb == 1 ? 1 : 8);
+            out.access_count = 1;
+            out.vec_upper = false;
+            return out;
+        }
+        if (out.opcode == Opcode::kVecCrypto && out.vec_op >= 10) {
+            /* AES rounds: the whole 16-byte state lives in a Q register. */
+            bool ok = out.operand_count == 2;
+            for (unsigned i = 0; ok && i < out.operand_count; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_width == 16 && o.vec_index < 0;
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.access_width = 16;
+            out.access_count = 1;
+            out.vec_upper = false;
+            return out;
+        }
         if (out.opcode == Opcode::kVecCrypto) {
             /* SHA-1/SHA-256 state update instructions.  Their operand classes do
              * not fit the generic vector shape rules: the 128-bit state operands

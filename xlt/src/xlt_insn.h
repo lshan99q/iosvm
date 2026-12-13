@@ -321,6 +321,10 @@ enum class Opcode : uint16_t {
                      * Two-operand forms (sha256su0, sha1h) carry Vd and the source
                      * vector; three-operand forms carry Vd (state), Vn and Vm. */
 
+    kVecPmull,      /* pmull/pmull2 (FEAT_PMULL): carry-less multiply.  vec_op 0 = low
+                     * half (pmull), 1 = high half (pmull2); access_width 8 for the
+                     * .1d/.2d 64x64 form, 1 for the .8b 8x8 form. */
+
     /* Scalar floating point (raw low bits of v[32]). */
     kFmov,
     kScvtf,

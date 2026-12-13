@@ -182,5 +182,10 @@ void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
  * 3 sha256h2 (d=EFGH, n=ABCD, m), 4 sha1c, 5 sha1p, 6 sha1m (d=ABCD, n=E, m),
  * 7 sha1h (reads the source through m), 8 sha1su0 (d, n, m), 9 sha1su1 (d, m).
  * Every operand is four 32-bit words, lane 0 in the low half of dlo. */
+/* pmull/pmull2: carry-less multiply.  op 0 selects the low half of the source
+ * vectors, 1 the high half; width 8 is the 64x64 -> 128 form, 1 the 8x8 -> 16. */
+void xlt_vec_pmull(unsigned op, unsigned width, uint64_t nlo, uint64_t nhi, uint64_t mlo,
+                   uint64_t mhi, uint64_t *rlo, uint64_t *rhi);
+
 void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
                     uint64_t mlo, uint64_t mhi);

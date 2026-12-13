@@ -7815,6 +7815,16 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
+    case Opcode::kVecPmull: {
+        if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
+            return false;
+        const VecReg a = regs->v[op(insn, 1).vec];
+        const VecReg b = regs->v[op(insn, 2).vec];
+        VecReg d{};
+        xlt_vec_pmull(insn.vec_op, insn.access_width, a.lo, a.hi, b.lo, b.hi, &d.lo, &d.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
     case Opcode::kVecCrypto: {
         /* SHA-1/SHA-256 update instructions: two-operand forms carry Vd and a
          * single source vector; three-operand forms carry Vd (state), Vn and the
