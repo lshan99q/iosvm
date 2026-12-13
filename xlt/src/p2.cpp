@@ -7874,7 +7874,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         /* FEAT_CRC32: Wd = crc(Wd, Wn, Wm/Xm). */
         if (n != 3 || !is_reg(insn, 0) || !is_reg(insn, 2))
             return false;
-        const uint64_t acc = read(0);
+        const uint64_t acc = read(1); /* Wn is the accumulator; Wm is the data */
         const uint64_t data = read(2);
         write(0, xlt_crc32(insn.vec_op, acc, data));
         return true;

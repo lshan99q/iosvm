@@ -3680,7 +3680,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             op(2).kind != OperandKind::kReg)
             return true;
         Function *f = declFn(r, "xlt_crc32", i64T(r), {i32T(r), i64T(r), i64T(r)});
-        Value *acc = read(0);
+        Value *acc = read(1); /* Wn is the accumulator; Wm is the data (QEMU do_crc32) */
         Value *data = read(2);
         Value *res = r.B.CreateCall(f, {c32(r, insn.vec_op), acc, data});
         writeRegRef(r, op(0).reg, res);

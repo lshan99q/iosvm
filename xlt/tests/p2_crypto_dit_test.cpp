@@ -16,6 +16,7 @@
  *   3. the interpreter and the JIT agree.
  */
 #include "decode.h"
+#include "vec.h"
 #include "libxlt.h"
 #include "p2.h"
 #include "xlt.h"
@@ -292,6 +293,25 @@ void test_crc32()
 /* sha1su0: QEMU folds the 64-bit words (d.l[0] = d.l[1]^d.l[0]^m.l[0];
  * d.l[1] = n.l[0]^d.l[1]^m.l[1]).  The 32-bit-lane form produced a wrong schedule and
  * left the high word untouched, which the kernel's SHA-1 KAT catches. */
+/* Known vectors: the ARM CRC32 instructions take the accumulator from Wn and the data
+ * from Wm (QEMU do_crc32: tcg_acc = cpu_reg(a->rn)).  The classic "123456789" check,
+ * chained through crc32b with the raw (no init/final xor) semantics, must reach
+ * 0x340bc6d9 (0xcbf43926 before the standard final complement), and the per-width
+ * vectors bringup compared against TCG must match too. */
+void test_crc32_vectors()
+{
+    const char *check = "123456789";
+    uint32_t acc = 0xffffffffu;
+    for (const char *p = check; *p != '\0'; ++p)
+        acc = static_cast<uint32_t>(xlt_crc32(0, acc, static_cast<uint8_t>(*p)));
+    CHECK(acc == 0x340bc6d9u);
+
+    CHECK(xlt_crc32(0, 0x12345678u, 0x9abcdef0u) == 0xe3713f44u);
+    CHECK(xlt_crc32(1, 0x12345678u, 0x9abcdef0u) == 0x10390b65u);
+    CHECK(xlt_crc32(2, 0x12345678u, 0x9abcdef0u) == 0xd7f2cdbdu);
+    CHECK(xlt_crc32(3, 0x12345678u, 0x9abcdef0u) == 0x4852571cu);
+}
+
 void test_sha1su0()
 {
     constexpr uint32_t kSha1su0 = 0x5e023020u; /* sha1su0 v0.4s, v1.4s, v2.4s */
@@ -330,6 +350,7 @@ int main()
     test_sha512();
     test_sha3();
     test_crc32();
+    test_crc32_vectors();
     test_sha1su0();
     test_jit_parity();
     if (g_failures == 0)
