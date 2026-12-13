@@ -37,7 +37,7 @@ index 0000000..961ac69
 +
 +#endif /* SYSTEM_XLT_H */
 diff --git a/target/arm/cpu64.c b/target/arm/cpu64.c
-index a164895..c2097b1 100644
+index a164895..0faa6e6 100644
 --- a/target/arm/cpu64.c
 +++ b/target/arm/cpu64.c
 @@ -27,6 +27,7 @@
@@ -48,7 +48,7 @@ index a164895..c2097b1 100644
  #include "kvm_arm.h"
  #include "hvf_arm.h"
  #include "qapi/visitor.h"
-@@ -734,7 +735,9 @@ static void aarch64_max_initfn(Object *obj)
+@@ -734,14 +735,20 @@ static void aarch64_max_initfn(Object *obj)
          return;
      }
  
@@ -59,3 +59,25 @@ index a164895..c2097b1 100644
          aarch64_a57_initfn(obj);
      }
  
+-    /* '-cpu max' for TCG: we currently do this as "A57 with extra things" */
+-    if (tcg_enabled()) {
++    /* '-cpu max' for TCG: we currently do this as "A57 with extra things".
++     * xlt runs the same software CPU model, so the guest must see the same ID
++     * registers: corecrypto's FIPS POST takes different paths otherwise. */
++#ifdef CONFIG_TCG
++    if (tcg_enabled() || xlt_enabled()) {
+         aarch64_max_tcg_initfn(obj);
+     }
++#endif
+ }
+ 
+ static void aarch64_apple_gxf_initfn(Object *obj)
+@@ -750,7 +757,7 @@ static void aarch64_apple_gxf_initfn(Object *obj)
+ 
+     aarch64_max_initfn(obj);
+     set_feature(&ARM_CPU(obj)->env, ARM_FEATURE_GXF);
+-    if (!tcg_enabled()) {
++    if (kvm_enabled() || hvf_enabled()) {
+         /*
+          * vphone-linux: under KVM the vCPU is the host's (an M1), whose ID
+          * registers KVM won't let us raise; GXF and Apple's PAC are emulated

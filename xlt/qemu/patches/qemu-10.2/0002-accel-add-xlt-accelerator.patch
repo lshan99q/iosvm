@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..e7e31b2
+index 0000000..595b133
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1983 @@
+@@ -0,0 +1,2009 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1313,6 +1313,32 @@ index 0000000..e7e31b2
 +        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) { bql_lock(); }
 +        return false;
++    }
++    /*
++     * M1.27: hand the QEMU model's identification registers to the engine before the
++     * first slice.  The engine used to answer these with hard-coded Cortex-A76 values,
++     * which made guest crypto code (corecrypto FIPS POST) take a different path than
++     * under TCG.  Field order is the shared xlt_engine_set_id_regs() contract.
++     */
++    {
++        ARMCPU *cpu = ARM_CPU(cs);
++        uint64_t ids[XLT_ID_REG_COUNT];
++
++        ids[XLT_ID_AA64ISAR0_EL1] = cpu->isar.idregs[ID_AA64ISAR0_EL1_IDX];
++        ids[XLT_ID_AA64ISAR1_EL1] = cpu->isar.idregs[ID_AA64ISAR1_EL1_IDX];
++        ids[XLT_ID_AA64PFR0_EL1] = cpu->isar.idregs[ID_AA64PFR0_EL1_IDX];
++        ids[XLT_ID_MIDR_EL1] = cpu->midr;
++        ids[XLT_ID_REVIDR_EL1] = cpu->revidr;
++        ids[XLT_ID_CTR_EL0] = cpu->ctr;
++        /* DZP is bit 4; the engine resets SCTLR_EL1 with DZ set, so DC ZVA is allowed. */
++        ids[XLT_ID_DCZID_EL0] = cpu->dcz_blocksize & 0xf;
++        xlt_engine_set_id_regs(vc->engine, ids, XLT_ID_REG_COUNT);
++        if (getenv("XLT_QEMU_DEBUG") || getenv("XLT_ID_DEBUG")) {
++            info_report("xlt: vCPU %u ID regs ISAR0=%016" PRIx64 " ISAR1=%016" PRIx64
++                        " PFR0=%016" PRIx64 " MIDR=%016" PRIx64 " REVIDR=%016" PRIx64
++                        " CTR=%016" PRIx64 " DCZID=%016" PRIx64, vc->index,
++                        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
++        }
 +    }
 +    if (xlt_engine_add_vcpu(vc->engine, regs) != 0) {
 +        vc->engine_failed = true;
