@@ -2703,6 +2703,18 @@ struct P2Engine::Impl {
      * first pc >= 0xfffffe0000000000 (the kernel entry).  Unlike the low-14-bit window this
      * cannot collide with unrelated kernel functions. */
     static constexpr uint64_t kKernelEntryLink = 0xfffffe000951c000ull;
+    /* The kernel entry (kernelcache link 0xfffffe000951c000) starts with
+     * `mov x8, #4; cmp x0, x8` (0xd2800088, 0xeb08001f).  Anchoring on that exact pair lets
+     * the trace windows be expressed as kernelcache link addresses without a host-provided
+     * slide; the SEP's own high mapping (0xfffffe0029xxxxxx) never matches. */
+    bool is_kernel_entry_pc(uint64_t pc)
+    {
+        if (pc < 0xfffffe0000000000ull) {
+            return false;
+        }
+        return fetch_word(pc) == 0xd2800088u && fetch_word(pc + 4) == 0xeb08001fu;
+    }
+
     bool in_insn_trace_window(uint64_t pc) const
     {
         static const uint64_t link_lo = [] {
@@ -2721,7 +2733,17 @@ struct P2Engine::Impl {
                 return false;
             }
             const uint64_t slide = kernel_anchor_ - kKernelEntryLink;
-            const uint64_t link = pc - slide;
+            const uint64_t vm = pc - slide;
+            /* The kernelcache link space: link = (vm - 0xfffffe0000000000) - 0x7004000
+             * (__TEXT vm 0xfffffe0007004000 == link 0).  A window may also be given as a
+             * full vm address (>= 0xfffffe0000000000), which is compared directly. */
+            if (link_lo >= 0xfffffe0000000000ull || link_hi >= 0xfffffe0000000000ull) {
+                return vm >= link_lo && vm < link_hi;
+            }
+            if (vm < 0xfffffe0000000000ull) {
+                return false;
+            }
+            const uint64_t link = vm - 0xfffffe0000000000ull - 0x7004000ull;
             return link >= link_lo && link < link_hi;
         }
         static const uint64_t off_lo = [] {
@@ -4934,7 +4956,7 @@ struct P2Engine::Impl {
         if (!fetch(cur_pc, &word)) {
             return 0;
         }
-        if (kernel_anchor_ == 0 && cur_pc >= 0xfffffe0000000000ull) {
+        if (kernel_anchor_ == 0 && is_kernel_entry_pc(cur_pc)) {
             kernel_anchor_ = cur_pc;
             if (std::getenv("XLT_INSN_TRACE_PC_OFF") != nullptr ||
                 std::getenv("XLT_LAST_PCS_AFTER_OFF") != nullptr)
@@ -6239,17 +6261,47 @@ JitExitReason P2Engine::exit_reason() const
     return impl_->exit_reason;
 }
 
+void P2Engine::set_kernel_entry(uint64_t pc)
+{
+    /* Host-provided kernel entry (KASLR slide source); the first high-VA block would
+     * otherwise anchor on whatever the guest reaches first. */
+    impl_->kernel_anchor_ = pc;
+}
+
 void P2Engine::note_block_pc(uint64_t pc)
 {
     impl_->note_block_pc(pc);
-    if (impl_->kernel_anchor_ == 0 && pc >= 0xfffffe0000000000ull) {
+    {
+        static int dbg_pc_n = 0;
+        static int dbg_high_n = 0;
+        if (std::getenv("XLT_DBG_PC") != nullptr) {
+            if (dbg_pc_n < 5) {
+                std::fprintf(stderr, "xlt: DISP pc=%llx\n", (unsigned long long)pc);
+                ++dbg_pc_n;
+            }
+            if (dbg_high_n < 3 && pc >= 0xfffffe0000000000ull) {
+                std::fprintf(stderr, "xlt: DISPHIGH pc=%llx\n", (unsigned long long)pc);
+                ++dbg_high_n;
+            }
+        }
+    }
+    if (impl_->kernel_anchor_ == 0 && impl_->is_kernel_entry_pc(pc)) {
         impl_->kernel_anchor_ = pc;
+        if (std::getenv("XLT_INSN_TRACE_LINK") != nullptr) {
+            std::fprintf(stderr, "xlt: KANCHOR pc=%llx slide=%llx\n",
+                         (unsigned long long)pc,
+                         (unsigned long long)(pc - 0xfffffe000951c000ull));
+        }
     }
 }
 
 void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
 {
     impl_->note_dispatch(pc, next);
+}
+
+bool P2Engine::insn_trace_window(uint64_t pc) const {
+    return impl_->in_insn_trace_window(pc);
 }
 
 bool P2Engine::insn_trace_off_active() const {

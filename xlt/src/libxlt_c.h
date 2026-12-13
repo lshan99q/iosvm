@@ -161,6 +161,9 @@ enum {
 /* Copies XLT_ID_REG_COUNT values; n != XLT_ID_REG_COUNT is rejected.  Call before the first
  * run; a later call replaces the values. */
 void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n);
+/* M1.28: the kernel's runtime entry pc (KASLR-applied), used as the kernel-text anchor for
+ * the *_LINK/*_OFF trace knobs.  0 restores the heuristic anchor. */
+void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_pc);
 
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 /* M1.2 external GIC: drive one CPU's level-sensitive IRQ (fiq = 0) or FIQ (fiq = 1) line.

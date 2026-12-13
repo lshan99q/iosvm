@@ -141,6 +141,14 @@ struct HostOps {
      * of HCR_EL2 traps like TCG instead of being answered with a value.  NULL keeps the
      * historical "every register is readable" behaviour. */
     int (*sysreg_trap)(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el) = nullptr;
+
+    /* The kernel's runtime entry pc (the boot loader's kernel entry after the KASLR slide).
+     * The engine uses it as the kernel-text anchor for the XLT_INSN_TRACE_LINK window and the
+     * XLT_LAST_PCS_AFTER_OFF knob: the slide is then entry_pc - 0xfffffe000951c000 (the
+     * kernelcache LC_UNIXTHREAD entry in link space), so a trace window can be expressed as a
+     * stable kernelcache link address.  0 keeps the heuristic anchor (first pc in the kernel
+     * half), which the SEP's own high mapping can corrupt. */
+    uint64_t kernel_entry_pc = 0;
 };
 
 /* Install the process-wide callback table used by JIT-generated code. The table must outlive
@@ -275,6 +283,7 @@ class LibXlt
      * ISAR0, ISAR1, PFR0, MIDR, REVIDR, CTR_EL0, DCZID_EL0).  Applied to every vCPU engine
      * that exists now or is created later; a later call replaces the values. */
     void set_id_regs(const uint64_t *regs, unsigned n);
+    void set_kernel_entry(uint64_t pc);
     /* M1.27: dump the XLT_LAST_PCS ring (also done automatically on a fatal exception). */
     void last_pcs_dump();
 

@@ -2034,8 +2034,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
              * (step_one), so a window block is executed there instead of through the JIT
              * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
              * dispatcher at the next pc, where the window check runs again. */
-            if (impl_->p2->insn_trace_off_active() &&
-                impl_->p2->insn_trace_off_in_window(pc)) {
+            if (impl_->p2->insn_trace_window(pc)) {
                 uint64_t step_cap = 64ULL;
                 if (max_instructions != 0) {
                     const uint64_t rem = max_instructions > impl_->stats.instructions_executed
@@ -2301,6 +2300,29 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const uint64_t insns = slot.insns;
         impl_->p2->note_block_pc(pc);
         impl_->p2->clear_exit_reason();
+        if (impl_->p2->insn_trace_window(pc)) {
+            uint64_t step_cap = 64ULL;
+            if (max_instructions != 0) {
+                const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                         ? (max_instructions - impl_->stats.instructions_executed)
+                                         : 0ULL;
+                if (rem == 0) {
+                    if (error != nullptr) {
+                        *error = "instruction limit exceeded at " + hex_value(pc);
+                    }
+                    return -1;
+                }
+                step_cap = std::min<uint64_t>(step_cap, rem);
+            }
+            regs->pc = pc;
+            uint64_t stepped = 0;
+            if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                return -1;
+            }
+            impl_->stats.instructions_executed += stepped;
+            impl_->stats.blocks_executed++;
+            continue;
+        }
         const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
         if (g_hvc_failed) {
             /* The block called xlt_hvc() and the engine could not implement the hypercall. */
@@ -2565,6 +2587,18 @@ int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::strin
     }
     CpuRegs *regs = index < impl_->vcpus.size() ? impl_->vcpus[index]->regs : nullptr;
     return run_impl(index, regs, budget, false, nullptr, error, reason);
+}
+
+void LibXlt::set_kernel_entry(uint64_t pc)
+{
+    if (pc < 0xfffffe0000000000ull) {
+        return;
+    }
+    for (auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            vc->p2->set_kernel_entry(pc);
+        }
+    }
 }
 
 const Stats &LibXlt::stats() const
