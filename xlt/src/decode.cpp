@@ -2769,8 +2769,47 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
+    if (out.opcode == Opcode::kMvn || out.opcode == Opcode::kClz) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec) {
+            out.unsupported = true;
+            return out;
+        }
+        /* MVN is a whole-register bitwise op (capstone reports no arrangement,
+         * vas=0); CLZ needs the element size to know the lane width. */
+        unsigned eb = vec_elem_bytes(out.operands[0].vas);
+        if (out.opcode == Opcode::kMvn && eb == 0)
+            eb = 1;
+        if (eb == 0) {
+            out.unsupported = true;
+            return out;
+        }
+        out.operands[0].vec_width = static_cast<uint8_t>(eb);
+        out.operands[1].vec_width = static_cast<uint8_t>(eb);
+        out.vec_lanes = true;
+        out.access_width = static_cast<uint8_t>(eb);
+        out.access_count = 1;
+        return out;
+    }
     if (out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf ||
         out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
+        /* Vector forms: scvtf vD.4s, vN.4s / fcvtzs vD.2d, vN.2d, both sides
+         * the same arrangement.  Capstone reports a 128-bit VAS, so map the
+         * arrangement to the element size. */
+        if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
+            out.operands[1].kind == OperandKind::kVec) {
+            const unsigned eb = vec_elem_bytes(out.operands[0].vas);
+            if ((eb != 4 && eb != 8) || vec_elem_bytes(out.operands[1].vas) != eb) {
+                out.unsupported = true;
+                return out;
+            }
+            out.operands[0].vec_width = static_cast<uint8_t>(eb);
+            out.operands[1].vec_width = static_cast<uint8_t>(eb);
+            out.vec_lanes = true;
+            out.access_width = static_cast<uint8_t>(eb);
+            out.access_count = 1;
+            return out;
+        }
         if (out.operand_count != 2 || !((out.operands[0].kind == OperandKind::kVec &&
                                          out.operands[1].kind == OperandKind::kReg) ||
                                         (out.operands[0].kind == OperandKind::kReg &&

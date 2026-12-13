@@ -56,6 +56,14 @@ constexpr uint32_t kFmovD0D0 = 0x1e604000u;  /* fmov  d0, d0 (scalar copy) */
 constexpr uint32_t kFmovS0S0 = 0x1e204000u;  /* fmov  s0, s0 (scalar copy) */
 constexpr uint32_t kHlt = 0xd4400000u;       /* hlt #0 */
 
+/* 2-register misc integer / conversion forms. */
+constexpr uint32_t kMvnV0_16B = 0x6e205820u;   /* mvn    v0.16b, v1.16b */
+constexpr uint32_t kClzV2_4S = 0x6ea04862u;    /* clz    v2.4s,  v3.4s  */
+constexpr uint32_t kScvtfV0_4S = 0x4e21d820u;  /* scvtf  v0.4s,  v1.4s  */
+constexpr uint32_t kUcvtfV2_2D = 0x6e61d862u;  /* ucvtf  v2.2d,  v3.2d  */
+constexpr uint32_t kFcvtzsV4_4S = 0x4ea1b8a4u; /* fcvtzs v4.4s,  v5.4s  */
+constexpr uint32_t kFcvtzuV6_2D = 0x6ee1b8e6u; /* fcvtzu v6.2d,  v7.2d  */
+
 uint64_t read_mem(void *, uint64_t, unsigned) { return 0; }
 void write_mem(void *, uint64_t, uint64_t, unsigned) {}
 void semihost(void *, CpuRegs *regs) { regs->halted = 1; }
@@ -146,6 +154,35 @@ void test_decode()
     i = at(kFmovS0S0);
     CHECK(!i.unsupported);
     CHECK(i.operands[0].vec_width == 4);
+
+    i = at(kMvnV0_16B);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kMvn);
+    CHECK(i.vec_lanes);
+    CHECK(i.access_width == 1);
+    i = at(kClzV2_4S);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kClz);
+    CHECK(i.vec_lanes);
+    CHECK(i.access_width == 4);
+    i = at(kScvtfV0_4S);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kScvtf);
+    CHECK(i.vec_lanes);
+    CHECK(i.access_width == 4);
+    i = at(kUcvtfV2_2D);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kUcvtf);
+    CHECK(i.vec_lanes);
+    CHECK(i.access_width == 8);
+    i = at(kFcvtzsV4_4S);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFcvtzs);
+    CHECK(i.vec_lanes);
+    i = at(kFcvtzuV6_2D);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFcvtzu);
+    CHECK(i.vec_lanes);
 }
 
 void test_interpreter()
@@ -184,6 +221,54 @@ void test_interpreter()
     CHECK(m.regs.v[0].lo == 0x3ff0000000000000ULL);
     CHECK(m.regs.v[0].hi == 0ULL);
 
+    /* mvn v0.16b, v1.16b: whole-register bitwise complement. */
+    m.w32(kCode, kMvnV0_16B);
+    m.regs.v[1].lo = 0x00ff00ff00ff00ffULL;
+    m.regs.v[1].hi = 0ULL;
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0xff00ff00ff00ff00ULL);
+    CHECK(m.regs.v[0].hi == ~0ULL);
+
+    /* clz v2.4s, v3.4s: per 32-bit lane leading-zero count. */
+    m.w32(kCode, kClzV2_4S);
+    m.regs.v[3].lo = 0x0000000200000001ULL; /* L0=1, L1=2 */
+    m.regs.v[3].hi = 0x0000000800000000ULL; /* L2=0, L3=8 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[2].lo == 0x0000001e0000001fULL); /* L0=1->31, L1=2->30 */
+    CHECK(m.regs.v[2].hi == 0x0000001c00000020ULL); /* L2=0->32, L3=8->28 */
+
+    /* scvtf v0.4s, v1.4s: signed 32-bit lanes -> f32. */
+    m.w32(kCode, kScvtfV0_4S);
+    m.regs.v[1].lo = 0x0000000200000001ULL; /* 2,1 */
+    m.regs.v[1].hi = 0xfffffffeffffffffULL; /* -2,-1 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0x400000003f800000ULL);
+    CHECK(m.regs.v[0].hi == 0xc0000000bf800000ULL);
+
+    /* ucvtf v2.2d, v3.2d: unsigned 64-bit lanes -> f64. */
+    m.w32(kCode, kUcvtfV2_2D);
+    m.regs.v[3].lo = 5;
+    m.regs.v[3].hi = 10;
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[2].lo == 0x4014000000000000ULL); /* 5.0 */
+    CHECK(m.regs.v[2].hi == 0x4024000000000000ULL); /* 10.0 */
+
+    /* fcvtzs v4.4s, v5.4s: f32 lanes -> signed int32 (truncate toward zero). */
+    m.w32(kCode, kFcvtzsV4_4S);
+    m.regs.v[5].lo = 0xbf8000003fc00000ULL; /* -1.0, 1.5 */
+    m.regs.v[5].hi = 0xc08000003f000000ULL; /* -4.0, 0.5 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[4].lo == 0xffffffff00000001ULL);
+    CHECK(m.regs.v[4].hi == 0xfffffffc00000000ULL);
+
+    /* fcvtzu v6.2d, v7.2d: f64 lanes -> unsigned int64. */
+    m.w32(kCode, kFcvtzuV6_2D);
+    m.regs.v[7].lo = 0x4004000000000000ULL; /* 2.5 */
+    m.regs.v[7].hi = 0x401f800000000000ULL; /* 7.875 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[6].lo == 2);
+    CHECK(m.regs.v[6].hi == 7);
+
     /* fsqrt v4.2d, v5.2d: 4.0 -> 2.0, 9.0 -> 3.0. */
     m.w32(kCode, kFsqrtV4_2D);
     m.regs.v[5].lo = 0x4010000000000000ULL; /* 4.0 */
@@ -215,6 +300,33 @@ void test_jit_parity()
     CHECK(m.regs.v[0].lo == 0xc000000000000000ULL);
     CHECK(m.regs.v[0].hi == 0x4004000000000000ULL);
     CHECK(m.regs.halted != 0);
+
+    /* Whole-vector int/conversion ops through the JIT: mvn, clz, scvtf,
+     * fcvtzs in one block. */
+    Machine m2;
+    m2.w32(kCode, kMvnV0_16B);
+    m2.w32(kCode + 4, kClzV2_4S);
+    m2.w32(kCode + 8, kScvtfV0_4S);
+    m2.w32(kCode + 12, kFcvtzsV4_4S);
+    m2.w32(kCode + 16, kHlt);
+    m2.regs.v[1].lo = 0x0000000200000001ULL; /* mvn source */
+    m2.regs.v[1].hi = 0ULL;
+    m2.regs.v[3].lo = 0x0000000200000001ULL; /* clz source */
+    m2.regs.v[3].hi = 0x0000000800000000ULL;
+    m2.regs.v[5].lo = 0xbf8000003fc00000ULL; /* fcvtzs source */
+    m2.regs.v[5].hi = 0xc08000003f000000ULL;
+    m2.regs.pc = kCode;
+    m2.regs.sp = kRamBase + 0x80000;
+
+    LibXlt lib2(m2.ops);
+    std::string err2;
+    CHECK(lib2.init(&err2));
+    Stats stats2{};
+    CHECK(lib2.run(&m2.regs, 100, false, &stats2, &err2) == 0);
+    CHECK(m2.regs.v[0].lo == 0x400000003f800000ULL); /* scvtf v0.4s, v1.4s = 1.0, 2.0 */
+    CHECK(m2.regs.v[2].lo == 0x0000001e0000001fULL);
+    CHECK(m2.regs.v[4].lo == 0xffffffff00000001ULL);
+    CHECK(m2.regs.halted != 0);
     unsetenv("XLT_JIT_THRESHOLD");
 }
 

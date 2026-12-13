@@ -6447,6 +6447,14 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
     case Opcode::kMvn:
+        if (insn.vec_lanes) {
+            uint64_t dlo, dhi;
+            xlt_vec_int_op(0, insn.access_width, regs->v[op(insn, 1).vec].lo,
+                           regs->v[op(insn, 1).vec].hi, static_cast<uint32_t>(fpcr), &dlo, &dhi);
+            regs->v[op(insn, 0).vec].lo = dlo;
+            regs->v[op(insn, 0).vec].hi = dhi;
+            return true;
+        }
         write(0, ~read(1));
         return true;
     case Opcode::kTst: {
@@ -6661,6 +6669,14 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
 
     case Opcode::kClz: {
+        if (insn.vec_lanes) {
+            uint64_t dlo, dhi;
+            xlt_vec_int_op(1, insn.access_width, regs->v[op(insn, 1).vec].lo,
+                           regs->v[op(insn, 1).vec].hi, static_cast<uint32_t>(fpcr), &dlo, &dhi);
+            regs->v[op(insn, 0).vec].lo = dlo;
+            regs->v[op(insn, 0).vec].hi = dhi;
+            return true;
+        }
         uint64_t value = read(1) & (w ? 0xffffffffULL : ~0ULL);
         unsigned count = 0;
         const unsigned bits = w ? 32 : 64;
@@ -6934,6 +6950,15 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
     case Opcode::kScvtf:
     case Opcode::kUcvtf: {
+        if (insn.vec_lanes) {
+            uint64_t dlo, dhi;
+            xlt_vec_int_op(insn.opcode == Opcode::kScvtf ? 2 : 3, insn.access_width,
+                           regs->v[op(insn, 1).vec].lo, regs->v[op(insn, 1).vec].hi,
+                           static_cast<uint32_t>(fpcr), &dlo, &dhi);
+            regs->v[op(insn, 0).vec].lo = dlo;
+            regs->v[op(insn, 0).vec].hi = dhi;
+            return true;
+        }
         if (n != 2 || op(insn, 0).kind != OperandKind::kVec ||
             op(insn, 1).kind != OperandKind::kReg)
             return false;
@@ -6944,6 +6969,15 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
     case Opcode::kFcvtzs:
     case Opcode::kFcvtzu: {
+        if (insn.vec_lanes) {
+            uint64_t dlo, dhi;
+            xlt_vec_int_op(insn.opcode == Opcode::kFcvtzs ? 4 : 5, insn.access_width,
+                           regs->v[op(insn, 1).vec].lo, regs->v[op(insn, 1).vec].hi,
+                           static_cast<uint32_t>(fpcr), &dlo, &dhi);
+            regs->v[op(insn, 0).vec].lo = dlo;
+            regs->v[op(insn, 0).vec].hi = dhi;
+            return true;
+        }
         if (n != 2 || op(insn, 0).kind != OperandKind::kReg ||
             op(insn, 1).kind != OperandKind::kVec)
             return false;
