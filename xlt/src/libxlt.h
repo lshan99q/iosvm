@@ -131,6 +131,16 @@ struct HostOps {
      * guest writes means the same instant to both sides (no constant offset). */
     bool (*timer_read)(void *opaque, uint32_t reg, uint64_t *value) = nullptr;
     bool (*timer_write)(void *opaque, uint32_t reg, uint64_t value) = nullptr;
+
+    /* M1.22: the host's cpreg access check, consulted for *every* guest MRS/MSR before the
+     * engine's model answers (the engine's own sysreg table has no access rules).  A non-zero
+     * return means the access must trap: the engine raises EC=0x00 at `pc` with ELR=pc, IL=1,
+     * does not perform the access and does not write the destination register.  `el` is the
+     * guest's current EL (0..3); a host that owns the cpreg table (the QEMU accelerator)
+     * evaluates cp_access_ok()/accessfn with it, so an EL0 read of SCTLR_EL1 or an EL1 read
+     * of HCR_EL2 traps like TCG instead of being answered with a value.  NULL keeps the
+     * historical "every register is readable" behaviour. */
+    int (*sysreg_trap)(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el) = nullptr;
 };
 
 /* Install the process-wide callback table used by JIT-generated code. The table must outlive
@@ -156,8 +166,10 @@ bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value);
 bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out);
 /* Non-zero when a flat-block host access recorded a guest data abort; the block must exit. */
 uint32_t xlt_flat_faulted(void);
-uint64_t xlt_sysreg_read(uint32_t reg);
-void xlt_sysreg_write(uint32_t reg, uint64_t value);
+uint64_t xlt_sysreg_read(uint32_t reg, uint64_t pc);
+void xlt_sysreg_write(uint32_t reg, uint64_t value, uint64_t pc);
+/* Non-zero when the last trampoline access trapped (the block must exit without storing). */
+uint32_t xlt_sysreg_trapped();
 void xlt_fpsr_or(uint32_t value);
 void xlt_pstate_write(uint32_t pstate, uint64_t immediate);
 /* Returns the guest PC to resume at: pc+4 for a consumed trap, or the GENTER/GEXIT

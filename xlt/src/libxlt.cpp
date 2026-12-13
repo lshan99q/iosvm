@@ -212,8 +212,21 @@ extern "C" uint32_t xlt_flat_faulted(void)
     return xlt::p2_has_pending_fault() ? 1u : 0u;
 }
 
-extern "C" uint64_t xlt_sysreg_read(uint32_t reg)
+/* M1.22: the host's cpreg access check runs before the engine model, so an EL0 read of
+ * SCTLR_EL1 or an EL1 read of HCR_EL2 traps like TCG instead of being answered.  A trapped
+ * access parks the flag for the JIT lowering, which exits the block without storing. */
+extern "C" uint32_t xlt_sysreg_trapped(void)
 {
+    return xlt::p2_sysreg_trapped() ? 1u : 0u;
+}
+
+extern "C" uint64_t xlt_sysreg_read(uint32_t reg, uint64_t pc)
+{
+    xlt::p2_set_sysreg_trapped(false);
+    if (xlt::p2_sysreg_trap(reg, 0, pc)) {
+        xlt::p2_set_sysreg_trapped(true);
+        return 0;
+    }
     uint64_t value = 0;
     if (xlt::p2_sysreg_read(reg, &value)) {
         return value;
@@ -225,8 +238,13 @@ extern "C" uint64_t xlt_sysreg_read(uint32_t reg)
     return ops->read_sysreg(ops->opaque, reg);
 }
 
-extern "C" void xlt_sysreg_write(uint32_t reg, uint64_t value)
+extern "C" void xlt_sysreg_write(uint32_t reg, uint64_t value, uint64_t pc)
 {
+    xlt::p2_set_sysreg_trapped(false);
+    if (xlt::p2_sysreg_trap(reg, 1, pc)) {
+        xlt::p2_set_sysreg_trapped(true);
+        return;
+    }
     if (xlt::p2_sysreg_write(reg, value)) {
         return;
     }

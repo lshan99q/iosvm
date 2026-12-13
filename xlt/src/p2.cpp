@@ -190,6 +190,10 @@ constexpr uint64_t kTcrDs = 1ULL << 59;
  * that is about to execute the slice and cleared again when the slice ends. */
 thread_local P2Engine *g_engine = nullptr;
 
+/* M1.22: set by the sysreg trampolines when the host's cpreg access check trapped an MRS/MSR;
+ * the JIT lowering checks it right after the call and exits without storing. */
+thread_local bool g_sysreg_trapped = false;
+
 /* The vCPU that owns the GICv3 distributor programming (cpu0 = the first engine).  A new
  * vCPU's private copy of the distributor state is seeded from it on PSCI CPU_ON so that
  * GICD_CTLR/IGROUPR/priority — programmed once by the boot CPU — are visible to every core. */
@@ -3670,6 +3674,18 @@ struct P2Engine::Impl {
         r.reason = 0xff;
     }
 
+    /* M1.22: consult the host's cpreg access rules before the model answers.  A non-zero
+     * return means the access must trap; the caller raises EC=0x00 and performs nothing. */
+    bool sysreg_trap_check(uint32_t reg, int is_write, uint64_t pc)
+    {
+        if (host == nullptr || host->sysreg_trap == nullptr)
+            return false;
+        if (host->sysreg_trap(host->opaque, reg, is_write, pc, current_el()) == 0)
+            return false;
+        /* Same shape as TCG's cp_access_check_el(): ELR=pc, IL=1, and no access performed. */
+        take_exception(0x00, 0, pc, 0, false);
+        return true;
+    }
     bool sysreg_read(uint32_t reg, uint64_t *value) const
     {
         const bool ok = sysreg_read_raw(reg, value);
@@ -5096,6 +5112,11 @@ void P2Engine::log_translation(uint64_t pc)
     impl_->log_translation(pc);
 }
 
+bool P2Engine::sysreg_trap_check(uint32_t reg, int is_write, uint64_t pc)
+{
+    return impl_->sysreg_trap_check(reg, is_write, pc);
+}
+
 bool P2Engine::sysreg_read(uint32_t reg, uint64_t *value) const
 {
     return impl_->sysreg_read(reg, value);
@@ -6142,6 +6163,23 @@ bool p2_sysreg_read(uint32_t reg, uint64_t *value)
     return g_engine != nullptr && g_engine->sysreg_read(reg, value);
 }
 
+/* M1.22: the host's cpreg access check.  Returns non-zero when the access must trap; the
+ * caller (interpreter or JIT trampoline) then raises EC=0x00 at `pc` and performs nothing. */
+bool p2_sysreg_trap(uint32_t reg, int is_write, uint64_t pc)
+{
+    return g_engine != nullptr && g_engine->sysreg_trap_check(reg, is_write, pc);
+}
+
+void p2_set_sysreg_trapped(bool value)
+{
+    g_sysreg_trapped = value;
+}
+
+bool p2_sysreg_trapped()
+{
+    return g_sysreg_trapped;
+}
+
 ExclusiveMonitor *xlt_engine_exclusive_monitor()
 {
     return g_engine != nullptr ? &g_engine->excl() : nullptr;
@@ -7098,6 +7136,13 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
     case Opcode::kScvtf:
     case Opcode::kUcvtf: {
+        if (insn.vec_scalar) {
+            /* ucvtf/scvtf dD, dN: one 64-bit element, high half untouched. */
+            write_fp(op(insn, 0),
+                     xlt_fp_from_int(regs->v[op(insn, 1).vec].lo,
+                                     insn.opcode == Opcode::kScvtf, 64, 1));
+            return true;
+        }
         if (insn.vec_lanes) {
             uint64_t dlo, dhi;
             xlt_vec_int_op(insn.opcode == Opcode::kScvtf ? 2 : 3, insn.access_width,
@@ -7117,6 +7162,13 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     }
     case Opcode::kFcvtzs:
     case Opcode::kFcvtzu: {
+        if (insn.vec_scalar) {
+            /* fcvtzs/fcvtzu dD, dN: one 64-bit element, high half untouched. */
+            regs->v[op(insn, 0).vec].lo =
+                xlt_fp_to_int(regs->v[op(insn, 1).vec].lo, 1,
+                              insn.opcode == Opcode::kFcvtzs, 64);
+            return true;
+        }
         if (insn.vec_lanes) {
             uint64_t dlo, dhi;
             xlt_vec_int_op(insn.opcode == Opcode::kFcvtzs ? 4 : 5, insn.access_width,
@@ -8065,6 +8117,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
 
     case Opcode::kMrs: {
         const uint32_t reg = op(insn, 1).sysreg;
+        if (sysreg_trap_check(reg, 0, insn.pc)) {
+            *pc_written = true; /* the exception already redirected regs->pc */
+            return true;
+        }
         uint64_t value = 0;
         if (!sysreg_read(reg, &value)) {
             if (host != nullptr && host->read_sysreg != nullptr)
@@ -8082,6 +8138,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return true;
         }
         const uint32_t reg = first.sysreg;
+        if (sysreg_trap_check(reg, 1, insn.pc)) {
+            *pc_written = true; /* the exception already redirected regs->pc */
+            return true;
+        }
         const uint64_t value = is_reg(insn, 1) ? read(1) : op(insn, 1).imm;
         if (!sysreg_write(reg, value) && host != nullptr && host->write_sysreg != nullptr)
             host->write_sysreg(host->opaque, reg, value);

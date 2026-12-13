@@ -436,6 +436,7 @@ struct Insn {
     uint8_t vec_op = 0; /* vector operation selector */
     bool vec_upper = false; /* *2 half-register form */
     bool vec_lanes = false; /* whole-vector SIMD 2-reg misc form (.2d/.4s/.2s), bit ops */
+    bool vec_scalar = false; /* scalar d-register form of the conversion ops (ucvtf d1, d1) */
     bool vec_replicate = false; /* ld1r/ld2r/ld3r/ld4r replicate form */
     bool mul_signed = false; /* scalar SMULL/SMLAL family sign-extends W sources */
 

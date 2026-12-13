@@ -2810,6 +2810,18 @@ Insn decode(uint64_t pc, uint32_t word)
         /* Vector forms: scvtf vD.4s, vN.4s / fcvtzs vD.2d, vN.2d, both sides
          * the same arrangement.  Capstone reports a 128-bit VAS, so map the
          * arrangement to the element size. */
+        /* Scalar d-register forms (`ucvtf d1, d1`, `scvtf d1, d1`, ...): capstone reports
+         * both sides as scalar vectors (VAS_NONE, width 8), so neither the vec/vec nor the
+         * vec<->reg shape matches.  One 64-bit element moves; the high half stays put. */
+        if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
+            out.operands[1].kind == OperandKind::kVec && out.operands[0].vas == 0 &&
+            out.operands[1].vas == 0 && out.operands[0].vec_width == 8 &&
+            out.operands[1].vec_width == 8) {
+            out.vec_scalar = true;
+            out.access_width = 8;
+            out.access_count = 1;
+            return out;
+        }
         if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
             out.operands[1].kind == OperandKind::kVec) {
             const unsigned eb = vec_elem_bytes(out.operands[0].vas);

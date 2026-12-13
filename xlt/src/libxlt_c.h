@@ -108,6 +108,10 @@ typedef struct xlt_host_ops {
      * All counters the host answers must share one time base with its gt_timer. */
     int (*timer_read)(void *opaque, uint32_t reg, uint64_t *value);
     int (*timer_write)(void *opaque, uint32_t reg, uint64_t value);
+    /* M1.22: cpreg access check, consulted for every guest MRS/MSR before the engine model
+     * answers.  Non-zero = the access traps: EC=0x00 at `pc`, nothing is read or written.
+     * `el` is the guest's current EL (0..3).  NULL = every register is accessible. */
+    int (*sysreg_trap)(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el);
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,

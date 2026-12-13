@@ -261,6 +261,7 @@ class P2Engine
     void log_translation(uint64_t pc);
 
     /* System-register model shared with the JIT path through the xlt_sysreg_* trampolines. */
+    bool sysreg_trap_check(uint32_t reg, int is_write, uint64_t pc);
     bool sysreg_read(uint32_t reg, uint64_t *value) const;
     bool sysreg_write(uint32_t reg, uint64_t value);
     bool pstate_write(uint32_t pstate, uint64_t immediate);
@@ -328,6 +329,9 @@ int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc);
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);
+bool p2_sysreg_trap(uint32_t reg, int is_write, uint64_t pc);
+void p2_set_sysreg_trapped(bool value);
+bool p2_sysreg_trapped();
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate);
 void p2_sp_write(uint64_t value);
 void p2_fpsr_or(uint32_t value);

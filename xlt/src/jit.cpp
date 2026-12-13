@@ -242,6 +242,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_flat_faulted", &xlt_flat_faulted);
         add_symbol("xlt_sysreg_read", &xlt_sysreg_read);
         add_symbol("xlt_sysreg_write", &xlt_sysreg_write);
+        add_symbol("xlt_sysreg_trapped", &xlt_sysreg_trapped);
         add_symbol("xlt_pstate_write", &xlt_pstate_write);
         add_symbol("xlt_sp_write", &xlt_sp_write);
         add_symbol("xlt_fp_binary", &xlt_fp_binary);

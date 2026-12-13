@@ -121,6 +121,12 @@ bool bridge_timer_write(void *opaque, uint32_t reg, uint64_t value)
     return engine->cops.timer_write(engine->cops.opaque, reg, value) != 0;
 }
 
+int bridge_sysreg_trap(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el)
+{
+    auto *engine = static_cast<xlt_engine *>(opaque);
+    return engine->cops.sysreg_trap(engine->cops.opaque, reg, is_write, pc, el);
+}
+
 void bridge_psci_shutdown(void *opaque, int reset)
 {
     auto *engine = static_cast<xlt_engine *>(opaque);
@@ -177,6 +183,7 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
     engine->ops.icc_write = ops->icc_write != nullptr ? bridge_icc_write : nullptr;
     engine->ops.timer_read = ops->timer_read != nullptr ? bridge_timer_read : nullptr;
     engine->ops.timer_write = ops->timer_write != nullptr ? bridge_timer_write : nullptr;
+    engine->ops.sysreg_trap = ops->sysreg_trap != nullptr ? bridge_sysreg_trap : nullptr;
     engine->ops.host_owns_signals = ops->install_signal_handlers == 0;
     engine->ops.fatal = bridge_fatal;
     static_assert(sizeof(xlt_mmio_region) == sizeof(xlt::HostOps::MmioRegion),
