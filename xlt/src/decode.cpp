@@ -2882,17 +2882,37 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
-    if (out.opcode == Opcode::kVecFpMinMax && out.operand_count == 3 &&
+    if ((out.opcode == Opcode::kVecFpMinMax || out.opcode == Opcode::kFmul) &&
+        out.operand_count == 3 &&
         out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec &&
         out.operands[2].kind == OperandKind::kVec && out.operands[0].vas == 0 &&
         (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8) &&
         out.operands[1].vec_width == out.operands[0].vec_width &&
-        out.operands[2].vec_width == out.operands[0].vec_width &&
-        (ci->id == ARM64_INS_FABD || ci->id == ARM64_INS_FMULX)) {
-        out.vec_op = ci->id == ARM64_INS_FABD ? 12u : 10u;
-        out.access_width = out.operands[0].vec_width;
-        out.access_count = 1;
-        return out;
+        (out.operands[2].vec_index >= 0 || out.operands[2].vec_width == out.operands[0].vec_width)) {
+        unsigned op = 0;
+        if (out.operands[2].vec_index >= 0) {
+            if (out.opcode == Opcode::kFmul) op = 6;
+            else if (ci->id == ARM64_INS_FMLA) op = 8;
+            else if (ci->id == ARM64_INS_FMLS) op = 9;
+            else if (ci->id == ARM64_INS_FMULX) op = 10;
+            else {
+                out.unsupported = true;
+                return out;
+            }
+            op |= static_cast<unsigned>(out.operands[2].vec_index + 1) << 8;
+            out.opcode = Opcode::kVecFpMinMax;
+            out.vec_op = static_cast<uint16_t>(op);
+            out.access_width = out.operands[0].vec_width;
+            out.access_count = 1;
+            return out;
+        }
+        if (out.opcode == Opcode::kVecFpMinMax &&
+            (ci->id == ARM64_INS_FABD || ci->id == ARM64_INS_FMULX)) {
+            out.vec_op = ci->id == ARM64_INS_FABD ? 12u : 10u;
+            out.access_width = out.operands[0].vec_width;
+            out.access_count = 1;
+            return out;
+        }
     }
     if (out.opcode == Opcode::kVecFpMinMax && out.operand_count == 2 &&
         out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec &&

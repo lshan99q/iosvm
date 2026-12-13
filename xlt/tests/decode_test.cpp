@@ -1691,6 +1691,11 @@ static void test_vec_sat_mul()
     /* mul v0.8h, v1.8h, v0.h[0] */
     Insn i8 = decode(0x101c, 0x4f408020u);
     CHECK(!i8.unsupported && i8.opcode == Opcode::kVecMul && i8.vec_op == ((1u << 8) | 0u));
+
+    /* fmul d1, d6, v4.d[0] (exact SpringBoard/LockScreen instruction) */
+    Insn i9 = decode(0x1020, 0x5fc490c1u);
+    CHECK(!i9.unsupported && i9.opcode == Opcode::kVecFpMinMax && i9.vec_op == ((1u << 8) | 6u) &&
+          i9.access_width == 8 && i9.access_count == 1);
 }
 
 int main()
