@@ -320,6 +320,34 @@ static void excl_invalidate_peers(uint64_t addr, uint32_t size);
 
 static int gxf_msr_vreg(uint32_t reg, bool *read_only);
 
+namespace {
+/* AppleVirtVReg positions the engine models, in apple_virt_hvc.h enum order. */
+enum : unsigned {
+    kVregSprrConfig = 0,
+    kVregGxfConfig = 1,
+    kVregSprrMask = 5, /* S3_6_C15_C3_1: SPRR mask, MSR-programmed on the in-band path */
+    kVregSprrStatus = 6,
+    kVregSprrConfigEl1 = 7, /* S3_6_C15_C1_0 in the SPRR view: NOT the GXF status word */
+    kVregGxfStatus = 2,
+    kVregGxfEnter = 3,
+    kVregGxfAbort = 4,
+    kVregAspsrGl11 = 9,
+    kVregSpGl11 = 10,
+    kVregTpidrGl11 = 11,
+    kVregVbarGl11 = 12,
+    kVregSpsrGl11 = 13,
+    kVregEsrGl11 = 14,
+    kVregElrGl11 = 15,
+    kVregFarGl11 = 16,
+    kVregTtbr0El1 = 17,
+    kVregTtbr1El1 = 18,
+    kVregTcrEl1 = 19,
+    kVregSctlrEl1 = 20,
+    kVregSpEl1 = 21,
+    kVregLimit = 32,
+};
+} // namespace
+
 struct P2Engine::Impl {
     const HostOps *host = nullptr;
     /* Back-pointer to the public object, so interpreter trampolines can bind the process-wide
@@ -642,7 +670,13 @@ struct P2Engine::Impl {
      * execute() that a hypercall moved the PC and the decode increment must not undo it. */
     uint64_t gxf_regs[32] = {};
     bool guarded = false;
+    /* gxf_status_el[0] & 1: the vCPU is in GL0 (TXM) rather than the unguarded EL0 world.
+     * TCG keeps this separate from gxf_status_el[1] because an ERET from GL1 to EL0 is what
+     * enters GL0 (target/arm/tcg/helper-a64.c:743-749). */
+    bool guarded_el0 = false;
     bool pc_override = false;
+
+    bool current_guarded() const { return current_el() == 0 ? guarded_el0 : guarded; }
     uint8_t hypercall_seen[512] = {};
     struct GxfSaved {
         uint64_t sctlr = 0;
@@ -2283,15 +2317,22 @@ struct P2Engine::Impl {
 
     void save_active_sp()
     {
-        if (uses_sp_elx())
-            sp_el1 = regs->sp;
-        else
+        if (uses_sp_elx()) {
+            if (guarded)
+                gxf_regs[kVregSpGl11] = regs->sp;
+            else
+                sp_el1 = regs->sp;
+        } else {
             sp_el0 = regs->sp;
+        }
     }
 
     void load_active_sp()
     {
-        regs->sp = uses_sp_elx() ? sp_el1 : sp_el0;
+        if (uses_sp_elx() && guarded)
+            regs->sp = gxf_regs[kVregSpGl11];
+        else
+            regs->sp = uses_sp_elx() ? sp_el1 : sp_el0;
     }
 
     /* Common architectural exception entry: save ELR/SPSR, mask DAIF, switch to EL1h and
@@ -2595,16 +2636,34 @@ struct P2Engine::Impl {
                 }
             }
         }
+        /* M1.22: an exception taken in the guarded world (GL1 or GL0) is delivered through
+         * VBAR_GL1 with the GL register bank, and it enters GL1 (TCG helper.c
+         * arm_is_guarded path).  The unguarded EL1 bank must not be touched. */
+        const bool to_guarded = current_guarded();
         save_active_sp();
         elr_src_why = "exc";
         elr_src_pc = trap_pc;
         elr_src_val = trap_pc;
-        elr = trap_pc;
-        spsr = pack_spsr();
-        esr = (static_cast<uint64_t>(ec) << 26) | (1ULL << 25) |
-              (static_cast<uint64_t>(iss) & 0x1ffffffu);
-        if (set_far)
-            far = fault_addr;
+        const uint32_t packed_spsr = pack_spsr();
+        const uint64_t packed_esr = (static_cast<uint64_t>(ec) << 26) | (1ULL << 25) |
+                                    (static_cast<uint64_t>(iss) & 0x1ffffffu);
+        if (to_guarded) {
+            gxf_regs[kVregElrGl11] = trap_pc;
+            gxf_regs[kVregSpsrGl11] = packed_spsr;
+            gxf_regs[kVregEsrGl11] = packed_esr;
+            if (set_far)
+                gxf_regs[kVregFarGl11] = fault_addr;
+            guarded = true;
+            gxf_regs[kVregGxfStatus] |= 1ull;
+        } else {
+            elr = trap_pc;
+            spsr = packed_spsr;
+            esr = packed_esr;
+            if (set_far)
+                far = fault_addr;
+            guarded = false;
+            gxf_regs[kVregGxfStatus] &= ~1ull;
+        }
         const uint64_t offset = from_el == 0 ? 0x400 : (from_spx ? 0x200 : 0x000);
         if (getenv("XLT_P2_EXC"))
             fprintf(
@@ -2622,7 +2681,8 @@ struct P2Engine::Impl {
         if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
             pstate |= kPstatePan;
         load_active_sp();
-        regs->pc = (vbar & ~0x7ffULL) + offset;
+        const uint64_t vec = to_guarded ? gxf_regs[kVregVbarGl11] : vbar;
+        regs->pc = (vec & ~0x7ffULL) + offset;
         has_exception = true;
         in_exception = true;
     }
@@ -2682,7 +2742,8 @@ struct P2Engine::Impl {
             group = kVectorGroupLowerA64;
         else if (!from_spx)
             group = kVectorGroupSameElSp0;
-        return (vbar & ~0x7ffULL) + base + group;
+        const uint64_t vec = current_guarded() ? gxf_regs[kVregVbarGl11] : vbar;
+        return (vec & ~0x7ffULL) + base + group;
     }
 
     /* Shared IRQ/FIQ entry: park the interrupted PC/PSTATE in ELR_EL1/SPSR_EL1, enter EL1h
@@ -2692,11 +2753,22 @@ struct P2Engine::Impl {
      * cannot drift apart. */
     uint64_t enter_irq_exception(bool fiq, unsigned from_el)
     {
-        spsr = pack_spsr();
+        const bool to_guarded = current_guarded();
+        const uint32_t packed_spsr = pack_spsr();
         elr_src_why = "irq";
         elr_src_pc = regs->pc;
         elr_src_val = regs->pc;
-        elr = regs->pc;
+        if (to_guarded) {
+            gxf_regs[kVregSpsrGl11] = packed_spsr;
+            gxf_regs[kVregElrGl11] = regs->pc;
+            guarded = true;
+            gxf_regs[kVregGxfStatus] |= 1ull;
+        } else {
+            spsr = packed_spsr;
+            elr = regs->pc;
+            guarded = false;
+            gxf_regs[kVregGxfStatus] &= ~1ull;
+        }
         const uint32_t old_pstate = pstate;
         if (from_el == 0) {
             save_active_sp();
@@ -3130,7 +3202,13 @@ struct P2Engine::Impl {
     bool execute(const Insn &insn, bool *pc_written);
     void eret()
     {
-        const uint32_t saved = static_cast<uint32_t>(spsr);
+        /* M1.22: in the guarded world ERET reads ELR_GL1/SPSR_GL1 and may switch between
+         * GL1 and GL0 (TCG trans_ERET/exception_return).  The unguarded EL1 pair stays
+         * untouched while guarded, which is why iLLB's `msr elr_el1, xzr` cannot reach it. */
+        const bool from_guarded = guarded;
+        const uint64_t ret_elr = from_guarded ? gxf_regs[kVregElrGl11] : elr;
+        const uint32_t saved =
+            static_cast<uint32_t>(from_guarded ? gxf_regs[kVregSpsrGl11] : spsr);
         const unsigned cur_el = current_el();
         const unsigned target_el = (saved >> 2) & 3u;
         if (std::getenv("XLT_ERET_LOG") != nullptr || exc_trace()) {
@@ -3138,10 +3216,10 @@ struct P2Engine::Impl {
             std::fprintf(stderr,
                          "xlt: ERET #%llu elr=%016llx spsr=%08x cur_el=%u target_el=%u "
                          "sp_el0=%016llx sp_el1=%016llx pstate=%03x\n",
-                         eret_no++, (unsigned long long)elr, saved, cur_el, target_el,
+                         eret_no++, (unsigned long long)ret_elr, saved, cur_el, target_el,
                          (unsigned long long)sp_el0, (unsigned long long)sp_el1, (unsigned)pstate);
         }
-        if (elr == 0) {
+        if (ret_elr == 0) {
             dump_pc_ring("eret0", 0, regs->pc);
             dump_eret0_trace();
         }
@@ -3163,20 +3241,28 @@ struct P2Engine::Impl {
                              (unsigned long long)svc_trace_ttbr0);
                 svc_trace_pending = false;
             }
-            regs->pc = elr;
+            regs->pc = ret_elr;
             in_exception = false;
             return;
         }
         /* The interrupted bank was saved at exception entry.  Do NOT save the
          * handler's current SP here: that would overwrite the interrupted
          * SP_EL1 with the handler frame and ERET would return on a corrupt
-         * stack. */
+         * stack.  A guarded ERET leaves GL1, so the GL1 stack bank is saved
+         * before the world changes (TCG aarch64_save_sp before restore_sp). */
+        if (from_guarded)
+            save_active_sp();
         pstate = saved & kPstateMask;
         regs->nzcv = saved & 0xf0000000u;
+        /* ERET from GL1 to EL0 enters GL0 and ERET from GL0 leaves it; TCG tracks this in
+         * gxf_status_el[0] (helper-a64.c:743-749). */
+        if (target_el == 0)
+            guarded_el0 = from_guarded;
         /* EL1t resumes on SP_EL0, so its saved user bank must be reloaded.
-         * EL1h resumes on the same SP_EL1 that the handler epilogue restored. */
+         * EL1h resumes on the same SP_EL1 that the handler epilogue restored.
+         * Guarded returns reload SP_GL1 instead of SP_EL1. */
         if (target_el == 0 || (target_el == 1 && (saved & 1u) == 0))
-            regs->sp = sp_el0;
+            load_active_sp();
         if (svc_trace_pending && svc_trace) {
             std::fprintf(stderr,
                          "xlt: SVC-RET svc=0x%llx x0_in=0x%llx x0_out=0x%llx spsr=0x%llx C=%d "
@@ -3188,7 +3274,7 @@ struct P2Engine::Impl {
                          (unsigned long long)svc_trace_ttbr0);
             svc_trace_pending = false;
         }
-        regs->pc = elr;
+        regs->pc = ret_elr;
         in_exception = false;
     }
 
@@ -3354,7 +3440,7 @@ struct P2Engine::Impl {
             *value = tpidr_el0;
             return true;
         case 0xe208:
-            *value = uses_sp_elx() ? regs->sp : sp_el1;
+            *value = (!guarded && uses_sp_elx()) ? regs->sp : sp_el1;
             return true;
         case 0xc212:
             *value = static_cast<uint64_t>(current_el()) << 2;
@@ -3697,7 +3783,7 @@ struct P2Engine::Impl {
             return true;
         case 0xe208:
             sp_el1 = value;
-            if (uses_sp_elx())
+            if (!guarded && uses_sp_elx())
                 regs->sp = value;
             return true;
         case 0xda11:
@@ -3812,10 +3898,14 @@ struct P2Engine::Impl {
     void sp_write(uint64_t value)
     {
         regs->sp = value;
-        if (uses_sp_elx())
-            sp_el1 = value;
-        else
+        if (uses_sp_elx()) {
+            if (guarded)
+                gxf_regs[kVregSpGl11] = value;
+            else
+                sp_el1 = value;
+        } else {
             sp_el0 = value;
+        }
     }
 
     bool pstate_write(uint32_t code, uint64_t immediate)
@@ -4013,7 +4103,9 @@ struct P2Engine::Impl {
             at_block_start = insn.is_branch || insn.is_call || insn.is_return ||
                              insn.opcode == Opcode::kEret || insn.opcode == Opcode::kSvc ||
                              insn.opcode == Opcode::kHvc || insn.opcode == Opcode::kSmc ||
-                             insn.opcode == Opcode::kHlt || insn.opcode == Opcode::kBrk;
+                             insn.opcode == Opcode::kHlt || insn.opcode == Opcode::kBrk ||
+                             insn.opcode == Opcode::kGxfEnter ||
+                             insn.opcode == Opcode::kGxfExit;
             if (wait_yield) {
                 wait_yield = false;
                 if (!external_gic())
@@ -4862,31 +4954,6 @@ enum : uint32_t {
     kAppleHvcIrqLower = 0x1343u,
 };
 
-/* AppleVirtVReg positions the engine models, in apple_virt_hvc.h enum order. */
-enum : unsigned {
-    kVregSprrConfig = 0,
-    kVregGxfConfig = 1,
-    kVregSprrMask = 5, /* S3_6_C15_C3_1: SPRR mask, MSR-programmed on the in-band path */
-    kVregSprrStatus = 6,
-    kVregSprrConfigEl1 = 7, /* S3_6_C15_C1_0 in the SPRR view: NOT the GXF status word */
-    kVregGxfStatus = 2,
-    kVregGxfEnter = 3,
-    kVregGxfAbort = 4,
-    kVregAspsrGl11 = 9,
-    kVregSpGl11 = 10,
-    kVregTpidrGl11 = 11,
-    kVregVbarGl11 = 12,
-    kVregSpsrGl11 = 13,
-    kVregEsrGl11 = 14,
-    kVregElrGl11 = 15,
-    kVregFarGl11 = 16,
-    kVregTtbr0El1 = 17,
-    kVregTtbr1El1 = 18,
-    kVregTcrEl1 = 19,
-    kVregSctlrEl1 = 20,
-    kVregSpEl1 = 21,
-    kVregLimit = 32,
-};
 
 } // namespace
 
@@ -5146,15 +5213,18 @@ bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
      * reads exactly this value, so a zero-initialised status word spins forever. */
     if (guarded || ((pstate >> 2) & 3u) != 1u)
         return false; /* UNDEF: GENTER is only valid at EL1 in the unguarded world */
-    gxf_regs[kVregSpGl11] = regs->sp;         /* GENTER records the entry SP */
+    /* The guarded world keeps its own stack bank (SP_GL1); the unguarded SP_EL1 must be
+     * preserved across the switch (TCG aarch64_save_sp before aarch64_restore_sp). */
+    save_active_sp();
     gxf_regs[9 /* kVregAspsrGl11 */] &= ~1ull;        /* the guarded world starts unguarded-on-exit */
     gxf_regs[kVregElrGl11] = regs->pc + 4;
-    gxf_regs[kVregSpsrGl11] = pstate;
+    gxf_regs[kVregSpsrGl11] = pack_spsr();    /* keeps NZCV for the matching GEXIT */
     gxf_regs[kVregEsrGl11] = 0xfe010000ull | tag;
     gxf_regs[kVregGxfStatus] |= 1ull;
     pstate = 0x3c5u; /* EL1h, DAIF masked */
     guarded = true;
     generation++;
+    load_active_sp();                   /* GL1 runs on SP_GL1 (zero until the guest sets it) */
     regs->pc = gxf_regs[kVregGxfEnter]; /* TCG does not check for zero: PC becomes 0 */
     return true;
 }
@@ -5163,12 +5233,16 @@ bool P2Engine::Impl::gxf_gexit_inband()
 {
     if (!guarded)
         return false; /* UNDEF: GEXIT is only valid in the guarded world */
+    save_active_sp();                    /* keep the GL1 stack bank before leaving it */
     gxf_regs[kVregGxfStatus] =
         (gxf_regs[kVregGxfStatus] & ~1ull) | (gxf_regs[9 /* kVregAspsrGl11 */] & 1ull);
-    pstate = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
+    const uint32_t saved = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
+    pstate = saved & kPstateMask;
+    regs->nzcv = saved & 0xf0000000u;
     regs->pc = gxf_regs[kVregElrGl11];
     guarded = (gxf_regs[kVregGxfStatus] & 1ull) != 0;
     generation++;
+    load_active_sp();                    /* back on SP_EL1/SP_EL0 */
     return true;
 }
 
@@ -5337,6 +5411,8 @@ void P2Engine::reset_for_cpu_on()
     s.spsr = 0;
     s.sp_el0 = 0;
     s.sp_el1 = 0;
+    s.guarded = false;
+    s.guarded_el0 = false;
     s.tpidr_el0 = 0;
     s.tpidrro_el0 = 0;
     s.tpidr_el1 = 0;

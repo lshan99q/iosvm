@@ -229,7 +229,7 @@ void test_enter_saves_sp_gl1()
     f.put32(kCode + 0x00, kMovzX0Hi);
     f.put32(kCode + 0x04, kMovSpX0);
     f.put32(kCode + 0x08, genter(0));
-    f.put32(kEnter + 0x00, kGexit);
+    f.put32(kEnter + 0x00, kHlt); /* stop inside the guarded world */
     engine.activate();
     CHECK(engine.sysreg_write(kMsrGxfEnter, kEnter));
     regs.pc = kCode;
@@ -237,8 +237,54 @@ void test_enter_saves_sp_gl1()
     std::string err;
     CHECK(engine.run(10, &executed, &err) == 0);
     uint64_t v = 0;
-    CHECK(engine.sysreg_read(kMsrSpGl1, &v));
+    /* TCG keeps SP_GL1 and SP_EL1 apart: GENTER preserves the unguarded stack in SP_EL1
+     * and enters GL1 on its own bank, which is still zero on the first entry. */
+    CHECK(engine.sysreg_read(0xe208, &v));
     CHECK(v == 0x40090000ULL);
+    CHECK(engine.sysreg_read(kMsrSpGl1, &v));
+    CHECK(v == 0x0ULL);
+    CHECK(regs.sp == 0);
+}
+
+/* M1.22: SPTM hands control to TXM with `eret` from GL1 (ELR_GL1/SPSR_GL1 = 0x13c0), and
+ * TXM's first SVC from GL0 must come back through VBAR_GL1.  This is the exact round trip
+ * that used to read the stale unguarded ELR_EL1 (= 0) and jump to PC 0. */
+void test_guarded_eret_to_gl0_and_svc_back()
+{
+    Fixture f;
+    CpuRegs regs{};
+    P2Engine engine(&f.ops, &regs);
+    engine.activate();
+    CHECK(engine.sysreg_write(0xc600, kVec)); /* VBAR_EL1 (unguarded world) */
+    CHECK(engine.sysreg_write(kMsrGxfEnter, kEnter));
+    constexpr uint32_t kEret = 0xd69f03e0u;
+    constexpr uint32_t kSvc0 = 0xd4000001u;
+    constexpr uint64_t kEl0 = kRamBase + 0x30000ULL;
+    f.put32(kCode + 0x00, genter(3));
+    f.put32(kCode + 0x04, kHlt);
+    f.put32(kEnter + 0x00, kHlt);  /* GL1 landing pad */
+    f.put32(kEnter + 0x04, kEret); /* GL1 -> GL0 */
+    f.put32(kEl0 + 0x00, kSvc0);   /* first GL0 syscall */
+    f.put32(kVec + 0x400, kHlt);   /* GL0's SVC vectors through VBAR_GL1 + 0x400 */
+
+    uint64_t executed = 0;
+    std::string err;
+    regs.pc = kCode;
+    CHECK(engine.run(6, &executed, &err) == 0);
+    CHECK(regs.halted); /* inside GL1 */
+
+    /* Program the GL1 exit frame exactly like SPTM 0x98d14..0x98d8c. */
+    CHECK(engine.sysreg_write(kMsrVbarGl1, kVec));
+    CHECK(engine.sysreg_write(kMsrElrGl1, kEl0));
+    CHECK(engine.sysreg_write(kMsrSpsrGl1, 0x13c0u)); /* EL0t, DAIF masked */
+
+    regs.pc = kEnter + 0x04;
+    regs.halted = 0;
+    /* The eret reads ELR_GL1 (not the zeroed ELR_EL1), lands at kEl0 in GL0 and the SVC it
+     * finds there is delivered through VBAR_GL1 + 0x400 -- the EL0 vector group, which only
+     * matches if the return really entered GL0. */
+    CHECK(engine.run(6, &executed, &err) == 0);
+    CHECK(regs.pc == kVec + 0x400 || regs.pc == kVec + 0x400 + 4);
 }
 
 /* GENTER at EL0 and GENTER while guarded are UNDEF; both go through the guest vector. */
@@ -257,13 +303,23 @@ void test_undefined_cases()
     uint64_t executed2 = 0;
     std::string err2;
 
-    /* Guarded GENTER -> undefined from EL1 (vector 0x200). */
-    f.put32(kEnter + 0x00, genter(2)); /* second GENTER while already guarded */
-    f.put32(kEnter + 0x04, kHlt);
+    /* Phase 1: enter the guarded world and stop there. */
+    f.put32(kEnter + 0x00, kHlt);
     regs = CpuRegs{};
     regs.pc = kCode;
     CHECK(engine.run(6, &executed2, &err2) == 0);
     CHECK(regs.halted);
+
+    /* The guarded world vectors through VBAR_GL1, which can only be programmed from inside
+     * GL1 (SPTM does exactly this at 0xa3838). */
+    CHECK(engine.sysreg_write(kMsrVbarGl1, kVec));
+
+    /* Phase 2: a second GENTER while already guarded is UNDEF from EL1. */
+    f.put32(kEnter + 0x00, genter(2));
+    f.put32(kEnter + 0x04, kHlt);
+    regs.pc = kEnter;
+    regs.halted = 0;
+    CHECK(engine.run(6, &executed2, &err2) == 0);
     CHECK(regs.pc == kVec + 0x200 || regs.pc == kVec + 0x200 + 4);
 
     /* GEXIT while unguarded -> undefined from EL1.  A fresh engine: the previous case left
@@ -290,6 +346,7 @@ int main()
     test_enter_exit_round_trip();
     test_enter_saves_sp_gl1();
     test_undefined_cases();
+    test_guarded_eret_to_gl0_and_svc_back();
 
     std::printf("p2_gxf_inband_test: %s (%d checks, %d failures)\n",
                 g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);

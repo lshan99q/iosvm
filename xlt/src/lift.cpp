@@ -1871,8 +1871,13 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
     case Opcode::kGxfEnter:
     case Opcode::kGxfExit:
-        /* M1.22: in-band GXF switches the exception world; let the tier-0 interpreter do it
-         * (it is a handful of times per boot) instead of emitting a world switch. */
+        /* M1.22: in-band GXF switches the exception world.  `return false` here means "not a
+         * block terminator, emit nothing and keep lifting", which silently compiled GENTER and
+         * GEXIT to NOPs in any hot block -- hand the instruction back to P2 instead. */
+        if (r.jit_mmu) {
+            emitFallbackToP2(r, pc);
+            return true;
+        }
         return false;
     case Opcode::kHvc:
     case Opcode::kSmc: {
