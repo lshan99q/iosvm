@@ -5794,7 +5794,10 @@ void P2Engine::inject_sgi(unsigned intid)
 void P2Engine::reset_for_cpu_on()
 {
     Impl &s = *impl_;
-    s.sctlr = 0;
+    /* SCTLR_EL1 resets to 0x30d00800 (RES1 bits set, MMU and caches off), not zero: a guest
+     * that reads SCTLR before programming it (the accel UNDEF smoke does) must see the
+     * architectural reset value, as TCG's arm_cpu_reset_hold() leaves it. */
+    s.sctlr = 0x30d00800ULL;
     s.ttbr0 = 0;
     s.ttbr1 = 0;
     s.tcr = 0;
