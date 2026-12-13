@@ -169,15 +169,17 @@ RunResult run_guest(uint64_t x0_value)
     return r;
 }
 
-/* A non-PSCI HVC #0 is undefined: the guest's own vector runs and the conduit is not called. */
-void test_non_psci_hvc_takes_undef()
+/* An Apple impdef HVC #0 (x0 = 0xc10000f0) is not a PSCI function: the conduit answers
+ * NOT_SUPPORTED and the guest resumes after the instruction.  Taking the architectural
+ * UNDEF here (37f9ae7) made iBoot2 run its vector and stop at 2288 bytes, while the resume
+ * path carried it past the 'iBoot Stage 2 version:' milestone. */
+void test_non_psci_hvc_resumes()
 {
     const RunResult r = run_guest(0xc10000f0ULL);
     CHECK(r.rc == 0);
-    CHECK(r.hvc_calls == 1);          /* consulted, but it answered NOT_SUPPORTED */
-    CHECK(r.marker == 0xbeef);        /* the vector ran */
-    CHECK(((r.esr >> 26) & 0x3f) == 0); /* EC: unknown/UNDEF */
-    CHECK(r.elr == kCode + 0x34); /* ELR_EL1 = the HVC instruction */
+    CHECK(r.hvc_calls == 1);   /* consulted */
+    CHECK(r.marker == 0xdead); /* resumed at the instruction after the HVC */
+    CHECK(r.esr == 0);         /* no exception was taken */
 }
 
 /* A real PSCI call still goes to the host conduit and resumes after the HVC. */
@@ -193,7 +195,7 @@ void test_psci_call_reaches_conduit()
 
 int main()
 {
-    test_non_psci_hvc_takes_undef();
+    test_non_psci_hvc_resumes();
     test_psci_call_reaches_conduit();
     if (g_failures != 0) {
         std::fprintf(stderr, "p2_hvc_undef_test: %d check(s) failed\n", g_failures);

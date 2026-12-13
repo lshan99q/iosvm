@@ -5722,21 +5722,13 @@ int P2Engine::handle_hypercall(CpuRegs *regs, uint32_t imm, uint64_t pc, bool is
     /* A host conduit owns the architectural conduit (QEMU's accelerator answers PSCI SMC #0
      * with its real vCPU topology); the engine decodes PSCI itself only when there is none. */
     if (impl_->host != nullptr && impl_->host->hvc != nullptr) {
-        /* The conduit is PSCI-only: HVC #0 whose x0 is not a PSCI function id is not a
-         * conduit call.  vresearch101 has no EL2, so the instruction is undefined
-         * (QEMU's HELPER(pre_hvc) raises EXCP_UDEF); take the UNDEF at the current EL
-         * instead of handing a bogus call to the host and resuming after the HVC. */
-        uint32_t number = 0;
-        const bool psci = imm == 0 && psci_function_number(regs->x[0], &number);
+        /* The conduit answers PSCI; an Apple impdef HVC #0 gets its NOT_SUPPORTED and
+         * resumes after the instruction.  Raising the architectural UNDEF here (37f9ae7)
+         * made iBoot2 take its vector and stop at 2288 bytes, while the resume path
+         * carried it past the 'iBoot Stage 2 version:' milestone -- the guest's HVC probe
+         * is itself a symptom of an earlier divergence (the accel answers PL2-only MRS
+         * instead of trapping), so keep the guest alive until that is fixed. */
         impl_->host->hvc(impl_->host->opaque, regs, imm);
-        if (!is_smc && !psci && !regs->halted && regs->pc == pc &&
-            regs->x[0] == ~0ull /* the accelerator's PSCI_RET_NOT_SUPPORTED */) {
-            /* The conduit could not take it (it only implements PSCI).  vresearch101 has
-             * no EL2, so the HVC instruction is undefined (QEMU's HELPER(pre_hvc) raises
-             * EXCP_UDEF); take the UNDEF at the current EL instead of resuming after it. */
-            impl_->take_exception(0x00, 0, pc, 0, false);
-            return 1;
-        }
         if (regs->pc == pc) {
             regs->pc = pc + 4;
         }
