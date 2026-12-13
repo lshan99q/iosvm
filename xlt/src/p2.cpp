@@ -2697,6 +2697,50 @@ struct P2Engine::Impl {
         std::fprintf(stderr, "\n");
     }
 
+    /* XLT_INSN_TRACE_LINK=<link_lo>:<link_hi>: exact kernel-text window in the kernelcache's
+     * link space (__TEXT vm 0xfffffe0007004000 == link 0).  The runtime address is
+     * link + slide, with slide = kernel_anchor_ - kKernelEntryLink; kernel_anchor_ is the
+     * first pc >= 0xfffffe0000000000 (the kernel entry).  Unlike the low-14-bit window this
+     * cannot collide with unrelated kernel functions. */
+    static constexpr uint64_t kKernelEntryLink = 0xfffffe000951c000ull;
+    bool in_insn_trace_window(uint64_t pc) const
+    {
+        static const uint64_t link_lo = [] {
+            const char *e = std::getenv("XLT_INSN_TRACE_LINK");
+            if (e == nullptr) return 0ull;
+            return std::strtoull(e, nullptr, 0);
+        }();
+        static const uint64_t link_hi = [] {
+            const char *e = std::getenv("XLT_INSN_TRACE_LINK");
+            if (e == nullptr) return 0ull;
+            const char *c = std::strchr(e, ':');
+            return c != nullptr ? std::strtoull(c + 1, nullptr, 0) : 0ull;
+        }();
+        if (link_hi > link_lo) {
+            if (kernel_anchor_ == 0) {
+                return false;
+            }
+            const uint64_t slide = kernel_anchor_ - kKernelEntryLink;
+            const uint64_t link = pc - slide;
+            return link >= link_lo && link < link_hi;
+        }
+        static const uint64_t off_lo = [] {
+            const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+            return e != nullptr ? (std::strtoull(e, nullptr, 0) & 0x3fffull) : 0ull;
+        }();
+        static const uint64_t off_hi = [] {
+            const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+            if (e == nullptr) return 0ull;
+            const char *c = std::strchr(e, ':');
+            return c != nullptr ? (std::strtoull(c + 1, nullptr, 0) & 0x3fffull) : 0ull;
+        }();
+        if (off_hi == 0) {
+            return false;
+        }
+        const uint64_t page_off = pc & 0x3fffull;
+        return page_off >= off_lo && page_off < off_hi;
+    }
+
     void note_dispatch(uint64_t pc, uint64_t next)
     {
         if (next != 0 && (next >= 0xfffffe0000000000ULL || pc == 0xaca000e4ULL) &&
@@ -4923,33 +4967,14 @@ struct P2Engine::Impl {
          * local build): the window is compared on the low 14 bits (pc & 0x3fff), so a window
          * must stay inside one 16K page.  Prints the full pc plus the architectural state the
          * FIPS POST failure needs (el/sp/lr/x0..x3). */
-        {
-            static const bool off_trace_on = [] {
-                const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
-                return e != nullptr && e[0] != '\0';
-            }();
-            static const uint64_t off_lo = [] {
-                const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
-                return e != nullptr ? (std::strtoull(e, nullptr, 0) & 0x3fffull) : 0ull;
-            }();
-            static const uint64_t off_hi = [] {
-                const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
-                if (e == nullptr) return 0ull;
-                const char *c = std::strchr(e, ':');
-                return c != nullptr ? (std::strtoull(c + 1, nullptr, 0) & 0x3fffull) : 0ull;
-            }();
-            if (off_trace_on && off_hi != 0) {
-                const uint64_t page_off = cur_pc & 0x3fffull;
-                if (page_off >= off_lo && page_off < off_hi && insn_trace_hits < 400000u) {
-                    std::fprintf(stderr,
-                                 "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
-                                 "x0=%llx x1=%llx x2=%llx x3=%llx\n",
-                                 (unsigned long long)cur_pc, word, current_el(),
-                                 (unsigned long long)regs->sp, (unsigned long long)regs->x[30],
-                                 (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
-                                 (unsigned long long)regs->x[2], (unsigned long long)regs->x[3]);
-                }
-            }
+        if (in_insn_trace_window(cur_pc) && insn_trace_hits < 400000u) {
+            std::fprintf(stderr,
+                         "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
+                         "x0=%llx x1=%llx x2=%llx x3=%llx\n",
+                         (unsigned long long)cur_pc, word, current_el(),
+                         (unsigned long long)regs->sp, (unsigned long long)regs->x[30],
+                         (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                         (unsigned long long)regs->x[2], (unsigned long long)regs->x[3]);
         }
         /* XLT_INSN_TRACE_PC=<pc>: instruction-level counterpart of XLT_PA_LOG_PC.  The JIT
          * dispatcher only sees block starts, so a stale-looking instruction that executes
@@ -6217,6 +6242,9 @@ JitExitReason P2Engine::exit_reason() const
 void P2Engine::note_block_pc(uint64_t pc)
 {
     impl_->note_block_pc(pc);
+    if (impl_->kernel_anchor_ == 0 && pc >= 0xfffffe0000000000ull) {
+        impl_->kernel_anchor_ = pc;
+    }
 }
 
 void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
