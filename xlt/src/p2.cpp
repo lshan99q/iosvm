@@ -7012,6 +7012,51 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                                   static_cast<uint32_t>(fpcr)));
             return true;
         }
+        if (insn.vec_lanes) {
+            /* Whole-vector SIMD 2-reg misc: fabs/fneg are bit ops on every lane;
+             * fsqrt/frint run the scalar helper once per lane. */
+            const bool dbl = op(insn, 0).vec_width == 8;
+            auto &src = regs->v[op(insn, 1).vec];
+            auto &v = regs->v[op(insn, 0).vec];
+            if (insn.opcode == Opcode::kFabs || insn.opcode == Opcode::kFneg) {
+                const uint64_t mask = dbl ? 0x8000000000000000ULL : 0x8000000080000000ULL;
+                v.lo = src.lo;
+                v.hi = src.hi;
+                if (insn.opcode == Opcode::kFneg) {
+                    v.lo ^= mask;
+                    v.hi ^= mask;
+                } else {
+                    v.lo &= ~mask;
+                    v.hi &= ~mask;
+                }
+            } else {
+                const bool round = insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrintx;
+                const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
+                                     : insn.opcode == Opcode::kFrintn ? 1
+                                     : insn.opcode == Opcode::kFrintp ? 2
+                                     : insn.opcode == Opcode::kFrintm ? 3
+                                     : insn.opcode == Opcode::kFrintz ? 4
+                                                                      : 5;
+                auto lane = [&](uint64_t x, bool wide) -> uint64_t {
+                    if (round)
+                        return xlt_fp_round(rop, x, wide ? 1u : 0u, static_cast<uint32_t>(fpcr));
+                    return xlt_fp_unary(6, x, wide ? 1u : 0u, static_cast<uint32_t>(fpcr));
+                };
+                if (dbl) {
+                    v.lo = lane(src.lo, true);
+                    v.hi = lane(src.hi, true);
+                } else {
+                    const uint64_t m32 = 0xffffffffULL;
+                    auto two = [&](uint64_t x) -> uint64_t {
+                        return (lane(x & m32, false) & m32) |
+                               ((lane((x >> 32) & m32, false) & m32) << 32);
+                    };
+                    v.lo = two(src.lo);
+                    v.hi = two(src.hi);
+                }
+            }
+            return true;
+        }
         uint32_t fop = insn.opcode == Opcode::kFabs ? 4 : insn.opcode == Opcode::kFneg ? 5 : 6;
         write_fp(op(insn, 0), xlt_fp_unary(fop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
                                            static_cast<uint32_t>(fpcr)));

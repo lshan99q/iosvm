@@ -2737,6 +2737,56 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                              : insn.opcode == Opcode::kFmax  ? 8
                              : insn.opcode == Opcode::kFminnm ? 9
                                                               : 10;
+        if (insn.vec_lanes) {
+            /* Whole-vector SIMD 2-reg misc: fabs/fneg are bit operations on every lane;
+             * fsqrt/frint run the scalar helper once per lane. */
+            const bool dbl = insn.operands[0].vec_width == 8;
+            Value *lo = getVlo(r, insn.operands[1].vec);
+            Value *hi = getVhi(r, insn.operands[1].vec);
+            if (insn.opcode == Opcode::kFabs || insn.opcode == Opcode::kFneg) {
+                const uint64_t mask = dbl ? 0x8000000000000000ULL : 0x8000000080000000ULL;
+                if (insn.opcode == Opcode::kFneg) {
+                    lo = r.B.CreateXor(lo, c64(r, mask));
+                    hi = r.B.CreateXor(hi, c64(r, mask));
+                } else {
+                    lo = r.B.CreateAnd(lo, c64(r, ~mask));
+                    hi = r.B.CreateAnd(hi, c64(r, ~mask));
+                }
+            } else {
+                const bool round = insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrintx;
+                const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
+                                     : insn.opcode == Opcode::kFrintn ? 1
+                                     : insn.opcode == Opcode::kFrintp ? 2
+                                     : insn.opcode == Opcode::kFrintm ? 3
+                                     : insn.opcode == Opcode::kFrintz ? 4
+                                                                      : 5;
+                Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+                Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20)});
+                Function *f = round ? declFn(r, "xlt_fp_round", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)})
+                                    : declFn(r, "xlt_fp_unary", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
+                auto lane = [&](Value *x, bool wide) -> Value * {
+                    const uint32_t op0 = round ? rop : 6; /* 6 = fsqrt */
+                    return b.CreateCall(f, {c32(r, op0), x, c32(r, wide ? 1 : 0), b.CreateTrunc(fpcr, i32T(r))});
+                };
+                if (dbl) {
+                    lo = lane(lo, true);
+                    hi = lane(hi, true);
+                } else {
+                    const uint64_t m32 = 0xffffffffULL;
+                    auto two = [&](Value *x) -> Value * {
+                        Value *l0 = r.B.CreateAnd(x, c64(r, m32));
+                        Value *l1 = r.B.CreateLShr(x, c64(r, 32));
+                        Value *r0 = r.B.CreateAnd(lane(l0, false), c64(r, m32));
+                        Value *r1 = r.B.CreateAnd(lane(l1, false), c64(r, m32));
+                        return r.B.CreateOr(r0, r.B.CreateShl(r1, c64(r, 32)));
+                    };
+                    lo = two(lo);
+                    hi = two(hi);
+                }
+            }
+            setVec(r, insn.operands[0].vec, lo, hi);
+            return false;
+        }
         Value *v;
         if (insn.opcode == Opcode::kFrinta || insn.opcode == Opcode::kFrintn ||
             insn.opcode == Opcode::kFrintp || insn.opcode == Opcode::kFrintm ||
