@@ -246,6 +246,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_fp_binary", &xlt_fp_binary);
         add_symbol("xlt_fp_unary", &xlt_fp_unary);
         add_symbol("xlt_vec_int_op", &xlt_vec_int_op);
+        add_symbol("xlt_vec_fp_binop", &xlt_vec_fp_binop);
         add_symbol("xlt_fp_minmax", &xlt_fp_minmax);
         add_symbol("xlt_vec_fp_minmax", &xlt_vec_fp_minmax);
         add_symbol("xlt_vec_cnt", &xlt_vec_cnt);

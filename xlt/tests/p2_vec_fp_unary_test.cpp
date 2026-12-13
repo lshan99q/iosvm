@@ -64,6 +64,14 @@ constexpr uint32_t kUcvtfV2_2D = 0x6e61d862u;  /* ucvtf  v2.2d,  v3.2d  */
 constexpr uint32_t kFcvtzsV4_4S = 0x4ea1b8a4u; /* fcvtzs v4.4s,  v5.4s  */
 constexpr uint32_t kFcvtzuV6_2D = 0x6ee1b8e6u; /* fcvtzu v6.2d,  v7.2d  */
 
+/* Three-same FP arithmetic. */
+constexpr uint32_t kFaddV0_4S = 0x4e22d420u; /* fadd v0.4s, v1.4s, v2.4s */
+constexpr uint32_t kFsubV1_2D = 0x4ee3d441u; /* fsub v1.2d, v2.2d, v3.2d */
+constexpr uint32_t kFmulV0_4S = 0x6e22dc20u; /* fmul v0.4s, v1.4s, v2.4s */
+constexpr uint32_t kFmulV4_2D = 0x6e66dca4u; /* fmul v4.2d, v5.2d, v6.2d */
+constexpr uint32_t kFdivV0_2D = 0x6e62fc20u; /* fdiv v0.2d, v1.2d, v2.2d */
+constexpr uint32_t kFaddV8_4S = 0x4e2ad528u; /* fadd v8.4s, v9.4s, v10.4s */
+
 uint64_t read_mem(void *, uint64_t, unsigned) { return 0; }
 void write_mem(void *, uint64_t, uint64_t, unsigned) {}
 void semihost(void *, CpuRegs *regs) { regs->halted = 1; }
@@ -183,6 +191,25 @@ void test_decode()
     CHECK(!i.unsupported);
     CHECK(i.opcode == Opcode::kFcvtzu);
     CHECK(i.vec_lanes);
+
+    i = at(kFaddV0_4S);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFadd);
+    CHECK(i.vec_lanes);
+    CHECK(i.access_width == 4);
+    i = at(kFsubV1_2D);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFsub);
+    CHECK(i.vec_lanes);
+    CHECK(i.access_width == 8);
+    i = at(kFmulV0_4S);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFmul);
+    CHECK(i.vec_lanes);
+    i = at(kFdivV0_2D);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFdiv);
+    CHECK(i.vec_lanes);
 }
 
 void test_interpreter()
@@ -269,6 +296,56 @@ void test_interpreter()
     CHECK(m.regs.v[6].lo == 2);
     CHECK(m.regs.v[6].hi == 7);
 
+    /* fadd v0.4s, v1.4s, v2.4s: per-lane f32 add. */
+    m.w32(kCode, kFaddV0_4S);
+    m.regs.v[1].lo = 0x3f80000040400000ULL; /* 1.0, 3.0 */
+    m.regs.v[1].hi = 0xbf8000003f800000ULL; /* 1.0, -1.0 */
+    m.regs.v[2].lo = 0x3f8000003f800000ULL; /* 1.0, 1.0 */
+    m.regs.v[2].hi = 0x3f8000003f800000ULL; /* 1.0, 1.0 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0x4000000040800000ULL); /* 4.0, 2.0 */
+    CHECK(m.regs.v[0].hi == 0x0000000040000000ULL); /* 2.0, 0.0 */
+
+    /* fsub v1.2d, v2.2d, v3.2d: 5.0-2.0, 1.0-4.0. */
+    m.w32(kCode, kFsubV1_2D);
+    m.regs.v[2].lo = 0x4014000000000000ULL; /* 5.0 */
+    m.regs.v[2].hi = 0x3ff0000000000000ULL; /* 1.0 */
+    m.regs.v[3].lo = 0x4000000000000000ULL; /* 2.0 */
+    m.regs.v[3].hi = 0x4010000000000000ULL; /* 4.0 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[1].lo == 0x4008000000000000ULL); /* 3.0 */
+    CHECK(m.regs.v[1].hi == 0xc008000000000000ULL); /* -3.0 */
+
+    /* fmul v0.4s, v1.4s, v2.4s: 2.0*3.0, -1.5*2.0, 1.0*0.5, 4.0*0.25. */
+    m.w32(kCode, kFmulV0_4S);
+    m.regs.v[1].lo = 0x400000003fc00000ULL; /* 1.5, 2.0 */
+    m.regs.v[1].hi = 0xc04000003f800000ULL; /* 1.0, -3.0 */
+    m.regs.v[2].lo = 0x3f00000040000000ULL; /* 2.0, 0.5 */
+    m.regs.v[2].hi = 0x3f0000003f000000ULL; /* 0.5, 0.5 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0x3f80000040400000ULL); /* 3.0, 1.0 */
+    CHECK(m.regs.v[0].hi == 0xbfc000003f000000ULL); /* 0.5, -1.5 */
+
+    /* fmul v4.2d, v5.2d, v6.2d: 2.0*4.0, 0.5*8.0. */
+    m.w32(kCode, kFmulV4_2D);
+    m.regs.v[5].lo = 0x4000000000000000ULL; /* 2.0 */
+    m.regs.v[5].hi = 0x3fe0000000000000ULL; /* 0.5 */
+    m.regs.v[6].lo = 0x4010000000000000ULL; /* 4.0 */
+    m.regs.v[6].hi = 0x4020000000000000ULL; /* 8.0 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[4].lo == 0x4020000000000000ULL); /* 8.0 */
+    CHECK(m.regs.v[4].hi == 0x4010000000000000ULL); /* 4.0 */
+
+    /* fdiv v0.2d, v1.2d, v2.2d: 9.0/3.0, 1.0/4.0. */
+    m.w32(kCode, kFdivV0_2D);
+    m.regs.v[1].lo = 0x4022000000000000ULL; /* 9.0 */
+    m.regs.v[1].hi = 0x3ff0000000000000ULL; /* 1.0 */
+    m.regs.v[2].lo = 0x4008000000000000ULL; /* 3.0 */
+    m.regs.v[2].hi = 0x4010000000000000ULL; /* 4.0 */
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0x4008000000000000ULL); /* 3.0 */
+    CHECK(m.regs.v[0].hi == 0x3fd0000000000000ULL); /* 0.25 */
+
     /* fsqrt v4.2d, v5.2d: 4.0 -> 2.0, 9.0 -> 3.0. */
     m.w32(kCode, kFsqrtV4_2D);
     m.regs.v[5].lo = 0x4010000000000000ULL; /* 4.0 */
@@ -308,13 +385,18 @@ void test_jit_parity()
     m2.w32(kCode + 4, kClzV2_4S);
     m2.w32(kCode + 8, kScvtfV0_4S);
     m2.w32(kCode + 12, kFcvtzsV4_4S);
-    m2.w32(kCode + 16, kHlt);
+    m2.w32(kCode + 16, kFaddV8_4S);
+    m2.w32(kCode + 20, kHlt);
     m2.regs.v[1].lo = 0x0000000200000001ULL; /* mvn source */
     m2.regs.v[1].hi = 0ULL;
     m2.regs.v[3].lo = 0x0000000200000001ULL; /* clz source */
     m2.regs.v[3].hi = 0x0000000800000000ULL;
     m2.regs.v[5].lo = 0xbf8000003fc00000ULL; /* fcvtzs source */
     m2.regs.v[5].hi = 0xc08000003f000000ULL;
+    m2.regs.v[9].lo = 0x3f80000040400000ULL; /* fadd source */
+    m2.regs.v[9].hi = 0xbf8000003f800000ULL;
+    m2.regs.v[10].lo = 0x3f8000003f800000ULL;
+    m2.regs.v[10].hi = 0x3f8000003f800000ULL;
     m2.regs.pc = kCode;
     m2.regs.sp = kRamBase + 0x80000;
 
@@ -326,6 +408,8 @@ void test_jit_parity()
     CHECK(m2.regs.v[0].lo == 0x400000003f800000ULL); /* scvtf v0.4s, v1.4s = 1.0, 2.0 */
     CHECK(m2.regs.v[2].lo == 0x0000001e0000001fULL);
     CHECK(m2.regs.v[4].lo == 0xffffffff00000001ULL);
+    CHECK(m2.regs.v[8].lo == 0x4000000040800000ULL); /* fadd v8.4s, v9.4s, v10.4s */
+    CHECK(m2.regs.v[8].hi == 0x0000000040000000ULL);
     CHECK(m2.regs.halted != 0);
     unsetenv("XLT_JIT_THRESHOLD");
 }

@@ -409,6 +409,24 @@ extern "C" void xlt_vec_int_op(uint32_t op, uint32_t eb, uint64_t lo, uint64_t h
     (void)fpcr;
 }
 
+extern "C" void xlt_vec_fp_binop(uint32_t op, uint32_t eb, uint64_t alo, uint64_t ahi, uint64_t blo,
+                                  uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi)
+{
+    const unsigned bits = eb * 8;
+    const unsigned lanes = 64 / bits;
+    const uint64_t m = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    auto one = [&](uint64_t a, uint64_t b) -> uint64_t {
+        return xlt_fp_binary(op, a, b, bits == 64, fpcr) & m;
+    };
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        rl |= one((alo >> (i * bits)) & m, (blo >> (i * bits)) & m) << (i * bits);
+        rh |= one((ahi >> (i * bits)) & m, (bhi >> (i * bits)) & m) << (i * bits);
+    }
+    *dlo = rl;
+    *dhi = rh;
+}
+
 extern "C" uint64_t xlt_fp_fmov_imm(uint64_t imm, uint32_t to_double)
 {
     const double value = bits_to_double(imm);

@@ -6999,6 +6999,19 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kFsub:
     case Opcode::kFmul:
     case Opcode::kFdiv:
+        if (insn.vec_lanes) {
+            const uint32_t op_id = insn.opcode == Opcode::kFadd   ? 0
+                                   : insn.opcode == Opcode::kFsub ? 1
+                                   : insn.opcode == Opcode::kFmul ? 2
+                                                                  : 3;
+            uint64_t dlo, dhi;
+            xlt_vec_fp_binop(op_id, insn.access_width, regs->v[op(insn, 1).vec].lo,
+                             regs->v[op(insn, 1).vec].hi, regs->v[op(insn, 2).vec].lo,
+                             regs->v[op(insn, 2).vec].hi, static_cast<uint32_t>(fpcr), &dlo, &dhi);
+            regs->v[op(insn, 0).vec].lo = dlo;
+            regs->v[op(insn, 0).vec].hi = dhi;
+            return true;
+        }
     case Opcode::kFmin:
     case Opcode::kFmax:
     case Opcode::kFminnm:

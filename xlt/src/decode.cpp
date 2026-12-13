@@ -2769,6 +2769,25 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
+    if ((out.opcode == Opcode::kFadd || out.opcode == Opcode::kFsub ||
+         out.opcode == Opcode::kFmul || out.opcode == Opcode::kFdiv) &&
+        out.operand_count == 3 && out.operands[0].kind == OperandKind::kVec &&
+        out.operands[1].kind == OperandKind::kVec && out.operands[2].kind == OperandKind::kVec) {
+        /* Three-same FP arithmetic: the arrangement (4S/2D) gives the lane size;
+         * the fp16 forms stay unsupported. */
+        const unsigned eb = vec_elem_bytes(out.operands[0].vas);
+        if (eb != 4 && eb != 8) {
+            out.unsupported = true;
+            return out;
+        }
+        out.operands[0].vec_width = static_cast<uint8_t>(eb);
+        out.operands[1].vec_width = static_cast<uint8_t>(eb);
+        out.operands[2].vec_width = static_cast<uint8_t>(eb);
+        out.vec_lanes = true;
+        out.access_width = static_cast<uint8_t>(eb);
+        out.access_count = 1;
+        return out;
+    }
     if ((out.opcode == Opcode::kMvn || out.opcode == Opcode::kClz) && out.operand_count == 2 &&
         out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec) {
         /* MVN is a whole-register bitwise op (capstone reports no arrangement,

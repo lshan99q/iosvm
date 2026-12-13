@@ -36,6 +36,9 @@ uint64_t xlt_fp_fmov_imm(uint64_t imm, uint32_t to_double);
  * 4 fcvtzs, 5 fcvtzu; eb = element bytes (1/2/4/8 for mvn/clz, 4/8 otherwise). */
 void xlt_vec_int_op(uint32_t op, uint32_t eb, uint64_t lo, uint64_t hi, uint32_t fpcr,
                     uint64_t *dlo, uint64_t *dhi);
+/* Vector 3-same FP arithmetic.  op: 0 add, 1 sub, 2 mul, 3 div; eb = 4 or 8. */
+void xlt_vec_fp_binop(uint32_t op, uint32_t eb, uint64_t alo, uint64_t ahi, uint64_t blo,
+                      uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi);
 uint32_t xlt_fp_take_flags(void);
 }
 

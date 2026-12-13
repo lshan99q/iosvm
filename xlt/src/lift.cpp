@@ -1562,6 +1562,31 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     auto read = [&](unsigned i) { return readRegRef(r, op(i).reg); };
     auto write = [&](unsigned i, Value *v) { writeRegRef(r, op(i).reg, v); };
 
+    /* Whole-vector 3-same FP arithmetic (fadd/fsub/fmul/fdiv) runs through one
+     * out-of-line helper that maps every lane. */
+    if (insn.vec_lanes && (insn.opcode == Opcode::kFadd || insn.opcode == Opcode::kFsub ||
+                           insn.opcode == Opcode::kFmul || insn.opcode == Opcode::kFdiv)) {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        const uint32_t op_id = insn.opcode == Opcode::kFadd   ? 0
+                               : insn.opcode == Opcode::kFsub ? 1
+                               : insn.opcode == Opcode::kFmul ? 2
+                                                              : 3;
+        Function *f = declFn(r, "xlt_vec_fp_binop", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r),
+                              ptrT(r), ptrT(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r)});
+        Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, op_id), c32(r, insn.access_width), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
+                           r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
+
     /* Whole-vector integer / conversion ops (mvn, clz, scvtf, ucvtf, fcvtzs,
      * fcvtzu) run through one out-of-line helper that maps every lane. */
     if (insn.vec_lanes &&
