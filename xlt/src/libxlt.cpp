@@ -968,8 +968,28 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         if (n > 0 && n < 16)
             pa_log_mask = ~((1ULL << (4u * (16u - n))) - 1ULL);
     }
+    const unsigned pa_log_digits = [&] {
+        const char *d = pa_log_env != nullptr ? pa_log_env : "";
+        if (d[0] == '0' && (d[1] == 'x' || d[1] == 'X'))
+            d += 2;
+        unsigned n = 0;
+        while (d[n] != '\0')
+            n++;
+        return n;
+    }();
+    /* A short pattern names the *high* bits: XLT_PA_LOG_PC=0xfffffe00 matches every
+     * 0xfffffe00_xxxxxxxx address. */
+    const uint64_t pa_log_want = pa_log_digits > 0 && pa_log_digits < 16
+                                     ? (pa_log_pc << (4u * (16u - pa_log_digits)))
+                                     : pa_log_pc;
+    const char *pa_log_limit_env = std::getenv("XLT_PA_LOG_LIMIT");
+    const unsigned long pa_log_limit =
+        pa_log_limit_env != nullptr && pa_log_limit_env[0] != '\0'
+            ? std::strtoul(pa_log_limit_env, nullptr, 0)
+            : 1UL;
+    unsigned long pa_log_hits = 0;
     auto pa_log_match = [&](uint64_t addr) {
-        return pa_log_pc != 0 && (addr & pa_log_mask) == (pa_log_pc & pa_log_mask);
+        return pa_log_pc != 0 && (addr & pa_log_mask) == pa_log_want;
     };
     bool pa_logged = false;
     const char *br_env = std::getenv("XLT_BR_TRACE");
@@ -1792,7 +1812,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
             if (disp_prof && prof_loop_ts != 0)
                 prof_pre += prof_t_call - prof_loop_ts;
-            if (!pa_logged && pa_log_match(pc)) {
+            if (pa_log_hits < pa_log_limit && pa_log_match(pc)) {
+                pa_log_hits++;
                 pa_logged = true;
                 impl_->p2->log_translation(pc);
             }
@@ -2048,7 +2069,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             return -1;
         }
-        if (!pa_logged && pa_log_match(pc)) {
+        if (pa_log_hits < pa_log_limit && pa_log_match(pc)) {
+            pa_log_hits++;
             pa_logged = true;
             impl_->p2->log_translation(pc);
         }
