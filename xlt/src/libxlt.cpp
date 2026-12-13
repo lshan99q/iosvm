@@ -65,6 +65,12 @@ extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
 
 extern "C" void xlt_last_pcs_dump()
 {
+    /* XLT_LAST_PCS_ONCE=1: the panic loop re-triggers thousands of times (each period-2
+     * revisit of a different PC); a long run then fills the log.  With ONCE the first dump
+     * wins and later triggers are cheap no-ops. */
+    static std::atomic<bool> once_done{false};
+    if (std::getenv("XLT_LAST_PCS_ONCE") != nullptr && once_done.exchange(true))
+        return;
     const char *only = std::getenv("XLT_LAST_PCS_VCPU");
     const int only_vcpu = only != nullptr ? std::atoi(only) : -1;
     for (unsigned v = 0; v < kLastPcVcpus; ++v) {
