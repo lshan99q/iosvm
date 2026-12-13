@@ -2173,6 +2173,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             pa_logged = true;
             impl_->p2->log_translation(pc);
         }
+        impl_->p2->note_dispatch(pc, next);
         impl_->lost_pc.note(pc, next);
         if (impl_->p2->exit_reason() == JitExitReason::kSyncFault) {
             impl_->p2->commit_pending_fault();

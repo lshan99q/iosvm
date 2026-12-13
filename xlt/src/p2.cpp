@@ -343,6 +343,27 @@ struct P2Engine::Impl {
     uint64_t elr_src_val = 0;
     const char *elr_src_why = "init";
     bool eret_from_jit = false;
+    /* Recent-exception and recent-block rings (diagnostics only): an ERET to a bogus ELR
+     * needs the sequence that produced it, not just the last writer. */
+    struct ExcRec {
+        uint32_t ec;
+        uint64_t elr;
+        uint64_t spsr;
+        uint64_t trap_pc;
+        uint8_t from_el;
+    };
+    ExcRec exc_ring[8] = {};
+    unsigned exc_pos = 0;
+    struct DispRec {
+        uint64_t pc;
+        uint64_t next;
+        uint64_t elr;
+        uint64_t spsr;
+        uint64_t gen;
+        uint8_t reason;
+    };
+    DispRec disp_ring[64] = {};
+    unsigned disp_pos = 0;
     uint64_t spsr = 0;
     uint64_t sp_el0 = 0;
     uint64_t sp_el1 = 0;
@@ -560,6 +581,8 @@ struct P2Engine::Impl {
     uint64_t block_pc_hint = 0;
     uint64_t epoch = 0;
     unsigned exc_prints = 0;
+    /* XLT_INSN_TRACE_PC: instruction-level fetch report (see step_one). */
+    unsigned insn_trace_hits = 0;
     /* XLT_SVC_TRACE: record the next EL0->EL1 SVC for syscall 294/536 so the
      * return (ERET) can be checked against the kernel's x0/C contract. */
     bool svc_trace = false;
@@ -2383,11 +2406,52 @@ struct P2Engine::Impl {
             std::fprintf(stderr, " %llx:%08x", (unsigned long long)p, fetch_word(p));
         }
         std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "xlt: ERET0 exc-ring (oldest first):");
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned idx = (exc_pos + i) & 7u;
+            const ExcRec &r = exc_ring[idx];
+            if (r.trap_pc == 0 && r.elr == 0 && r.ec == 0)
+                continue;
+            std::fprintf(stderr, " [ec=%x el=%u pc=%llx elr=%llx spsr=%llx]", r.ec, r.from_el,
+                         (unsigned long long)r.trap_pc, (unsigned long long)r.elr,
+                         (unsigned long long)r.spsr);
+        }
+        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "xlt: ERET0 disp-ring (oldest first):");
+        for (unsigned i = 0; i < 64; i++) {
+            const unsigned idx = (disp_pos + i) & 63u;
+            const DispRec &r = disp_ring[idx];
+            if (r.pc == 0)
+                continue;
+            std::fprintf(stderr, " [%llx->%llx r=%u elr=%llx]", (unsigned long long)r.pc,
+                         (unsigned long long)r.next, (unsigned)r.reason,
+                         (unsigned long long)r.elr);
+        }
+        std::fprintf(stderr, "\n");
+    }
+
+    void note_dispatch(uint64_t pc, uint64_t next)
+    {
+        DispRec &r = disp_ring[disp_pos++ & 63u];
+        r.pc = pc;
+        r.next = next;
+        r.elr = elr;
+        r.spsr = spsr;
+        r.gen = generation;
+        r.reason = static_cast<uint8_t>(exit_reason);
     }
 
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        {
+            ExcRec &r = exc_ring[exc_pos++ & 7u];
+            r.ec = ec;
+            r.elr = elr;
+            r.spsr = spsr;
+            r.trap_pc = trap_pc;
+            r.from_el = current_el();
+        }
         if (ec == 0x20u || trap_pc == 0 || std::getenv("XLT_PC_RING") != nullptr)
             dump_pc_ring("exc", ec, trap_pc);
         if (exc_trace())
@@ -4240,6 +4304,52 @@ struct P2Engine::Impl {
         if (!fetch(cur_pc, &word)) {
             return 0;
         }
+        /* XLT_INSN_TRACE_PC=<pc>: instruction-level counterpart of XLT_PA_LOG_PC.  The JIT
+         * dispatcher only sees block starts, so a stale-looking instruction that executes
+         * mid-block (interpreter fall-through) never shows up there; this reports the exact
+         * word the engine fetched, its PA, and the same VA through the host RAM window, so a
+         * fetch disagreement with TCG can be attributed to translation vs memory content. */
+        {
+            static const uint64_t insn_trace_pc = [] {
+                const char *e = std::getenv("XLT_INSN_TRACE_PC");
+                return e != nullptr && e[0] != '\0' ? std::strtoull(e, nullptr, 0) : 0ull;
+            }();
+            if (insn_trace_pc != 0 && cur_pc == insn_trace_pc && insn_trace_hits < 16) {
+                uint64_t pa = 0;
+                uint32_t fsc = 0;
+                const bool mapped = translate(cur_pc, false, true, &pa, &fsc);
+                std::fprintf(stderr,
+                             "xlt: INSN pc=%llx insn=%08x pa=%llx mapped=%d sctlr=%llx "
+                             "ttbr0=%llx ttbr1=%llx tcr=%llx el=%u sp=%llx lr=%llx\n",
+                             (unsigned long long)cur_pc, word,
+                             (unsigned long long)pa, mapped ? 1 : 0,
+                             (unsigned long long)sctlr, (unsigned long long)ttbr0,
+                             (unsigned long long)ttbr1, (unsigned long long)tcr, current_el(),
+                             (unsigned long long)regs->sp, (unsigned long long)regs->x[30]);
+                std::fprintf(stderr, "xlt: INSN win");
+                for (unsigned j = 0; j < 32; j += 4) {
+                    uint8_t b[4];
+                    bool ok = true;
+                    for (unsigned k = 0; k < 4; k++) {
+                        uint64_t p2 = 0;
+                        uint32_t f2 = 0;
+                        if (!translate(cur_pc + j + k, false, true, &p2, &f2)) {
+                            ok = false;
+                            break;
+                        }
+                        read_phys(p2, 1, &b[k]);
+                    }
+                    if (ok)
+                        std::fprintf(stderr, " %08x",
+                                     (unsigned)(b[0] | (b[1] << 8) | (b[2] << 16) |
+                                                (static_cast<unsigned>(b[3]) << 24)));
+                    else
+                        std::fprintf(stderr, " --------");
+                }
+                std::fprintf(stderr, "\n");
+                insn_trace_hits++;
+            }
+        }
         if (sampling_enabled)
             sampling_p2(cur_pc, current_el(), uses_sp_elx());
         /* WFI/WFE sit in every boot-handshake polling loop; capstone costs ~2.4 us per
@@ -5423,6 +5533,11 @@ JitExitReason P2Engine::exit_reason() const
 void P2Engine::note_block_pc(uint64_t pc)
 {
     impl_->note_block_pc(pc);
+}
+
+void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
+{
+    impl_->note_dispatch(pc, next);
 }
 
 void P2Engine::clear_exit_reason()
