@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..7c25810
+index 0000000..e7e31b2
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,1973 @@
+@@ -0,0 +1,1983 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -476,17 +476,20 @@ index 0000000..7c25810
 + * take the architectural Undefined Instruction exception (ESR EC 0x00) instead of reaching
 + * the register.
 + *
-+ * This mirrors target/arm/tcg/op_helper.c:HELPER(access_check_cp_reg)() plus the
-+ * cp_access_ok() check translate-a64.c performs before it:
-+ *  - an unallocated encoding is undefined;
++ * Only the access mask QEMU itself enforces is applied here:
 + *  - a register whose PLx access mask excludes the current EL is undefined;
-+ *  - a non-OK accessfn() result is a trap.  vresearch101 implements neither EL2 nor EL3, so
-+ *    the only architecturally reachable syndrome here is EC 0x00; a trap that QEMU would
-+ *    deliver to a real EL2/EL3 cannot happen on this machine.
++ *  - an encoding QEMU does not know is unallocated on this machine, exactly as it is
++ *    for TCG's table (vresearch101 registers neither EL2 nor EL3 registers); the PAuth
++ *    key registers are the one case that must exist: they are registered because the
++ *    apple-gxf model advertises FEAT_PAuth under xlt as well;
++ *  - accessfn() is skipped.  The access functions read state the engine owns (SCTLR_EL1,
++ *    HCR_EL2, SCR_EL3, PSTATE), which QEMU's env does not carry while the engine runs, so
++ *    calling them here produces stale-state traps (MSR APIBKEYLO_EL1 at EL1 was the first
++ *    casualty).  PAuth-key trap semantics belong to the engine's own model.
 + *
-+ * Without this check the delegated path answered PL2-only probes (SCTLR_EL2, HCR_EL2, ...)
-+ * with 0 and swallowed writes, so the guest concluded EL2 existed and fell into its
-+ * HVC/GL0 polling loop instead of taking the UNDEF that TCG raises.
++ * Without the access-mask check the delegated path answered PL2-only probes (SCTLR_EL2,
++ * HCR_EL2, ...) with 0 and swallowed writes, so the guest concluded EL2 existed and fell
++ * into its HVC/GL0 polling loop instead of taking the UNDEF that TCG raises.
 + */
 +static int xlt_accel_sysreg_trap(void *opaque, uint32_t reg, int is_write, uint64_t pc,
 +                                 int el)
@@ -519,10 +522,16 @@ index 0000000..7c25810
 +    saved_pstate = env->pstate;
 +    env->pstate = (env->pstate & ~0xfu) | ((uint32_t)(el & 3) << 2) | (env->pstate & 1u);
 +    if (ri == NULL) {
-+        trap = true;
++        /*
++         * vresearch101 implements neither EL2 nor EL3, so QEMU's table has no EL2/EL3
++         * register at all (helper.c registers el2_cp_reginfo only for ARM_FEATURE_EL2).
++         * An opc1 == 4/6 encoding is therefore unallocated on this machine and must
++         * UNDEF, exactly as TCG's table makes it.  Every other unknown encoding belongs
++         * to the engine's model (Apple impdef registers, PAuth keys, ...), so let the
++         * engine answer it instead of fabricating an exception.
++         */
++        trap = (((reg >> 11) & 7u) == 4u) || (((reg >> 11) & 7u) == 6u);
 +    } else if (!cp_access_ok(el, ri, isread)) {
-+        trap = true;
-+    } else if (ri->accessfn != NULL && ri->accessfn(env, ri, isread) != CP_ACCESS_OK) {
 +        trap = true;
 +    } else {
 +        trap = false;
@@ -1335,7 +1344,8 @@ index 0000000..7c25810
 +        static const struct { const char *name; uint32_t reg; } t[] = {
 +            { "SCTLR_EL1", 0xc080 }, { "SCTLR_EL2", 0xe080 }, { "HCR_EL2", 0xe088 },
 +            { "TPIDR_EL0", 0xde82 }, { "ICC_SRE_EL1", 0xc665 },
-+            { "S3_1_C15_C2_7", 0xcf97 },
++            { "S3_1_C15_C2_7", 0xcf97 }, { "APIBKEYLO_EL1", 0xc10a },
++            { "UNALLOC_0x8f97", 0x8f97 }, { "UNALLOC_EL2_0xe797", 0xe797 },
 +        };
 +        size_t i;
 +        for (i = 0; i < ARRAY_SIZE(t); i++) {

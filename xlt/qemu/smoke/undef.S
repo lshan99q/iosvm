@@ -34,10 +34,10 @@ after1:
 t2: msr     sctlr_el2, x0
     b       fail
 after2:
-    /* 3: unallocated sysreg -> UNDEF */
+    /* 3: unallocated EL2-space sysreg (opc1=4, no EL2 on this machine) -> UNDEF */
     mov     x21, #3
     adr     x23, after3
-t3: .inst   0xd531f2e0              /* mrs x0, s3_1_c15_c2_7 */
+t3: .inst   0xd534f2e0              /* mrs x0, s3_4_c15_c2_7 */
     b       fail
 after3:
     /* 4: control, SCTLR_EL1 from EL1 must NOT trap */
