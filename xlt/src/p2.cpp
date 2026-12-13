@@ -2979,6 +2979,8 @@ struct P2Engine::Impl {
                          eret_no++, (unsigned long long)elr, saved, cur_el, target_el,
                          (unsigned long long)sp_el0, (unsigned long long)sp_el1, (unsigned)pstate);
         }
+        if (elr == 0)
+            dump_pc_ring("eret0", 0, regs->pc);
         const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
                              (saved & 0xfu) == 1u;
         if (illegal) {
