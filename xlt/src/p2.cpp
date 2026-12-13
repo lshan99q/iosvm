@@ -2701,6 +2701,29 @@ struct P2Engine::Impl {
                     (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
                     (unsigned long long)regs->sp);
         }
+        if (std::getenv("XLT_GXF_FAULT") != nullptr) {
+            /* Guarded-world fault diagnosis: which vector base takes it, the S1 walk of the
+             * faulting address, and the instruction that faulted. */
+            const bool g = current_guarded();
+            std::fprintf(stderr,
+                         "xlt: GXFFAULT cpu=%u pc=%016llx far=%016llx write=%u insn=%u ec=%x "
+                         "fsc=%x guarded=%u el0g=%u el=%u vec=%016llx vbar=%016llx "
+                         "ttbr0=%016llx ttbr1=%016llx tcr=%016llx sp=%016llx\n",
+                         cpu_index, (unsigned long long)fault_pc, (unsigned long long)address,
+                         write ? 1u : 0u, instruction ? 1u : 0u, ec, fsc, g ? 1u : 0u,
+                         guarded_el0 ? 1u : 0u, current_el(),
+                         (unsigned long long)(g ? gxf_regs[kVregVbarGl11] : vbar),
+                         (unsigned long long)vbar, (unsigned long long)ttbr0,
+                         (unsigned long long)ttbr1, (unsigned long long)tcr,
+                         (unsigned long long)regs->sp);
+            dump_fault_walk(address);
+            uint64_t ipa = 0;
+            uint32_t ifsc = 0;
+            if (translate(fault_pc, false, true, &ipa, &ifsc) && host->read_mem)
+                std::fprintf(stderr, "xlt: GXFFAULT insn pc=%016llx pa=%016llx word=%08llx\n",
+                             (unsigned long long)fault_pc, (unsigned long long)ipa,
+                             (unsigned long long)host->read_mem(host->opaque, ipa, 4));
+        }
         take_exception(ec, (write ? 0x40u : 0u) | (fsc & 0x3f), fault_pc, address, true);
     }
 
