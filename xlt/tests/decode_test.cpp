@@ -1696,6 +1696,11 @@ static void test_vec_sat_mul()
     Insn i9 = decode(0x1020, 0x5fc490c1u);
     CHECK(!i9.unsupported && i9.opcode == Opcode::kVecFpMinMax && i9.vec_op == ((1u << 8) | 6u) &&
           i9.access_width == 8 && i9.access_count == 1);
+
+    /* sqrshrun v1.8b, v5.8h, #7 (exact PosterBoard/vImage instruction) */
+    Insn i10 = decode(0x1024, 0x2f098ca1u);
+    CHECK(!i10.unsupported && i10.opcode == Opcode::kVecShiftImm && i10.vec_op == 20u &&
+          i10.access_width == 1 && !i10.vec_upper);
 }
 
 int main()

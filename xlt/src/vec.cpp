@@ -351,15 +351,18 @@ void xlt_vec_narrow(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t
     V a = get(alo, ahi), d = get(oldlo, oldhi);
     const uint64_t dm = lane_mask(dst_eb);
     for (unsigned i = 0; i < lanes; ++i) {
-        const int64_t x = sext(lane(a, i, src_eb), src_eb);
+        const uint64_t ux = lane(a, i, src_eb);
+        const int64_t x = sext(ux, src_eb);
         uint64_t v;
         if (op == 0)
-            v = (uint64_t)x;
+            v = ux;
         else if (op == 1) {
             const int64_t lo = -(int64_t)(1ull << (dst_eb * 8 - 1));
             const int64_t hi = (int64_t)((1ull << (dst_eb * 8 - 1)) - 1);
             v = (uint64_t)(x < lo ? lo : x > hi ? hi : x);
-        } else {
+        } else if (op == 3) { /* uqxtn */
+            v = ux > dm ? dm : ux;
+        } else { /* sqxtun */
             const int64_t lo = 0;
             const int64_t hi = (int64_t)((1ull << (dst_eb * 8)) - 1);
             v = (uint64_t)(x < lo ? lo : x > hi ? hi : x);
@@ -375,10 +378,12 @@ void xlt_vec_addhn(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t 
                    unsigned src_eb, unsigned lanes, unsigned dst_off)
 {
     V a = get(alo, ahi), b = get(blo, bhi), d = get(oldlo, oldhi);
+    const bool sub = op >= 2;
+    const bool rnd = (op & 1) != 0;
     for (unsigned i = 0; i < lanes; ++i) {
         const uint64_t x = lane(a, i, src_eb), y = lane(b, i, src_eb);
-        uint64_t s = x + y;
-        if (op == 1)
+        uint64_t s = sub ? (x - y) : (x + y);
+        if (rnd)
             s += 1ull << (dst_eb * 8 - 1);
         put_lane(d, dst_off + i, dst_eb, s >> (dst_eb * 8));
     }
@@ -465,6 +470,13 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
                 v = x & dm;
             else
                 v = (uint64_t)sx > (dm >> shift) ? dm : ((uint64_t)sx << shift) & dm;
+        } else if (op == 19 || op == 20) { /* sqshrun / sqrshrun: signed in, unsigned saturating narrow out */
+            const i128 round = (op == 20 && shift > 0) ? (static_cast<i128>(1) << (shift - 1)) : 0;
+            const i128 q = asr_floor_128(static_cast<i128>(sx) + round, shift);
+            v = q < 0 ? 0ull : (q > static_cast<i128>(dm) ? dm : static_cast<uint64_t>(q));
+        } else if (op == 21) { /* ursra: unsigned rounding shift right and accumulate */
+            const uint64_t half = shift > 0 ? (1ull << (shift - 1)) : 0ull;
+            v = lane(old, di, dst_eb) + (((x + half) >> shift) & dm);
         } else { /* sri: keep the top shift bits of the destination, insert src >> shift */
             const uint64_t low = dbits >= shift ? ((1ull << (dbits - shift)) - 1ull) : 0ull;
             v = (lane(old, di, dst_eb) & ~low) | ((x >> shift) & low);
