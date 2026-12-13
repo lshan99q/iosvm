@@ -2,6 +2,8 @@
 #include "vec.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 #include <cstring>
 
@@ -1235,6 +1237,17 @@ void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
     }
 
     sha_store(d, dlo, dhi);
+    /* M1.27 debug: XLT_AES_TRACE=1 prints the first AES instruction I/O pairs so the
+     * DRBG/AES KAT intermediate values can be compared with TCG. */
+    if (vec_op >= 10 && vec_op <= 13 && std::getenv("XLT_AES_TRACE") != nullptr) {
+        static std::atomic<unsigned> traced{0};
+        if (traced.fetch_add(1) < 64)
+            std::fprintf(stderr, "xlt: AES op=%u n=%016llx%016llx m=%016llx%016llx -> d=%016llx%016llx\n",
+                         vec_op, (unsigned long long)nhi, (unsigned long long)nlo,
+                         (unsigned long long)mhi, (unsigned long long)mlo,
+                         (unsigned long long)*dhi, (unsigned long long)*dlo);
+    }
+
 }
 
 extern "C" void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
