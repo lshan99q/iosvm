@@ -2759,6 +2759,13 @@ Insn decode(uint64_t pc, uint32_t word)
             out.access_width = a_vec ? a.vec_width : c.vec_width;
             return out;
         }
+        /* fmov sD, sN / fmov dD, dN: scalar FP register copy (the FP-register
+         * "move" compilers emit).  Same width on both sides, upper bits zeroed. */
+        if (a_vec && c_vec && a.vec_width == c.vec_width &&
+            (a.vec_width == 4 || a.vec_width == 8)) {
+            out.access_width = a.vec_width;
+            return out;
+        }
         out.unsupported = true;
         return out;
     }

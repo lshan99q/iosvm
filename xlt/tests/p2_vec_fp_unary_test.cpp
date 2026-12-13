@@ -52,6 +52,8 @@ constexpr uint32_t kFnegV1_4S = 0x6ea0f821u; /* fneg  v1.4s, v1.4s */
 constexpr uint32_t kFabsV2_2D = 0x4ee0f862u; /* fabs  v2.2d, v3.2d */
 constexpr uint32_t kFsqrtV4_2D = 0x6ee1f8a4u; /* fsqrt v4.2d, v5.2d */
 constexpr uint32_t kFnegD0D1 = 0x1e614020u;  /* fneg  d0, d1 (scalar) */
+constexpr uint32_t kFmovD0D0 = 0x1e604000u;  /* fmov  d0, d0 (scalar copy) */
+constexpr uint32_t kFmovS0S0 = 0x1e204000u;  /* fmov  s0, s0 (scalar copy) */
 constexpr uint32_t kHlt = 0xd4400000u;       /* hlt #0 */
 
 uint64_t read_mem(void *, uint64_t, unsigned) { return 0; }
@@ -136,6 +138,14 @@ void test_decode()
     CHECK(i.opcode == Opcode::kFneg);
     CHECK(!i.vec_lanes);
     CHECK(i.operands[0].vec_width == 8);
+
+    i = at(kFmovD0D0);
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kFmov);
+    CHECK(i.operands[0].vec_width == 8);
+    i = at(kFmovS0S0);
+    CHECK(!i.unsupported);
+    CHECK(i.operands[0].vec_width == 4);
 }
 
 void test_interpreter()
@@ -165,6 +175,14 @@ void test_interpreter()
     CHECK(m.step(kCode));
     CHECK(m.regs.v[2].lo == 0x3ff0000000000000ULL);
     CHECK(m.regs.v[2].hi == 0x0000000000000000ULL);
+
+    /* fmov d0, d1: copies the low double and zeroes the upper half. */
+    m.w32(kCode, kFmovD0D0);
+    m.regs.v[0].lo = 0x3ff0000000000000ULL;
+    m.regs.v[0].hi = 0xdeadbeefdeadbeefULL;
+    CHECK(m.step(kCode));
+    CHECK(m.regs.v[0].lo == 0x3ff0000000000000ULL);
+    CHECK(m.regs.v[0].hi == 0ULL);
 
     /* fsqrt v4.2d, v5.2d: 4.0 -> 2.0, 9.0 -> 3.0. */
     m.w32(kCode, kFsqrtV4_2D);

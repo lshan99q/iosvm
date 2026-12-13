@@ -2661,6 +2661,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             writeRegRef(r, op(0).reg, readFp(r, op(1)));
             return false;
         }
+        if (op(0).kind == OperandKind::kVec && op(1).kind == OperandKind::kVec) {
+            /* Scalar FP register copy: low lane only, upper bits zeroed. */
+            writeFp(r, op(0), readFp(r, op(1)));
+            return false;
+        }
         if (op(0).kind == OperandKind::kVec && op(1).kind == OperandKind::kImm) {
             Function *f = declFn(r, "xlt_fp_fmov_imm", i64T(r), {i64T(r), i32T(r)});
             writeFp(r, op(0), b.CreateCall(f, {c64(r, op(1).imm), c32(r, op(0).vec_width == 8)}));

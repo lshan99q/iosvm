@@ -6922,6 +6922,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             write_reg(op(insn, 0).reg, read_fp(op(insn, 1)));
             return true;
         }
+        if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kVec) {
+            write_fp(op(insn, 0), read_fp(op(insn, 1)));
+            return true;
+        }
         if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kImm) {
             write_fp(op(insn, 0), xlt_fp_fmov_imm(op(insn, 1).imm, op(insn, 0).vec_width == 8));
             return true;
