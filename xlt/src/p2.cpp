@@ -237,6 +237,7 @@ uint64_t sext(uint64_t value, unsigned bits)
         return 0;
     if (bits >= 64)
         return value;
+    value &= mask_width(bits);
     const uint64_t m = 1ULL << (bits - 1);
     return (value ^ m) - m;
 }
