@@ -337,6 +337,12 @@ struct P2Engine::Impl {
     uint64_t esr = 0;
     uint64_t far = 0;
     uint64_t elr = 0;
+    /* ELR_EL1 write provenance (diagnostics only): an ERET to 0 parks the guest vector
+     * before the path that cleared ELR is visible, so record who wrote it last. */
+    uint64_t elr_src_pc = 0;
+    uint64_t elr_src_val = 0;
+    const char *elr_src_why = "init";
+    bool eret_from_jit = false;
     uint64_t spsr = 0;
     uint64_t sp_el0 = 0;
     uint64_t sp_el1 = 0;
@@ -2323,6 +2329,62 @@ struct P2Engine::Impl {
         std::fprintf(stderr, "\n");
     }
 
+    /* Instruction word at a guest VA (0 when the fetch translation fails). */
+    uint32_t fetch_word(uint64_t va, uint64_t *pa_out = nullptr)
+    {
+        uint64_t pa = 0;
+        uint32_t fsc = 0;
+        if (!translate(va, false, true, &pa, &fsc))
+            return 0;
+        if (pa_out != nullptr)
+            *pa_out = pa;
+        uint8_t bytes[4] = {};
+        if (read_phys(pa, 4, bytes) != 4)
+            return 0;
+        return static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+               (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+    }
+
+    /* Compact 16-word window from `va`: lets an ELR write dump be read without a second
+     * run (is the MSR inside this block, or is regs->pc stale?). */
+    void dump_word_window(uint64_t va)
+    {
+        std::fprintf(stderr, "xlt:   win %016llx:", (unsigned long long)va);
+        for (unsigned i = 0; i < 16; i++)
+            std::fprintf(stderr, " %08x", fetch_word(va + 4ULL * i));
+        std::fprintf(stderr, "\n");
+    }
+
+    /* One line per ERET-to-0 event.  `from=jit|interp` tells which engine produced the
+     * ERET, elr_src names the last writer of ELR_EL1 (pc + value), and with
+     * XLT_ERET0_TRACE=1 the recent-PC ring is decoded to instruction words, so a stale
+     * translation can be told apart from a guest that legitimately clears ELR. */
+    void dump_eret0_trace()
+    {
+        uint64_t src_pa = 0;
+        const uint32_t src_word = fetch_word(elr_src_pc, &src_pa);
+        std::fprintf(stderr,
+                     "xlt: ERET0 from=%s eret_pc=%016llx elr_src=%s src_pc=%016llx "
+                     "src_val=%016llx spsr=%016llx esr=%016llx el=%u in_exc=%d gen=%u "
+                     "interp_insns=%u p2_forced=%d src_insn=%08x src_pa=%llx\n",
+                     eret_from_jit ? "jit" : "interp", (unsigned long long)regs->pc, elr_src_why,
+                     (unsigned long long)elr_src_pc, (unsigned long long)elr_src_val,
+                     (unsigned long long)spsr, (unsigned long long)esr, current_el(),
+                     in_exception ? 1 : 0, generation, pc_ring_pos, p2_forced() ? 1 : 0,
+                     src_word, (unsigned long long)src_pa);
+        if (std::getenv("XLT_ERET0_TRACE") == nullptr)
+            return;
+        std::fprintf(stderr, "xlt: ERET0 ring:");
+        for (unsigned i = 0; i < 16; i++) {
+            const unsigned idx = (pc_ring_pos - 1u - i) & 15u;
+            const uint64_t p = pc_ring[idx];
+            if (p == 0)
+                break;
+            std::fprintf(stderr, " %llx:%08x", (unsigned long long)p, fetch_word(p));
+        }
+        std::fprintf(stderr, "\n");
+    }
+
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
@@ -2454,6 +2516,9 @@ struct P2Engine::Impl {
             }
         }
         save_active_sp();
+        elr_src_why = "exc";
+        elr_src_pc = trap_pc;
+        elr_src_val = trap_pc;
         elr = trap_pc;
         spsr = pack_spsr();
         esr = (static_cast<uint64_t>(ec) << 26) | (1ULL << 25) |
@@ -2548,6 +2613,9 @@ struct P2Engine::Impl {
     uint64_t enter_irq_exception(bool fiq, unsigned from_el)
     {
         spsr = pack_spsr();
+        elr_src_why = "irq";
+        elr_src_pc = regs->pc;
+        elr_src_val = regs->pc;
         elr = regs->pc;
         const uint32_t old_pstate = pstate;
         if (from_el == 0) {
@@ -2993,8 +3061,10 @@ struct P2Engine::Impl {
                          eret_no++, (unsigned long long)elr, saved, cur_el, target_el,
                          (unsigned long long)sp_el0, (unsigned long long)sp_el1, (unsigned)pstate);
         }
-        if (elr == 0)
+        if (elr == 0) {
             dump_pc_ring("eret0", 0, regs->pc);
+            dump_eret0_trace();
+        }
         const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
                              (saved & 0xfu) == 1u;
         if (illegal) {
@@ -3390,10 +3460,25 @@ struct P2Engine::Impl {
             case 4u: gxf_regs[9 /* kVregAspsrGl11 */] = value; return true;
             case 5u: esr = value; return true;
             case 6u:
-                if (std::getenv("XLT_ELR_TRACE") != nullptr)
-                    std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx (C10_6)\n",
+                if (std::getenv("XLT_ELR_TRACE") != nullptr) {
+                    uint64_t wpa = 0;
+                    const uint32_t word = fetch_word(regs->pc, &wpa);
+                    std::fprintf(stderr,
+                                 "xlt: ELRTRACE cpu=%u pc=%llx val=%llx insn=%08x pa=%llx "
+                                 "(C10_6)\n",
                                  cpu_index, (unsigned long long)regs->pc,
-                                 (unsigned long long)value);
+                                 (unsigned long long)value, word, (unsigned long long)wpa);
+                    dump_word_window(regs->pc);
+                    std::fprintf(stderr, "xlt:   regs x0=%llx x1=%llx x2=%llx x3=%llx lr=%llx "
+                                         "sp=%llx el=%u\n",
+                                 (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                                 (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                                 (unsigned long long)regs->x[30], (unsigned long long)regs->sp,
+                                 current_el());
+                }
+                elr_src_why = "msr-c10_6";
+                elr_src_pc = regs->pc;
+                elr_src_val = value;
                 elr = value;
                 return true;
             case 7u: far = value; return true;
@@ -3477,9 +3562,23 @@ struct P2Engine::Impl {
             far = value;
             return true;
         case 0xc201:
-            if (std::getenv("XLT_ELR_TRACE") != nullptr)
-                std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx\n", cpu_index,
-                             (unsigned long long)regs->pc, (unsigned long long)value);
+            if (std::getenv("XLT_ELR_TRACE") != nullptr) {
+                uint64_t wpa = 0;
+                const uint32_t word = fetch_word(regs->pc, &wpa);
+                std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx insn=%08x pa=%llx\n",
+                             cpu_index, (unsigned long long)regs->pc, (unsigned long long)value,
+                             word, (unsigned long long)wpa);
+                dump_word_window(regs->pc);
+                std::fprintf(stderr,
+                             "xlt:   regs x0=%llx x1=%llx x2=%llx x3=%llx lr=%llx sp=%llx el=%u\n",
+                             (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                             (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                             (unsigned long long)regs->x[30], (unsigned long long)regs->sp,
+                             current_el());
+            }
+            elr_src_why = "msr";
+            elr_src_pc = regs->pc;
+            elr_src_val = value;
             elr = value;
             return true;
         case 0xc200:
@@ -4412,7 +4511,11 @@ void P2Engine::sp_write(uint64_t value)
 
 void P2Engine::eret()
 {
+    /* Mark the origin so an ERET-to-0 dump can tell a lifted ERET from an interpreted
+     * one (the dispatcher's per-instruction fallback path calls Impl::eret directly). */
+    impl_->eret_from_jit = true;
     impl_->eret();
+    impl_->eret_from_jit = false;
 }
 
 bool P2Engine::mmio_read(uint64_t addr, unsigned size, uint64_t *value) const
@@ -4976,6 +5079,9 @@ bool P2Engine::Impl::gxf_eret(uint32_t imm, bool require_el0)
     sp_el1 = gxf_saved.sp_el1;
     tpidr_el1 = gxf_saved.tpidr_el1;
     pstate = target_spsr & kPstateMask;
+    elr_src_why = "gxf-exit";
+    elr_src_pc = target_pc;
+    elr_src_val = target_pc;
     elr = target_pc;
     pc_override = true;
     generation++;

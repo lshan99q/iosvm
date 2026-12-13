@@ -1512,6 +1512,31 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 fault_streak = 0;
             }
+            /* XLT_FETCH_TRACE=<pc>: report the VA->PA the engine uses for one guest pc and the
+             * instruction words it fetches there, so a wrong translation can be told apart
+             * from a page whose contents disagree with the guest's view (capped at 32 hits). */
+            static const char *fetch_trace_env = std::getenv("XLT_FETCH_TRACE");
+            static const uint64_t fetch_trace_pc =
+                fetch_trace_env != nullptr ? std::strtoull(fetch_trace_env, nullptr, 0) : 0;
+            static unsigned fetch_trace_hits = 0;
+            if (fetch_trace_pc != 0 && pc == fetch_trace_pc && fetch_trace_hits < 32) {
+                fetch_trace_hits++;
+                std::fprintf(stderr, "xlt: FETCH pc=%016llx pa=%016llx mmu=%d hit=%u win:",
+                             (unsigned long long)pc, (unsigned long long)pa, mmu_now ? 1 : 0,
+                             fetch_trace_hits);
+                for (unsigned i = 0; i < 8; i++) {
+                    const uint64_t va = pc + 4ULL * i;
+                    uint64_t wpa = va;
+                    uint32_t wfsc = 0;
+                    if (mmu_now && !impl_->p2->mmu_translate_fetch(va, &wpa, &wfsc))
+                        break;
+                    uint32_t word = 0;
+                    if (!impl_->p2->read_phys_u32(wpa, &word))
+                        break;
+                    std::fprintf(stderr, " %08x", word);
+                }
+                std::fprintf(stderr, "\n");
+            }
             /* M1.22b: the guest may have rewritten this code page since it was translated
              * (iBoot/iLLB zero a page and issue TLBI).  Fold the current content into the
              * block key so the stale translation is a different key and is never executed. */
