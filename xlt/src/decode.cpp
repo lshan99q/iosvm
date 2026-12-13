@@ -2769,12 +2769,8 @@ Insn decode(uint64_t pc, uint32_t word)
         out.unsupported = true;
         return out;
     }
-    if (out.opcode == Opcode::kMvn || out.opcode == Opcode::kClz) {
-        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
-            out.operands[1].kind != OperandKind::kVec) {
-            out.unsupported = true;
-            return out;
-        }
+    if ((out.opcode == Opcode::kMvn || out.opcode == Opcode::kClz) && out.operand_count == 2 &&
+        out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec) {
         /* MVN is a whole-register bitwise op (capstone reports no arrangement,
          * vas=0); CLZ needs the element size to know the lane width. */
         unsigned eb = vec_elem_bytes(out.operands[0].vas);
