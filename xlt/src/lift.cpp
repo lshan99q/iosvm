@@ -1961,6 +1961,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             }
             Function *f = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
             v = b.CreateCall(f, {c32(r, (uint32_t)sr), c64(r, r.cur_insn_pc)});
+            /* RNDR/RNDRRS: success is reported in NZCV (all zero); the model always succeeds. */
+            if (sr == 0xd922u || sr == 0xd923u)
+                b.CreateAlignedStore(c32(r, 0), cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)),
+                                     Align(4));
             /* A host-trapped access must not store: exit so the dispatcher raises EC=0x00. */
             Function *tf = declFn(r, "xlt_sysreg_trapped", i32T(r), {});
             Value *tr = b.CreateCall(tf, {});

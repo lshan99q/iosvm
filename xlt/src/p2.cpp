@@ -413,6 +413,20 @@ struct P2Engine::Impl {
     uint64_t fpsr = 0;
     uint64_t contextidr_el1 = 0;
     uint64_t par_el1 = 0;
+    /* M1.28: FEAT_RNG.  The kernel's ccrng reads RNDR/RNDRRS for its entropy; a splitmix64
+     * stream keeps the read non-zero and success-flagged (the guest checks NZCV).  Seeded from
+     * the host clock so successive boots differ (a fixed seed is kept for the tests). */
+    mutable uint64_t rng_state_ = 0x9e3779b97f4a7c15ull;
+    /* M1.28: the first pc in the kernel half of the address space (the KASLR slide moves the
+     * whole image, the offset from this anchor does not).  Used by the *_OFF trace knobs. */
+    uint64_t kernel_anchor_ = 0;
+    uint64_t rndr_next() const
+    {
+        uint64_t z = (rng_state_ += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return z ^ (z >> 31);
+    }
     /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
     uint32_t pstate = 0x3c5;
     static constexpr uint32_t kPstateMask = 0x005003cf; /* PAN (22), IL, DAIF, NZCV */
@@ -3749,6 +3763,11 @@ struct P2Engine::Impl {
             default: break;
             }
         }
+        /* M1.28: RNDR (S3_3_C2_C4_2) / RNDRRS (S3_3_C2_C4_3).  The guest's entropy source. */
+        if (reg == 0xd922u || reg == 0xd923u) {
+            *value = rndr_next();
+            return true;
+        }
         if (!guarded && ((reg >= 0xf7d0u && reg <= 0xf7d7u) || (reg >= 0xf500u && reg <= 0xf507u))) {
             const uint32_t idx = reg >= 0xf7d0u ? reg - 0xf7d0u : reg - 0xf500u;
             switch (idx) {
@@ -4871,14 +4890,66 @@ struct P2Engine::Impl {
         if (!fetch(cur_pc, &word)) {
             return 0;
         }
-        /* M1.27: XLT_LAST_PCS ring — the last executed instructions, dumped on a fatal. */
+        if (kernel_anchor_ == 0 && cur_pc >= 0xfffffe0000000000ull) {
+            kernel_anchor_ = cur_pc;
+            if (std::getenv("XLT_INSN_TRACE_PC_OFF") != nullptr ||
+                std::getenv("XLT_LAST_PCS_AFTER_OFF") != nullptr)
+                std::fprintf(stderr, "xlt: KERNEL-ANCHOR pc=%llx\n",
+                             (unsigned long long)kernel_anchor_);
+        }
+        /* M1.27: XLT_LAST_PCS ring — the last executed instructions, dumped on a fatal.
+         * XLT_LAST_PCS_AFTER_OFF=<off> starts recording only once pc - kernel_anchor >= off
+         * (the KASLR slide moves every run, the offset from the kernel entry does not). */
         {
             static const bool last_pcs_on = [] {
                 const char *e = std::getenv("XLT_LAST_PCS");
                 return e != nullptr && e[0] != '\0';
             }();
-            if (last_pcs_on)
-                xlt_last_pcs_record(cur_pc, word);
+            static const bool last_pcs_after_set = [] {
+                const char *e = std::getenv("XLT_LAST_PCS_AFTER_OFF");
+                return e != nullptr && e[0] != '\0';
+            }();
+            static const int64_t last_pcs_after_off = [] {
+                const char *e = std::getenv("XLT_LAST_PCS_AFTER_OFF");
+                return e != nullptr && e[0] != '\0' ? std::strtoll(e, nullptr, 0) : 0ll;
+            }();
+            if (last_pcs_on && (!last_pcs_after_set || kernel_anchor_ != 0)) {
+                if (!last_pcs_after_set ||
+                    static_cast<int64_t>(cur_pc - kernel_anchor_) >= last_pcs_after_off)
+                    xlt_last_pcs_record(cur_pc, word);
+            }
+        }
+        /* XLT_INSN_TRACE_PC_OFF=<lo>:<hi>: bringup's KASLR-proof window (matching bringup-dev's
+         * local build): the window is compared on the low 14 bits (pc & 0x3fff), so a window
+         * must stay inside one 16K page.  Prints the full pc plus the architectural state the
+         * FIPS POST failure needs (el/sp/lr/x0..x3). */
+        {
+            static const bool off_trace_on = [] {
+                const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+                return e != nullptr && e[0] != '\0';
+            }();
+            static const uint64_t off_lo = [] {
+                const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+                return e != nullptr ? (std::strtoull(e, nullptr, 0) & 0x3fffull) : 0ull;
+            }();
+            static const uint64_t off_hi = [] {
+                const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
+                if (e == nullptr) return 0ull;
+                const char *c = std::strchr(e, ':');
+                return c != nullptr ? (std::strtoull(c + 1, nullptr, 0) & 0x3fffull) : 0ull;
+            }();
+            if (off_trace_on && off_hi != 0) {
+                const uint64_t page_off = cur_pc & 0x3fffull;
+                if (page_off >= off_lo && page_off < off_hi && insn_trace_hits < 400000u) {
+                    std::fprintf(stderr,
+                                 "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
+                                 "x0=%llx x1=%llx x2=%llx x3=%llx\n",
+                                 (unsigned long long)cur_pc, word, current_el(),
+                                 (unsigned long long)regs->sp, (unsigned long long)regs->x[30],
+                                 (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                                 (unsigned long long)regs->x[2], (unsigned long long)regs->x[3]);
+                }
+            }
         }
         /* XLT_INSN_TRACE_PC=<pc>: instruction-level counterpart of XLT_PA_LOG_PC.  The JIT
          * dispatcher only sees block starts, so a stale-looking instruction that executes
@@ -8270,6 +8341,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                 value = 0;
         }
         write(0, value);
+        /* RNDR/RNDRRS report success in NZCV (all zero); the guest checks Z on failure. */
+        if (reg == 0xd922u || reg == 0xd923u)
+            regs->nzcv = 0;
         return true;
     }
     case Opcode::kMsr: {
