@@ -2438,6 +2438,16 @@ struct P2Engine::Impl {
 
     void note_dispatch(uint64_t pc, uint64_t next)
     {
+        if (next != 0 && (next >= 0xfffffe0000000000ULL || pc == 0xaca000e4ULL) &&
+            std::getenv("XLT_TRAMP_TRACE") != nullptr) {
+            std::fprintf(stderr, "xlt: TRAMP pc=%llx next=%llx x29=%llx x30=%llx sp=%llx win:",
+                         (unsigned long long)pc, (unsigned long long)next,
+                         (unsigned long long)regs->x[29], (unsigned long long)regs->x[30],
+                         (unsigned long long)regs->sp);
+            for (unsigned i = 0; i < 8; i++)
+                std::fprintf(stderr, " %08x", fetch_word(next + 4 * i));
+            std::fprintf(stderr, "\n");
+        }
         DispRec &r = disp_ring[disp_pos++ & 63u];
         r.pc = pc;
         r.next = next;
@@ -3596,6 +3606,17 @@ struct P2Engine::Impl {
             par_el1 = value;
             return true;
         case 0xc080:
+            if (((sctlr ^ value) & 1u) != 0 && std::getenv("XLT_SCTLR_TRACE") != nullptr) {
+                uint64_t wpa = 0;
+                const uint32_t word = fetch_word(regs->pc, &wpa);
+                std::fprintf(stderr,
+                             "xlt: SCTLRM pc=%llx old=%llx new=%llx insn=%08x pa=%llx el=%u "
+                             "x29=%llx x30=%llx sp=%llx\n",
+                             (unsigned long long)regs->pc, (unsigned long long)sctlr,
+                             (unsigned long long)value, word, (unsigned long long)wpa,
+                             current_el(), (unsigned long long)regs->x[29],
+                             (unsigned long long)regs->x[30], (unsigned long long)regs->sp);
+            }
             sctlr = value;
             invalidate_tlb();
             return true;
