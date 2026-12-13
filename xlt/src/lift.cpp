@@ -30,6 +30,8 @@
 
 #include <climits>
 #include <cstddef>
+#include <cstdlib>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +45,98 @@
 #include <vector>
 
 using namespace llvm;
+
+/* M1.22: optional block-entry trace (XLT_BLOCK_TRACE).  The call is emitted into the region
+ * prologue only when the variable is set at translation time, so normal runs pay nothing.
+ * Formats: XLT_BLOCK_TRACE=1 (all blocks), lo:hi (PC window), last:N (ring, dumped at exit
+ * to XLT_BLOCK_TRACE_FILE or stderr).  Lets a run be diffed block-by-block against TCG -d exec. */
+namespace
+{
+struct BlockTraceCfg {
+    bool on = false;
+    bool window = false;
+    uint64_t lo = 0, hi = 0;
+    size_t last_n = 0;
+    std::vector<std::string> ring;
+    size_t pos = 0;
+    std::mutex mu;
+};
+
+BlockTraceCfg &bt_cfg()
+{
+    static BlockTraceCfg c;
+    return c;
+}
+
+bool block_trace_on()
+{
+    static const bool on = [] {
+        BlockTraceCfg &c = bt_cfg();
+        const char *v = std::getenv("XLT_BLOCK_TRACE");
+        if (v == nullptr || *v == '\0')
+            return false;
+        const std::string s(v);
+        if (s == "1") {
+            c.on = true;
+            return true;
+        }
+        if (s.rfind("last:", 0) == 0) {
+            c.last_n = static_cast<size_t>(std::strtoull(s.c_str() + 5, nullptr, 0));
+            c.on = c.last_n > 0;
+            if (c.on)
+                std::atexit([] {
+                    BlockTraceCfg &cc = bt_cfg();
+                    std::lock_guard<std::mutex> lk(cc.mu);
+                    const char *path = std::getenv("XLT_BLOCK_TRACE_FILE");
+                    FILE *fp = (path != nullptr && *path != '\0') ? std::fopen(path, "w") : stderr;
+                    if (fp == nullptr)
+                        return;
+                    for (const auto &l : cc.ring)
+                        std::fwrite(l.data(), 1, l.size(), fp);
+                    if (fp != stderr)
+                        std::fclose(fp);
+                });
+            return c.on;
+        }
+        const size_t colon = s.find(':');
+        if (colon != std::string::npos) {
+            c.lo = std::strtoull(s.substr(0, colon).c_str(), nullptr, 0);
+            c.hi = std::strtoull(s.substr(colon + 1).c_str(), nullptr, 0);
+            c.window = true;
+            c.on = true;
+            return true;
+        }
+        return false;
+    }();
+    return on;
+}
+} // namespace
+
+extern "C" void xlt_block_trace(uint64_t pc, uint64_t sp, uint64_t x0, uint64_t x1, uint64_t x2,
+                                uint64_t x3, uint32_t nzcv)
+{
+    BlockTraceCfg &c = bt_cfg();
+    char line[256];
+    const int n = std::snprintf(line, sizeof(line),
+                                "BLK pc=%016llx sp=%016llx x0=%016llx x1=%016llx x2=%016llx "
+                                "x3=%016llx nzcv=%08x\n",
+                                (unsigned long long)pc, (unsigned long long)sp,
+                                (unsigned long long)x0, (unsigned long long)x1,
+                                (unsigned long long)x2, (unsigned long long)x3, nzcv);
+    if (n <= 0)
+        return;
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (c.last_n > 0) {
+        if (c.ring.size() < c.last_n) {
+            c.ring.emplace_back(line, static_cast<size_t>(n));
+        } else {
+            c.ring[c.pos] = std::string(line, static_cast<size_t>(n));
+            c.pos = (c.pos + 1) % c.last_n;
+        }
+    } else if (!c.window || (pc >= c.lo && pc <= c.hi)) {
+        std::fwrite(line, 1, static_cast<size_t>(n), stderr);
+    }
+}
 
 extern "C" uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
 
@@ -4142,6 +4236,18 @@ void buildEntry(Region &r, uint64_t entry_pc)
             r.tlb_hits_ptr =
                 r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_hits_addr), ptrT(r));
         }
+    }
+    /* M1.22: block-entry trace (only emitted when XLT_BLOCK_TRACE is set at translate time). */
+    if (block_trace_on()) {
+        FunctionType *tft = FunctionType::get(Type::getVoidTy(r.C), {i64T(r), i64T(r), i64T(r),
+                                                                     i64T(r), i64T(r), i64T(r),
+                                                                     i32T(r)},
+                                              false);
+        FunctionCallee tr = r.M->getOrInsertFunction("xlt_block_trace", tft);
+        Value *nz = r.B.CreateAlignedLoad(i32T(r), cpuField(r, (unsigned)offsetof(CpuRegs, nzcv)),
+                                          Align(4));
+        r.B.CreateCall(tr, {c64(r, entry_pc), r.F->getArg(1), r.F->getArg(2), r.F->getArg(3),
+                            r.F->getArg(4), r.F->getArg(5), nz});
     }
     /* All guest register allocas (x0-x30, v0-v31, sp, nzcv, slow_val, loop_budget) are
      * materialized lazily into entry_bb before its terminator on first use. */

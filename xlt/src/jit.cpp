@@ -231,6 +231,7 @@ bool Jit::init(std::string *error)
                 JITSymbolFlags::Exported);
         }
         add_symbol("xlt_bad_mem", &xlt_bad_mem);
+        add_symbol("xlt_block_trace", &xlt_block_trace);
         add_symbol("xlt_unsupported", &xlt_unsupported);
         add_symbol("xlt_at_unsupported", &xlt_at_unsupported);
         add_symbol("xlt_semihost", &xlt_semihost);
@@ -456,6 +457,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                              (opts.tlb_hits_ptr != nullptr ? 8u : 0u) |
                              (opts.chain_state != nullptr ? 16u : 0u) |
                              (opts.tlb_state != nullptr ? 32u : 0u) |
+                             (std::getenv("XLT_BLOCK_TRACE") != nullptr ? 64u : 0u) |
                              (static_cast<uint32_t>(opts.mmu_mode) << 8);
         h.update_u32(cfg);
         if (!mmu_on) {

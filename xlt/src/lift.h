@@ -80,6 +80,9 @@ std::unique_ptr<llvm::Module> translate_region(llvm::LLVMContext &context, uint6
  * symbols; they are declared here so lift.cpp can emit calls with the right prototypes. */
 extern "C" {
 void xlt_bad_mem(uint64_t addr, uint64_t size);
+/* M1.22: block-entry trace hook (only emitted when XLT_BLOCK_TRACE is set). */
+void xlt_block_trace(uint64_t pc, uint64_t sp, uint64_t x0, uint64_t x1, uint64_t x2,
+                     uint64_t x3, uint32_t nzcv);
 void xlt_unsupported(uint64_t pc, uint64_t insn);
 void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_semihost(CpuRegs *regs);

@@ -244,6 +244,19 @@ void test_enter_saves_sp_gl1()
     CHECK(engine.sysreg_read(kMsrSpGl1, &v));
     CHECK(v == 0x0ULL);
     CHECK(regs.sp == 0);
+
+    /* A full round trip must not leak the guarded stack into SP_EL1 (regression: an earlier
+     * GENTER copied SP_GL1 into SP_EL1, so iBoot2's handler resumed on the guarded stack). */
+    f.put32(kCode + 0x04, kHlt);  /* GEXIT resumes at pc+4 */
+    f.put32(kEnter + 0x00, kGexit);
+    f.put32(kEnter + 0x04, kHlt);
+    regs.pc = kEnter;
+    regs.halted = 0;
+    CHECK(engine.run(4, &executed, &err) == 0);
+    CHECK(regs.halted);
+    CHECK(regs.sp == 0x40090000ULL); /* back on the unguarded stack */
+    CHECK(engine.sysreg_read(0xe208, &v));
+    CHECK(v == 0x40090000ULL); /* SP_EL1 still the guest's own value */
 }
 
 /* M1.22: SPTM hands control to TXM with `eret` from GL1 (ELR_GL1/SPSR_GL1 = 0x13c0), and

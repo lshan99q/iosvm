@@ -1608,13 +1608,12 @@ struct P2Engine::Impl {
         if (reg.width == 32)
             value = static_cast<uint32_t>(value);
         if (reg.is_sp()) {
-            /* `mov sp, xN` at EL1h changes SP_EL1; the shadow bank must follow
-             * it or the next exception/IRQ runs on the stale stack. */
+            /* `mov sp, xN` only moves the *active* bank: SP_EL1 at EL1h, SP_GL1 while guarded
+             * (GL1), SP_EL0 otherwise.  Writing sp_el1 unconditionally used to alias the
+             * unguarded bank to the GL stack, so iBoot2's handler pushed its frame onto
+             * SPRR-protected GL1 memory after the world switch. */
             regs->sp = value;
-            if (uses_sp_elx())
-                sp_el1 = value;
-            else
-                sp_el0 = value;
+            save_active_sp();
         } else {
             const int index = static_cast<int>(reg.gpr);
             if (index >= 0 && index < 31)
@@ -5564,7 +5563,10 @@ void P2Engine::Impl::gxf_enter(unsigned syndrome)
     ttbr0 = gxf_regs[kVregTtbr0El1];
     ttbr1 = gxf_regs[kVregTtbr1El1];
     vbar = gxf_regs[kVregVbarGl11];
-    sp_el1 = gxf_regs[kVregSpGl11];
+    /* SP_EL1 keeps the unguarded bank (already saved in gxf_saved.sp_el1); the guarded world
+     * runs on SP_GL1 via load_active_sp().  QEMU swaps the live bank, but this engine keeps
+     * the two banks in separate fields, so writing sp_el1 here would lose the unguarded stack
+     * for any later in-band GEXIT/ERET. */
     tpidr_el1 = gxf_regs[kVregTpidrGl11];
     /* PSTATE: EL1h with DAIF masked (gxf_genter_fast() in apple-virt.c). */
     pstate = 0x3c5u;
