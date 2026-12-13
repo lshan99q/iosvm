@@ -44,20 +44,23 @@ constexpr unsigned kLastPcCount = 4096;
 constexpr unsigned kLastPcVcpus = 8;
 LastPcEntry g_last_pcs[kLastPcVcpus][kLastPcCount];
 std::atomic<unsigned> g_last_pcs_head[kLastPcVcpus];
-std::atomic<unsigned> g_last_pcs_vcpu{0};
+/* The recording vCPU is per-thread: each vCPU's engine runs in its own host thread, so a
+ * global atomic races (two engines interleave set/record and the SEP's WFE spin lands in the
+ * AP's bucket).  The accelerator sets it once per slice in the vcpu thread. */
+thread_local unsigned g_last_pcs_vcpu = 0;
 std::atomic<bool> g_last_pcs_signal_ready{false};
 } // namespace
 
 extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word)
 {
-    const unsigned v = g_last_pcs_vcpu.load(std::memory_order_relaxed) % kLastPcVcpus;
+    const unsigned v = g_last_pcs_vcpu % kLastPcVcpus;
     const unsigned i = g_last_pcs_head[v].fetch_add(1, std::memory_order_relaxed) & (kLastPcCount - 1);
     g_last_pcs[v][i] = LastPcEntry{pc, word, 0};
 }
 
 extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
 {
-    g_last_pcs_vcpu.store(vcpu, std::memory_order_relaxed);
+    g_last_pcs_vcpu = vcpu;
 }
 
 extern "C" void xlt_last_pcs_dump()
