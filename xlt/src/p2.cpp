@@ -412,6 +412,7 @@ struct P2Engine::Impl {
     uint32_t pstate = 0x3c5;
     static constexpr uint32_t kPstateMask = 0x005003cf; /* PAN (22), IL, DAIF, NZCV */
     static constexpr uint32_t kPstatePan = 1u << 22;
+    static constexpr uint32_t kPstateDit = 1u << 24;
     bool last_fault_write = false;
     uint32_t last_fault_fsc = 0;
 
@@ -3823,6 +3824,9 @@ struct P2Engine::Impl {
         case 0xc213: /* PAN: PSTATE bit 22 encoded, like QEMU aa64_pan_read */
             *value = pstate & kPstatePan;
             return true;
+        case 0xda15: /* DIT: PSTATE bit 24, like QEMU aa64_dit_read */
+            *value = (pstate >> 24) & 1u;
+            return true;
         case 0xc3a0: /* PAR_EL1: last AT result; MRS must return what AT wrote */
             *value = par_el1;
             return true;
@@ -4287,6 +4291,14 @@ struct P2Engine::Impl {
                 pstate |= kPstatePan;
             else
                 pstate &= ~kPstatePan;
+            return true;
+        case 0x1a: /* DIT: FEAT_DIT data-independent timing.  The engine's execution is
+                    * timing-agnostic, so the bit is modelled (guest MRS can read it) but has
+                    * no effect on code generation. */
+            if (immediate & 1u)
+                pstate |= kPstateDit;
+            else
+                pstate &= ~kPstateDit;
             return true;
         case 0x05: /* SPSel */
             save_active_sp();
@@ -7844,6 +7856,27 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         xlt_vec_crypto(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi,
                        two_operand ? a.lo : b.lo, two_operand ? a.hi : b.hi);
         regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kVecCrypto4: {
+        /* FEAT_SHA3 four-operand forms: Vd = f(Vn, Vm, Va). */
+        if (n != 4 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2) ||
+            !is_vec(insn, 3))
+            return false;
+        const VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec],
+                     c = regs->v[op(insn, 3).vec];
+        VecReg d{};
+        xlt_vec_crypto4(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, c.lo, c.hi);
+        regs->v[op(insn, 0).vec] = d;
+        return true;
+    }
+    case Opcode::kCrc32: {
+        /* FEAT_CRC32: Wd = crc(Wd, Wn, Wm/Xm). */
+        if (n != 3 || !is_reg(insn, 0) || !is_reg(insn, 2))
+            return false;
+        const uint64_t acc = read(0);
+        const uint64_t data = read(2);
+        write(0, xlt_crc32(insn.vec_op, acc, data));
         return true;
     }
     case Opcode::kVecAddp: {

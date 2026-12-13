@@ -325,6 +325,12 @@ enum class Opcode : uint16_t {
                      * half (pmull), 1 = high half (pmull2); access_width 8 for the
                      * .1d/.2d 64x64 form, 1 for the .8b 8x8 form. */
 
+    kVecCrypto4,    /* FEAT_SHA3 four-operand forms: eor3 (vec_op 0), bcax (vec_op 1).
+                     * Operands Vd, Vn, Vm, Va; d = n ^ m ^ a (eor3) / n ^ (m & ~a) (bcax). */
+
+    kCrc32,         /* FEAT_CRC32: crc32b/h/w/x and the C variants (vec_op 0..7).  Operands
+                     * Wd (accumulator, in/out), Wn, Wm/Xm (the data word). */
+
     /* Scalar floating point (raw low bits of v[32]). */
     kFmov,
     kScvtf,

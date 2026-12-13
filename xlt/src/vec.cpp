@@ -263,18 +263,24 @@ void xlt_vec_narrow(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t
     V a = get(alo, ahi), d = get(oldlo, oldhi);
     const uint64_t dm = lane_mask(dst_eb);
     for (unsigned i = 0; i < lanes; ++i) {
-        const int64_t x = sext(lane(a, i, src_eb), src_eb);
+        const uint64_t raw = lane(a, i, src_eb);
+        const int64_t x = sext(raw, src_eb);
         uint64_t v;
-        if (op == 0)
-            v = (uint64_t)x;
-        else if (op == 1) {
+        if (op == 0) {
+            v = raw;   /* XTN: plain truncation */
+        } else if (op == 1) {
             const int64_t lo = -(int64_t)(1ull << (dst_eb * 8 - 1));
             const int64_t hi = (int64_t)((1ull << (dst_eb * 8 - 1)) - 1);
             v = (uint64_t)(x < lo ? lo : x > hi ? hi : x);
-        } else {
+        } else if (op == 2) {
             const int64_t lo = 0;
             const int64_t hi = (int64_t)((1ull << (dst_eb * 8)) - 1);
             v = (uint64_t)(x < lo ? lo : x > hi ? hi : x);
+        } else {
+            /* UQXTN: the source is read as unsigned and saturates to the
+             * unsigned destination range. */
+            const uint64_t hi = (dst_eb * 8 >= 64) ? ~0ull : ((1ull << (dst_eb * 8)) - 1);
+            v = raw > hi ? hi : raw;
         }
         put_lane(d, dst_off + i, dst_eb, v & dm);
     }
@@ -888,6 +894,7 @@ void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
 namespace {
 
 inline uint32_t sha_ror32(uint32_t x, unsigned r) { return (x >> r) | (x << (32 - r)); }
+inline uint64_t sha_ror64(uint64_t x, unsigned r) { return (x >> r) | (x << (64 - r)); }
 inline uint32_t sha_rol32(uint32_t x, unsigned r) { return (x << r) | (x >> (32 - r)); }
 inline uint32_t sha_cho(uint32_t x, uint32_t y, uint32_t z) { return (x & (y ^ z)) ^ z; }
 inline uint32_t sha_par(uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; }
@@ -1066,6 +1073,21 @@ void xlt_vec_pmull(unsigned op, unsigned width, uint64_t nlo, uint64_t nhi, uint
     std::memcpy(rhi, out + 8, 8);
 }
 
+/* SHA-512 logical functions and rotations (FIPS 180-4), same shapes as QEMU's
+ * crypto_helper.c cho512/maj512/S0_512/S1_512/s0_512/s1_512. */
+inline uint64_t sha512_cho(uint64_t x, uint64_t y, uint64_t z) { return (x & (y ^ z)) ^ z; }
+inline uint64_t sha512_maj(uint64_t x, uint64_t y, uint64_t z) { return (x & y) | ((x | y) & z); }
+inline uint64_t sha512_S0(uint64_t x)
+{
+    return sha_ror64(x, 28) ^ sha_ror64(x, 34) ^ sha_ror64(x, 39);
+}
+inline uint64_t sha512_S1(uint64_t x)
+{
+    return sha_ror64(x, 14) ^ sha_ror64(x, 18) ^ sha_ror64(x, 41);
+}
+inline uint64_t sha512_s0(uint64_t x) { return sha_ror64(x, 1) ^ sha_ror64(x, 8) ^ (x >> 7); }
+inline uint64_t sha512_s1(uint64_t x) { return sha_ror64(x, 19) ^ sha_ror64(x, 61) ^ (x >> 6); }
+
 void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
                     uint64_t mlo, uint64_t mhi)
 {
@@ -1173,9 +1195,95 @@ void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
         std::memcpy(dhi, out + 8, 8);
         return;
     }
+    case 14: { /* sha512h: Qd (in/out), Qn, Vm.2D.  d1 uses the pre-update d0. */
+        const uint64_t d0 = *dlo, d1 = *dhi;
+        uint64_t nd1 = d1 + sha512_S1(mhi) + sha512_cho(mhi, nlo, nhi);
+        uint64_t nd0 = d0 + sha512_S1(nd1 + mlo) + sha512_cho(nd1 + mlo, mhi, nlo);
+        *dlo = nd0;
+        *dhi = nd1;
+        return;
+    }
+    case 15: { /* sha512h2: d1 += S0(m0) + maj(n0, m1, m0); d0 += S0(d1) + maj(d1, m0, m1). */
+        const uint64_t d0 = *dlo, d1 = *dhi;
+        uint64_t nd1 = d1 + sha512_S0(mlo) + sha512_maj(nlo, mhi, mlo);
+        uint64_t nd0 = d0 + sha512_S0(nd1) + sha512_maj(nd1, mlo, mhi);
+        *dlo = nd0;
+        *dhi = nd1;
+        return;
+    }
+    case 16: { /* sha512su0: d0 += s0(d1); d1 += s0(n0). */
+        const uint64_t d0 = *dlo, d1 = *dhi;
+        *dlo = d0 + sha512_s0(d1);
+        *dhi = d1 + sha512_s0(nlo);
+        return;
+    }
+    case 17: { /* sha512su1: d0 += s1(n0) + m0; d1 += s1(n1) + m1. */
+        *dlo = *dlo + sha512_s1(nlo) + mlo;
+        *dhi = *dhi + sha512_s1(nhi) + mhi;
+        return;
+    }
+    case 18: { /* rax1: d = n ^ rol64(m, 1), per 64-bit lane. */
+        *dlo = nlo ^ ((mlo << 1) | (mlo >> 63));
+        *dhi = nhi ^ ((mhi << 1) | (mhi >> 63));
+        return;
+    }
     default:
         break;
     }
 
     sha_store(d, dlo, dhi);
+}
+
+void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                     uint64_t mlo, uint64_t mhi, uint64_t alo, uint64_t ahi)
+{
+    if (op == 0) { /* eor3: d = n ^ m ^ a */
+        *dlo = nlo ^ mlo ^ alo;
+        *dhi = nhi ^ mhi ^ ahi;
+    } else { /* bcax: d = n ^ (m & ~a) */
+        *dlo = nlo ^ (mlo & ~alo);
+        *dhi = nhi ^ (mhi & ~ahi);
+    }
+}
+
+namespace
+{
+/* Reflected CRC-32 / CRC-32C tables (poly 0xEDB88320 / 0x82F63B78), built once. */
+struct CrcTables {
+    uint32_t ieee[256];
+    uint32_t castagnoli[256];
+    CrcTables()
+    {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (unsigned b = 0; b < 8; ++b)
+                c = (c & 1u) != 0 ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+            ieee[i] = c;
+            c = i;
+            for (unsigned b = 0; b < 8; ++b)
+                c = (c & 1u) != 0 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+            castagnoli[i] = c;
+        }
+    }
+};
+const CrcTables &crc_tables()
+{
+    static const CrcTables tables;
+    return tables;
+}
+} // namespace
+
+uint64_t xlt_crc32(unsigned op, uint64_t acc, uint64_t val)
+{
+    const CrcTables &t = crc_tables();
+    const bool castagnoli = op >= 4;
+    const uint32_t *table = castagnoli ? t.castagnoli : t.ieee;
+    const unsigned bytes = op == 0 || op == 4 ? 1 : op == 1 || op == 5 ? 2
+                          : op == 2 || op == 6 ? 4 : 8;
+    uint32_t crc = static_cast<uint32_t>(acc);
+    for (unsigned i = 0; i < bytes; ++i) {
+        const uint8_t b = static_cast<uint8_t>(val >> (8 * i));
+        crc = table[(crc ^ b) & 0xffu] ^ (crc >> 8);
+    }
+    return crc;
 }

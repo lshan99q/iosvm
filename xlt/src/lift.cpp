@@ -3659,6 +3659,33 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
+    case Opcode::kVecCrypto4: {
+        /* FEAT_SHA3 eor3/bcax: Vd = f(Vn, Vm, Va). */
+        if (n != 4 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec || op(3).kind != OperandKind::kVec)
+            return true;
+        Function *f = declFn(r, "xlt_vec_crypto4", r.B.getVoidTy(),
+                             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              i64T(r), i64T(r)});
+        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
+                           getVlo(r, op(3).vec), getVhi(r, op(3).vec)});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        return false;
+    }
+    case Opcode::kCrc32: {
+        /* FEAT_CRC32: Wd = crc(Wd, Wn, Wm/Xm).  Wd is in/out. */
+        if (n != 3 || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kReg ||
+            op(2).kind != OperandKind::kReg)
+            return true;
+        Function *f = declFn(r, "xlt_crc32", i64T(r), {i32T(r), i64T(r), i64T(r)});
+        Value *acc = read(0);
+        Value *data = read(2);
+        Value *res = r.B.CreateCall(f, {c32(r, insn.vec_op), acc, data});
+        writeRegRef(r, op(0).reg, res);
+        return false;
+    }
     case Opcode::kVecAddp: {
         if (insn.vec_op == 1) {
             if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)

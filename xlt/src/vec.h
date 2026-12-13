@@ -187,5 +187,11 @@ void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
 void xlt_vec_pmull(unsigned op, unsigned width, uint64_t nlo, uint64_t nhi, uint64_t mlo,
                    uint64_t mhi, uint64_t *rlo, uint64_t *rhi);
 
+/* FEAT_SHA3 four-operand forms: eor3 (op 0: d = n ^ m ^ a) and bcax (op 1: d = n ^ (m & ~a)). */
+void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                     uint64_t mlo, uint64_t mhi, uint64_t alo, uint64_t ahi);
+/* FEAT_CRC32: op 0..3 = crc32b/h/w/x, 4..7 = the C (Castagnoli) variants. */
+uint64_t xlt_crc32(unsigned op, uint64_t acc, uint64_t val);
+
 void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
                     uint64_t mlo, uint64_t mhi);

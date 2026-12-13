@@ -431,6 +431,8 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SQXTN2:
     case ARM64_INS_SQXTUN:
     case ARM64_INS_SQXTUN2:
+    case ARM64_INS_UQXTN:
+    case ARM64_INS_UQXTN2:
         return Opcode::kVecNarrow;
     case ARM64_INS_ADDHN:
     case ARM64_INS_ADDHN2:
@@ -534,6 +536,15 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_PMULL:
     case ARM64_INS_PMULL2:
         return Opcode::kVecPmull;
+    case ARM64_INS_CRC32B:
+    case ARM64_INS_CRC32H:
+    case ARM64_INS_CRC32W:
+    case ARM64_INS_CRC32X:
+    case ARM64_INS_CRC32CB:
+    case ARM64_INS_CRC32CH:
+    case ARM64_INS_CRC32CW:
+    case ARM64_INS_CRC32CX:
+        return Opcode::kCrc32;
     case ARM64_INS_MOV:
         return Opcode::kMov;
     case ARM64_INS_MOVZ:
@@ -1733,6 +1744,76 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+    /* PSTATE DIT (FEAT_DIT): capstone 4.0.2 predates the encoding and reports it as
+     * undefined, so decode it here.  d503405f | (imm << 8): MSR DIT, #imm (imm 0/1). */
+    if ((word & 0xfffffe5fu) == 0xd503405fu) {
+        out.opcode = Opcode::kMsr;
+        out.mnemonic = "msr";
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kPstate;
+        out.operands[0].pstate = 0x1a;
+        out.operands[1].kind = OperandKind::kImm;
+        out.operands[1].imm = (word >> 8) & 1u;
+        return out;
+    }
+    /* FEAT_SHA512 and FEAT_SHA3: capstone 4.0.2 predates both and reports the encodings
+     * as undefined, so decode them here.  The Q bit (bit 30) selects 16B/8B for the
+     * three-register SHA3 forms; the SHA-512 forms always use Q registers. */
+    {
+        const uint32_t op = word & 0xffe0fc00u;
+        const unsigned rd = word & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rm = (word >> 16) & 0x1fu;
+        const unsigned ra = (word >> 10) & 0x1fu;
+        auto vec_operand = [](Operand &o, unsigned idx, uint8_t width, uint8_t vas) {
+            o.kind = OperandKind::kVec;
+            o.vec = static_cast<uint8_t>(idx);
+            o.vec_width = width;
+            o.vas = vas;
+            o.vec_index = -1;
+        };
+        if (op == 0xce608000u || op == 0xce608400u || op == 0xcec08000u ||
+            op == 0xce608800u) {
+            const bool two = op == 0xcec08000u;
+            out.opcode = Opcode::kVecCrypto;
+            out.vec_op = op == 0xce608000u ? 14 : op == 0xce608400u ? 15
+                         : op == 0xcec08000u ? 16 : 17;
+            out.mnemonic = op == 0xce608000u ? "sha512h"
+                           : op == 0xce608400u ? "sha512h2"
+                           : op == 0xcec08000u ? "sha512su0" : "sha512su1";
+            out.operand_count = two ? 2 : 3;
+            vec_operand(out.operands[0], rd, 16, 0);
+            vec_operand(out.operands[1], rn, 16, 0);
+            if (!two)
+                vec_operand(out.operands[2], rm, 16, 0);
+            return out;
+        }
+        const uint32_t op_q = word & 0xbfe0fc00u; /* bit 30 = Q: 16B vs 8B */
+        const bool q = ((word >> 30) & 1u) != 0;
+        const uint8_t width = q ? 16 : 8;
+        const uint8_t vas = q ? 0 : ARM64_VAS_8B;
+        if (op_q == 0x8e000800u || op_q == 0x8e200800u) { /* eor3 / bcax */
+            out.opcode = Opcode::kVecCrypto4;
+            out.vec_op = op_q == 0x8e000800u ? 0 : 1;
+            out.mnemonic = op_q == 0x8e000800u ? "eor3" : "bcax";
+            out.operand_count = 4;
+            vec_operand(out.operands[0], rd, width, vas);
+            vec_operand(out.operands[1], rn, width, vas);
+            vec_operand(out.operands[2], rm, width, vas);
+            vec_operand(out.operands[3], ra, width, vas);
+            return out;
+        }
+        if (op_q == 0x8e608c00u) { /* rax1 */
+            out.opcode = Opcode::kVecCrypto;
+            out.vec_op = 18;
+            out.mnemonic = "rax1";
+            out.operand_count = 3;
+            vec_operand(out.operands[0], rd, width, vas);
+            vec_operand(out.operands[1], rn, width, vas);
+            vec_operand(out.operands[2], rm, width, vas);
+            return out;
+        }
+    }
     /* FEAT_LRCPC load-acquire RCpc: LDAPRB (size 0), LDAPRH (size 1) and LDAPR
      * (size 2 = 32-bit, size 3 = 64-bit destination).  capstone 4.0.2 predates
      * the feature and reports the encodings as undefined, so decode from the
@@ -2021,6 +2102,14 @@ Insn decode(uint64_t pc, uint32_t word)
     case ARM64_INS_AESIMC: out.vec_op = 13; break;
     case ARM64_INS_PMULL: out.vec_op = 0; break;
     case ARM64_INS_PMULL2: out.vec_op = 1; break;
+    case ARM64_INS_CRC32B: out.vec_op = 0; break;
+    case ARM64_INS_CRC32H: out.vec_op = 1; break;
+    case ARM64_INS_CRC32W: out.vec_op = 2; break;
+    case ARM64_INS_CRC32X: out.vec_op = 3; break;
+    case ARM64_INS_CRC32CB: out.vec_op = 4; break;
+    case ARM64_INS_CRC32CH: out.vec_op = 5; break;
+    case ARM64_INS_CRC32CW: out.vec_op = 6; break;
+    case ARM64_INS_CRC32CX: out.vec_op = 7; break;
     default: break;
     }
     if (opcode == Opcode::kNop) {
@@ -2218,7 +2307,8 @@ Insn decode(uint64_t pc, uint32_t word)
         case ARM64_INS_USUBL2: case ARM64_INS_SADDW2: case ARM64_INS_UADDW2:
         case ARM64_INS_SSUBW2: case ARM64_INS_USUBW2: case ARM64_INS_SSHLL2:
         case ARM64_INS_USHLL2: case ARM64_INS_XTN2: case ARM64_INS_SQXTN2:
-        case ARM64_INS_SQXTUN2: case ARM64_INS_ADDHN2: case ARM64_INS_RADDHN2:
+        case ARM64_INS_SQXTUN2: case ARM64_INS_UQXTN2:
+        case ARM64_INS_ADDHN2: case ARM64_INS_RADDHN2:
         case ARM64_INS_SHRN2: case ARM64_INS_RSHRN2:
         case ARM64_INS_SHLL2:
         case ARM64_INS_SQSHRN2: case ARM64_INS_UQSHRN2:
@@ -2551,7 +2641,8 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if (out.opcode == Opcode::kVecNarrow) {
                 out.vec_op = (ci->id == ARM64_INS_XTN || ci->id == ARM64_INS_XTN2) ? 0
                              : (ci->id == ARM64_INS_SQXTN || ci->id == ARM64_INS_SQXTN2) ? 1
-                                                                                         : 2;
+                             : (ci->id == ARM64_INS_SQXTUN || ci->id == ARM64_INS_SQXTUN2) ? 2
+                                                                                          : 3;
             } else if (out.opcode == Opcode::kVecAddhn) {
                 out.vec_op = (ci->id == ARM64_INS_ADDHN || ci->id == ARM64_INS_ADDHN2) ? 0 : 1;
             } else if (out.opcode == Opcode::kVecShiftReg) {
