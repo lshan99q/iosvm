@@ -5916,6 +5916,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             b = regs->v[op(insn, 2).vec];
         xlt_vec_cmp(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, insn.access_width,
                     zero ? 1 : 0);
+        if (insn.access_width * insn.access_count == 8)
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
@@ -5932,6 +5934,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             xlt_vec_bsl(1, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
         else
             xlt_vec_bsl(2, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
+        if (insn.access_width == 8)
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }

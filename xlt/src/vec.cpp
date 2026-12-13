@@ -159,13 +159,20 @@ void xlt_vec_bsl(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
 void xlt_vec_ext(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t blo,
                  uint64_t bhi, unsigned off, unsigned width)
 {
-    unsigned char in[32], out[16] = {};
-    std::memcpy(in, &alo, 8);
-    std::memcpy(in + 8, &ahi, 8);
-    std::memcpy(in + 16, &blo, 8);
-    std::memcpy(in + 24, &bhi, 8);
-    for (unsigned i = 0; i < width; ++i)
-        out[i] = in[(off + i) & 31u];
+    unsigned char in[32] = {}, out[16] = {};
+    if (width == 8) {
+        std::memcpy(in, &alo, 8);
+        std::memcpy(in + 8, &blo, 8);
+        for (unsigned i = 0; i < 8; ++i)
+            out[i] = in[(off + i) & 15u];
+    } else {
+        std::memcpy(in, &alo, 8);
+        std::memcpy(in + 8, &ahi, 8);
+        std::memcpy(in + 16, &blo, 8);
+        std::memcpy(in + 24, &bhi, 8);
+        for (unsigned i = 0; i < 16; ++i)
+            out[i] = in[(off + i) & 31u];
+    }
     std::memcpy(dlo, out, 8);
     std::memcpy(dhi, out + 8, 8);
 }
@@ -348,7 +355,7 @@ void xlt_vec_narrow(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t
                     uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
                     unsigned lanes, unsigned dst_off)
 {
-    V a = get(alo, ahi), d = get(oldlo, oldhi);
+    V a = get(alo, ahi), d = (dst_off != 0) ? get(oldlo, oldhi) : V{};
     const uint64_t dm = lane_mask(dst_eb);
     for (unsigned i = 0; i < lanes; ++i) {
         const uint64_t ux = lane(a, i, src_eb);
@@ -377,7 +384,7 @@ void xlt_vec_addhn(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t 
                    uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned dst_eb,
                    unsigned src_eb, unsigned lanes, unsigned dst_off)
 {
-    V a = get(alo, ahi), b = get(blo, bhi), d = get(oldlo, oldhi);
+    V a = get(alo, ahi), b = get(blo, bhi), d = (dst_off != 0) ? get(oldlo, oldhi) : V{};
     const bool sub = op >= 2;
     const bool rnd = (op & 1) != 0;
     for (unsigned i = 0; i < lanes; ++i) {
@@ -395,9 +402,15 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
                        uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
                        unsigned lanes, unsigned dst_off, unsigned shift)
 {
-    V a = get(alo, ahi), old = get(oldlo, oldhi), d{};
+    V a = get(alo, ahi), old = get(oldlo, oldhi), d = (dst_off != 0) ? old : V{};
     const unsigned dbits = dst_eb * 8, sbits = src_eb * 8;
     const uint64_t dm = lane_mask(dst_eb);
+    auto shr_u = [](uint64_t val, unsigned sh) -> uint64_t {
+        return sh >= 64 ? 0ull : (val >> sh);
+    };
+    auto shr_s = [](int64_t val, unsigned sh) -> int64_t {
+        return sh >= 64 ? (val < 0 ? -1ll : 0ll) : (val >> sh);
+    };
     for (unsigned i = 0; i < lanes; ++i) {
         const unsigned si = i;
         const unsigned di = dst_off + i;
@@ -405,25 +418,25 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
         uint64_t x = lane(a, si, src_eb);
         uint64_t v = 0;
         if (op == 0)
-            v = (x << shift) & dm;
+            v = (shift >= 64 ? 0ull : (x << shift)) & dm;
         else if (op == 1)
-            v = (x >> shift) & dm;
+            v = shr_u(x, shift) & dm;
         else if (op == 2)
-            v = (uint64_t)(sx >> shift) & dm;
+            v = static_cast<uint64_t>(shr_s(sx, shift)) & dm;
         else if (op == 3)
-            v = (x >> shift) & dm;
+            v = shr_u(x, shift) & dm;
         else if (op == 4)
-            v = ((x + (1ull << (shift - 1))) >> shift) & dm;
+            v = (shift >= 64 ? (x >> 63) : ((x + (1ull << (shift - 1))) >> shift)) & dm;
         else if (op == 5)
-            v = (uint64_t)((sx + (1ll << (shift - 1))) >> shift) & dm;
+            v = static_cast<uint64_t>(asr_floor_128(static_cast<i128>(sx) + (static_cast<i128>(1) << (shift - 1)), shift)) & dm;
         else if (op == 6)
-            v = ((x + (1ull << (shift - 1))) >> shift) & dm;
+            v = static_cast<uint64_t>((static_cast<i128>(x) + (static_cast<i128>(1) << (shift - 1))) >> shift) & dm;
         else if (op == 7)
-            v = lane(old, di, dst_eb) + (uint64_t)((sx + (1ll << (shift - 1))) >> shift);
+            v = lane(old, di, dst_eb) + static_cast<uint64_t>(asr_floor_128(static_cast<i128>(sx) + (static_cast<i128>(1) << (shift - 1)), shift));
         else if (op == 8)
-            v = lane(old, di, dst_eb) + (uint64_t)(sx >> shift);
+            v = lane(old, di, dst_eb) + static_cast<uint64_t>(shr_s(sx, shift));
         else if (op == 9)
-            v = lane(old, di, dst_eb) + ((x >> shift) & dm);
+            v = lane(old, di, dst_eb) + (shr_u(x, shift) & dm);
         else if (op == 10) /* sli: keep the low shift bits of the destination */
             v = (lane(old, di, dst_eb) & ((1ull << shift) - 1ull)) | ((x << shift) & dm);
         else if (op >= 12 && op <= 15) { /* sqshrn/uqshrn/sqrshrn/uqrshrn */

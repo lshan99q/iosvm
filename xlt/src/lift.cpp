@@ -3523,7 +3523,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), blo, bhi, c32(r, insn.access_width),
                            c32(r, zero ? 1 : 0)});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        Value *hi = (insn.access_width * insn.access_count == 8) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi);
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), hi);
         return false;
     }
     case Opcode::kVecBsl:
@@ -3543,7 +3544,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (insn.opcode == Opcode::kVecBit) { opv = 1; alo = oldlo; ahi = oldhi; blo = vnlo; bhi = vnhi; clo = vmlo; chi = vmhi; }
         else if (insn.opcode == Opcode::kVecBif) { opv = 2; alo = oldlo; ahi = oldhi; blo = vnlo; bhi = vnhi; clo = vmlo; chi = vmhi; }
         r.B.CreateCall(f, {c32(r, opv), dlo, dhi, alo, ahi, blo, bhi, clo, chi});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        Value *hi = (insn.access_width == 8) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi);
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), hi);
         return false;
     }
     case Opcode::kVecExt: {

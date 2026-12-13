@@ -219,7 +219,7 @@ uint64_t minmax_bits(uint32_t op, uint64_t a, uint64_t b, bool is_double, uint32
         if (x == 0.0) {
             const uint64_t sign = is_double ? (1ull << 63) : 0x80000000u;
             /* min: any -0 wins (sign OR); max: -0 only if both are -0 (sign AND). */
-            return want_max ? (a & b) : (a | b | sign);
+            return want_max ? (a & b) : (a | b);
         }
         return a;
     }
