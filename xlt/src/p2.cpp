@@ -2389,12 +2389,15 @@ struct P2Engine::Impl {
         std::fprintf(stderr,
                      "xlt: ERET0 from=%s eret_pc=%016llx elr_src=%s src_pc=%016llx "
                      "src_val=%016llx spsr=%016llx esr=%016llx el=%u in_exc=%d gen=%u "
-                     "interp_insns=%u p2_forced=%d src_insn=%08x src_pa=%llx\n",
+                     "interp_insns=%u p2_forced=%d src_insn=%08x src_pa=%llx "
+                     "x29=%llx x30=%llx x0=%llx x1=%llx x2=%llx\n",
                      eret_from_jit ? "jit" : "interp", (unsigned long long)regs->pc, elr_src_why,
                      (unsigned long long)elr_src_pc, (unsigned long long)elr_src_val,
                      (unsigned long long)spsr, (unsigned long long)esr, current_el(),
                      in_exception ? 1 : 0, generation, pc_ring_pos, p2_forced() ? 1 : 0,
-                     src_word, (unsigned long long)src_pa);
+                     src_word, (unsigned long long)src_pa, (unsigned long long)regs->x[29],
+                     (unsigned long long)regs->x[30], (unsigned long long)regs->x[0],
+                     (unsigned long long)regs->x[1], (unsigned long long)regs->x[2]);
         if (std::getenv("XLT_ERET0_TRACE") == nullptr)
             return;
         std::fprintf(stderr, "xlt: ERET0 ring:");
@@ -2423,9 +2426,12 @@ struct P2Engine::Impl {
             const DispRec &r = disp_ring[idx];
             if (r.pc == 0)
                 continue;
-            std::fprintf(stderr, " [%llx->%llx r=%u elr=%llx]", (unsigned long long)r.pc,
-                         (unsigned long long)r.next, (unsigned)r.reason,
-                         (unsigned long long)r.elr);
+            if (r.next == 0)
+                std::fprintf(stderr, " [%llx->?]", (unsigned long long)r.pc);
+            else
+                std::fprintf(stderr, " [%llx->%llx r=%u elr=%llx]", (unsigned long long)r.pc,
+                             (unsigned long long)r.next, (unsigned)r.reason,
+                             (unsigned long long)r.elr);
         }
         std::fprintf(stderr, "\n");
     }
@@ -3222,6 +3228,15 @@ struct P2Engine::Impl {
         /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
          * execution here, and faults/traces in that block should name its start. */
         cur_pc = pc;
+        /* Diagnostics: the entry is known here for every compiled block; the successor
+         * arrives in note_dispatch once the block returns. */
+        DispRec &r = disp_ring[disp_pos++ & 63u];
+        r.pc = pc;
+        r.next = 0;
+        r.elr = elr;
+        r.spsr = spsr;
+        r.gen = generation;
+        r.reason = 0xff;
     }
 
     bool sysreg_read(uint32_t reg, uint64_t *value) const
@@ -3821,11 +3836,13 @@ struct P2Engine::Impl {
         }
         std::fprintf(stderr,
                      "xlt: PALOG pc=%llx pa=%llx sctlr=%llx ttbr0=%llx ttbr1=%llx tcr=%llx "
-                     "el=%u sp=%llx\n",
+                     "el=%u sp=%llx x29=%llx x30=%llx x0=%llx x1=%llx x2=%llx\n",
                      (unsigned long long)pc, (unsigned long long)pa0,
                      (unsigned long long)sctlr, (unsigned long long)ttbr0,
                      (unsigned long long)ttbr1, (unsigned long long)tcr, current_el(),
-                     (unsigned long long)regs->sp);
+                     (unsigned long long)regs->sp, (unsigned long long)regs->x[29],
+                     (unsigned long long)regs->x[30], (unsigned long long)regs->x[0],
+                     (unsigned long long)regs->x[1], (unsigned long long)regs->x[2]);
         for (unsigned j = 0; j < 64; j += 4) {
             uint8_t b[4];
             bool ok = true;
