@@ -199,12 +199,19 @@ void test_enter_exit_round_trip()
     CHECK(regs.sp == 0x40080000ULL); /* SP_GL1 saved and restored */
 
     uint64_t v = 0;
+    /* Outside the guarded world C10_0..C10_7 are *views* of the standard EL1 registers
+     * (QEMU apple-virt.c:1128-1135): reading them after GEXIT must return the EL1 values
+     * that GEXIT restored, not a private bank. */
+    uint64_t elr_el1 = 0, spsr_el1 = 0, esr_el1 = 0;
+    CHECK(engine.sysreg_read(0xc201, &elr_el1));
+    CHECK(engine.sysreg_read(0xc200, &spsr_el1));
+    CHECK(engine.sysreg_read(0xc290, &esr_el1));
     CHECK(engine.sysreg_read(kMsrElrGl1, &v));
-    CHECK(v == kCode + 4); /* ELR_GL1 = GENTER + 4 */
+    CHECK(v == elr_el1);
     CHECK(engine.sysreg_read(kMsrSpsrGl1, &v));
-    CHECK(v == 0x3c5u);
+    CHECK(v == spsr_el1);
     CHECK(engine.sysreg_read(kMsrEsrGl1, &v));
-    CHECK(v == (0xfe010000ULL | 9u));
+    CHECK(v == esr_el1);
     CHECK(engine.sysreg_read(kMsrGxfStatus, &v));
     CHECK((v & 1u) == 0u); /* GEXIT cleared the guarded bit */
     CHECK(engine.sysreg_read(0xc080, &v)); /* SCTLR not swapped by in-band GENTER */

@@ -2293,9 +2293,27 @@ struct P2Engine::Impl {
         }
     }
 
+    /* Ring of recent guest PCs: an instruction abort at PC 0 is otherwise untraceable once
+     * the guest vector parks (the vector records its own state, not the faulting path). */
+    uint64_t pc_ring[16] = {};
+    uint32_t pc_ring_pos = 0;
+
+    void dump_pc_ring(const char *why, uint32_t ec, uint64_t trap_pc) const
+    {
+        std::fprintf(stderr, "xlt: PCRING %s ec=%x pc=%llx n=%u:", why, ec,
+                     (unsigned long long)trap_pc, pc_ring_pos & 15u);
+        for (unsigned i = 0; i < 16; i++) {
+            const unsigned idx = (pc_ring_pos - 1u - i) & 15u;
+            std::fprintf(stderr, " %llx", (unsigned long long)pc_ring[idx]);
+        }
+        std::fprintf(stderr, "\n");
+    }
+
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        if (ec == 0x20u || trap_pc == 0 || std::getenv("XLT_PC_RING") != nullptr)
+            dump_pc_ring("exc", ec, trap_pc);
         if (exc_trace())
             std::fprintf(stderr,
                          "xlt: EXC ec=%x iss=%x pc=%llx from_el=%u spsr=%llx elr=%llx "
@@ -3071,6 +3089,20 @@ struct P2Engine::Impl {
 
     bool sysreg_read_raw(uint32_t reg, uint64_t *value) const
     {
+        if (!guarded && ((reg >= 0xf7d0u && reg <= 0xf7d7u) || (reg >= 0xf500u && reg <= 0xf507u))) {
+            const uint32_t idx = reg >= 0xf7d0u ? reg - 0xf7d0u : reg - 0xf500u;
+            switch (idx) {
+            case 0u: *value = sp_el1; return true;
+            case 1u: *value = tpidr_el1; return true;
+            case 2u: *value = vbar; return true;
+            case 3u: *value = spsr; return true;
+            case 4u: *value = gxf_regs[9 /* kVregAspsrGl11 */]; return true;
+            case 5u: *value = esr; return true;
+            case 6u: *value = elr; return true;
+            case 7u: *value = far; return true;
+            default: break;
+            }
+        }
         {
             bool read_only = false;
             const int vreg = gxf_msr_vreg(reg, &read_only);
@@ -3328,6 +3360,30 @@ struct P2Engine::Impl {
 
     bool sysreg_write_raw(uint32_t reg, uint64_t value)
     {
+        /* C10_0..C10_7 are the guarded *views* of the standard EL1 registers.  Outside the
+         * guarded world QEMU aliases them to sp_el1/tpidr_el1/vbar/spsr/esr/elr/far (only
+         * ASPSR_GL11 is GXF-only); a private slot here made `MSR C10_6, ELR` invisible to
+         * ERET and sent the guest to PC 0. */
+        if (!guarded && ((reg >= 0xf7d0u && reg <= 0xf7d7u) || (reg >= 0xf500u && reg <= 0xf507u))) {
+            const uint32_t idx = reg >= 0xf7d0u ? reg - 0xf7d0u : reg - 0xf500u;
+            switch (idx) {
+            case 0u: sp_el1 = value; return true;
+            case 1u: tpidr_el1 = value; return true;
+            case 2u: vbar = value; return true;
+            case 3u: spsr = value & kPstateMask; return true;
+            case 4u: gxf_regs[9 /* kVregAspsrGl11 */] = value; return true;
+            case 5u: esr = value; return true;
+            case 6u:
+                if (std::getenv("XLT_ELR_TRACE") != nullptr)
+                    std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx (C10_6)\n",
+                                 cpu_index, (unsigned long long)regs->pc,
+                                 (unsigned long long)value);
+                elr = value;
+                return true;
+            case 7u: far = value; return true;
+            default: break;
+            }
+        }
         {
             bool read_only = false;
             const int vreg = gxf_msr_vreg(reg, &read_only);
@@ -3405,6 +3461,9 @@ struct P2Engine::Impl {
             far = value;
             return true;
         case 0xc201:
+            if (std::getenv("XLT_ELR_TRACE") != nullptr)
+                std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx\n", cpu_index,
+                             (unsigned long long)regs->pc, (unsigned long long)value);
             elr = value;
             return true;
         case 0xc200:
@@ -4821,7 +4880,7 @@ bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
     if (guarded || ((pstate >> 2) & 3u) != 1u)
         return false; /* UNDEF: GENTER is only valid at EL1 in the unguarded world */
     gxf_regs[kVregSpGl11] = regs->sp;         /* GENTER records the entry SP */
-    gxf_regs[kVregAspsrGl11] &= ~1ull;        /* the guarded world starts unguarded-on-exit */
+    gxf_regs[9 /* kVregAspsrGl11 */] &= ~1ull;        /* the guarded world starts unguarded-on-exit */
     gxf_regs[kVregElrGl11] = regs->pc + 4;
     gxf_regs[kVregSpsrGl11] = pstate;
     gxf_regs[kVregEsrGl11] = 0xfe010000ull | tag;
@@ -4838,7 +4897,7 @@ bool P2Engine::Impl::gxf_gexit_inband()
     if (!guarded)
         return false; /* UNDEF: GEXIT is only valid in the guarded world */
     gxf_regs[kVregGxfStatus] =
-        (gxf_regs[kVregGxfStatus] & ~1ull) | (gxf_regs[kVregAspsrGl11] & 1ull);
+        (gxf_regs[kVregGxfStatus] & ~1ull) | (gxf_regs[9 /* kVregAspsrGl11 */] & 1ull);
     pstate = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
     regs->pc = gxf_regs[kVregElrGl11];
     guarded = (gxf_regs[kVregGxfStatus] & 1ull) != 0;
@@ -5598,6 +5657,7 @@ uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size)
 bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
 {
     *pc_written = false;
+    pc_ring[pc_ring_pos++ & 15u] = regs->pc;
     const bool w = is_reg(insn, 0) && op(insn, 0).reg.width == 32;
     const unsigned n = insn.operand_count;
     auto read = [&](unsigned i) { return read_reg(op(insn, i).reg); };
