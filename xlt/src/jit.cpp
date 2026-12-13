@@ -232,6 +232,7 @@ bool Jit::init(std::string *error)
         }
         add_symbol("xlt_bad_mem", &xlt_bad_mem);
         add_symbol("xlt_block_trace", &xlt_block_trace);
+        add_symbol("xlt_last_pcs_record", &xlt_last_pcs_record);
         add_symbol("xlt_unsupported", &xlt_unsupported);
         add_symbol("xlt_at_unsupported", &xlt_at_unsupported);
         add_symbol("xlt_semihost", &xlt_semihost);

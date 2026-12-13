@@ -4450,6 +4450,13 @@ struct P2Engine::Impl {
                 }
                 regs->halted = 1;
                 regs->exit_code = kDiagHaltExitCode;
+                /* M1.27: a host-requested halt (the accel stops on a guest panic/idle) dumps
+                 * the XLT_LAST_PCS ring once, so the POST's last instructions are visible. */
+                {
+                    const char *lp = getenv("XLT_LAST_PCS");
+                    if (lp != nullptr && lp[0] != '\0')
+                        xlt_last_pcs_dump();
+                }
                 break;
             }
             if (!external_gic())
