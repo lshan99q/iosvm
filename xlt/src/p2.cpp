@@ -6811,11 +6811,14 @@ uint64_t pac_authed_target(const Insn &insn, uint64_t raw, uint64_t pc)
         return e != nullptr && e[0] != '0';
     }();
     if (trace)
+        /* No mnemonic here: the interpreter's Insn can be a different instruction than the
+         * pc being branched (bringup showed mnem=blraa against a csel pc), which only
+         * misleads.  The pc/raw/authed triple is the fact that matters. */
         std::fprintf(stderr,
-                     "xlt: PAC_TRACE pc=%llx raw=%llx top48=%llx authed=%llx top48=%llx mnem=%s\n",
+                     "xlt: PAC_TRACE pc=%llx raw=%llx top48=%llx authed=%llx top48=%llx\n",
                      (unsigned long long)pc, (unsigned long long)raw,
                      (unsigned long long)(raw >> 48), (unsigned long long)authed,
-                     (unsigned long long)(authed >> 48), insn.mnemonic ? insn.mnemonic : "?");
+                     (unsigned long long)(authed >> 48));
     return authed;
 }
 
