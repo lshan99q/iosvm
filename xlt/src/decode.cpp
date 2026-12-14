@@ -1635,9 +1635,8 @@ bool decode_vec_imm(uint32_t word, Insn *out)
         return true;
     }
 
-    /* MOVI/MVNI.  MVNI only exists for the 32-bit lane encodings. */
-    if (op && (cmode == 8 || cmode == 10))
-        return unsupported();
+    /* MOVI/MVNI.  MVNI exists for the 32-bit encodings (cmode 0/2/4/6) and the
+     * 16-bit ones (cmode 8/10); the assembler accepts both, and so does the guest. */
     uint32_t v = imm8;
     switch (cmode) {
     case 2:

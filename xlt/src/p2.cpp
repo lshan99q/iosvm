@@ -352,6 +352,52 @@ enum : unsigned {
 };
 } // namespace
 
+/* M1.28 diagnostic stub (debug-only, default off): XLT_FORCE_RET_PC=<pc>[,<x0>]
+ * makes the engine return immediately when execution reaches <pc>, with x0 set to the
+ * given value, as if the function at <pc> returned.  Used to test whether skipping a
+ * failing self-test (e.g. the corecrypto FIPS POST) lets the boot continue; it is not
+ * part of the translation semantics and is only armed through the environment. */
+struct ForceRet {
+    bool on = false;
+    uint64_t pc = 0;
+    uint64_t x0 = 0;
+};
+
+inline const ForceRet &force_ret_cfg()
+{
+    static const ForceRet cfg = [] {
+        ForceRet c;
+        const char *e = std::getenv("XLT_FORCE_RET_PC");
+        if (e != nullptr) {
+            char *end = nullptr;
+            c.pc = std::strtoull(e, &end, 0);
+            c.on = (end != e);
+            if (end != nullptr && *end == ',')
+                c.x0 = std::strtoull(end + 1, &end, 0);
+        }
+        if (c.on)
+            std::fprintf(stderr, "xlt: FORCE-RET armed pc=%llx x0=%llx\n",
+                         (unsigned long long)c.pc, (unsigned long long)c.x0);
+        return c;
+    }();
+    return cfg;
+}
+
+/* Applies the XLT_FORCE_RET_PC stub to a pc about to execute: sets x0 and returns to lr.
+ * Returns true when the stub fired (the caller must not execute the instruction/block). */
+inline bool force_ret_take(CpuRegs *regs, uint64_t pc)
+{
+    const ForceRet &fr = force_ret_cfg();
+    if (!fr.on || pc != fr.pc)
+        return false;
+    std::fprintf(stderr, "xlt: FORCE-RET pc=%llx x0=%llx lr=%llx\n",
+                 (unsigned long long)pc, (unsigned long long)fr.x0,
+                 (unsigned long long)regs->x[30]);
+    regs->x[0] = fr.x0;
+    regs->pc = regs->x[30];
+    return true;
+}
+
 struct P2Engine::Impl {
     const HostOps *host = nullptr;
     /* Back-pointer to the public object, so interpreter trampolines can bind the process-wide
@@ -3950,6 +3996,7 @@ struct P2Engine::Impl {
 
     void note_block_pc(uint64_t pc)
     {
+        (void)force_ret_take(regs, pc);
         block_pc_hint = pc;
         /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
          * execution here, and faults/traces in that block should name its start. */
@@ -4714,6 +4761,8 @@ struct P2Engine::Impl {
         uint64_t p2_prev_pc = 0;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
+            if (force_ret_take(regs, cur_pc))
+                continue;
             if (p2_br_trace && cur_pc < 0x10000ULL) {
                 std::fprintf(stderr,
                              "xlt: P2LOW pc=%016llx prev=%016llx x3=%016llx x17=%016llx "
@@ -5147,6 +5196,8 @@ struct P2Engine::Impl {
         g_engine = owner;
         publish_tlb_epoch();
         cur_pc = regs->pc;
+        if (force_ret_take(regs, cur_pc))
+            return 0;
         if ((pstate & (1u << 20)) != 0) {
             deliver_illegal_state(cur_pc);
             return 0;
@@ -5339,6 +5390,11 @@ struct P2Engine::Impl {
 
     int step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
     {
+        if (force_ret_take(regs, regs->pc)) {
+            if (executed != nullptr)
+                *executed = 1;
+            return 0;
+        }
         xlt_last_pcs_install_signal_flush();
         uint64_t steps = 0;
         const uint64_t start_page = regs->pc & ~0xfffULL;
@@ -6567,6 +6623,11 @@ int P2Engine::step_one(std::string *error)
 
 int P2Engine::step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
 {
+    if (impl_->regs != nullptr && force_ret_take(impl_->regs, impl_->regs->pc)) {
+        if (executed != nullptr)
+            *executed = 1;
+        return 0;
+    }
     return impl_->step_block(max_steps, executed, error);
 }
 

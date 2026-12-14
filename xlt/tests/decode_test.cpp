@@ -1697,9 +1697,12 @@ static void test_vecimm()
     // The scalar FMOV (immediate) encodings stay on the FP path.
     Insn t = decode(0x40080000, 0x1e2e1000u); // fmov s0, #1.0
     CHECK(t.opcode == Opcode::kFmov && t.access_width == 4);
-    // Unallocated: MVNI with 16-bit lanes and FMOV half with op=1.
+    // MVNI with 16-bit lanes is architectural (assembles as mvni v0.8h, #0x12);
+    // only FMOV half with op=1 is unallocated.
     Insn u = decode(0x40080000, 0x6f008640u);
-    CHECK(u.unsupported);
+    CHECK(u.opcode == Opcode::kVecMvni);
+    CHECK(u.access_width == 2 && u.access_count == 8);
+    CHECK(u.operands[1].imm == (0xffedull | (0xffedull << 16)));
     Insn v = decode(0x40080000, 0x6f03fe00u); // fmov v0.8h with op=1
     CHECK(v.unsupported);
 }
