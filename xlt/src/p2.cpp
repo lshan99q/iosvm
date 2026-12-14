@@ -385,10 +385,17 @@ inline const ForceRet &force_ret_cfg()
 
 /* Applies the XLT_FORCE_RET_PC stub to a pc about to execute: sets x0 and returns to lr.
  * Returns true when the stub fired (the caller must not execute the instruction/block). */
-inline bool force_ret_take(CpuRegs *regs, uint64_t pc)
+inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0)
 {
     const ForceRet &fr = force_ret_cfg();
-    if (!fr.on || pc != fr.pc)
+    if (!fr.on)
+        return false;
+    /* A low (link) address is translated with the kernel slide so the operator can name
+     * the function from the kernelcache instead of guessing the runtime VA. */
+    uint64_t target = fr.pc;
+    if (target < 0x80000000ull && kernel_anchor != 0)
+        target = kernel_anchor + target - 0x951c000ull;
+    if (pc != target)
         return false;
     std::fprintf(stderr, "xlt: FORCE-RET pc=%llx x0=%llx lr=%llx\n",
                  (unsigned long long)pc, (unsigned long long)fr.x0,
@@ -3996,7 +4003,7 @@ struct P2Engine::Impl {
 
     void note_block_pc(uint64_t pc)
     {
-        (void)force_ret_take(regs, pc);
+        (void)force_ret_take(regs, pc, kernel_anchor_);
         block_pc_hint = pc;
         /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
          * execution here, and faults/traces in that block should name its start. */
@@ -4761,7 +4768,7 @@ struct P2Engine::Impl {
         uint64_t p2_prev_pc = 0;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
-            if (force_ret_take(regs, cur_pc))
+            if (force_ret_take(regs, cur_pc, kernel_anchor_))
                 continue;
             if (p2_br_trace && cur_pc < 0x10000ULL) {
                 std::fprintf(stderr,
@@ -5196,7 +5203,7 @@ struct P2Engine::Impl {
         g_engine = owner;
         publish_tlb_epoch();
         cur_pc = regs->pc;
-        if (force_ret_take(regs, cur_pc))
+        if (force_ret_take(regs, cur_pc, kernel_anchor_))
             return 0;
         if ((pstate & (1u << 20)) != 0) {
             deliver_illegal_state(cur_pc);
@@ -6623,7 +6630,8 @@ int P2Engine::step_one(std::string *error)
 
 int P2Engine::step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
 {
-    if (impl_->regs != nullptr && force_ret_take(impl_->regs, impl_->regs->pc)) {
+    if (impl_->regs != nullptr && force_ret_take(impl_->regs, impl_->regs->pc,
+                                                 impl_->kernel_anchor_)) {
         if (executed != nullptr)
             *executed = 1;
         return 0;
