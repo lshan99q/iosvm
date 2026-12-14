@@ -115,6 +115,42 @@ int main() {
             ++failures;
         }
     }
+    /* XLT_STOP_DUMP_PC (force-ret stop entry): the XLTD bytes must come from a VA -> PA
+     * walk of the pointer's VA, not a PA read of that number. */
+    {
+        Host host;
+        host.put(kCode + 0x00, 0xd503201f);
+        host.put(kCode + 0x04, 0xd503201f);
+        host.put(kCode + 0x08, 0x14000000);
+        for (unsigned i = 0; i < 16; ++i)
+            host.ram[kTag - kBase + i] = static_cast<uint8_t>(0x50 + i);
+        setenv("XLT_STOP_DUMP_PC", std::to_string(kCode + 0x04).c_str(), 1);
+        setenv("XLT_DUMP_PTR", "x1", 1);
+        setenv("XLT_DUMP_LEN", "16", 1);
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.x[1] = kTag;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        HostOps h = host.ops();
+        P2Engine eng(&h, &regs);
+        for (int i = 0; i < 8 && regs.halted == 0; ++i) {
+            if (eng.step_one(&err) != 0) {
+                break;
+            }
+        }
+        unsetenv("XLT_STOP_DUMP_PC");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        if (out.find("XLTD pc=fffffe0010001004 stop=1") == std::string::npos ||
+            out.find("XLTD pc=fffffe0010001004 reg=x1 val=fffffe0010008000 "
+                     "bytes=505152535455565758595a5b5c5d5e5f") == std::string::npos ||
+            regs.halted == 0) {
+            std::fprintf(stderr, "FAIL: stop-dump VA bytes:\n%s\n", out.c_str());
+            ++failures;
+        }
+    }
     /* XLT_REGS_TRACE: one XR line per executed instruction in the window, interpreter and
      * JIT alike (the dispatcher routes the window through the interpreter). */
     for (int path = 0; path < 2; ++path) {

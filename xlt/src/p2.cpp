@@ -189,6 +189,8 @@ constexpr uint64_t kTcrDs = 1ULL << 59;
  * host threads must never see each other's engine.  It is set by make_current() on the thread
  * that is about to execute the slice and cleared again when the slice ends. */
 thread_local P2Engine *g_engine = nullptr;
+thread_local void *g_dump_impl_void = nullptr;
+thread_local void (*g_dump_cb)(CpuRegs *regs) = nullptr;
 
 /* M1.22: set by the sysreg trampolines when the host's cpreg access check trapped an MRS/MSR;
  * the JIT lowering checks it right after the call and exits without storing. */
@@ -525,52 +527,8 @@ inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 
             /* Print the bytes behind every XLT_DUMP_PTR register (default x0,x1) and stop
              * the run: the engine loops exit on halted and the accelerator idles the vCPU. */
             std::fprintf(stderr, "XLTD pc=%016llx stop=1\n", (unsigned long long)pc);
-            const char *ptrs = std::getenv("XLT_DUMP_PTR");
-            std::string list = (ptrs == nullptr || *ptrs == '\0') ? std::string("x0,x1")
-                                                                  : std::string(ptrs);
-            size_t pos = 0;
-            while (pos <= list.size()) {
-                size_t comma = list.find(',', pos);
-                const std::string tok = list.substr(pos, comma == std::string::npos
-                                                             ? std::string::npos
-                                                             : comma - pos);
-                if (!tok.empty()) {
-                    int idx = 0;
-                    if (tok == "sp") {
-                        idx = 32;
-                    } else if (tok.size() >= 2 && tok[0] == 'x') {
-                        idx = std::atoi(tok.c_str() + 1);
-                        if (idx < 0 || idx > 31)
-                            idx = 0;
-                    }
-                    const uint64_t va = regs->x[idx];
-                    uint8_t buf[16] = {};
-                    bool ok = false;
-                    if (host != nullptr && host->ram != nullptr &&
-                        va >= host->ram_base && va + 16 <= host->ram_base + host->ram_size) {
-                        std::memcpy(buf, host->ram + (va - host->ram_base), 16);
-                        ok = true;
-                    } else if (host != nullptr && host->read_mem != nullptr) {
-                        for (unsigned i = 0; i < 16; i += 8) {
-                            const uint64_t v = host->read_mem(host->opaque, va + i, 8);
-                            std::memcpy(buf + i, &v, 8);
-                        }
-                        ok = true;
-                    }
-                    std::fprintf(stderr, "XLTD pc=%016llx reg=x%d val=%016llx bytes=",
-                                 (unsigned long long)pc, idx, (unsigned long long)va);
-                    if (ok) {
-                        for (unsigned i = 0; i < 16; ++i)
-                            std::fprintf(stderr, "%02x", buf[i]);
-                    } else {
-                        std::fprintf(stderr, "?");
-                    }
-                    std::fprintf(stderr, "\n");
-                }
-                if (comma == std::string::npos)
-                    break;
-                pos = comma + 1;
-            }
+            if (g_dump_cb != nullptr)
+                g_dump_cb(regs);
             regs->halted = 1;
             return true;
         }
@@ -804,6 +762,8 @@ struct P2Engine::Impl {
 
     Impl()
     {
+        g_dump_impl_void = this;
+        g_dump_cb = stop_dump_thunk;
         /* GICD_IGROUPR0 (SGI/PPI) is RAZ/WI under ARE; the group state for
          * PPIs lives in GICR_IGROUPR0.  SPIs default to Group 1. */
         gicd_igroupr[0] = 0;
@@ -3206,6 +3166,53 @@ struct P2Engine::Impl {
         return true;
     }
 
+    /* M1.22: the stop-dump's pointers are guest VAs (e.g. the KAT's key/tag buffers), so
+     * the bytes must come from read_guest_bytes (VA -> PA walk), never host->read_mem (PA). */
+    void print_stop_dump(CpuRegs *r)
+    {
+        const char *ptrs = std::getenv("XLT_DUMP_PTR");
+        std::string list = (ptrs == nullptr || *ptrs == '\0') ? std::string("x0,x1")
+                                                              : std::string(ptrs);
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            size_t comma = list.find(',', pos);
+            const std::string tok = list.substr(pos, comma == std::string::npos
+                                                         ? std::string::npos
+                                                         : comma - pos);
+            if (!tok.empty()) {
+                int idx = 0;
+                if (tok == "sp") {
+                    idx = 32;
+                } else if (tok.size() >= 2 && tok[0] == 'x') {
+                    idx = std::atoi(tok.c_str() + 1);
+                    if (idx < 0 || idx > 31)
+                        idx = 0;
+                }
+                const uint64_t va = (idx == 32) ? r->sp : r->x[idx];
+                uint8_t buf[16] = {};
+                const bool ok = read_guest_bytes(va, buf, 16);
+                std::fprintf(stderr, "XLTD pc=%016llx reg=x%d val=%016llx bytes=",
+                             (unsigned long long)r->pc, idx, (unsigned long long)va);
+                if (ok) {
+                    for (unsigned i = 0; i < 16; ++i)
+                        std::fprintf(stderr, "%02x", static_cast<unsigned>(buf[i]));
+                } else {
+                    std::fprintf(stderr, "<unmapped>");
+                }
+                std::fprintf(stderr, "\n");
+            }
+            if (comma == std::string::npos)
+                break;
+            pos = comma + 1;
+        }
+    }
+
+    static void stop_dump_thunk(CpuRegs *r)
+    {
+        if (g_dump_impl_void != nullptr)
+            static_cast<Impl *>(g_dump_impl_void)->print_stop_dump(r);
+    }
+
     void dump_bytes(uint64_t va, const char *reg_name)
     {
         std::fprintf(stderr, "XLTD vcpu=%u pc=%#llx", cpu_index,
@@ -5569,6 +5576,8 @@ struct P2Engine::Impl {
 
     int step_one(std::string *error)
     {
+        g_dump_impl_void = this;
+        g_dump_cb = stop_dump_thunk;
         /* Interpreter trampolines (exclusive monitor, event, sysregs) resolve through the
          * process-wide current-engine slot; bind it so a directly driven engine (tests, unit
          * harnesses) uses its own per-vCPU state instead of the shared fallback. */
@@ -5778,7 +5787,9 @@ struct P2Engine::Impl {
 
     int step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
     {
-        if (force_ret_take(regs, regs->pc)) {
+        g_dump_impl_void = this;
+        g_dump_cb = stop_dump_thunk;
+        if (force_ret_take(regs, regs->pc, kernel_anchor_, host)) {
             if (executed != nullptr)
                 *executed = 1;
             return 0;
