@@ -2048,6 +2048,7 @@ Insn decode(uint64_t pc, uint32_t word)
             const bool z_form = ((word >> 0) & 0x1fu) == 0x1fu; /* Rm==11111 */
             const unsigned rn_num = (word >> 5) & 0x1fu;
             out.opcode = is_blr ? Opcode::kBlr : Opcode::kBr;
+            out.pac_auth = true;
             out.mnemonic = is_blr ? (key_b ? (z_form ? "blrabz" : "blrab")
                                            : (z_form ? "blraaz" : "blraa"))
                                   : (key_b ? (z_form ? "brabz" : "brab")

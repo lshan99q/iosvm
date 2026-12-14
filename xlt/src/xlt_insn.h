@@ -468,6 +468,9 @@ struct Insn {
      * register operand. */
     bool is_branch = false;
     bool is_call = false;
+    /* BRAA/BRAB/BLRAA/BLRAB (and Z forms): the target register holds a PAC-signed pointer,
+     * so the branch must authenticate/strip it (QEMU pauth_auth -> pauth_original_ptr). */
+    bool pac_auth = false;
     bool is_return = false;
     bool has_target = false;
     uint64_t target = 0;

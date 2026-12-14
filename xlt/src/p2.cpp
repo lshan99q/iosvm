@@ -6771,6 +6771,39 @@ namespace {
 /* Port of include/qemu/xxhash.h (XXH64 component functions) exactly as QEMU 10.2
  * ships them; pauth_computepac() with the impdef/noop configuration is
  * qemu_xxhash64_4(data, modifier, key.lo, key.hi). */
+/* QEMU target/arm/tcg/pauth_helper.c pauth_original_ptr():
+ *
+ *     uint64_t mask = pauth_ptr_mask(param);
+ *     if (extract64(ptr, 55, 1)) return ptr | mask;
+ *     else                      return ptr & ~mask;
+ *
+ * For a 55-bit VA the mask covers bits [63:55], so a pointer whose top 9 bits are
+ * already 0 or all ones is canonical and passes through unchanged (the bootROM's
+ * raw==authed blraaz targets, e.g. 0x700d9aa8).  Only pointers with PAC bits in
+ * [63:55] get the strip: sextract64(ptr, 0, 55), which clears them and re-sign-
+ * extends from bit 54.  The first version stripped unconditionally and broke the
+ * canonical bootROM pointers (2439B "load failed" regression). */
+uint64_t pac_authed_target(const Insn &insn, uint64_t raw, uint64_t pc)
+{
+    if (!insn.pac_auth)
+        return raw;
+    const uint64_t top9 = raw >> 55;
+    uint64_t authed = raw;
+    if (top9 != 0ull && top9 != 0x1ffull)
+        authed = static_cast<uint64_t>(static_cast<int64_t>(raw << 9) >> 9);
+    static const bool trace = [] {
+        const char *e = std::getenv("XLT_PAC_TRACE");
+        return e != nullptr && e[0] != '0';
+    }();
+    if (trace)
+        std::fprintf(stderr,
+                     "xlt: PAC_TRACE pc=%llx raw=%llx top48=%llx authed=%llx top48=%llx mnem=%s\n",
+                     (unsigned long long)pc, (unsigned long long)raw,
+                     (unsigned long long)(raw >> 48), (unsigned long long)authed,
+                     (unsigned long long)(authed >> 48), insn.mnemonic ? insn.mnemonic : "?");
+    return authed;
+}
+
 constexpr uint64_t kXxhSeed = 1;
 constexpr uint64_t kXxhPrime64_1 = 0x9E3779B185EBCA87ull;
 constexpr uint64_t kXxhPrime64_2 = 0xC2B2AE3D27D4EB4Full;
@@ -6958,12 +6991,12 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         *pc_written = true;
         return true;
     case Opcode::kBr:
-        regs->pc = read(0);
+        regs->pc = pac_authed_target(insn, read(0), cur_pc);
         *pc_written = true;
         return true;
     case Opcode::kBlr:
         regs->x[30] = cur_pc + 4;
-        regs->pc = read(0);
+        regs->pc = pac_authed_target(insn, read(0), cur_pc);
         *pc_written = true;
         return true;
     case Opcode::kRet:

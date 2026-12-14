@@ -1650,6 +1650,18 @@ BasicBlock *branchTarget(Region &r, uint64_t target, uint64_t cur_pc)
 
 bool lift(Region &r, const Insn &insn, uint64_t pc);
 
+/* JIT mirror of pac_authed_target(): canonical 55-bit VAs (top 9 bits 0 or all ones)
+ * pass through; anything else is sextract64(target, 0, 55). */
+static Value *pac_authed_lower(Region &r, Value *target)
+{
+    Value *top = r.B.CreateLShr(target, c64(r, 55));
+    Value *is_kernel = r.B.CreateICmpEQ(top, c64(r, 0x1ffull));
+    Value *is_user = r.B.CreateICmpEQ(top, c64(r, 0ull));
+    Value *canonical = r.B.CreateOr(is_kernel, is_user);
+    Value *stripped = r.B.CreateAShr(r.B.CreateShl(target, c64(r, 9)), c64(r, 9));
+    return r.B.CreateSelect(canonical, target, stripped);
+}
+
 bool lift(Region &r, const Insn &insn, uint64_t pc)
 {
     r.cur_insn_pc = pc;
@@ -1879,11 +1891,17 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         setReg(r, 30, c64(r, pc + 4));
         emitExit(r, c64(r, insn.target), true);
         return true;
-    case Opcode::kBr:
-        emitExit(r, is_reg(0) ? read(0) : getReg(r, 30), true);
+    case Opcode::kBr: {
+        Value *target = is_reg(0) ? read(0) : getReg(r, 30);
+        if (insn.pac_auth)
+            target = pac_authed_lower(r, target);
+        emitExit(r, target, true);
         return true;
+    }
     case Opcode::kBlr: {
         Value *target = is_reg(0) ? read(0) : getReg(r, 30);
+        if (insn.pac_auth)
+            target = pac_authed_lower(r, target);
         setReg(r, 30, c64(r, pc + 4));
         emitExit(r, target, true);
         return true;
