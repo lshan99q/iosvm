@@ -1726,8 +1726,13 @@ Insn decode(uint64_t pc, uint32_t word)
             size++;
         const unsigned width = 1u << size;
         if (width == 4 || width == 8) {
-            out.opcode = Opcode::kIns;
-            out.mnemonic = "ins";
+            /* DUP (element) with scalar destination zero-extends the lane into the
+             * whole 128-bit register (QEMU trans_DUP_element_s -> write_fp_dreg),
+             * it does not merge the lane into the old destination.  Emit kDup so
+             * both the interpreter and the JIT clear the other lanes. */
+            out.opcode = Opcode::kDup;
+            out.mnemonic = "dup";
+            out.vec_op = 1;
             out.operand_count = 2;
             out.operands[0].kind = OperandKind::kVec;
             out.operands[0].vec = static_cast<uint8_t>(word & 0x1fu);
