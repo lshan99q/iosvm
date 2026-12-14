@@ -1703,6 +1703,47 @@ static void test_vec_sat_mul()
           i10.access_width == 1 && !i10.vec_upper);
 }
 
+static void test_scalar_dup_and_shift()
+{
+    /* Scalar DUP (element) `mov <b|h|s|d>D, vN.<b|h|s|d>[i]` must NOT fall through
+     * to kVecCopy; it must extract lane `i` and zero-extend into V[d]. */
+    Insn db = decode(0x1000, 0x5e070420u); /* mov b0, v1.b[3] */
+    CHECK(!db.unsupported && db.opcode == Opcode::kDup && db.vec_op == 1 &&
+          db.access_width == 1 && db.access_count == 1 &&
+          db.operands[0].vec == 0 && db.operands[1].vec == 1 && db.operands[1].vec_index == 3);
+
+    Insn dh = decode(0x1004, 0x5e0a0420u); /* mov h0, v1.h[2] */
+    CHECK(!dh.unsupported && dh.opcode == Opcode::kDup && dh.vec_op == 1 &&
+          dh.access_width == 2 && dh.access_count == 1 && db.operands[0].vec == 0 &&
+          dh.operands[1].vec == 1 && dh.operands[1].vec_index == 2);
+
+    Insn ds1 = decode(0x1008, 0x5e0c0420u); /* mov s0, v1.s[1] */
+    CHECK(!ds1.unsupported && ds1.opcode == Opcode::kDup && ds1.vec_op == 1 &&
+          ds1.access_width == 4 && ds1.access_count == 1 &&
+          ds1.operands[0].vec == 0 && ds1.operands[1].vec == 1 && ds1.operands[1].vec_index == 1);
+
+    Insn ds3 = decode(0x100c, 0x5e1c0420u); /* mov s0, v1.s[3] */
+    CHECK(!ds3.unsupported && ds3.opcode == Opcode::kDup && ds3.vec_op == 1 &&
+          ds3.access_width == 4 && ds3.access_count == 1 &&
+          ds3.operands[0].vec == 0 && ds3.operands[1].vec == 1 && ds3.operands[1].vec_index == 3);
+
+    Insn dd1 = decode(0x1010, 0x5e180420u); /* mov d0, v1.d[1] */
+    CHECK(!dd1.unsupported && dd1.opcode == Opcode::kDup && dd1.vec_op == 1 &&
+          dd1.access_width == 8 && dd1.access_count == 1 &&
+          dd1.operands[0].vec == 0 && dd1.operands[1].vec == 1 && dd1.operands[1].vec_index == 1);
+
+    /* Whole-vector ORR copy still decodes as kVecCopy (16B and 8B). */
+    Insn vc16 = decode(0x1014, 0x4ea11c20u); /* mov v0.16b, v1.16b */
+    CHECK(!vc16.unsupported && vc16.opcode == Opcode::kVecCopy && vc16.access_width == 16);
+    Insn vc8 = decode(0x1018, 0x0ea11c20u); /* mov v0.8b, v1.8b */
+    CHECK(!vc8.unsupported && vc8.opcode == Opcode::kVecCopy && vc8.access_width == 8);
+
+    /* Scalar 64-bit shift by immediate (shl d6, d5, #37). */
+    Insn shl = decode(0x101c, 0x5f6554a6u);
+    CHECK(!shl.unsupported && shl.opcode == Opcode::kVecShiftImm && shl.vec_op == 0 &&
+          shl.access_width == 8 && shl.access_count == 1);
+}
+
 int main()
 {
     test_arithmetic();
@@ -1738,6 +1779,7 @@ int main()
     test_pair_addl();
     test_undefined_encoding();
     test_vec_sat_mul();
+    test_scalar_dup_and_shift();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "decode_test: %d of %d checks failed\n", g_failures, g_checks);

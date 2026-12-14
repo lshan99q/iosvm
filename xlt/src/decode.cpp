@@ -2323,6 +2323,18 @@ Insn decode(uint64_t pc, uint32_t word)
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
             out.opcode == Opcode::kVecShiftReg || out.opcode == Opcode::kVecSat) {
+            /* Scalar (D) forms of the shift-by-immediate family — `shl d6,d5,#0x24`,
+             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra/ursra d — carry VAS-less
+             * operands in Capstone 4. Label them 1D so the 64-bit single-lane path
+             * executes one 64-bit lane and zeroes the upper 64 bits of V[d]. */
+            const bool scalar_shift =
+                out.opcode == Opcode::kVecShiftImm && out.operand_count == 3 && v0 && v1 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 &&
+                out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8;
+            if (scalar_shift) {
+                out.operands[0].vas = ARM64_VAS_1D;
+                out.operands[1].vas = ARM64_VAS_1D;
+            }
             const unsigned debit = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
             const unsigned src = (out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec)
                                      ? vec_elem_bytes(out.operands[1].vas)
@@ -2469,10 +2481,51 @@ Insn decode(uint64_t pc, uint32_t word)
             out.vec_upper = upper;
             out.access_width = static_cast<uint8_t>(debit);
             out.access_count = static_cast<uint8_t>(16 / debit);
+            if (scalar_shift) {
+                out.access_width = 8;
+                out.access_count = 1;
+                if (out.vec_op != 0 && out.vec_op != 10 && out.operands[2].imm >= 64) {
+                    out.unsupported = true;
+                }
+            }
+            return out;
+        }
+        /* Scalar DUP (element): `mov <b|h|s|d>D, vN.<b|h|s|d>[i]`
+         * (0x5e000400 | imm5<<16 | Rn<<5 | Rd). Capstone 4 reports it as a plain
+         * `mov` between two vector operands, so the kVecCopy rule below would
+         * silently turn lane extractions (e.g. `mov s0, v1.s[1]`, `mov d0, v1.d[1]`)
+         * into a 16-byte register copy of vN. Route to kDup (vec_op=1, lanes=1)
+         * which extracts lane `index` and zeroes all upper bits of V[d]. */
+        if ((word & 0xffe0fc00u) == 0x5e000400u) {
+            const unsigned imm5 = (word >> 16) & 0x1fu;
+            unsigned size = 0;
+            while (size < 4 && ((imm5 >> size) & 1u) == 0)
+                size++;
+            if (size == 4) {
+                out.unsupported = true;
+                return out;
+            }
+            const unsigned eb = 1u << size;
+            const int index = static_cast<int>(imm5 >> (size + 1));
+            out.opcode = Opcode::kDup;
+            out.mnemonic = "dup";
+            out.vec_op = 1;
+            out.operand_count = 2;
+            out.operands[0].kind = OperandKind::kVec;
+            out.operands[0].vec = static_cast<uint8_t>(word & 0x1fu);
+            out.operands[0].vec_width = static_cast<uint8_t>(eb);
+            out.operands[0].vec_index = -1;
+            out.operands[1].kind = OperandKind::kVec;
+            out.operands[1].vec = static_cast<uint8_t>((word >> 5) & 0x1fu);
+            out.operands[1].vec_width = static_cast<uint8_t>(eb);
+            out.operands[1].vec_index = static_cast<int8_t>(index);
+            out.access_width = static_cast<uint8_t>(eb);
+            out.access_count = 1;
             return out;
         }
         /* `mov vD,vN` is encoded as ORR but capstone reports it as MOV without a VAS. */
-        if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1) {
+        if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1 &&
+            (word & 0xbfe0fc00u) == 0x0ea01c00u) {
             out.opcode = Opcode::kVecCopy;
             out.access_width = ((word >> 30) & 1u) ? 16 : 8;
             return out;
