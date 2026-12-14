@@ -278,6 +278,45 @@ int main() {
         }
     }
 
+    /* XLT_PRINT_VBAR: a kernel VA written to VBAR_EL1 derives the anchor exactly
+     * (vbar = 0xfffffe0008ca7000 + slide), overriding any pattern-derived value. */
+    {
+        Host host;
+        host.put(kCode + 0x00, 0xd518c000); /* msr vbar_el1, x0 */
+        host.put(kCode + 0x04, 0xd503201f);
+        host.put(kCode + 0x08, 0x14000000); /* b . */
+        setenv("XLT_PRINT_VBAR", "1", 1);
+        std::fflush(stderr);
+        (void)std::freopen(err_path.c_str(), "w", stderr);
+        std::fflush(stderr);
+        HostOps h = host.ops();
+        h.kernel_entry_pc = 0;
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.sp = kBase + 0x4000;
+        regs.x[0] = 0xfffffe0036b53000ull; /* slide 0x2deac000 */
+        std::string err;
+        P2Engine eng(&h, &regs);
+        for (int i = 0; i < 4 && regs.halted == 0; ++i) {
+            if (eng.step_one(&err) != 0) {
+                break;
+            }
+        }
+        unsetenv("XLT_PRINT_VBAR");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        if (out.find("XVBAR vbar=fffffe0036b53000 slide=000000002deac000 "
+                     "anchor=fffffe00373c8000") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: XVBAR line missing:\n%s\n", out.c_str());
+            ++failures;
+        }
+        if (eng.kernel_anchor() != 0xfffffe00373c8000ull) {
+            std::fprintf(stderr, "FAIL: vbar-derived anchor=%llx\n",
+                         (unsigned long long)eng.kernel_anchor());
+            ++failures;
+        }
+    }
+
     std::fflush(stderr);
     dup2(saved, 2);
     close(saved);

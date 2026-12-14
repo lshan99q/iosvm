@@ -3294,6 +3294,27 @@ struct P2Engine::Impl {
         return kernel_anchor_;
     }
 
+    /* The kernel programs VBAR_EL1 early with a high-VA vector base.  KASLRVBAR derives the
+     * slide from it (vbar = 0xfffffe0008ca7000 + slide), so a kernel VA written to VBAR_EL1
+     * gives the anchor exactly, where the in-guest entry pattern can also match a patched
+     * lookalike.  The last high-VBAR write wins (iBoot hands over to XNU, whose write is the
+     * final one before the image runs). */
+    void note_kernel_vbar(uint64_t value)
+    {
+        if (value < 0xfffffe0000000000ull)
+            return;
+        const uint64_t slide = value - 0xfffffe0008ca7000ull;
+        const uint64_t anchor = 0xfffffe000951c000ull + slide;
+        if (anchor < 0xfffffe0000000000ull || anchor == kernel_anchor_)
+            return;
+        kernel_anchor_ = anchor;
+        if (std::getenv("XLT_PRINT_VBAR") != nullptr) {
+            std::fprintf(stderr, "XVBAR vbar=%016llx slide=%016llx anchor=%016llx\n",
+                         (unsigned long long)value, (unsigned long long)slide,
+                         (unsigned long long)anchor);
+        }
+    }
+
     bool in_regs_trace(uint64_t pc) const
     {
         return in_regs_trace_window(pc, kernel_anchor_);
@@ -4702,7 +4723,7 @@ struct P2Engine::Impl {
             switch (idx) {
             case 0u: sp_el1 = value; return true;
             case 1u: tpidr_el1 = value; return true;
-            case 2u: vbar = value; return true;
+            case 2u: vbar = value; note_kernel_vbar(value); return true;
             case 3u: spsr = value & kPstateMask; return true;
             case 4u: gxf_regs[9 /* kVregAspsrGl11 */] = value; return true;
             case 5u: esr = value; return true;
@@ -4831,6 +4852,7 @@ struct P2Engine::Impl {
             return true;
         case 0xc600:
             vbar = value;
+            note_kernel_vbar(value);
             invalidate_tlb();
             return true;
         case 0xc290:
