@@ -284,6 +284,9 @@ class LibXlt
      * that exists now or is created later; a later call replaces the values. */
     void set_id_regs(const uint64_t *regs, unsigned n);
     void set_kernel_entry(uint64_t pc);
+    /* M1.22: the kernel anchor (runtime VA of the image entry) the engine settled on, or 0
+     * before it has seen a kernel pc.  Diagnostics only. */
+    uint64_t kernel_anchor() const;
     /* M1.27: dump the XLT_LAST_PCS ring (also done automatically on a fatal exception). */
     void last_pcs_dump();
 

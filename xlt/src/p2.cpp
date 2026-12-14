@@ -3289,6 +3289,11 @@ struct P2Engine::Impl {
                fetch_word(pc + 8) == 0x540000c1u && fetch_word(pc + 12) == 0xf0000ea8u;
     }
 
+    uint64_t kernel_anchor_for_host() const
+    {
+        return kernel_anchor_;
+    }
+
     bool in_regs_trace(uint64_t pc) const
     {
         return in_regs_trace_window(pc, kernel_anchor_);
@@ -6952,6 +6957,11 @@ bool P2Engine::force_interp_for_dump() const
 void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
 {
     impl_->note_dispatch(pc, next);
+}
+
+uint64_t P2Engine::kernel_anchor() const
+{
+    return impl_->kernel_anchor_for_host();
 }
 
 bool P2Engine::regs_trace_window(uint64_t pc) const {

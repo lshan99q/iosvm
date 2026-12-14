@@ -195,6 +195,7 @@ class P2Engine
      * trace exists (the trace inside step_one is a no-op for JIT blocks). */
     bool insn_trace_window(uint64_t pc) const;
     bool regs_trace_window(uint64_t pc) const;
+    uint64_t kernel_anchor() const;
     bool insn_trace_off_active() const;
     bool insn_trace_off_in_window(uint64_t pc) const;
     void request_p2_step();

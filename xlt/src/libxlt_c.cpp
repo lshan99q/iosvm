@@ -302,6 +302,14 @@ extern "C" int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index)
     return engine->lib->stop_vcpu(index);
 }
 
+extern "C" uint64_t xlt_engine_kernel_anchor(xlt_engine *engine)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return 0;
+    }
+    return engine->lib->kernel_anchor();
+}
+
 extern "C" void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_pc)
 {
     if (engine == nullptr || engine->lib == nullptr) {

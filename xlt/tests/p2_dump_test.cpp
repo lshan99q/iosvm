@@ -100,6 +100,10 @@ int main() {
             (void)lib.run(&regs, 2000, false, &stats, &err);
         }
         std::fflush(stderr);
+        if (host.ops().kernel_entry_pc == 0) {
+            std::fprintf(stderr, "FAIL: test host lost kernel_entry_pc\n");
+            ++failures;
+        }
         const std::string out = read_file(err_path.c_str());
         const char *name = path == 0 ? "interp" : "jit";
         const std::string want = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
@@ -258,6 +262,12 @@ int main() {
         static char decoy_anchor[64];
         std::snprintf(decoy_anchor, sizeof(decoy_anchor), "TRACE-ANCHOR pc=%llx",
                       (unsigned long long)kCode);
+        if (eng.kernel_anchor() != kCode + 0x18) {
+            std::fprintf(stderr, "FAIL: kernel_anchor getter=%llx want %llx\n",
+                         (unsigned long long)eng.kernel_anchor(),
+                         (unsigned long long)(kCode + 0x18));
+            ++failures;
+        }
         if (out.find(want_anchor) == std::string::npos) {
             std::fprintf(stderr, "FAIL: entry anchor not at the real entry\n");
             ++failures;

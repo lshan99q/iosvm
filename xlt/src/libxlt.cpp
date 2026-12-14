@@ -2609,6 +2609,16 @@ void LibXlt::set_kernel_entry(uint64_t pc)
     }
 }
 
+uint64_t LibXlt::kernel_anchor() const
+{
+    for (const auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            return vc->p2->kernel_anchor();
+        }
+    }
+    return 0;
+}
+
 const Stats &LibXlt::stats() const
 {
     return impl_->stats;

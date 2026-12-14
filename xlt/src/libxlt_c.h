@@ -165,6 +165,13 @@ void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n
  * the *_LINK/*_OFF trace knobs.  0 restores the heuristic anchor. */
 void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_pc);
 
+/**
+ * The kernel anchor (runtime VA of the image entry) the engine settled on, or 0 before it
+ * has executed a kernel pc.  Diagnostics/stats only; it lets the host verify the inferred
+ * KASLR slide without parsing the image.
+ */
+uint64_t xlt_engine_kernel_anchor(xlt_engine *engine);
+
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 /* M1.2 external GIC: drive one CPU's level-sensitive IRQ (fiq = 0) or FIQ (fiq = 1) line.
  * QEMU owns the controller (xlt_host_ops.external_gic), so the engine only latches the
