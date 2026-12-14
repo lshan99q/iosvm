@@ -563,18 +563,15 @@ struct P2Engine::Impl {
     {
         if (!call_trace_on_ || call_trace_hi_ <= call_trace_lo_)
             return false;
-        /* A full-VM window is compared against the raw pc (the host can read the runtime VA
-         * straight off the log, or pass a link window when the anchor is known). */
-        if (call_trace_lo_ >= 0xfffffe0000000000ull || call_trace_hi_ >= 0xfffffe0000000000ull)
+        /* Exactly the XLT_FORCE_RET_PC conversion (force_ret_va), so a window that hits the
+         * driver there hits the same code here: a runtime VA (>= 0xffff000000000000) is used
+         * as-is, anything else is resolved against the kernel anchor. */
+        if (call_trace_lo_ >= 0xffff000000000000ull || call_trace_hi_ >= 0xffff000000000000ull)
             return pc >= call_trace_lo_ && pc < call_trace_hi_;
         if (kernel_anchor_ == 0)
             return false;
-        const uint64_t slide = kernel_anchor_ - kKernelEntryLink;
-        const uint64_t vm = pc - slide;
-        if (vm < 0xfffffe0000000000ull)
-            return false;
-        const uint64_t link = vm - 0xfffffe0000000000ull - 0x7004000ull;
-        return link >= call_trace_lo_ && link < call_trace_hi_;
+        return pc >= force_ret_va(call_trace_lo_, kernel_anchor_) &&
+               pc < force_ret_va(call_trace_hi_, kernel_anchor_);
     }
     void call_trace_arm(uint64_t cur_pc)
     {

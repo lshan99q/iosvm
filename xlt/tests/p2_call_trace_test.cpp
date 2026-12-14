@@ -92,6 +92,39 @@ int main() {
         std::fprintf(stderr, "FAIL: XLTC line missing the callee result x0=0x7\n");
         ++failures;
     }
+    /* The JIT path must materialise a block that references the arm/check helpers and print
+     * the same XLTC line (this is where a missing symbol used to kill every block). */
+    {
+        std::fflush(stderr);
+        int saved2 = dup(fileno(stderr));
+        int fd2 = open(trace.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        dup2(fd2, fileno(stderr));
+        HostOps h = host.ops();
+        CpuRegs regs{};
+        regs.pc = kCode;
+        setenv("XLT_JIT_THRESHOLD", "1", 1);
+        LibXlt lib(h);
+        std::string err;
+        if (!lib.init(&err)) {
+            std::fflush(stderr);
+            dup2(saved2, fileno(stderr));
+            close(saved2);
+            close(fd2);
+            std::fprintf(stderr, "FAIL: LibXlt init: %s\n", err.c_str());
+            ++failures;
+        } else {
+            Stats stats{};
+            (void)lib.run(&regs, 8, false, &stats, &err);
+            std::fflush(stderr);
+            dup2(saved2, fileno(stderr));
+            close(saved2);
+            close(fd2);
+            if (!contains(trace.c_str(), "XLTC")) {
+                std::fprintf(stderr, "FAIL: JIT path printed no XLTC line\n");
+                ++failures;
+            }
+        }
+    }
     unsetenv("XLT_CALL_TRACE");
     if (failures == 0) std::printf("p2_call_trace_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

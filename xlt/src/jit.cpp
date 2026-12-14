@@ -233,6 +233,10 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_bad_mem", &xlt_bad_mem);
         add_symbol("xlt_block_trace", &xlt_block_trace);
         add_symbol("xlt_last_pcs_record", &xlt_last_pcs_record);
+        /* M1.27: XLT_CALL_TRACE — the bl/blr arm hook and the block-prologue return
+         * check; without these the JIT cannot materialise a block that references them. */
+        add_symbol("xlt_call_trace_arm", &xlt_call_trace_arm);
+        add_symbol("xlt_call_trace_check", &xlt_call_trace_check);
         add_symbol("xlt_unsupported", &xlt_unsupported);
         add_symbol("xlt_at_unsupported", &xlt_at_unsupported);
         add_symbol("xlt_semihost", &xlt_semihost);
@@ -263,6 +267,8 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_crypto", &xlt_vec_crypto);
         add_symbol("xlt_vec_crypto4", &xlt_vec_crypto4);
         add_symbol("xlt_crc32", &xlt_crc32);
+        add_symbol("xlt_call_trace_check", &xlt_call_trace_check);
+        add_symbol("xlt_call_trace_arm", &xlt_call_trace_arm);
         add_symbol("xlt_vec_dup_elem", &xlt_vec_dup_elem);
         add_symbol("xlt_fp_round", &xlt_fp_round);
         add_symbol("xlt_fp_take_flags", &xlt_fp_take_flags);
