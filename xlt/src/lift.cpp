@@ -1879,17 +1879,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         setReg(r, 30, c64(r, pc + 4));
         emitExit(r, c64(r, insn.target), true);
         return true;
-    case Opcode::kBr: {
-        Value *target = is_reg(0) ? read(0) : getReg(r, 30);
-        if (insn.pac_auth) /* strip the PAC bits: sextract64(target, 0, 55) */
-            target = r.B.CreateAShr(r.B.CreateShl(target, c64(r, 9)), c64(r, 9));
-        emitExit(r, target, true);
+    case Opcode::kBr:
+        emitExit(r, is_reg(0) ? read(0) : getReg(r, 30), true);
         return true;
-    }
     case Opcode::kBlr: {
         Value *target = is_reg(0) ? read(0) : getReg(r, 30);
-        if (insn.pac_auth)
-            target = r.B.CreateAShr(r.B.CreateShl(target, c64(r, 9)), c64(r, 9));
         setReg(r, 30, c64(r, pc + 4));
         emitExit(r, target, true);
         return true;

@@ -1635,10 +1635,9 @@ bool decode_vec_imm(uint32_t word, Insn *out)
         return true;
     }
 
-    /* MOVI/MVNI.  MVNI supports the 16-bit lane encodings too (cmode 8/10 =
-     * 4h/8h LSL 0/8): the assembler encodes `mvni v0.8h, #0x4` as
-     * 0x6f008480, and the architectural expansion is the same ~imm8 pattern
-     * replicated over 16-bit lanes. */
+    /* MOVI/MVNI.  MVNI only exists for the 32-bit lane encodings. */
+    if (op && (cmode == 8 || cmode == 10))
+        return unsupported();
     uint32_t v = imm8;
     switch (cmode) {
     case 2:
@@ -2049,7 +2048,6 @@ Insn decode(uint64_t pc, uint32_t word)
             const bool z_form = ((word >> 0) & 0x1fu) == 0x1fu; /* Rm==11111 */
             const unsigned rn_num = (word >> 5) & 0x1fu;
             out.opcode = is_blr ? Opcode::kBlr : Opcode::kBr;
-            out.pac_auth = true;
             out.mnemonic = is_blr ? (key_b ? (z_form ? "blrabz" : "blrab")
                                            : (z_form ? "blraaz" : "blraa"))
                                   : (key_b ? (z_form ? "brabz" : "brab")
