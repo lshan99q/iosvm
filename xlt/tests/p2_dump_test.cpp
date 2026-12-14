@@ -1,0 +1,114 @@
+/* M1.27: XLT_DUMP_AT_PC — dump pc normalization (link/file -> runtime, same as
+ * XLT_FORCE_RET_PC) and register-indirect XLT_DUMP_VA ([xN]+off / [sp+off]).
+ * The guest runs the kernel-entry pattern (mov x8,#4; cmp x8,x8) so the engine learns its
+ * kernel anchor, branches to a block containing the dump pc, and the dump must read the
+ * 16-byte tag x1 points at — in the interpreter and on the JIT batch path. */
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#include "libxlt.h"
+#include "p2.h"
+
+using namespace xlt;
+
+namespace {
+constexpr uint64_t kBase = 0xfffffe0010000000ull;
+constexpr uint64_t kCode = kBase + 0x1000;
+constexpr uint64_t kTag = kBase + 0x8000;
+constexpr uint64_t kEntryLink = 0x951c000ull;
+
+struct Host {
+    std::vector<uint8_t> ram = std::vector<uint8_t>(1 << 20, 0);
+    HostOps ops() {
+        HostOps h{};
+        h.ram = ram.data();
+        h.ram_base = kBase;
+        h.ram_size = ram.size();
+        return h;
+    }
+    void put(uint64_t va, uint32_t w) {
+        const uint64_t idx = va - kBase;
+        for (unsigned i = 0; i < 4; ++i) ram[idx + i] = static_cast<uint8_t>(w >> (8 * i));
+    }
+};
+
+std::string read_file(const char *path) {
+    FILE *f = std::fopen(path, "r");
+    if (f == nullptr) return {};
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return s;
+}
+} // namespace
+
+int main() {
+    const std::string err_path = "/tmp/xlt-dump-test.stderr";
+    std::fflush(stderr);
+    const int saved = dup(2);
+    const int fd = open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(fd, 2);
+    close(fd);
+
+    int failures = 0;
+    for (int path = 0; path < 2; ++path) {
+        Host host;
+        host.put(kCode + 0x00, 0xd2800088); /* mov x8, #4: kernel entry pattern */
+        host.put(kCode + 0x04, 0xeb08001f); /* cmp x8, x8 */
+        host.put(kCode + 0x08, 0x14000002); /* b kCode + 0x10 */
+        host.put(kCode + 0x0c, 0xd503201f); /* nop */
+        host.put(kCode + 0x10, 0xd503201f); /* nop: the dump pc (a block entry) */
+        host.put(kCode + 0x14, 0xd503201f);
+        host.put(kCode + 0x18, 0x14000000); /* b . */
+        for (unsigned i = 0; i < 16; ++i) host.ram[kTag - kBase + i] = static_cast<uint8_t>(0xa0 + i);
+
+        /* file offset whose runtime VA is kCode + 0x10: runtime = anchor + file - 0x2518000. */
+        const uint64_t dump_file = (kCode + 0x10) - kCode + 0x2518000ull;
+        setenv("XLT_DUMP_AT_PC", std::to_string(dump_file).c_str(), 1);
+        setenv("XLT_DUMP_PTR", "x1", 1);
+        setenv("XLT_DUMP_LEN", "16", 1);
+
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.x[1] = kTag;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        if (path == 0) {
+            HostOps h = host.ops();
+            P2Engine eng(&h, &regs);
+            for (int i = 0; i < 40 && regs.halted == 0; ++i) {
+                if (eng.step_one(&err) != 0) {
+                    break;
+                }
+            }
+        } else {
+            HostOps h = host.ops();
+            LibXlt lib(h);            Stats stats{};
+            (void)lib.run(&regs, 2000, false, &stats, &err);
+        }
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        const char *name = path == 0 ? "interp" : "jit";
+        const std::string want = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
+        if (out.find("XLTD") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s no XLTD\n", name);
+            ++failures;
+        } else if (out.find(want) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s bytes missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+    }
+    std::fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    if (failures == 0) std::printf("p2_dump_test: all checks passed\n");
+    return failures == 0 ? 0 : 1;
+}

@@ -820,7 +820,13 @@ struct P2Engine::Impl {
      * (default 16) bytes of each <va> to stderr as `XLTD vcpu=.. pc=.. va=.. bytes=..`.
      * Debug-only, default off. */
     uint64_t dump_at_pc_ = 0;
-    std::vector<uint64_t> dump_vas_;
+    struct DumpVa {
+        bool indirect = false; /* [xN]+off / [sp+off] */
+        int reg = -1;
+        long long off = 0;
+        uint64_t va = 0;
+    };
+    std::vector<DumpVa> dump_vas_;
     std::vector<int> dump_regs_; /* 0..30 = xN, 31 = sp, 32 = pc */
     std::vector<long> dump_reg_offsets_; /* reg+offset expressions */
     /* XLT_DUMP_PTR=<reg>[,<reg>...]: at the dump pc, dump the memory each register points
@@ -2914,14 +2920,45 @@ struct P2Engine::Impl {
         if (const char *va_s = std::getenv("XLT_DUMP_VA")) {
             const char *p = va_s;
             while (*p != '\0') {
-                char *end = nullptr;
-                const unsigned long long v = std::strtoull(p, &end, 0);
-                if (end == p) {
+                while (*p == ' ' || *p == ',') {
+                    ++p;
+                }
+                if (*p == '\0') {
                     break;
                 }
-                dump_vas_.push_back(v);
-                p = end;
-                if (*p == ',') {
+                DumpVa e;
+                if (*p == '[') {
+                    ++p;
+                    const char *start = p;
+                    while (*p != '\0' && *p != ']') {
+                        ++p;
+                    }
+                    if (*p != ']') {
+                        break;
+                    }
+                    const std::string reg(start, static_cast<size_t>(p - start));
+                    ++p;
+                    e.indirect = true;
+                    if (reg == "sp" || reg == "SP") {
+                        e.reg = 31;
+                    } else if (reg.size() >= 2 && (reg[0] == 'x' || reg[0] == 'X')) {
+                        e.reg = static_cast<int>(std::strtol(reg.c_str() + 1, nullptr, 10));
+                    }
+                    if (*p == '+' || *p == '-') {
+                        e.off = static_cast<long long>(std::strtoll(p, nullptr, 0));
+                    }
+                } else {
+                    char *end = nullptr;
+                    e.va = std::strtoull(p, &end, 0);
+                    if (end == p) {
+                        break;
+                    }
+                    p = end;
+                }
+                if (!e.indirect || (e.reg >= 0 && e.reg <= 31)) {
+                    dump_vas_.push_back(e);
+                }
+                while (*p != '\0' && *p != ',') {
                     ++p;
                 }
             }
@@ -3005,23 +3042,24 @@ struct P2Engine::Impl {
         }
     }
 
+    /* Same link/file -> runtime conversion as XLT_FORCE_RET_PC (force_ret_va), so a dump pc
+     * written in kernelcache link/file space matches the JIT's runtime pcs too. */
     bool dump_pc_matches(uint64_t pc) const
     {
-        if (dump_at_pc_ == 0) {
+        if (dump_at_pc_ == 0 || kernel_anchor_ == 0) {
             return false;
         }
-        if (dump_at_pc_ >= 0xfffffe0000000000ull) {
-            return pc == dump_at_pc_;
+        return force_ret_va(dump_at_pc_, kernel_anchor_) == pc;
+    }
+
+    /* XLT_DUMP_AT_PC as a runtime VA, so the JIT splits a block at the dump pc (making it a
+     * block boundary the dispatch hook can see).  ~0 when unset or the anchor is unknown. */
+    uint64_t dump_split_va() const
+    {
+        if (dump_at_pc_ == 0 || kernel_anchor_ == 0) {
+            return ~0ULL;
         }
-        if (kernel_anchor_ == 0) {
-            return false;
-        }
-        const uint64_t slide = kernel_anchor_ - kKernelEntryLink;
-        const uint64_t vm = pc - slide;
-        if (vm < 0xfffffe0000000000ull) {
-            return false;
-        }
-        return (vm - 0xfffffe0000000000ull - 0x7004000ull) == dump_at_pc_;
+        return force_ret_va(dump_at_pc_, kernel_anchor_);
     }
 
     /* Guest data read (not a fetch: no execute permission needed), so stack/buffer VAs
@@ -3069,7 +3107,12 @@ struct P2Engine::Impl {
             !dump_pc_matches(pc)) {
             return;
         }
-        for (uint64_t va : dump_vas_) {
+        for (const DumpVa &e : dump_vas_) {
+            uint64_t va = e.va;
+            if (e.indirect) {
+                const uint64_t base = (e.reg == 31) ? regs->sp : regs->x[e.reg];
+                va = base + static_cast<uint64_t>(e.off);
+            }
             dump_bytes(va, nullptr);
         }
         if (regs == nullptr) {
@@ -4977,6 +5020,14 @@ struct P2Engine::Impl {
                 deliver_illegal_state(cur_pc);
                 continue;
             }
+            /* M1.27: the XLT_DUMP_AT_PC / anchor checks also run on this inline interpreter
+             * loop (it does not go through step_one, so without this the dump never fires for
+             * a P2Engine driven directly or by the accelerator). */
+            if (kernel_anchor_ == 0 && is_kernel_entry_pc(cur_pc)) {
+                set_kernel_anchor(host != nullptr && host->kernel_entry_pc != 0
+                                      ? host->kernel_entry_pc : cur_pc);
+            }
+            maybe_dump(cur_pc);
             const Insn insn = decode(cur_pc, word);
             if (trace && count < trace_limit && cur_pc >= trace_start && cur_pc < trace_end) {
                 fprintf(stderr, "XLTTRACE pc=%016llx insn=%08x", (unsigned long long)cur_pc,
@@ -6719,6 +6770,11 @@ void P2Engine::note_block_pc(uint64_t pc)
     }
 }
 
+uint64_t P2Engine::dump_split_va() const
+{
+    return impl_->dump_split_va();
+}
+
 void P2Engine::call_trace_arm(uint64_t pc, uint64_t target)
 {
     impl_->call_trace_arm(pc, target);
@@ -6727,6 +6783,20 @@ void P2Engine::call_trace_arm(uint64_t pc, uint64_t target)
 void P2Engine::call_trace_check(uint64_t pc)
 {
     impl_->call_trace_check(pc);
+}
+
+void P2Engine::note_dump_pc(uint64_t pc)
+{
+    impl_->maybe_dump(pc);
+}
+
+bool P2Engine::force_interp_for_dump() const
+{
+    static const bool on = [] {
+        const char *e = std::getenv("XLT_DUMP_AT_PC");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return on;
 }
 
 void P2Engine::note_dispatch(uint64_t pc, uint64_t next)

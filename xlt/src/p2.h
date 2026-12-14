@@ -177,11 +177,19 @@ class P2Engine
     void note_block_pc(uint64_t pc);
     /* M1.27: XLT_CALL_TRACE — record a bl/blr/blraa call site and print its result when the
      * return address is reached (both no-ops unless the knob is on). */
+    /* XLT_DUMP_AT_PC as a runtime VA for block splitting (0 when unset). */
+    uint64_t dump_split_va() const;
+    /* XLT_DUMP_AT_PC set: route the whole run through the interpreter (step_one), where
+     * maybe_dump (and the kernel anchor) always fire, instead of the batched JIT path. */
+    bool force_interp_for_dump() const;
+
     void call_trace_arm(uint64_t pc, uint64_t target);
     void call_trace_check(uint64_t pc);
     void set_kernel_entry(uint64_t pc);
     /* M1.22 diagnostics: record one JIT block transition (pc -> successor). */
     void note_dispatch(uint64_t pc, uint64_t next);
+    /* XLT_DUMP_AT_PC check at the JIT dispatch (before the block executes). */
+    void note_dump_pc(uint64_t pc);
     /* XLT_INSN_TRACE_PC_OFF window (pc & 0x3fff): the JIT dispatch asks these to run a
      * window block through the interpreter, which is the only place the per-instruction
      * trace exists (the trace inside step_one is a no-op for JIT blocks). */

@@ -66,6 +66,9 @@ struct TranslateOptions {
      * the JIT's straight-line runs (up to 96/256 instructions) would skip a PC inside a
      * block.  Default: no split (~0ULL). */
     uint64_t stop_split_pc = ~0ULL;
+    /* XLT_DUMP_AT_PC as a runtime VA: same split, so a mid-block dump pc becomes a block
+     * boundary the JIT dispatch hook (note_dispatch -> maybe_dump) can see. */
+    uint64_t dump_split_pc = ~0ULL;
 };
 
 /* Translate the region starting at entry_pc. On success returns a module containing the

@@ -1434,6 +1434,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 opts.stop_split_pc = stop_pc;
             else if (after_pc != std::numeric_limits<uint64_t>::max())
                 opts.stop_split_pc = after_pc;
+            /* XLT_DUMP_AT_PC: also split there, so the JIT dispatch hook sees the pc and the
+             * dump fires on the batch path too (the anchor is set by then). */
+            if (impl_->p2 != nullptr)
+                opts.dump_split_pc = impl_->p2->dump_split_va();
             return opts;
         };
 
@@ -2034,7 +2038,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
              * (step_one), so a window block is executed there instead of through the JIT
              * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
              * dispatcher at the next pc, where the window check runs again. */
-            if (impl_->p2->insn_trace_window(pc)) {
+            if (impl_->p2->insn_trace_window(pc) || impl_->p2->force_interp_for_dump()) {
                 uint64_t step_cap = 64ULL;
                 if (max_instructions != 0) {
                     const uint64_t rem = max_instructions > impl_->stats.instructions_executed
@@ -2201,6 +2205,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     bool prev_mmu = impl_->p2->mmu_on();
     bool legacy_diag_halted = false;
     while (regs->halted == 0) {
+        /* XLT_DUMP_AT_PC: check at the dispatch (pre-block), so the dump shows the block's
+         * entry state; the block split (dump_split_pc) makes a mid-block pc a boundary. */
+        impl_->p2->note_dump_pc(pc);
         if (slice_reason != nullptr && impl_->p2->take_off_request()) {
             *slice_reason = kSliceOff;
             break;
