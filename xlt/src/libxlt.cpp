@@ -1872,10 +1872,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 }
                                 step_cap = std::min<uint64_t>(step_cap, rem);
                             }
-                            if (std::getenv("XLT_TRACE_DBG") != nullptr)
-                            std::fprintf(stderr, "WINSTEP pc=%016llx anchor=%016llx\n",
-                                             (unsigned long long)pc,
-                                             (unsigned long long)impl_->p2->kernel_anchor());
                             regs->pc = pc;
                             uint64_t stepped = 0;
                             if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
@@ -2072,10 +2068,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     step_cap = std::min<uint64_t>(step_cap, rem);
                 }
-                if (std::getenv("XLT_TRACE_DBG") != nullptr)
-                std::fprintf(stderr, "WINSTEP pc=%016llx anchor=%016llx\n",
-                                 (unsigned long long)pc,
-                                 (unsigned long long)impl_->p2->kernel_anchor());
                 regs->pc = pc;
                 uint64_t stepped = 0;
                 if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
@@ -2344,10 +2336,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 step_cap = std::min<uint64_t>(step_cap, rem);
             }
-            if (std::getenv("XLT_TRACE_DBG") != nullptr)
-            std::fprintf(stderr, "WINSTEP pc=%016llx anchor=%016llx\n",
-                             (unsigned long long)pc,
-                             (unsigned long long)impl_->p2->kernel_anchor());
             regs->pc = pc;
             uint64_t stepped = 0;
             if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
