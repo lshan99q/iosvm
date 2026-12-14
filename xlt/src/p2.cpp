@@ -6771,6 +6771,27 @@ namespace {
 /* Port of include/qemu/xxhash.h (XXH64 component functions) exactly as QEMU 10.2
  * ships them; pauth_computepac() with the impdef/noop configuration is
  * qemu_xxhash64_4(data, modifier, key.lo, key.hi). */
+/* QEMU's pauth_auth() for the impdef/noop configuration (keys zero): the PAC occupies
+ * the top bits of a signed pointer, so authenticate by stripping them and re-sign-extending
+ * the canonical address from bit 54 (pauth_original_ptr() with TBI=0, VA=55 bits).  The
+ * comparator is not re-run: with zero keys QEMU's no-op model returns orig_ptr for every
+ * correctly signed pointer, which is what iBoot/kernel produce. */
+uint64_t pac_authed_target(const Insn &insn, uint64_t raw, uint64_t pc)
+{
+    if (!insn.pac_auth)
+        return raw;
+    const uint64_t authed = static_cast<uint64_t>(static_cast<int64_t>(raw << 9) >> 9);
+    static const bool trace = [] {
+        const char *e = std::getenv("XLT_PAC_TRACE");
+        return e != nullptr && e[0] != '0';
+    }();
+    if (trace)
+        std::fprintf(stderr, "xlt: PAC_TRACE pc=%llx raw=%llx authed=%llx mnem=%s\n",
+                     (unsigned long long)pc, (unsigned long long)raw,
+                     (unsigned long long)authed, insn.mnemonic ? insn.mnemonic : "?");
+    return authed;
+}
+
 constexpr uint64_t kXxhSeed = 1;
 constexpr uint64_t kXxhPrime64_1 = 0x9E3779B185EBCA87ull;
 constexpr uint64_t kXxhPrime64_2 = 0xC2B2AE3D27D4EB4Full;
@@ -6958,12 +6979,12 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         *pc_written = true;
         return true;
     case Opcode::kBr:
-        regs->pc = read(0);
+        regs->pc = pac_authed_target(insn, read(0), cur_pc);
         *pc_written = true;
         return true;
     case Opcode::kBlr:
         regs->x[30] = cur_pc + 4;
-        regs->pc = read(0);
+        regs->pc = pac_authed_target(insn, read(0), cur_pc);
         *pc_written = true;
         return true;
     case Opcode::kRet:

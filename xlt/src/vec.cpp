@@ -877,10 +877,21 @@ void xlt_vec_fmov_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned e
 void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
                      unsigned eb, unsigned lanes, unsigned shift)
 {
+    /* `imm` is the architecturally expanded element pattern (the decoder already
+     * applied the cmode shift and the op bit's inversion), so clear exactly those
+     * bits: BIC Vd.<T>, #imm = Vd AND NOT #imm.  The 2-operand form reads the
+     * destination as the AND source. */
     V a = get(alo, ahi), d{};
-    const uint64_t v = (imm & 0xffull) << shift;
+    uint64_t pattern;
+    switch (eb) {
+    case 1: pattern = imm & 0xffull; break;
+    case 2: pattern = imm & 0xffffull; break;
+    case 4: pattern = imm & 0xffffffffull; break;
+    default: pattern = imm; break;
+    }
+    (void)shift;
     for (unsigned i = 0; i < lanes; ++i)
-        put_lane(d, i, eb, lane(a, i, eb) & ~v);
+        put_lane(d, i, eb, lane(a, i, eb) & ~pattern);
     *dlo = d.lo;
     *dhi = d.hi;  /* d is zero-filled, so 64-bit forms already clear the top */
 }
@@ -1180,6 +1191,13 @@ void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
     case 11: /* aesd: InvSubBytes+InvShiftRows(Vn) ^ Vm. */
     case 12: /* aesmc: MixColumns(Vn). */
     case 13: { /* aesimc: InvMixColumns(Vn). */
+        if (std::getenv("XLT_AES_TRACE") != nullptr) {
+            static std::atomic<unsigned> traced{0};
+            if (traced.fetch_add(1) < 64)
+                std::fprintf(stderr, "xlt: AES op=%u d=%016llx%016llx n=%016llx%016llx\n",
+                             vec_op, (unsigned long long)*dhi, (unsigned long long)*dlo,
+                             (unsigned long long)nhi, (unsigned long long)nlo);
+        }
         uint8_t st[16], out[16];
         if (vec_op == 10 || vec_op == 11) {
             /* aese/aesd: Vd is the state and Vn the round key — Vd = SB_SR(Vd ^ Vn). */
