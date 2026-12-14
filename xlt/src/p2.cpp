@@ -5172,11 +5172,14 @@ struct P2Engine::Impl {
         if (in_insn_trace_window(cur_pc) && insn_trace_hits < 400000u) {
             std::fprintf(stderr,
                          "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
-                         "x0=%llx x1=%llx x2=%llx x3=%llx x24=%llx x25=%llx x26=%llx\n",
+                         "x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx x9=%llx x16=%llx "
+                         "x24=%llx x25=%llx x26=%llx\n",
                          (unsigned long long)cur_pc, word, current_el(),
                          (unsigned long long)regs->sp, (unsigned long long)regs->x[30],
                          (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
                          (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                         (unsigned long long)regs->x[8], (unsigned long long)regs->x[9],
+                         (unsigned long long)regs->x[16],
                          (unsigned long long)regs->x[24], (unsigned long long)regs->x[25],
                          (unsigned long long)regs->x[26]);
         }
