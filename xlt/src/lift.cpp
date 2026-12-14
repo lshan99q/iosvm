@@ -77,6 +77,18 @@ bool last_pcs_on()
     return on;
 }
 
+/* M1.27: XLT_CALL_TRACE=<link_lo>:<link_hi> — debug-only bl/blr/blraa return trace.  The
+ * translate-time gate; the runtime window check lives in the engine (xlt_call_trace_arm /
+ * xlt_call_trace_check), which no-ops when the knob is off. */
+bool call_trace_on()
+{
+    static const bool on = [] {
+        const char *e = std::getenv("XLT_CALL_TRACE");
+        return e != nullptr && e[0] != '\0' && std::strchr(e, ':') != nullptr;
+    }();
+    return on;
+}
+
 bool block_trace_on()
 {
     static const bool on = [] {
@@ -1888,6 +1900,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return true;
     }
     case Opcode::kBl:
+        if (call_trace_on()) {
+            FunctionType *att = FunctionType::get(Type::getVoidTy(r.C), {i64T(r)}, false);
+            FunctionCallee at = r.M->getOrInsertFunction("xlt_call_trace_arm", att);
+            r.B.CreateCall(at, {c64(r, pc)});
+        }
         setReg(r, 30, c64(r, pc + 4));
         emitExit(r, c64(r, insn.target), true);
         return true;
@@ -1899,6 +1916,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return true;
     }
     case Opcode::kBlr: {
+        if (call_trace_on()) {
+            FunctionType *att = FunctionType::get(Type::getVoidTy(r.C), {i64T(r)}, false);
+            FunctionCallee at = r.M->getOrInsertFunction("xlt_call_trace_arm", att);
+            r.B.CreateCall(at, {c64(r, pc)});
+        }
         Value *target = is_reg(0) ? read(0) : getReg(r, 30);
         if (insn.pac_auth)
             target = pac_authed_lower(r, target);
@@ -4402,6 +4424,13 @@ void buildEntry(Region &r, uint64_t entry_pc)
                                           Align(4));
         r.B.CreateCall(tr, {c64(r, entry_pc), r.F->getArg(1), r.F->getArg(2), r.F->getArg(3),
                             r.F->getArg(4), r.F->getArg(5), nz});
+    }
+    /* M1.27: call-trace return check — a block entered at a pending call's return address
+     * means the callee came back; the engine prints the result and disarms. */
+    if (call_trace_on()) {
+        FunctionType *ctt = FunctionType::get(Type::getVoidTy(r.C), {i64T(r)}, false);
+        FunctionCallee ct = r.M->getOrInsertFunction("xlt_call_trace_check", ctt);
+        r.B.CreateCall(ct, {c64(r, entry_pc)});
     }
     /* M1.27: last-PC ring — record the block entry so a fatal dump shows the block stream. */
     if (last_pcs_on()) {

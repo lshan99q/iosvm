@@ -547,6 +547,60 @@ struct P2Engine::Impl {
             std::fprintf(stderr, "xlt: KERNEL-ANCHOR pc=%llx\n",
                          (unsigned long long)kernel_anchor_);
     }
+    /* M1.27: XLT_CALL_TRACE=<link_lo>:<link_hi> — debug-only call trace.  Every bl/blr/blraa
+     * inside the window arms a per-vCPU pending record; when execution reaches the return
+     * address (call site + 4) one line is printed with the result:
+     *   XLTC pc=0x<call site> ret=0x<return point> x0=0x<x0> w0=0x<w0>
+     * The window takes the same link-space form as XLT_INSN_TRACE_LINK (a full vm address is
+     * also accepted).  Default off, no semantic change. */
+    bool call_trace_on_ = false;
+    uint64_t call_trace_lo_ = 0;
+    uint64_t call_trace_hi_ = 0;
+    bool call_trace_armed_ = false;
+    uint64_t call_trace_site_ = 0;
+    uint64_t call_trace_ret_ = 0;
+    bool in_call_trace_window(uint64_t pc) const
+    {
+        if (!call_trace_on_ || call_trace_hi_ <= call_trace_lo_)
+            return false;
+        /* A full-VM window is compared against the raw pc (the host can read the runtime VA
+         * straight off the log, or pass a link window when the anchor is known). */
+        if (call_trace_lo_ >= 0xfffffe0000000000ull || call_trace_hi_ >= 0xfffffe0000000000ull)
+            return pc >= call_trace_lo_ && pc < call_trace_hi_;
+        if (kernel_anchor_ == 0)
+            return false;
+        const uint64_t slide = kernel_anchor_ - kKernelEntryLink;
+        const uint64_t vm = pc - slide;
+        if (vm < 0xfffffe0000000000ull)
+            return false;
+        const uint64_t link = vm - 0xfffffe0000000000ull - 0x7004000ull;
+        return link >= call_trace_lo_ && link < call_trace_hi_;
+    }
+    void call_trace_arm(uint64_t cur_pc)
+    {
+        if (!in_call_trace_window(cur_pc))
+            return;
+        call_trace_armed_ = true;
+        call_trace_site_ = cur_pc;
+        call_trace_ret_ = cur_pc + 4;
+        if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
+            std::fprintf(stderr, "XLTC-ARM pc=0x%llx\n", (unsigned long long)cur_pc);
+    }
+    void call_trace_check(uint64_t pc)
+    {
+        if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
+            std::fprintf(stderr, "XLTC-CHK pc=0x%llx armed=%d ret=0x%llx\n",
+                         (unsigned long long)pc, (int)call_trace_armed_,
+                         (unsigned long long)call_trace_ret_);
+        if (!call_trace_armed_ || pc != call_trace_ret_)
+            return;
+        call_trace_armed_ = false;
+        if (regs == nullptr)
+            return;
+        std::fprintf(stderr, "XLTC pc=0x%llx ret=0x%llx x0=0x%llx w0=0x%08x\n",
+                     (unsigned long long)call_trace_site_, (unsigned long long)call_trace_ret_,
+                     (unsigned long long)regs->x[0], (unsigned)regs->x[0]);
+    }
     uint64_t rndr_next() const
     {
         uint64_t z = (rng_state_ += 0x9e3779b97f4a7c15ull);
@@ -4822,6 +4876,7 @@ struct P2Engine::Impl {
         uint64_t p2_prev_pc = 0;
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
+            call_trace_check(cur_pc);
             if (force_ret_take(regs, cur_pc, kernel_anchor_))
                 continue;
             if (p2_br_trace && cur_pc < 0x10000ULL) {
@@ -5257,6 +5312,7 @@ struct P2Engine::Impl {
         g_engine = owner;
         publish_tlb_epoch();
         cur_pc = regs->pc;
+        call_trace_check(cur_pc);
         if (force_ret_take(regs, cur_pc, kernel_anchor_))
             return 0;
         if ((pstate & (1u << 20)) != 0) {
@@ -5304,7 +5360,7 @@ struct P2Engine::Impl {
             std::fprintf(stderr,
                          "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
                          "x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx x9=%llx x16=%llx "
-                         "x24=%llx x25=%llx x26=%llx\n",
+                         "x24=%llx x25=%llx x26=%llx w0=%x\n",
                          (unsigned long long)cur_pc, word, current_el(),
                          (unsigned long long)regs->sp, (unsigned long long)regs->x[30],
                          (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
@@ -5312,7 +5368,7 @@ struct P2Engine::Impl {
                          (unsigned long long)regs->x[8], (unsigned long long)regs->x[9],
                          (unsigned long long)regs->x[16],
                          (unsigned long long)regs->x[24], (unsigned long long)regs->x[25],
-                         (unsigned long long)regs->x[26]);
+                         (unsigned long long)regs->x[26], (unsigned)regs->x[0]);
         }
         /* XLT_INSN_TRACE_PC=<pc>: instruction-level counterpart of XLT_PA_LOG_PC.  The JIT
          * dispatcher only sees block starts, so a stale-looking instruction that executes
@@ -5566,6 +5622,17 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     }
     impl_->force_flat = std::getenv("XLT_P2_FORCE") != nullptr;
     impl_->legacy_mmu_jit = legacy != nullptr;
+    {
+        const char *ct = std::getenv("XLT_CALL_TRACE");
+        if (ct != nullptr && ct[0] != '\0') {
+            const char *colon = std::strchr(ct, ':');
+            if (colon != nullptr) {
+                impl_->call_trace_lo_ = std::strtoull(ct, nullptr, 0);
+                impl_->call_trace_hi_ = std::strtoull(colon + 1, nullptr, 0);
+                impl_->call_trace_on_ = impl_->call_trace_hi_ > impl_->call_trace_lo_;
+            }
+        }
+    }
     /* M1.6: isolated engines stay out of the process-wide registry so SEV/TLBI-IS/IC IALLU do
      * not have to reach a vCPU that another host thread is executing right now.  The default
      * (cooperative) mode registers every engine, as before. */
@@ -6613,6 +6680,16 @@ void P2Engine::note_block_pc(uint64_t pc)
     }
 }
 
+void P2Engine::call_trace_arm(uint64_t pc)
+{
+    impl_->call_trace_arm(pc);
+}
+
+void P2Engine::call_trace_check(uint64_t pc)
+{
+    impl_->call_trace_check(pc);
+}
+
 void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
 {
     impl_->note_dispatch(pc, next);
@@ -6769,6 +6846,19 @@ bool p2_sysreg_read(uint32_t reg, uint64_t *value)
 bool p2_sysreg_trap(uint32_t reg, int is_write, uint64_t pc)
 {
     return g_engine != nullptr && g_engine->sysreg_trap_check(reg, is_write, pc);
+}
+
+/* M1.27: XLT_CALL_TRACE JIT hooks (see Impl::call_trace_arm/call_trace_check). */
+void xlt_call_trace_arm(uint64_t pc)
+{
+    if (g_engine != nullptr)
+        g_engine->call_trace_arm(pc);
+}
+
+void xlt_call_trace_check(uint64_t pc)
+{
+    if (g_engine != nullptr)
+        g_engine->call_trace_check(pc);
 }
 
 void p2_set_sysreg_trapped(bool value)
@@ -7127,6 +7217,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
     case Opcode::kBl:
+        call_trace_arm(cur_pc);
         regs->x[30] = cur_pc + 4;
         regs->pc = insn.target;
         *pc_written = true;
@@ -7136,6 +7227,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         *pc_written = true;
         return true;
     case Opcode::kBlr:
+        call_trace_arm(cur_pc);
         regs->x[30] = cur_pc + 4;
         regs->pc = pac_authed_target(insn, read(0), cur_pc);
         *pc_written = true;
