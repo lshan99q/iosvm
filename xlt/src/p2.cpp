@@ -639,6 +639,7 @@ struct P2Engine::Impl {
      * Debug-only, default off. */
     uint64_t dump_at_pc_ = 0;
     std::vector<uint64_t> dump_vas_;
+    std::vector<int> dump_regs_; /* 0..30 = xN, 31 = sp, 32 = pc */
     unsigned dump_len_ = 16;
     bool dump_parsed_ = false;
 
@@ -2738,6 +2739,37 @@ struct P2Engine::Impl {
                 }
             }
         }
+        if (const char *reg_s = std::getenv("XLT_DUMP_REG")) {
+            const char *p = reg_s;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == ',') {
+                    ++p;
+                }
+                if (*p == '\0') {
+                    break;
+                }
+                const char *start = p;
+                while (*p != '\0' && *p != ',') {
+                    ++p;
+                }
+                const std::string name(start, static_cast<size_t>(p - start));
+                int idx = -1;
+                if (name == "sp") {
+                    idx = 31;
+                } else if (name == "pc") {
+                    idx = 32;
+                } else if (name.size() >= 2 && name[0] == 'x') {
+                    char *end = nullptr;
+                    const long n = std::strtol(name.c_str() + 1, &end, 10);
+                    if (end != nullptr && *end == '\0' && n >= 0 && n <= 30) {
+                        idx = static_cast<int>(n);
+                    }
+                }
+                if (idx >= 0) {
+                    dump_regs_.push_back(idx);
+                }
+            }
+        }
         if (const char *len_s = std::getenv("XLT_DUMP_LEN")) {
             const unsigned n = static_cast<unsigned>(std::strtoul(len_s, nullptr, 0));
             if (n > 0 && n <= 4096) {
@@ -2765,22 +2797,72 @@ struct P2Engine::Impl {
         return (vm - 0xfffffe0000000000ull - 0x7004000ull) == dump_at_pc_;
     }
 
+    /* Guest data read (not a fetch: no execute permission needed), so stack/buffer VAs
+     * dump correctly.  Returns false when any page is unmapped. */
+    bool read_guest_bytes(uint64_t va, uint8_t *buf, unsigned n)
+    {
+        for (unsigned i = 0; i < n;) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (!translate(va + i, false, false, &pa, &fsc)) {
+                return false;
+            }
+            const unsigned chunk = (n - i < 8u) ? (n - i) : 8u;
+            if (read_phys(pa, chunk, buf + i) != chunk) {
+                return false;
+            }
+            i += chunk;
+        }
+        return true;
+    }
+
+    void dump_bytes(uint64_t va, const char *reg_name)
+    {
+        std::fprintf(stderr, "XLTD vcpu=%u pc=%#llx", cpu_index,
+                     static_cast<unsigned long long>(regs != nullptr ? regs->pc : 0));
+        if (reg_name != nullptr) {
+            std::fprintf(stderr, " reg=%s", reg_name);
+        }
+        std::fprintf(stderr, " va=%#llx bytes=", (unsigned long long)va);
+        uint8_t bytes[4096] = {};
+        if (!read_guest_bytes(va, bytes, dump_len_)) {
+            std::fprintf(stderr, "<unmapped>");
+        } else {
+            for (unsigned i = 0; i < dump_len_; ++i) {
+                std::fprintf(stderr, "%02x", static_cast<unsigned>(bytes[i]));
+            }
+        }
+        std::fprintf(stderr, "\n");
+    }
+
     void maybe_dump(uint64_t pc)
     {
         parse_dump_knob();
-        if (dump_vas_.empty() || !dump_pc_matches(pc)) {
+        if ((dump_vas_.empty() && dump_regs_.empty()) || !dump_pc_matches(pc)) {
             return;
         }
         for (uint64_t va : dump_vas_) {
-            std::fprintf(stderr, "XLTD vcpu=%u pc=%#llx va=%#llx bytes=", cpu_index,
-                         (unsigned long long)pc, (unsigned long long)va);
-            for (unsigned off = 0; off < dump_len_; off += 8) {
-                const uint64_t w = fetch_word(va + off);
-                for (unsigned b = 0; b < 8 && off + b < dump_len_; ++b) {
-                    std::fprintf(stderr, "%02x", static_cast<unsigned>((w >> (8 * b)) & 0xffu));
-                }
+            dump_bytes(va, nullptr);
+        }
+        if (regs == nullptr) {
+            return;
+        }
+        for (int idx : dump_regs_) {
+            uint64_t value = 0;
+            const char *name = "pc";
+            if (idx == 31) {
+                value = regs->sp;
+                name = "sp";
+            } else if (idx == 32) {
+                value = regs->pc;
+                name = "pc";
+            } else {
+                value = regs->x[idx];
+                static thread_local char names[31][8];
+                std::snprintf(names[idx], sizeof(names[idx]), "x%d", idx);
+                name = names[idx];
             }
-            std::fprintf(stderr, "\n");
+            dump_bytes(value, name);
         }
     }
 
