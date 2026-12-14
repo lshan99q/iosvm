@@ -3141,10 +3141,21 @@ struct P2Engine::Impl {
      * block boundary the dispatch hook can see).  ~0 when unset or the anchor is unknown. */
     uint64_t dump_split_va() const
     {
-        if (dump_at_pc_ == 0 || kernel_anchor_ == 0) {
+        if (kernel_anchor_ == 0) {
             return ~0ULL;
         }
-        return force_ret_va(dump_at_pc_, kernel_anchor_);
+        if (dump_at_pc_ != 0) {
+            return force_ret_va(dump_at_pc_, kernel_anchor_);
+        }
+        /* A stop-dump pc must also become a block boundary, otherwise the JIT main loop's
+         * per-block force-ret check never sees a pc in the middle of a block. */
+        const ForceRet fr = force_ret_cfg();
+        for (const ForceRet::Entry &en : fr.entries) {
+            if (en.stop_dump) {
+                return force_ret_va(en.pc, kernel_anchor_);
+            }
+        }
+        return ~0ULL;
     }
 
     /* Guest data read (not a fetch: no execute permission needed), so stack/buffer VAs

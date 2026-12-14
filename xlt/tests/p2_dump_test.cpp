@@ -151,6 +151,50 @@ int main() {
             ++failures;
         }
     }
+    /* XLT_STOP_DUMP_PC in the middle of a block: interpreter and JIT must both stop there
+     * (the block is split at the stop pc, so the per-block force-ret check sees it). */
+    for (int path = 0; path < 2; ++path) {
+        Host host;
+        host.put(kCode + 0x00, 0xd503201f);
+        host.put(kCode + 0x04, 0xd503201f); /* the stop pc, mid-block */
+        host.put(kCode + 0x08, 0xd503201f);
+        host.put(kCode + 0x0c, 0x14000000); /* b . */
+        for (unsigned i = 0; i < 16; ++i)
+            host.ram[kTag - kBase + i] = static_cast<uint8_t>(0x60 + i);
+        setenv("XLT_STOP_DUMP_PC", std::to_string(kCode + 0x04).c_str(), 1);
+        setenv("XLT_DUMP_PTR", "x1", 1);
+        setenv("XLT_DUMP_LEN", "16", 1);
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.x[1] = kTag;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        if (path == 0) {
+            HostOps h = host.ops();
+            P2Engine eng(&h, &regs);
+            for (int i = 0; i < 8 && regs.halted == 0; ++i) {
+                if (eng.step_one(&err) != 0) {
+                    break;
+                }
+            }
+        } else {
+            HostOps h = host.ops();
+            LibXlt lib(h);
+            Stats stats{};
+            (void)lib.run(&regs, 5000, false, &stats, &err);
+        }
+        unsetenv("XLT_STOP_DUMP_PC");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        if (out.find("XLTD pc=fffffe0010001004 reg=x1 val=fffffe0010008000 "
+                     "bytes=606162636465666768696a6b6c6d6e6f") == std::string::npos ||
+            regs.halted == 0) {
+            std::fprintf(stderr, "FAIL: %s mid-block stop-dump:\n%s\n",
+                         path == 0 ? "interp" : "jit", out.c_str());
+            ++failures;
+        }
+    }
     /* XLT_REGS_TRACE: one XR line per executed instruction in the window, interpreter and
      * JIT alike (the dispatcher routes the window through the interpreter). */
     for (int path = 0; path < 2; ++path) {
