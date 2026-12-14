@@ -91,9 +91,16 @@ int main()
 
     struct Case { const char *name; std::vector<uint32_t> words; };
     const std::vector<Case> cases = {
+        {"ext12-alone", {0x6e026020u}},
+        {"ext8-alone", {0x6e024020u}},
+        {"zip1-alone", {0x4e023820u}},
+        {"trn1-alone", {0x4e022820u}},
+        {"tbl-alone", {0x4e023060u}},
         {"tbl+ext", {0x4e023060u, 0x6e024020u, 0x4e023820u}},   /* tbl v0,{v1,v2},v3; ext v0,v1,v2,#8; zip1 v0,v1,v2 */
         {"tbx+uzp", {0x4e023040u, 0x4e021800u, 0x4e027800u}},   /* tbx; uzp1; uzp2 */
-        {"trn+ext", {0x4e022800u, 0x4e026800u, 0x6e026020u}},   /* trn1; trn2; ext #12 */
+        {"trn-alone-pair", {0x4e022820u, 0x4e026820u}},
+        {"zip2-alone-pair", {0x4e027820u, 0x4e027820u}},
+        {"trn+ext", {0x4e022820u, 0x4e026820u, 0x6e026020u}},   /* trn1; trn2; ext #12 */
         {"zip2+ext2", {0x4e027820u, 0x6e022020u, 0x6e027820u}}, /* zip2; ext #4; ... */
     };
 
@@ -101,6 +108,7 @@ int main()
         const Result a = run_block(c.words, init, true);  /* interpreter */
         Result b = run_block(c.words, init, false);       /* JIT (block cache) */
         bool same = true;
+        std::fprintf(stderr, "CASE %s:", c.name);
         for (int i = 0; i < 4; ++i) {
             if (a.v[i].lo != b.v[i].lo || a.v[i].hi != b.v[i].hi) {
                 same = false;
@@ -109,6 +117,9 @@ int main()
                              (unsigned long long)b.v[i].lo, (unsigned long long)b.v[i].hi);
             }
         }
+        std::fprintf(stderr, "\n  slice %016llx %016llx | jit %016llx %016llx\n",
+                     (unsigned long long)a.v[0].lo, (unsigned long long)a.v[0].hi,
+                     (unsigned long long)b.v[0].lo, (unsigned long long)b.v[0].hi);
         CHECK(same);
     }
     std::printf("%s: vec lane differential\n", g_failures ? "FAIL" : "PASS");
