@@ -3389,8 +3389,15 @@ Insn decode(uint64_t pc, uint32_t word)
                 last.kind == OperandKind::kImm) {
                 out.post_index = true;
                 out.writeback_disp = static_cast<int64_t>(last.imm);
+                /* Post-index: the access uses the base address *without* the offset; the
+                 * offset only updates the base afterwards.  capstone reports the offset in
+                 * the memory operand as well, so clear it here or every post-index access
+                 * would read/write base+offset. */
+                out.operands[mem_index].disp = 0;
             } else {
                 out.writeback_disp = out.operands[mem_index].disp;
+                /* Pre-index: the access itself uses base+offset. */
+                out.operands[mem_index].disp = out.writeback_disp;
             }
         }
     }

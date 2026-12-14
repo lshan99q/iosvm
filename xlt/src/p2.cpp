@@ -8737,6 +8737,41 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         } else {
             addr = op(insn, n - 1).imm;
         }
+        /* 128-bit pair form: ldp/stp qN,qM (the vector operands are not scalar GPRs, so the
+         * generic load_one/write_reg path below cannot carry them). */
+        if ((insn.opcode == Opcode::kLdp || insn.opcode == Opcode::kStp) && is_vec(insn, 0)) {
+            const unsigned vd0 = op(insn, 0).vec;
+            const unsigned vd1 = pair ? op(insn, 1).vec : vd0;
+            if (load) {
+                uint64_t lo = 0, hi = 0;
+                if (!read_data(addr, 8, &lo) || !read_data(addr + 8, 8, &hi)) {
+                    *pc_written = true;
+                    return true;
+                }
+                regs->v[vd0].lo = lo;
+                regs->v[vd0].hi = hi;
+                if (pair && vd1 != vd0) {
+                    if (!read_data(addr + 16, 8, &lo) || !read_data(addr + 24, 8, &hi)) {
+                        *pc_written = true;
+                        return true;
+                    }
+                    regs->v[vd1].lo = lo;
+                    regs->v[vd1].hi = hi;
+                }
+            } else {
+                write_data(addr, 8, regs->v[vd0].lo);
+                write_data(addr + 8, 8, regs->v[vd0].hi);
+                if (pair && vd1 != vd0) {
+                    write_data(addr + 16, 8, regs->v[vd1].lo);
+                    write_data(addr + 24, 8, regs->v[vd1].hi);
+                }
+            }
+            if (base_reg.valid() && insn.writeback) {
+                const uint64_t next = addr + (insn.post_index ? insn.writeback_disp : 0);
+                write_reg(base_reg, next);
+            }
+            return true;
+        }
         unsigned size = insn.access_width;
         if (size == 0)
             size = is_reg(insn, 0) && op(insn, 0).reg.width == 32 ? 4 : 8;

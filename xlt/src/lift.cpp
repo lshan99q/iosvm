@@ -4040,6 +4040,38 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             }
         }
 
+        /* 128-bit pair form: ldp/stp qN,qM (the vector operands are not scalar GPRs). */
+        if ((insn.opcode == Opcode::kLdp || insn.opcode == Opcode::kStp) &&
+            n >= 1 && op(0).kind == OperandKind::kVec) {
+            const unsigned vd0 = op(0).vec;
+            const unsigned vd1 = pair ? op(1).vec : vd0;
+            if (load) {
+                Value *lo = emitLoad(r, addr, 8, nullptr);
+                Value *hi = emitLoad(r, b.CreateAdd(addr, c64(r, 8)), 8, nullptr);
+                setVec(r, vd0, lo, hi);
+                if (pair && vd1 != vd0) {
+                    lo = emitLoad(r, b.CreateAdd(addr, c64(r, 16)), 8, nullptr);
+                    hi = emitLoad(r, b.CreateAdd(addr, c64(r, 24)), 8, nullptr);
+                    setVec(r, vd1, lo, hi);
+                }
+            } else {
+                emitStore(r, addr, getVlo(r, vd0), 8, true, nullptr);
+                emitStore(r, b.CreateAdd(addr, c64(r, 8)), getVhi(r, vd0), 8, true, nullptr);
+                if (pair && vd1 != vd0) {
+                    emitStore(r, b.CreateAdd(addr, c64(r, 16)), getVlo(r, vd1), 8, true, nullptr);
+                    emitStore(r, b.CreateAdd(addr, c64(r, 24)), getVhi(r, vd1), 8, true, nullptr);
+                }
+            }
+            if (insn.writeback && wb_reg.valid()) {
+                uint64_t delta = insn.post_index ? insn.writeback_disp : 0;
+                if (insn.post_index)
+                    writeRegRef(r, wb_reg, b.CreateAdd(addr, c64(r, delta)));
+                else
+                    writeRegRef(r, wb_reg, addr);
+            }
+            return false;
+        }
+
         if (!pair) {
             if (load) {
                 Value *v = emitLoad(r, addr, size, cache_key);
