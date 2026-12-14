@@ -528,7 +528,10 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     const bool cache_active =
         impl_->disk_cache.is_open() && std::getenv("XLT_DUMP_IR") == nullptr &&
         std::getenv("XLT_VERIFY_IR") == nullptr &&
-        opts.stop_split_pc == ~static_cast<uint64_t>(0);
+        opts.stop_split_pc == ~static_cast<uint64_t>(0) &&
+        opts.regs_split_lo == ~static_cast<uint64_t>(0) &&
+        opts.regs_split_hi == ~static_cast<uint64_t>(0) &&
+        opts.dump_split_pc == ~static_cast<uint64_t>(0);
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;

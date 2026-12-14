@@ -7023,17 +7023,6 @@ uint64_t P2Engine::kernel_anchor() const
 }
 
 bool P2Engine::regs_trace_window(uint64_t pc) const {
-    if (std::getenv("XLT_TRACE_DBG") != nullptr) {
-        const uint64_t a = impl_->kernel_anchor_;
-        static int dbg_n = 0;
-        if (a != 0 && dbg_n < 30000 && pc >= a - 0x910000ULL && pc <= a - 0x8f0000ULL) {
-            dbg_n++;
-            std::fprintf(stderr, "TRW pc=%016llx anchor=%016llx win=%d env=%s\n",
-                         (unsigned long long)pc, (unsigned long long)a,
-                         impl_->in_regs_trace(pc) ? 1 : 0,
-                         std::getenv("XLT_REGS_TRACE") ? "set" : "null");
-        }
-    }
     return impl_->in_regs_trace(pc);
 }
 

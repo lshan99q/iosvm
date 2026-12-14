@@ -1347,8 +1347,18 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
         const uint64_t raw_chain_budget =
             chain_env != nullptr ? std::strtoull(chain_env, nullptr, 0) : 64ULL;
+        /* Per-instruction traces live in the interpreter and need the dispatcher to see
+         * every pc inside the window.  Chaining would musttail straight into a traced block
+         * (and a warm cached block may not even carry the window split), so disable it. */
+        const char *regs_trace_env = std::getenv("XLT_REGS_TRACE");
+        const char *insn_off_env = std::getenv("XLT_INSN_TRACE_PC_OFF");
+        const char *insn_link_env = std::getenv("XLT_INSN_TRACE_LINK");
+        const bool trace_window_armed =
+            (regs_trace_env != nullptr && regs_trace_env[0] != '\0') ||
+            (insn_off_env != nullptr && insn_off_env[0] != '\0') ||
+            (insn_link_env != nullptr && insn_link_env[0] != '\0');
         const bool chain_enabled =
-            raw_chain_budget > 0 && !has_stop_pc &&
+            raw_chain_budget > 0 && !has_stop_pc && !trace_window_armed &&
             after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
             !sampling_pc_enabled;
         const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
@@ -1862,6 +1872,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 }
                                 step_cap = std::min<uint64_t>(step_cap, rem);
                             }
+                            if (std::getenv("XLT_TRACE_DBG") != nullptr)
+                            std::fprintf(stderr, "WINSTEP pc=%016llx anchor=%016llx\n",
+                                             (unsigned long long)pc,
+                                             (unsigned long long)impl_->p2->kernel_anchor());
                             regs->pc = pc;
                             uint64_t stepped = 0;
                             if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
@@ -2058,6 +2072,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     step_cap = std::min<uint64_t>(step_cap, rem);
                 }
+                if (std::getenv("XLT_TRACE_DBG") != nullptr)
+                std::fprintf(stderr, "WINSTEP pc=%016llx anchor=%016llx\n",
+                                 (unsigned long long)pc,
+                                 (unsigned long long)impl_->p2->kernel_anchor());
                 regs->pc = pc;
                 uint64_t stepped = 0;
                 if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
@@ -2326,6 +2344,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 step_cap = std::min<uint64_t>(step_cap, rem);
             }
+            if (std::getenv("XLT_TRACE_DBG") != nullptr)
+            std::fprintf(stderr, "WINSTEP pc=%016llx anchor=%016llx\n",
+                             (unsigned long long)pc,
+                             (unsigned long long)impl_->p2->kernel_anchor());
             regs->pc = pc;
             uint64_t stepped = 0;
             if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
