@@ -640,6 +640,7 @@ struct P2Engine::Impl {
     uint64_t dump_at_pc_ = 0;
     std::vector<uint64_t> dump_vas_;
     std::vector<int> dump_regs_; /* 0..30 = xN, 31 = sp, 32 = pc */
+    std::vector<long> dump_reg_offsets_; /* reg+offset expressions */
     unsigned dump_len_ = 16;
     bool dump_parsed_ = false;
 
@@ -2753,20 +2754,33 @@ struct P2Engine::Impl {
                     ++p;
                 }
                 const std::string name(start, static_cast<size_t>(p - start));
-                int idx = -1;
-                if (name == "sp") {
-                    idx = 31;
-                } else if (name == "pc") {
-                    idx = 32;
-                } else if (name.size() >= 2 && name[0] == 'x') {
+                /* `reg` or `reg+offset` (decimal or 0x..): dump the VA (reg + offset). */
+                const size_t plus = name.find('+');
+                const std::string base = (plus == std::string::npos) ? name : name.substr(0, plus);
+                long offset = 0;
+                if (plus != std::string::npos) {
+                    const std::string off = name.substr(plus + 1);
                     char *end = nullptr;
-                    const long n = std::strtol(name.c_str() + 1, &end, 10);
+                    offset = std::strtol(off.c_str(), &end, 0);
+                    if (end == nullptr || *end != '\0') {
+                        continue;
+                    }
+                }
+                int idx = -1;
+                if (base == "sp") {
+                    idx = 31;
+                } else if (base == "pc") {
+                    idx = 32;
+                } else if (base.size() >= 2 && base[0] == 'x') {
+                    char *end = nullptr;
+                    const long n = std::strtol(base.c_str() + 1, &end, 10);
                     if (end != nullptr && *end == '\0' && n >= 0 && n <= 30) {
                         idx = static_cast<int>(n);
                     }
                 }
                 if (idx >= 0) {
                     dump_regs_.push_back(idx);
+                    dump_reg_offsets_.push_back(offset);
                 }
             }
         }
@@ -2847,7 +2861,9 @@ struct P2Engine::Impl {
         if (regs == nullptr) {
             return;
         }
-        for (int idx : dump_regs_) {
+        for (size_t k = 0; k < dump_regs_.size(); ++k) {
+            const int idx = dump_regs_[k];
+            const long offset = (k < dump_reg_offsets_.size()) ? dump_reg_offsets_[k] : 0;
             uint64_t value = 0;
             const char *name = "pc";
             if (idx == 31) {
@@ -2862,7 +2878,7 @@ struct P2Engine::Impl {
                 std::snprintf(names[idx], sizeof(names[idx]), "x%d", idx);
                 name = names[idx];
             }
-            dump_bytes(value, name);
+            dump_bytes(value + static_cast<uint64_t>(offset), name);
         }
     }
 
