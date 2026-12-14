@@ -358,26 +358,81 @@ enum : unsigned {
  * failing self-test (e.g. the corecrypto FIPS POST) lets the boot continue; it is not
  * part of the translation semantics and is only armed through the environment. */
 struct ForceRet {
+    struct Entry {
+        uint64_t pc = 0;   /* as given: runtime VA or kernelcache link/file offset */
+        uint64_t x0 = 0;
+    };
     bool on = false;
-    uint64_t pc = 0;
-    uint64_t x0 = 0;
+    std::vector<Entry> entries;
 };
+
+/* Runtime VA of a kernelcache link/file address, given the kernel entry VA.  The link
+ * space is 0xfffffe0007004000 + file, the entry link is 0xfffffe000951c000, so
+ * runtime = entry + file - 0x2518000. */
+inline uint64_t force_ret_va(uint64_t pc, uint64_t kernel_anchor)
+{
+    if (kernel_anchor == 0)
+        return pc;
+    if (pc >= 0xffff000000000000ull)
+        return pc; /* already a runtime VA */
+    if (pc >= 0x10000000ull)
+        return kernel_anchor + pc - 0x951c000ull; /* low link VA */
+    return kernel_anchor + pc - 0x2518000ull;     /* kernelcache file offset */
+}
 
 inline const ForceRet &force_ret_cfg()
 {
     static const ForceRet cfg = [] {
         ForceRet c;
         const char *e = std::getenv("XLT_FORCE_RET_PC");
-        if (e != nullptr) {
-            char *end = nullptr;
-            c.pc = std::strtoull(e, &end, 0);
-            c.on = (end != e);
-            if (end != nullptr && *end == ',')
-                c.x0 = std::strtoull(end + 1, &end, 0);
+        if (e == nullptr)
+            return c;
+        /* Accept "<pc>[:<x0>]" entries separated by commas; a bare number below 0x10000
+         * following a pc is that pc's return value (the historical "<pc>,<x0>" form). */
+        std::vector<std::string> tokens;
+        std::string cur;
+        for (const char *q = e; *q != '\0'; ++q) {
+            if (*q == ',') {
+                if (!cur.empty())
+                    tokens.push_back(cur);
+                cur.clear();
+            } else {
+                cur.push_back(*q);
+            }
         }
-        if (c.on)
-            std::fprintf(stderr, "xlt: FORCE-RET armed pc=%llx x0=%llx\n",
-                         (unsigned long long)c.pc, (unsigned long long)c.x0);
+        if (!cur.empty())
+            tokens.push_back(cur);
+        const char *pend = nullptr;
+        uint64_t pending_pc = 0;
+        bool have_pending = false;
+        bool have_x0 = false;
+        for (const auto &t : tokens) {
+            const char *colon = std::strchr(t.c_str(), ':');
+            const uint64_t v = std::strtoull(t.c_str(), const_cast<char **>(&pend), 0);
+            if (pend == t.c_str())
+                continue;
+            if (colon != nullptr) {
+                uint64_t x = std::strtoull(colon + 1, nullptr, 0);
+                c.entries.push_back({v, x});
+                have_pending = false;
+                continue;
+            }
+            if (have_pending && !have_x0 && v < 0x10000ull) {
+                c.entries.push_back({pending_pc, v});
+                have_pending = false;
+                have_x0 = true;
+                continue;
+            }
+            pending_pc = v;
+            have_pending = true;
+            have_x0 = false;
+        }
+        if (have_pending)
+            c.entries.push_back({pending_pc, 0});
+        c.on = !c.entries.empty();
+        for (const auto &en : c.entries)
+            std::fprintf(stderr, "xlt: FORCE-RET armed pc=%llx x0=%llx (link/file; VA resolved with the kernel anchor at run time)\n",
+                         (unsigned long long)en.pc, (unsigned long long)en.x0);
         return c;
     }();
     return cfg;
@@ -390,19 +445,18 @@ inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 
     const ForceRet &fr = force_ret_cfg();
     if (!fr.on)
         return false;
-    /* A low (link) address is translated with the kernel slide so the operator can name
-     * the function from the kernelcache instead of guessing the runtime VA. */
-    uint64_t target = fr.pc;
-    if (target < 0x80000000ull && kernel_anchor != 0)
-        target = kernel_anchor + target - 0x951c000ull;
-    if (pc != target)
-        return false;
-    std::fprintf(stderr, "xlt: FORCE-RET pc=%llx x0=%llx lr=%llx\n",
-                 (unsigned long long)pc, (unsigned long long)fr.x0,
-                 (unsigned long long)regs->x[30]);
-    regs->x[0] = fr.x0;
-    regs->pc = regs->x[30];
-    return true;
+    for (const ForceRet::Entry &en : fr.entries) {
+        const uint64_t target = force_ret_va(en.pc, kernel_anchor);
+        if (pc != target)
+            continue;
+        std::fprintf(stderr, "xlt: FORCE-RET hit pc=%llx x0=%llx lr=%llx anchor=%llx\n",
+                     (unsigned long long)pc, (unsigned long long)en.x0,
+                     (unsigned long long)regs->x[30], (unsigned long long)kernel_anchor);
+        regs->x[0] = en.x0;
+        regs->pc = regs->x[30];
+        return true;
+    }
+    return false;
 }
 
 struct P2Engine::Impl {
