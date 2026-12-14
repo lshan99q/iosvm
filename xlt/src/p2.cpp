@@ -3295,7 +3295,7 @@ struct P2Engine::Impl {
     }
 
     /* The kernel programs VBAR_EL1 early with a high-VA vector base.  KASLRVBAR derives the
-     * slide from it (vbar = 0xfffffe0008ca7000 + slide), so a kernel VA written to VBAR_EL1
+     * slide from it (vbar = 0xfffffe0008cae000 + slide), so a kernel VA written to VBAR_EL1
      * gives the anchor exactly, where the in-guest entry pattern can also match a patched
      * lookalike.  The last high-VBAR write wins (iBoot hands over to XNU, whose write is the
      * final one before the image runs). */
@@ -3303,7 +3303,11 @@ struct P2Engine::Impl {
     {
         if (value < 0xfffffe0000000000ull)
             return;
-        const uint64_t slide = value - 0xfffffe0008ca7000ull;
+        /* VBAR_EL1 = 0xfffffe0007004000 (__TEXT_EXEC) + 0x1ca7000 + slide = 0xfffffe0008cab000
+         * + slide; verified against the guest kernelcache vector table (file 0x1ca7000 ->
+         * 0x14000400, b +0x1000) and a panic's "KernelCache slide".  0x8ca7000 was 0x4000
+         * low and 0x8cae000 0x3000 high. */
+        const uint64_t slide = value - 0xfffffe0008cab000ull;
         const uint64_t anchor = 0xfffffe000951c000ull + slide;
         if (anchor < 0xfffffe0000000000ull || anchor == kernel_anchor_)
             return;

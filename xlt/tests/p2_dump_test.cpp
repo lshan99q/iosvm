@@ -294,7 +294,7 @@ int main() {
         CpuRegs regs{};
         regs.pc = kCode;
         regs.sp = kBase + 0x4000;
-        regs.x[0] = 0xfffffe0036b53000ull; /* slide 0x2deac000 */
+        regs.x[0] = 0xfffffe0036b5a000ull; /* slide 0x2deac000 */
         std::string err;
         P2Engine eng(&h, &regs);
         for (int i = 0; i < 4 && regs.halted == 0; ++i) {
@@ -305,7 +305,7 @@ int main() {
         unsetenv("XLT_PRINT_VBAR");
         std::fflush(stderr);
         const std::string out = read_file(err_path.c_str());
-        if (out.find("XVBAR vbar=fffffe0036b53000 slide=000000002deac000 "
+        if (out.find("XVBAR vbar=fffffe0036b5a000 slide=000000002deac000 "
                      "anchor=fffffe00373c8000") == std::string::npos) {
             std::fprintf(stderr, "FAIL: XVBAR line missing:\n%s\n", out.c_str());
             ++failures;
