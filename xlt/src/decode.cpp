@@ -2779,6 +2779,28 @@ Insn decode(uint64_t pc, uint32_t word)
             }
             return out;
         }
+        /* `mov bD, vN.B[index]` aliases DUP (element) with a scalar destination
+         * (encoding 0101 1110 000 imm5 000001 Rn Rd).  Capstone reports it as a plain
+         * MOV with two vector operands, and treating it as the ORR `mov vD,vN` below
+         * copies the whole source vector instead of zero-extending the selected lane.
+         * The AES-128 key expansion (`mov b1, v3.b[0]`) relies on the lane value
+         * landing in byte 0 with the remaining bytes zero. */
+        if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1 &&
+            (word & 0xffe00000u) == 0x5e000000u) {
+            const unsigned imm5 = (word >> 16) & 0x1fu;
+            unsigned size = 0;
+            while (size < 4 && ((imm5 >> size) & 1u) == 0)
+                size++;
+            if (size < 4) {
+                out.opcode = Opcode::kDup;
+                out.mnemonic = "dup";
+                out.vec_op = 1;
+                out.access_width = static_cast<uint8_t>(1u << size);
+                out.access_count = 1; /* zero-extended scalar: one lane, rest zero */
+                out.operands[1].vec_index = static_cast<int8_t>(imm5 >> (size + 1));
+                return out;
+            }
+        }
         /* `mov vD,vN` is encoded as ORR but capstone reports it as MOV without a VAS. */
         if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1) {
             out.opcode = Opcode::kVecCopy;
