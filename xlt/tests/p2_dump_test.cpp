@@ -29,6 +29,10 @@ struct Host {
         h.ram = ram.data();
         h.ram_base = kBase;
         h.ram_size = ram.size();
+        /* The synthetic kernel starts at kCode: hand the engine the entry explicitly (the
+         * accelerator does the same with the image's LC_UNIXTHREAD) so the tests do not
+         * depend on the in-guest entry signature. */
+        h.kernel_entry_pc = kCode;
         return h;
     }
     void put(uint64_t va, uint32_t w) {
@@ -51,6 +55,7 @@ std::string read_file(const char *path) {
 
 int main() {
     const std::string err_path = "/tmp/xlt-dump-test.stderr";
+    setenv("XLT_TRACE_ANCHOR", "1", 1);
     std::fflush(stderr);
     const int saved = dup(2);
     const int fd = open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -215,6 +220,54 @@ int main() {
             ++failures;
         }
     }
+    /* A two-word lookalike before the real entry must not seed the anchor: the fallback
+     * requires XNU's full four-word entry signature. */
+    {
+        Host host;
+        host.put(kCode + 0x00, 0xd2800088); /* decoy: same first two words */
+        host.put(kCode + 0x04, 0xeb08001f);
+        host.put(kCode + 0x08, 0x14000004); /* b kCode + 0x18 */
+        host.put(kCode + 0x0c, 0xd503201f);
+        host.put(kCode + 0x14, 0xd503201f);
+        host.put(kCode + 0x18, 0xd2800088); /* the real entry */
+        host.put(kCode + 0x1c, 0xeb08001f);
+        host.put(kCode + 0x20, 0x540000c1);
+        host.put(kCode + 0x24, 0xf0000ea8);
+        host.put(kCode + 0x28, 0xd503201f);
+        host.put(kCode + 0x2c, 0x14000000); /* b . */
+        HostOps h = host.ops();
+        h.kernel_entry_pc = 0; /* exercise the in-guest fallback */
+        std::fflush(stderr);
+        (void)std::freopen(err_path.c_str(), "w", stderr); /* fresh window for this case */
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        P2Engine eng(&h, &regs);
+        for (int i = 0; i < 20 && regs.halted == 0; ++i) {
+            if (eng.step_one(&err) != 0) {
+                break;
+            }
+        }
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        static char want_anchor[64];
+        std::snprintf(want_anchor, sizeof(want_anchor), "TRACE-ANCHOR pc=%llx",
+                      (unsigned long long)(kCode + 0x18));
+        static char decoy_anchor[64];
+        std::snprintf(decoy_anchor, sizeof(decoy_anchor), "TRACE-ANCHOR pc=%llx",
+                      (unsigned long long)kCode);
+        if (out.find(want_anchor) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: entry anchor not at the real entry\n");
+            ++failures;
+        }
+        if (out.find(decoy_anchor) != std::string::npos) {
+            std::fprintf(stderr, "FAIL: anchor seeded at the two-word lookalike\n");
+            ++failures;
+        }
+    }
+
     std::fflush(stderr);
     dup2(saved, 2);
     close(saved);

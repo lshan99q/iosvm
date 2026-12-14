@@ -3274,12 +3274,19 @@ struct P2Engine::Impl {
      * `mov x8, #4; cmp x0, x8` (0xd2800088, 0xeb08001f).  Anchoring on that exact pair lets
      * the trace windows be expressed as kernelcache link addresses without a host-provided
      * slide; the SEP's own high mapping (0xfffffe0029xxxxxx) never matches. */
+    /* XNU's _start (__TEXT_BOOT_EXEC) opens with four fixed words:
+     *   mov x8, #4; cmp x8, x8; b.ne +0xa8; adrp x8, ...
+     * The first two words alone also occur in patched pages *before* the entry (which made the
+     * anchor land 16 KiB early and shifted every link window), so the full signature is
+     * required.  A host that knows the entry (HostOps::kernel_entry_pc, filled by the
+     * accelerator with the first pc it executes in the kernel) always wins. */
     bool is_kernel_entry_pc(uint64_t pc)
     {
         if (pc < 0xfffffe0000000000ull) {
             return false;
         }
-        return fetch_word(pc) == 0xd2800088u && fetch_word(pc + 4) == 0xeb08001fu;
+        return fetch_word(pc) == 0xd2800088u && fetch_word(pc + 4) == 0xeb08001fu &&
+               fetch_word(pc + 8) == 0x540000c1u && fetch_word(pc + 12) == 0xf0000ea8u;
     }
 
     bool in_regs_trace(uint64_t pc) const
@@ -5153,6 +5160,11 @@ struct P2Engine::Impl {
             /* M1.27: the XLT_DUMP_AT_PC / anchor checks also run on this inline interpreter
              * loop (it does not go through step_one, so without this the dump never fires for
              * a P2Engine driven directly or by the accelerator). */
+            if (kernel_anchor_ == 0 && host != nullptr && host->kernel_entry_pc != 0) {
+                /* The host knows the image's entry (LC_UNIXTHREAD) exactly; the
+                 * in-guest pattern can also occur in pages patched before it. */
+                set_kernel_anchor(host->kernel_entry_pc);
+            }
             if (kernel_anchor_ == 0 && is_kernel_entry_pc(cur_pc)) {
                 set_kernel_anchor(host != nullptr && host->kernel_entry_pc != 0
                                       ? host->kernel_entry_pc : cur_pc);
@@ -5545,6 +5557,11 @@ struct P2Engine::Impl {
         }
         if (in_regs_trace(cur_pc)) {
             print_regs_trace(regs, cur_pc, word);
+        }
+        if (kernel_anchor_ == 0 && host != nullptr && host->kernel_entry_pc != 0) {
+            /* The host knows the image's entry (LC_UNIXTHREAD) exactly; the
+             * in-guest pattern can also occur in pages patched before it. */
+            set_kernel_anchor(host->kernel_entry_pc);
         }
         if (kernel_anchor_ == 0 && is_kernel_entry_pc(cur_pc)) {
             /* Prefer the host-provided entry so the anchor does not depend on which pc
