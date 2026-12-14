@@ -361,6 +361,7 @@ struct ForceRet {
     struct Entry {
         uint64_t pc = 0;   /* as given: runtime VA or kernelcache link/file offset */
         uint64_t x0 = 0;
+        bool stop_dump = false; /* XLT_STOP_DUMP_PC: print the XLT_DUMP_PTR bytes and halt */
     };
     bool on = false;
     std::vector<Entry> entries;
@@ -380,13 +381,12 @@ inline uint64_t force_ret_va(uint64_t pc, uint64_t kernel_anchor)
     return kernel_anchor + pc - 0x2518000ull;     /* kernelcache file offset */
 }
 
-inline const ForceRet &force_ret_cfg()
+inline ForceRet force_ret_cfg()
 {
-    static const ForceRet cfg = [] {
-        ForceRet c;
+    ForceRet c;
+    {
         const char *e = std::getenv("XLT_FORCE_RET_PC");
-        if (e == nullptr)
-            return c;
+        if (e != nullptr) {
         /* Accept "<pc>[:<x0>]" entries separated by commas; a bare number below 0x10000
          * following a pc is that pc's return value (the historical "<pc>,<x0>" form). */
         std::vector<std::string> tokens;
@@ -429,26 +429,92 @@ inline const ForceRet &force_ret_cfg()
         }
         if (have_pending)
             c.entries.push_back({pending_pc, 0});
-        c.on = !c.entries.empty();
-        for (const auto &en : c.entries)
-            std::fprintf(stderr, "xlt: FORCE-RET armed pc=%llx x0=%llx (link/file; VA resolved with the kernel anchor at run time)\n",
-                         (unsigned long long)en.pc, (unsigned long long)en.x0);
-        return c;
-    }();
-    return cfg;
+        }
+    }
+    /* XLT_STOP_DUMP_PC reuses exactly this table: a force-ret entry that prints the
+     * XLT_DUMP_PTR bytes and halts instead of redirecting to lr. */
+    if (const char *sd = std::getenv("XLT_STOP_DUMP_PC")) {
+        const uint64_t p = std::strtoull(sd, nullptr, 0);
+        if (p != 0) {
+            ForceRet::Entry en;
+            en.pc = p;
+            en.stop_dump = true;
+            c.entries.push_back(en);
+        }
+    }
+    c.on = !c.entries.empty();
+    for (const auto &en : c.entries)
+        std::fprintf(stderr, "xlt: FORCE-RET armed pc=%llx x0=%llx%s (link/file; VA resolved with the kernel anchor at run time)\n",
+                     (unsigned long long)en.pc, (unsigned long long)en.x0,
+                     en.stop_dump ? " stop-dump" : "");
+    return c;
 }
 
 /* Applies the XLT_FORCE_RET_PC stub to a pc about to execute: sets x0 and returns to lr.
  * Returns true when the stub fired (the caller must not execute the instruction/block). */
-inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0)
+inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0,
+                          const HostOps *host = nullptr)
 {
-    const ForceRet &fr = force_ret_cfg();
+    const ForceRet fr = force_ret_cfg();
     if (!fr.on)
         return false;
     for (const ForceRet::Entry &en : fr.entries) {
         const uint64_t target = force_ret_va(en.pc, kernel_anchor);
         if (pc != target)
             continue;
+        if (en.stop_dump) {
+            /* Print the bytes behind every XLT_DUMP_PTR register (default x0,x1) and stop
+             * the run: the engine loops exit on halted and the accelerator idles the vCPU. */
+            std::fprintf(stderr, "XLTD pc=%016llx stop=1\n", (unsigned long long)pc);
+            const char *ptrs = std::getenv("XLT_DUMP_PTR");
+            std::string list = (ptrs == nullptr || *ptrs == '\0') ? std::string("x0,x1")
+                                                                  : std::string(ptrs);
+            size_t pos = 0;
+            while (pos <= list.size()) {
+                size_t comma = list.find(',', pos);
+                const std::string tok = list.substr(pos, comma == std::string::npos
+                                                             ? std::string::npos
+                                                             : comma - pos);
+                if (!tok.empty()) {
+                    int idx = 0;
+                    if (tok == "sp") {
+                        idx = 32;
+                    } else if (tok.size() >= 2 && tok[0] == 'x') {
+                        idx = std::atoi(tok.c_str() + 1);
+                        if (idx < 0 || idx > 31)
+                            idx = 0;
+                    }
+                    const uint64_t va = regs->x[idx];
+                    uint8_t buf[16] = {};
+                    bool ok = false;
+                    if (host != nullptr && host->ram != nullptr &&
+                        va >= host->ram_base && va + 16 <= host->ram_base + host->ram_size) {
+                        std::memcpy(buf, host->ram + (va - host->ram_base), 16);
+                        ok = true;
+                    } else if (host != nullptr && host->read_mem != nullptr) {
+                        for (unsigned i = 0; i < 16; i += 8) {
+                            const uint64_t v = host->read_mem(host->opaque, va + i, 8);
+                            std::memcpy(buf + i, &v, 8);
+                        }
+                        ok = true;
+                    }
+                    std::fprintf(stderr, "XLTD pc=%016llx reg=x%d val=%016llx bytes=",
+                                 (unsigned long long)pc, idx, (unsigned long long)va);
+                    if (ok) {
+                        for (unsigned i = 0; i < 16; ++i)
+                            std::fprintf(stderr, "%02x", buf[i]);
+                    } else {
+                        std::fprintf(stderr, "?");
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+                if (comma == std::string::npos)
+                    break;
+                pos = comma + 1;
+            }
+            regs->halted = 1;
+            return true;
+        }
         std::fprintf(stderr, "xlt: FORCE-RET hit pc=%llx x0=%llx lr=%llx anchor=%llx\n",
                      (unsigned long long)pc, (unsigned long long)en.x0,
                      (unsigned long long)regs->x[30], (unsigned long long)kernel_anchor);
@@ -457,105 +523,6 @@ inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 
         return true;
     }
     return false;
-}
-
-/* "x0".."x30"/"sp" -> register index; unknown -> 0. */
-inline int xlt_dump_reg_index(const std::string &t)
-{
-    if (t == "sp")
-        return 32;
-    unsigned n = 0;
-    if (t.size() < 2 || t[0] != 'x')
-        return 0;
-    for (size_t i = 1; i < t.size(); ++i) {
-        if (t[i] < '0' || t[i] > '9')
-            return 0;
-        n = n * 10 + unsigned(t[i] - '0');
-    }
-    return n < 32 ? int(n) : 0;
-}
-
-/* M1.28 diagnostic stub (debug-only, default off): XLT_STOP_DUMP_PC=<pc> makes the engine
- * stop at <pc> exactly like XLT_FORCE_RET_PC (same force_ret_va() normalization, JIT and
- * interpreter alike), print the bytes behind XLT_DUMP_PTR=<xN>[,<xM>...] and halt instead
- * of continuing.  The run therefore ends with the 16-byte tags on the serial console. */
-struct StopDump {
-    bool on = false;
-    uint64_t pc = 0;                /* as given: runtime VA or kernelcache link/file offset */
-    std::vector<uint8_t> ptrs;      /* register indices, e.g. {0, 1} for x0,x1 */
-};
-
-/* Parsed on every call (debug knob, default off: one getenv per block is cheap) so a test
- * or a caller can change the environment after an engine has run. */
-inline StopDump stop_dump_cfg()
-{
-    StopDump c;
-    const char *e = std::getenv("XLT_STOP_DUMP_PC");
-    if (e == nullptr)
-        return c;
-    c.pc = std::strtoull(e, nullptr, 0);
-    c.on = true;
-    const char *ptrs = std::getenv("XLT_DUMP_PTR");
-    if (ptrs == nullptr || *ptrs == '\0') {
-        c.ptrs = {0, 1};
-    } else {
-        std::string cur;
-        for (const char *q = ptrs; *q != '\0'; ++q) {
-            if (*q == ',') {
-                if (!cur.empty())
-                    c.ptrs.push_back(static_cast<uint8_t>(xlt_dump_reg_index(cur)));
-                cur.clear();
-            } else {
-                cur.push_back(*q);
-            }
-        }
-        if (!cur.empty())
-            c.ptrs.push_back(static_cast<uint8_t>(xlt_dump_reg_index(cur)));
-        if (c.ptrs.empty())
-            c.ptrs = {0, 1};
-    }
-    return c;
-}
-
-/* Stops the run at the configured pc, printing the bytes behind every XLT_DUMP_PTR
- * register.  Returns true when it fired (the caller must not execute the instruction). */
-inline bool stop_dump_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor,
-                           const HostOps *host)
-{
-    const StopDump sd = stop_dump_cfg();
-    if (!sd.on || regs->halted != 0)
-        return false;
-    if (pc != force_ret_va(sd.pc, kernel_anchor))
-        return false;
-    for (uint8_t r : sd.ptrs) {
-        const uint64_t va = regs->x[r];
-        std::fprintf(stderr, "XLTD pc=%016llx reg=x%u val=%016llx bytes=",
-                     (unsigned long long)pc, unsigned(r), (unsigned long long)va);
-        uint8_t buf[16] = {};
-        bool ok = false;
-        if (host != nullptr && host->ram != nullptr &&
-            va >= host->ram_base && va + 16 <= host->ram_base + host->ram_size) {
-            std::memcpy(buf, host->ram + (va - host->ram_base), 16);
-            ok = true;
-        } else if (host != nullptr && host->read_mem != nullptr) {
-            for (unsigned i = 0; i < 16; i += 8) {
-                const uint64_t v = host->read_mem(host->opaque, va + i, 8);
-                std::memcpy(buf + i, &v, 8);
-            }
-            ok = true;
-        }
-        if (ok) {
-            for (unsigned i = 0; i < 16; ++i)
-                std::fprintf(stderr, "%02x", buf[i]);
-        } else {
-            std::fprintf(stderr, "?");
-        }
-        std::fprintf(stderr, "\n");
-    }
-    /* Stop the run: every engine loop checks halted, and the accelerator turns a halted
-     * vCPU into an idle VM, so the console keeps the XLTD lines and nothing else runs. */
-    regs->halted = 1;
-    return true;
 }
 
 struct P2Engine::Impl {
@@ -4292,9 +4259,7 @@ struct P2Engine::Impl {
 
     void note_block_pc(uint64_t pc)
     {
-        (void)force_ret_take(regs, pc, kernel_anchor_);
-        if (stop_dump_take(regs, pc, kernel_anchor_, host))
-            return;
+        (void)force_ret_take(regs, pc, kernel_anchor_, host);
         block_pc_hint = pc;
         /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
          * execution here, and faults/traces in that block should name its start. */
@@ -5060,9 +5025,7 @@ struct P2Engine::Impl {
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             call_trace_check(cur_pc);
-            if (force_ret_take(regs, cur_pc, kernel_anchor_))
-                continue;
-            if (stop_dump_take(regs, cur_pc, kernel_anchor_, host))
+            if (force_ret_take(regs, cur_pc, kernel_anchor_, host))
                 continue;
             if (p2_br_trace && cur_pc < 0x10000ULL) {
                 std::fprintf(stderr,
@@ -5506,9 +5469,7 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         cur_pc = regs->pc;
         call_trace_check(cur_pc);
-        if (force_ret_take(regs, cur_pc, kernel_anchor_))
-            return 0;
-        if (stop_dump_take(regs, cur_pc, kernel_anchor_, host))
+        if (force_ret_take(regs, cur_pc, kernel_anchor_, host))
             return 0;
         if ((pstate & (1u << 20)) != 0) {
             deliver_illegal_state(cur_pc);
