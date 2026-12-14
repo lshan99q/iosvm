@@ -417,9 +417,29 @@ struct P2Engine::Impl {
      * stream keeps the read non-zero and success-flagged (the guest checks NZCV).  Seeded from
      * the host clock so successive boots differ (a fixed seed is kept for the tests). */
     mutable uint64_t rng_state_ = 0x9e3779b97f4a7c15ull;
-    /* M1.28: the first pc in the kernel half of the address space (the KASLR slide moves the
-     * whole image, the offset from this anchor does not).  Used by the *_OFF trace knobs. */
+    /* M1.28: the kernel-entry pc (the KASLR slide moves the whole image, the offset from this
+     * anchor does not).  Used by the *_OFF trace knobs and by the link->VA mapping.
+     *
+     * The anchor must not drift: the previous version set it from whichever pc first matched
+     * the XNU entry pattern, so a run that entered the kernel through a different path could
+     * anchor at a different pc and every link/offset window then mapped to a different VA.
+     * Prefer the host-provided entry (HostOps::kernel_entry_pc, i.e. the image's LC_UNIXTHREAD
+     * pc) and fall back to the pattern only when the host has none; either way it is set once. */
     uint64_t kernel_anchor_ = 0;
+    void set_kernel_anchor(uint64_t pc)
+    {
+        if (kernel_anchor_ != 0)
+            return;
+        kernel_anchor_ = pc;
+        if (std::getenv("XLT_TRACE_ANCHOR") != nullptr)
+            std::fprintf(stderr, "xlt: TRACE-ANCHOR pc=%llx (host=%d)\n",
+                         (unsigned long long)kernel_anchor_,
+                         host != nullptr && host->kernel_entry_pc != 0 ? 1 : 0);
+        else if (std::getenv("XLT_INSN_TRACE_PC_OFF") != nullptr ||
+                 std::getenv("XLT_LAST_PCS_AFTER_OFF") != nullptr)
+            std::fprintf(stderr, "xlt: KERNEL-ANCHOR pc=%llx\n",
+                         (unsigned long long)kernel_anchor_);
+    }
     uint64_t rndr_next() const
     {
         uint64_t z = (rng_state_ += 0x9e3779b97f4a7c15ull);
@@ -5136,11 +5156,10 @@ struct P2Engine::Impl {
             return 0;
         }
         if (kernel_anchor_ == 0 && is_kernel_entry_pc(cur_pc)) {
-            kernel_anchor_ = cur_pc;
-            if (std::getenv("XLT_INSN_TRACE_PC_OFF") != nullptr ||
-                std::getenv("XLT_LAST_PCS_AFTER_OFF") != nullptr)
-                std::fprintf(stderr, "xlt: KERNEL-ANCHOR pc=%llx\n",
-                             (unsigned long long)kernel_anchor_);
+            /* Prefer the host-provided entry so the anchor does not depend on which pc
+             * happened to hit the pattern first. */
+            set_kernel_anchor(host != nullptr && host->kernel_entry_pc != 0
+                                  ? host->kernel_entry_pc : cur_pc);
         }
         /* M1.27: XLT_LAST_PCS ring — the last executed instructions, dumped on a fatal.
          * XLT_LAST_PCS_AFTER_OFF=<off> starts recording only once pc - kernel_anchor >= off
@@ -6472,12 +6491,8 @@ void P2Engine::note_block_pc(uint64_t pc)
     }
     impl_->maybe_dump(pc);
     if (impl_->kernel_anchor_ == 0 && impl_->is_kernel_entry_pc(pc)) {
-        impl_->kernel_anchor_ = pc;
-        if (std::getenv("XLT_INSN_TRACE_LINK") != nullptr) {
-            std::fprintf(stderr, "xlt: KANCHOR pc=%llx slide=%llx\n",
-                         (unsigned long long)pc,
-                         (unsigned long long)(pc - 0xfffffe000951c000ull));
-        }
+        impl_->set_kernel_anchor(impl_->host != nullptr && impl_->host->kernel_entry_pc != 0
+                                     ? impl_->host->kernel_entry_pc : pc);
     }
 }
 
