@@ -3295,7 +3295,7 @@ struct P2Engine::Impl {
     }
 
     /* The kernel programs VBAR_EL1 early with a high-VA vector base.  KASLRVBAR derives the
-     * slide from it (vbar = 0xfffffe0008cae000 + slide), so a kernel VA written to VBAR_EL1
+     * slide from it (vbar = 0xfffffe0008cab000 + slide), so a kernel VA written to VBAR_EL1
      * gives the anchor exactly, where the in-guest entry pattern can also match a patched
      * lookalike.  The last high-VBAR write wins (iBoot hands over to XNU, whose write is the
      * final one before the image runs). */
