@@ -106,6 +106,62 @@ int main() {
             ++failures;
         }
     }
+    /* XLT_STOP_DUMP_PC: force-ret style stop; every XLT_DUMP_PTR register is printed and
+     * the run halts (interpreter and JIT alike). */
+    for (int path = 0; path < 2; ++path) {
+        Host host;
+        host.put(kCode + 0x00, 0xd2800088);
+        host.put(kCode + 0x04, 0xeb08001f);
+        host.put(kCode + 0x08, 0x14000002);
+        host.put(kCode + 0x0c, 0xd503201f);
+        host.put(kCode + 0x10, 0xd503201f);
+        host.put(kCode + 0x14, 0xd503201f);
+        host.put(kCode + 0x18, 0x14000000);
+        for (unsigned i = 0; i < 16; ++i) host.ram[kTag - kBase + i] = static_cast<uint8_t>(0xa0 + i);
+        unsetenv("XLT_DUMP_AT_PC");
+        setenv("XLT_STOP_DUMP_PC",
+               std::to_string((kCode + 0x10) - kCode + 0x2518000ull).c_str(), 1);
+        setenv("XLT_DUMP_PTR", "x0,x1", 1);
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.x[0] = kTag - 8;
+        regs.x[1] = kTag;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        if (path == 0) {
+            HostOps h = host.ops();
+            P2Engine eng(&h, &regs);
+            for (int i = 0; i < 40 && regs.halted == 0; ++i) {
+                if (eng.step_one(&err) != 0) {
+                    break;
+                }
+            }
+        } else {
+            HostOps h = host.ops();
+            LibXlt lib(h);
+            Stats stats{};
+            (void)lib.run(&regs, 2000, false, &stats, &err);
+        }
+        unsetenv("XLT_STOP_DUMP_PC");
+        unsetenv("XLT_DUMP_PTR");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        const char *name = path == 0 ? "interp" : "jit";
+        if (regs.halted != 1) {
+            std::fprintf(stderr, "FAIL: %s stop-dump did not halt\n", name);
+            ++failures;
+        }
+        if (out.find("XLTD pc=fffffe0010001010 reg=x0") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s stop-dump x0 line missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+        if (out.find("reg=x1 val=fffffe0010008000 bytes=a0a1a2a3a4a5a6a7a8a9aaabacadaeaf") ==
+            std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s stop-dump x1 bytes missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+    }
     std::fflush(stderr);
     dup2(saved, 2);
     close(saved);
