@@ -823,6 +823,10 @@ struct P2Engine::Impl {
     std::vector<uint64_t> dump_vas_;
     std::vector<int> dump_regs_; /* 0..30 = xN, 31 = sp, 32 = pc */
     std::vector<long> dump_reg_offsets_; /* reg+offset expressions */
+    /* XLT_DUMP_PTR=<reg>[,<reg>...]: at the dump pc, dump the memory each register points
+     * at (dump_len_ bytes, same `XLTD` line with reg=xN->).  Used to read a memcmp's two
+     * buffers without knowing their addresses. */
+    std::vector<int> dump_ptr_regs_; /* 0..30 = xN, 31 = sp */
     unsigned dump_len_ = 16;
     bool dump_parsed_ = false;
 
@@ -2966,6 +2970,33 @@ struct P2Engine::Impl {
                 }
             }
         }
+        if (const char *ptr_s = std::getenv("XLT_DUMP_PTR")) {
+            const char *p = ptr_s;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == ',') {
+                    ++p;
+                }
+                if (*p == '\0') {
+                    break;
+                }
+                if (*p == 'x' || *p == 'X') {
+                    ++p;
+                }
+                int idx = -1;
+                if (*p == 's' && (p[1] == 'p' || p[1] == 'P')) {
+                    idx = 31;
+                    p += 2;
+                } else if (*p >= '0' && *p <= '9') {
+                    idx = static_cast<int>(std::strtol(p, const_cast<char **>(&p), 10));
+                }
+                if (idx >= 0 && idx <= 31) {
+                    dump_ptr_regs_.push_back(idx);
+                }
+                while (*p != '\0' && *p != ',') {
+                    ++p;
+                }
+            }
+        }
         if (const char *len_s = std::getenv("XLT_DUMP_LEN")) {
             const unsigned n = static_cast<unsigned>(std::strtoul(len_s, nullptr, 0));
             if (n > 0 && n <= 4096) {
@@ -3034,7 +3065,8 @@ struct P2Engine::Impl {
     void maybe_dump(uint64_t pc)
     {
         parse_dump_knob();
-        if ((dump_vas_.empty() && dump_regs_.empty()) || !dump_pc_matches(pc)) {
+        if ((dump_vas_.empty() && dump_regs_.empty() && dump_ptr_regs_.empty()) ||
+            !dump_pc_matches(pc)) {
             return;
         }
         for (uint64_t va : dump_vas_) {
@@ -3061,6 +3093,12 @@ struct P2Engine::Impl {
                 name = names[idx];
             }
             dump_bytes(value + static_cast<uint64_t>(offset), name);
+        }
+        for (int idx : dump_ptr_regs_) {
+            const uint64_t value = (idx == 31) ? regs->sp : regs->x[idx];
+            static thread_local char pnames[32][12];
+            std::snprintf(pnames[idx], sizeof(pnames[idx]), "x%d->", idx);
+            dump_bytes(value, pnames[idx]);
         }
     }
 
