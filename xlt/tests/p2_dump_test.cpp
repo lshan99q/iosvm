@@ -205,7 +205,9 @@ int main() {
         host.put(kCode + 0x0c, 0x91000c01); /* add x1, x0, #3 */
         host.put(kCode + 0x10, 0x14000000); /* b . */
         static char rt_env[64];
-        std::snprintf(rt_env, sizeof(rt_env), "0x%llx:0x%llx", (unsigned long long)kCode,
+        /* Mid-block window: the block starts at kCode, the window opens at kCode+8.  The
+         * engine must split the region at the window bounds so the dispatcher sees them. */
+        std::snprintf(rt_env, sizeof(rt_env), "0x%llx:0x%llx", (unsigned long long)(kCode + 8),
                       (unsigned long long)(kCode + 0x10));
         setenv("XLT_REGS_TRACE", rt_env, 1);
         std::fflush(stderr);
@@ -234,8 +236,14 @@ int main() {
         const std::string p0 = "XR pc=fffffe0010001000";
         const std::string p8 = "XR pc=fffffe0010001008 insn=d28000e0";
         const std::string pc12 = "XR pc=fffffe001000100c insn=91000c01 x0=0000000000000007";
-        if (out.find(p0) == std::string::npos) {
-            std::fprintf(stderr, "FAIL: %s regs-trace first line missing:\n%s\n", name, out.c_str());
+        if (out.find(p0) != std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s regs-trace printed outside the window:\n%s\n", name,
+                         out.c_str());
+            ++failures;
+        }
+        if (out.find(p8) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s regs-trace mid-block first line missing:\n%s\n", name,
+                         out.c_str());
             ++failures;
         }
         if (out.find(p8) == std::string::npos) {

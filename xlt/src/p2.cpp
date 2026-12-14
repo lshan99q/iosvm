@@ -3158,6 +3158,16 @@ struct P2Engine::Impl {
         return ~0ULL;
     }
 
+    /* XLT_REGS_TRACE window bounds as runtime VAs (~0 when unset/anchor unknown). */
+    uint64_t regs_split_va(bool hi) const
+    {
+        const RegsTrace c = regs_trace_cfg();
+        if (!c.on || kernel_anchor_ == 0) {
+            return ~0ULL;
+        }
+        return force_ret_va(hi ? c.hi : c.lo, kernel_anchor_);
+    }
+
     /* Guest data read (not a fetch: no execute permission needed), so stack/buffer VAs
      * dump correctly.  Returns false when any page is unmapped. */
     bool read_guest_bytes(uint64_t va, uint8_t *buf, unsigned n)
@@ -7013,7 +7023,26 @@ uint64_t P2Engine::kernel_anchor() const
 }
 
 bool P2Engine::regs_trace_window(uint64_t pc) const {
+    if (std::getenv("XLT_TRACE_DBG") != nullptr) {
+        const uint64_t a = impl_->kernel_anchor_;
+        static int dbg_n = 0;
+        if (a != 0 && dbg_n < 30000 && pc >= a - 0x910000ULL && pc <= a - 0x8f0000ULL) {
+            dbg_n++;
+            std::fprintf(stderr, "TRW pc=%016llx anchor=%016llx win=%d env=%s\n",
+                         (unsigned long long)pc, (unsigned long long)a,
+                         impl_->in_regs_trace(pc) ? 1 : 0,
+                         std::getenv("XLT_REGS_TRACE") ? "set" : "null");
+        }
+    }
     return impl_->in_regs_trace(pc);
+}
+
+uint64_t P2Engine::regs_split_lo() const {
+    return impl_->regs_split_va(false);
+}
+
+uint64_t P2Engine::regs_split_hi() const {
+    return impl_->regs_split_va(true);
 }
 
 bool P2Engine::insn_trace_window(uint64_t pc) const {

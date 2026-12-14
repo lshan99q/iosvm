@@ -69,6 +69,11 @@ struct TranslateOptions {
     /* XLT_DUMP_AT_PC as a runtime VA: same split, so a mid-block dump pc becomes a block
      * boundary the JIT dispatch hook (note_dispatch -> maybe_dump) can see. */
     uint64_t dump_split_pc = ~0ULL;
+    /* XLT_REGS_TRACE window as runtime VAs: end the region at both bounds so the window
+     * boundaries become block boundaries the dispatcher can see even when the window lies
+     * in the middle of a straight-line run. */
+    uint64_t regs_split_lo = ~0ULL;
+    uint64_t regs_split_hi = ~0ULL;
 };
 
 /* Translate the region starting at entry_pc. On success returns a module containing the

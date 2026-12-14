@@ -4577,6 +4577,17 @@ std::unique_ptr<llvm::Module> translate_region(LLVMContext &context, uint64_t en
                 emitExit(r, c64(r, p), true);
                 ended = true;
             }
+            if (!ended && opts.regs_split_lo != ~0ULL && p == opts.regs_split_lo) {
+                /* XLT_REGS_TRACE window start: make it a block boundary so the dispatcher
+                 * routes the window through the interpreter. */
+                emitExit(r, c64(r, p), true);
+                ended = true;
+            }
+            if (!ended && opts.regs_split_hi != ~0ULL && p == opts.regs_split_hi) {
+                /* XLT_REGS_TRACE window end: resume the JIT right after the window. */
+                emitExit(r, c64(r, p), true);
+                ended = true;
+            }
             if (!ended && opts.stop_split_pc != ~0ULL && p == opts.stop_split_pc) {
                 /* Debug split: leave the PC at a block boundary so the dispatcher's
                  * XLT_STOP_PC / XLT_P2_AFTER_PC checks can see it. */

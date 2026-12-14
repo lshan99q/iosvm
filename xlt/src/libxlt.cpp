@@ -1438,6 +1438,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
              * dump fires on the batch path too (the anchor is set by then). */
             if (impl_->p2 != nullptr)
                 opts.dump_split_pc = impl_->p2->dump_split_va();
+            if (impl_->p2 != nullptr) {
+                opts.regs_split_lo = impl_->p2->regs_split_lo();
+                opts.regs_split_hi = impl_->p2->regs_split_hi();
+            }
             return opts;
         };
 
