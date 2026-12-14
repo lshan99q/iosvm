@@ -1901,9 +1901,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
     case Opcode::kBl:
         if (call_trace_on()) {
-            FunctionType *att = FunctionType::get(Type::getVoidTy(r.C), {i64T(r)}, false);
+            FunctionType *att = FunctionType::get(Type::getVoidTy(r.C), {i64T(r), i64T(r)}, false);
             FunctionCallee at = r.M->getOrInsertFunction("xlt_call_trace_arm", att);
-            r.B.CreateCall(at, {c64(r, pc)});
+            r.B.CreateCall(at, {c64(r, pc), c64(r, insn.target)});
         }
         setReg(r, 30, c64(r, pc + 4));
         emitExit(r, c64(r, insn.target), true);
@@ -1916,12 +1916,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return true;
     }
     case Opcode::kBlr: {
-        if (call_trace_on()) {
-            FunctionType *att = FunctionType::get(Type::getVoidTy(r.C), {i64T(r)}, false);
-            FunctionCallee at = r.M->getOrInsertFunction("xlt_call_trace_arm", att);
-            r.B.CreateCall(at, {c64(r, pc)});
-        }
         Value *target = is_reg(0) ? read(0) : getReg(r, 30);
+        if (call_trace_on()) {
+            FunctionType *att = FunctionType::get(Type::getVoidTy(r.C), {i64T(r), i64T(r)}, false);
+            FunctionCallee at = r.M->getOrInsertFunction("xlt_call_trace_arm", att);
+            r.B.CreateCall(at, {c64(r, pc), target});
+        }
         if (insn.pac_auth)
             target = pac_authed_lower(r, target);
         setReg(r, 30, c64(r, pc + 4));

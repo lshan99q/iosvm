@@ -558,6 +558,7 @@ struct P2Engine::Impl {
     uint64_t call_trace_hi_ = 0;
     bool call_trace_armed_ = false;
     uint64_t call_trace_site_ = 0;
+    uint64_t call_trace_tgt_ = 0;
     uint64_t call_trace_ret_ = 0;
     bool in_call_trace_window(uint64_t pc) const
     {
@@ -573,12 +574,13 @@ struct P2Engine::Impl {
         return pc >= force_ret_va(call_trace_lo_, kernel_anchor_) &&
                pc < force_ret_va(call_trace_hi_, kernel_anchor_);
     }
-    void call_trace_arm(uint64_t cur_pc)
+    void call_trace_arm(uint64_t cur_pc, uint64_t target)
     {
         if (!in_call_trace_window(cur_pc))
             return;
         call_trace_armed_ = true;
         call_trace_site_ = cur_pc;
+        call_trace_tgt_ = target;
         call_trace_ret_ = cur_pc + 4;
         if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
             std::fprintf(stderr, "XLTC-ARM pc=0x%llx\n", (unsigned long long)cur_pc);
@@ -594,9 +596,11 @@ struct P2Engine::Impl {
         call_trace_armed_ = false;
         if (regs == nullptr)
             return;
-        std::fprintf(stderr, "XLTC pc=0x%llx ret=0x%llx x0=0x%llx w0=0x%08x\n",
-                     (unsigned long long)call_trace_site_, (unsigned long long)call_trace_ret_,
-                     (unsigned long long)regs->x[0], (unsigned)regs->x[0]);
+        const uint32_t w0 = (uint32_t)regs->x[0];
+        std::fprintf(stderr, "XLTC pc=0x%llx tgt=0x%llx ret=0x%llx x0=0x%llx w0=0x%08x%s\n",
+                     (unsigned long long)call_trace_site_, (unsigned long long)call_trace_tgt_,
+                     (unsigned long long)call_trace_ret_, (unsigned long long)regs->x[0], w0,
+                     ((int32_t)w0 < 0) ? " FAIL" : "");
     }
     uint64_t rndr_next() const
     {
@@ -6677,9 +6681,9 @@ void P2Engine::note_block_pc(uint64_t pc)
     }
 }
 
-void P2Engine::call_trace_arm(uint64_t pc)
+void P2Engine::call_trace_arm(uint64_t pc, uint64_t target)
 {
-    impl_->call_trace_arm(pc);
+    impl_->call_trace_arm(pc, target);
 }
 
 void P2Engine::call_trace_check(uint64_t pc)
@@ -6846,10 +6850,10 @@ bool p2_sysreg_trap(uint32_t reg, int is_write, uint64_t pc)
 }
 
 /* M1.27: XLT_CALL_TRACE JIT hooks (see Impl::call_trace_arm/call_trace_check). */
-void xlt_call_trace_arm(uint64_t pc)
+void xlt_call_trace_arm(uint64_t pc, uint64_t target)
 {
     if (g_engine != nullptr)
-        g_engine->call_trace_arm(pc);
+        g_engine->call_trace_arm(pc, target);
 }
 
 void xlt_call_trace_check(uint64_t pc)
@@ -7214,7 +7218,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     }
     case Opcode::kBl:
-        call_trace_arm(cur_pc);
+        call_trace_arm(cur_pc, (uint64_t)insn.target);
         regs->x[30] = cur_pc + 4;
         regs->pc = insn.target;
         *pc_written = true;
@@ -7224,7 +7228,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         *pc_written = true;
         return true;
     case Opcode::kBlr:
-        call_trace_arm(cur_pc);
+        call_trace_arm(cur_pc, (uint64_t)read(0));
         regs->x[30] = cur_pc + 4;
         regs->pc = pac_authed_target(insn, read(0), cur_pc);
         *pc_written = true;

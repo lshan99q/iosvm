@@ -177,7 +177,7 @@ class P2Engine
     void note_block_pc(uint64_t pc);
     /* M1.27: XLT_CALL_TRACE — record a bl/blr/blraa call site and print its result when the
      * return address is reached (both no-ops unless the knob is on). */
-    void call_trace_arm(uint64_t pc);
+    void call_trace_arm(uint64_t pc, uint64_t target);
     void call_trace_check(uint64_t pc);
     void set_kernel_entry(uint64_t pc);
     /* M1.22 diagnostics: record one JIT block transition (pc -> successor). */
@@ -347,7 +347,7 @@ int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc);
 /* M1.27: XLT_CALL_TRACE debug hook for the JIT'd bl/blr/blraa.  arm() records the call site
  * when it is inside the XLT_CALL_TRACE window; check() prints one line when the return
  * address is reached (and disarms).  No-ops when the debug knob is off. */
-void xlt_call_trace_arm(uint64_t pc);
+void xlt_call_trace_arm(uint64_t pc, uint64_t target);
 void xlt_call_trace_check(uint64_t pc);
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);

@@ -85,7 +85,7 @@ int main() {
     close(saved);
     close(fd);
 
-    if (!contains(trace.c_str(), "XLTC pc=0xfffffe0010001008 ret=0xfffffe001000100c")) {
+    if (!contains(trace.c_str(), "XLTC pc=0xfffffe0010001008 tgt=0xfffffe0010001040 ret=0xfffffe001000100c")) {
         std::fprintf(stderr, "FAIL: no XLTC line for the traced bl (see %s)\n", trace.c_str());
         ++failures;
     } else if (!contains(trace.c_str(), "x0=0x7")) {
