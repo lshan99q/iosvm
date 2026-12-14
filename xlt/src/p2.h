@@ -194,6 +194,7 @@ class P2Engine
      * window block through the interpreter, which is the only place the per-instruction
      * trace exists (the trace inside step_one is a no-op for JIT blocks). */
     bool insn_trace_window(uint64_t pc) const;
+    bool regs_trace_window(uint64_t pc) const;
     bool insn_trace_off_active() const;
     bool insn_trace_off_in_window(uint64_t pc) const;
     void request_p2_step();

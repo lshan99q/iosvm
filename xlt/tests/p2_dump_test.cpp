@@ -106,6 +106,59 @@ int main() {
             ++failures;
         }
     }
+    /* XLT_REGS_TRACE: one XR line per executed instruction in the window, interpreter and
+     * JIT alike (the dispatcher routes the window through the interpreter). */
+    for (int path = 0; path < 2; ++path) {
+        Host host;
+        host.put(kCode + 0x00, 0xd2800088); /* mov x8, #4: kernel entry pattern */
+        host.put(kCode + 0x04, 0xeb08001f); /* cmp x8, x8 */
+        host.put(kCode + 0x08, 0xd28000e0); /* mov x0, #7 */
+        host.put(kCode + 0x0c, 0x91000c01); /* add x1, x0, #3 */
+        host.put(kCode + 0x10, 0x14000000); /* b . */
+        static char rt_env[64];
+        std::snprintf(rt_env, sizeof(rt_env), "0x%llx:0x%llx", (unsigned long long)kCode,
+                      (unsigned long long)(kCode + 0x10));
+        setenv("XLT_REGS_TRACE", rt_env, 1);
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        if (path == 0) {
+            HostOps h = host.ops();
+            P2Engine eng(&h, &regs);
+            for (int i = 0; i < 8 && regs.halted == 0; ++i) {
+                if (eng.step_one(&err) != 0) {
+                    break;
+                }
+            }
+        } else {
+            HostOps h = host.ops();
+            LibXlt lib(h);
+            Stats stats{};
+            (void)lib.run(&regs, 5000, false, &stats, &err);
+        }
+        unsetenv("XLT_REGS_TRACE");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        const char *name = path == 0 ? "interp" : "jit";
+        const std::string p0 = "XR pc=fffffe0010001000";
+        const std::string p8 = "XR pc=fffffe0010001008 insn=d28000e0";
+        const std::string pc12 = "XR pc=fffffe001000100c insn=91000c01 x0=0000000000000007";
+        if (out.find(p0) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s regs-trace first line missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+        if (out.find(p8) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s regs-trace mov line missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+        if (out.find(pc12) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s regs-trace add line/x0 missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+    }
+
     /* XLT_STOP_DUMP_PC: force-ret style stop; every XLT_DUMP_PTR register is printed and
      * the run halts (interpreter and JIT alike). */
     for (int path = 0; path < 2; ++path) {

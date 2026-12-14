@@ -2038,7 +2038,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
              * (step_one), so a window block is executed there instead of through the JIT
              * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
              * dispatcher at the next pc, where the window check runs again. */
-            if (impl_->p2->insn_trace_window(pc) || impl_->p2->force_interp_for_dump()) {
+            if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc) ||
+                impl_->p2->force_interp_for_dump()) {
                 uint64_t step_cap = 64ULL;
                 if (max_instructions != 0) {
                     const uint64_t rem = max_instructions > impl_->stats.instructions_executed
@@ -2307,7 +2308,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const uint64_t insns = slot.insns;
         impl_->p2->note_block_pc(pc);
         impl_->p2->clear_exit_reason();
-        if (impl_->p2->insn_trace_window(pc)) {
+        if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc)) {
             uint64_t step_cap = 64ULL;
             if (max_instructions != 0) {
                 const uint64_t rem = max_instructions > impl_->stats.instructions_executed

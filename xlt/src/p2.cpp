@@ -443,15 +443,74 @@ inline ForceRet force_ret_cfg()
         }
     }
     c.on = !c.entries.empty();
-    for (const auto &en : c.entries)
-        std::fprintf(stderr, "xlt: FORCE-RET armed pc=%llx x0=%llx%s (link/file; VA resolved with the kernel anchor at run time)\n",
-                     (unsigned long long)en.pc, (unsigned long long)en.x0,
-                     en.stop_dump ? " stop-dump" : "");
+    /* Announce the table once per configuration (this runs per instruction). */
+    static std::string announced;
+    std::string sig;
+    for (const auto &en : c.entries) {
+        sig += std::to_string(en.pc) + ":" + std::to_string(en.x0) +
+               (en.stop_dump ? "s" : "") + ",";
+    }
+    if (sig != announced) {
+        announced = sig;
+        for (const auto &en : c.entries)
+            std::fprintf(stderr,
+                         "xlt: FORCE-RET armed pc=%llx x0=%llx%s (link/file; VA resolved with "
+                         "the kernel anchor at run time)\n",
+                         (unsigned long long)en.pc, (unsigned long long)en.x0,
+                         en.stop_dump ? " stop-dump" : "");
+    }
     return c;
 }
 
 /* Applies the XLT_FORCE_RET_PC stub to a pc about to execute: sets x0 and returns to lr.
  * Returns true when the stub fired (the caller must not execute the instruction/block). */
+/* M1.29 instruction-level differential trace (debug-only, default off):
+ * XLT_REGS_TRACE=<link_lo>:<link_hi> prints one line per executed instruction inside the
+ * window — pc, raw instruction word, x0..x30, sp and nzcv — so a TCG run (gdb si + info
+ * registers over the same window) can be diffed instruction by instruction.  The window is
+ * normalised exactly like XLT_FORCE_RET_PC (force_ret_va(), kernelcache link/file or runtime
+ * VA), and the accelerator's dispatcher routes the window through the interpreter so the JIT
+ * and interpreted paths print identical lines. */
+struct RegsTrace {
+    bool on = false;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+};
+
+inline RegsTrace regs_trace_cfg()
+{
+    const char *e = std::getenv("XLT_REGS_TRACE");
+    RegsTrace c;
+    if (e == nullptr || *e == '\0')
+        return c;
+    c.lo = std::strtoull(e, nullptr, 0);
+    const char *colon = std::strchr(e, ':');
+    c.hi = colon != nullptr ? std::strtoull(colon + 1, nullptr, 0) : 0;
+    c.on = c.hi > c.lo;
+    return c;
+}
+
+/* The window bounds are run through force_ret_va(), so XLT_REGS_TRACE accepts exactly the
+ * same forms as XLT_FORCE_RET_PC (kernelcache file offset, low link VA or runtime VA). */
+inline bool in_regs_trace_window(uint64_t pc, uint64_t kernel_anchor)
+{
+    const RegsTrace c = regs_trace_cfg();
+    if (!c.on)
+        return false;
+    const uint64_t lo = force_ret_va(c.lo, kernel_anchor);
+    const uint64_t hi = force_ret_va(c.hi, kernel_anchor);
+    return pc >= lo && pc < hi;
+}
+
+inline void print_regs_trace(const CpuRegs *regs, uint64_t pc, uint32_t insn)
+{
+    std::fprintf(stderr, "XR pc=%016llx insn=%08x", (unsigned long long)pc, insn);
+    for (int i = 0; i < 31; ++i)
+        std::fprintf(stderr, " x%d=%016llx", i, (unsigned long long)regs->x[i]);
+    std::fprintf(stderr, " sp=%016llx nzcv=%02x\n", (unsigned long long)regs->sp,
+                 unsigned(regs->nzcv) & 0xf);
+}
+
 inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0,
                           const HostOps *host = nullptr)
 {
@@ -3223,6 +3282,11 @@ struct P2Engine::Impl {
         return fetch_word(pc) == 0xd2800088u && fetch_word(pc + 4) == 0xeb08001fu;
     }
 
+    bool in_regs_trace(uint64_t pc) const
+    {
+        return in_regs_trace_window(pc, kernel_anchor_);
+    }
+
     bool in_insn_trace_window(uint64_t pc) const
     {
         static const uint64_t link_lo = [] {
@@ -5479,6 +5543,9 @@ struct P2Engine::Impl {
         if (!fetch(cur_pc, &word)) {
             return 0;
         }
+        if (in_regs_trace(cur_pc)) {
+            print_regs_trace(regs, cur_pc, word);
+        }
         if (kernel_anchor_ == 0 && is_kernel_entry_pc(cur_pc)) {
             /* Prefer the host-provided entry so the anchor does not depend on which pc
              * happened to hit the pattern first. */
@@ -6868,6 +6935,10 @@ bool P2Engine::force_interp_for_dump() const
 void P2Engine::note_dispatch(uint64_t pc, uint64_t next)
 {
     impl_->note_dispatch(pc, next);
+}
+
+bool P2Engine::regs_trace_window(uint64_t pc) const {
+    return impl_->in_regs_trace(pc);
 }
 
 bool P2Engine::insn_trace_window(uint64_t pc) const {
