@@ -596,6 +596,8 @@ struct DumpVaRange {
     uint64_t va = 0;
     uint64_t len = 0;
     std::string file;
+    int reg = -1; /* -1: literal va; 0..30: xN; 31: sp (VA resolved at dump time) */
+    long long off = 0; /* signed offset added to the register value */
 };
 
 struct DumpVaCfg {
@@ -609,24 +611,70 @@ inline DumpVaCfg dump_va_cfg()
     DumpVaCfg c;
     const char *e = std::getenv("XLT_DUMP_VA");
     if (e != nullptr && *e != '\0') {
+        /* Token forms:  <va>:<len>[:<file>] | @xN:<len>[:<file>] | reg:<xN|sp>:<off>:<len>[:<file>]
+         * The register forms resolve the VA at dump time (x0..x30/sp plus a signed offset), so
+         * a buffer whose address is only known at run time (e.g. slide-dependent kernel heap)
+         * can be dumped from the stop-dump point without predicting its VA in advance. */
         const char *p = e;
         while (*p != '\0') {
             while (*p == ' ' || *p == ',')
                 ++p;
             if (*p == '\0')
                 break;
+            DumpVaRange r;
+            uint64_t va = 0;
+            long long off = 0;
             char *end = nullptr;
-            const uint64_t va = std::strtoull(p, &end, 0);
-            if (end == p || *end != ':') {
+            bool form_ok = false;
+            if (std::strncmp(p, "reg:", 4) == 0) {
+                const char *q = p + 4;
+                const char *re = q;
+                if (re[0] == 'x' || re[0] == 'X') {
+                    char *nre = nullptr;
+                    const long rn = std::strtol(re + 1, &nre, 10);
+                    if (nre != re + 1 && rn >= 0 && rn <= 30) {
+                        r.reg = static_cast<int>(rn);
+                        q = nre;
+                    }
+                } else if (re[0] == 's' && re[1] == 'p') {
+                    r.reg = 31;
+                    q = re + 2;
+                }
+                if (r.reg >= 0 && *q == ':') {
+                    end = const_cast<char *>(q + 1);
+                    off = std::strtoull(end, &end, 0);
+                    form_ok = true;
+                }
+            } else if (*p == '@') {
+                const char *q = p + 1;
+                if (*q == 'x' || *q == 'X')
+                    ++q;
+                char *re = nullptr;
+                const long rn = std::strtol(q, &re, 10);
+                if (re != q && rn >= 0 && rn <= 30) {
+                    r.reg = static_cast<int>(rn);
+                    end = re;
+                    form_ok = true;
+                } else if (q[0] == 's' && q[1] == 'p') {
+                    r.reg = 31;
+                    end = const_cast<char *>(q + 2);
+                    form_ok = true;
+                }
+            } else {
+                va = std::strtoull(p, &end, 0);
+                if (end != p && *end == ':') {
+                    form_ok = true;
+                } else {
+                    end = const_cast<char *>(p);
+                }
+            }
+            if (!form_ok || *end != ':') {
                 while (*p != ',' && *p != '\0')
                     ++p;
                 continue;
             }
-            p = end + 1;
-            const uint64_t len = std::strtoull(p, &end, 0);
-            DumpVaRange r;
-            r.va = va;
-            r.len = len;
+            const char *lp = end + 1;
+            const uint64_t len = std::strtoull(lp, &end, 0);
             if (end != nullptr && *end == ':') {
                 const char *fs = end + 1;
                 const char *fe = fs;
@@ -635,6 +683,9 @@ inline DumpVaCfg dump_va_cfg()
                 r.file.assign(fs, static_cast<size_t>(fe - fs));
                 end = const_cast<char *>(fe);
             }
+            r.va = va;
+            r.len = len;
+            r.off = off;
             if (r.len != 0)
                 c.ranges.push_back(r);
             p = (end != nullptr) ? end : p;
@@ -3358,19 +3409,19 @@ struct P2Engine::Impl {
         return c.on && c.at_pc != 0;
     }
 
-    void dump_guest_range(const DumpVaRange &r)
+    void dump_guest_range(const DumpVaRange &r, uint64_t va)
     {
         std::vector<uint8_t> buf(static_cast<size_t>(r.len), 0);
         bool ok = true;
         for (uint64_t i = 0; i < r.len;) {
             const unsigned chunk = (r.len - i < 8u) ? static_cast<unsigned>(r.len - i) : 8u;
-            if (!read_guest_bytes(r.va + i, buf.data() + static_cast<size_t>(i), chunk)) {
+            if (!read_guest_bytes(va + i, buf.data() + static_cast<size_t>(i), chunk)) {
                 ok = false;
                 break;
             }
             i += chunk;
         }
-        std::fprintf(stderr, "XLTM va=%016llx len=%llu ", (unsigned long long)r.va,
+        std::fprintf(stderr, "XLTM va=%016llx len=%llu ", (unsigned long long)va,
                      (unsigned long long)r.len);
         if (!ok) {
             std::fprintf(stderr, "<unmapped>\n");
@@ -3407,13 +3458,22 @@ struct P2Engine::Impl {
         }
     }
 
-    void dump_configured_vas()
+    void dump_configured_vas(const CpuRegs *r)
     {
         const DumpVaCfg &c = dump_va_config();
         if (!c.on)
             return;
-        for (const DumpVaRange &r : c.ranges)
-            dump_guest_range(r);
+        for (const DumpVaRange &e : c.ranges) {
+            if (e.reg < 0) {
+                dump_guest_range(e, e.va);
+                continue;
+            }
+            if (r == nullptr)
+                continue;
+            const uint64_t base = (e.reg == 31) ? r->sp : r->x[e.reg];
+            const uint64_t va = base + static_cast<uint64_t>(e.off);
+            dump_guest_range(e, va);
+        }
     }
 
     bool dump_va_at_matches(uint64_t pc)
@@ -3528,7 +3588,7 @@ struct P2Engine::Impl {
             pos = comma + 1;
         }
         if (!dump_va_config().at_pc)
-            dump_configured_vas();
+            dump_configured_vas(r);
     }
 
     static void stop_dump_thunk(CpuRegs *r)
@@ -3561,7 +3621,7 @@ struct P2Engine::Impl {
         parse_dump_knob();
         const bool va_at = dump_va_at_matches(pc);
         if (va_at)
-            dump_configured_vas();
+            dump_configured_vas(regs);
         if ((dump_vas_.empty() && dump_regs_.empty() && dump_ptr_regs_.empty()) ||
             !dump_pc_matches(pc)) {
             return;

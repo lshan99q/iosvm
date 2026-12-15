@@ -589,12 +589,14 @@ int main() {
                std::to_string((kCode + 0x10) - kCode + 0x2518000ull).c_str(), 1);
         /* Two ranges: a mapped 32-byte tag (with file output) and an unmapped VA. */
         const std::string spec = std::to_string(kTag) + ":32:" + file + "," +
-                                 std::to_string(kBase + (1ull << 20) + 0x1000) + ":16";
+                                 std::to_string(kBase + (1ull << 20) + 0x1000) + ":16" +
+                                 ",reg:x1:0:16";
         setenv("XLT_DUMP_VA", spec.c_str(), 1);
         std::fflush(stderr);
         CpuRegs regs{};
         regs.pc = kCode;
         regs.sp = kBase + 0x4000;
+        regs.x[1] = kTag;
         std::string err;
         if (path == 0) {
             HostOps h = host.ops();
@@ -629,6 +631,12 @@ int main() {
         }
         if (out.find("XLTM va=fffffe0010101000 len=16 <unmapped>") == std::string::npos) {
             std::fprintf(stderr, "FAIL: %s XLTM unmapped line missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+        if (out.find("XLTM va=fffffe0010008000 len=16 "
+                     "sha256=816b9e7c25d559c5766755b3bbb36654ad451e080ffa93694a793d6eed41f40a") ==
+            std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s XLTM reg:x1 form missing:\n%s\n", name, out.c_str());
             ++failures;
         }
         std::FILE *f = std::fopen(file.c_str(), "rb");
