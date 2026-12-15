@@ -2346,15 +2346,20 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kBfm: {
         bool w = op(0).reg.width == 32;
         unsigned bits = w ? 32 : 64;
+        /* Build the W forms in i64 with explicit 32-bit masks instead of
+         * trunc/zext: LLVM 18's x86 backend miscompiles
+         * zext(or(and(trunc x, -256), lshr(y, 24))) into a byte insert on the
+         * 64-bit source without clearing the upper 32 bits (BFXIL W leaked the
+         * old high half in the interp/JIT differential test). */
+        uint64_t wmask = w ? 0xffffffffull : ~0ull;
         Value *a = read(1);
         if (w)
-            a = trunc32(r, a);
+            a = b.CreateAnd(a, c64(r, wmask));
         unsigned lsb = (unsigned)op(2).imm;
         unsigned width = (unsigned)op(3).imm;
         uint64_t vmask = width >= bits ? ~0ull : ((1ull << width) - 1);
-        if (w)
-            vmask &= 0xffffffffull;
-        Value *vm = w ? (Value *)c32(r, (uint32_t)vmask) : (Value *)c64(r, vmask);
+        vmask &= wmask;
+        Value *vm = c64(r, vmask);
         Value *res;
         bool sign = insn.opcode == Opcode::kSbfx || insn.opcode == Opcode::kSbfm;
         /* BFXIL inserts at bit 0 (source bits [lsb+width-1:lsb] are placed in
@@ -2366,48 +2371,42 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
              * field first, then shift it into place. */
             Value *t = b.CreateAnd(a, vm);
             if (sign) {
-                unsigned top = bits - width;
-                t = b.CreateAShr(b.CreateShl(t, w ? (Value *)c32(r, top) : (Value *)c64(r, top)),
-                                 w ? (Value *)c32(r, top) : (Value *)c64(r, top));
+                unsigned top = 64 - width;
+                t = b.CreateAShr(b.CreateShl(t, c64(r, top)), c64(r, top));
+                if (w)
+                    t = b.CreateAnd(t, c64(r, wmask));
             }
-            res = b.CreateShl(t, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb));
+            res = b.CreateShl(t, c64(r, lsb));
         } else if (!bfm) {
-            res = b.CreateAnd(b.CreateLShr(a, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb)), vm);
+            res = b.CreateAnd(b.CreateLShr(a, c64(r, lsb)), vm);
             if (sign) {
                 /* The field has already been moved down to bit 0, so the
                  * sign bit sits at `width - 1`; shifting by bits - width
                  * (not bits - lsb - width, which undershoots whenever the
                  * field was extracted from a nonzero lsb) puts the sign bit
                  * at bit `bits - 1`. */
-                unsigned top = bits - width;
-                res =
-                    b.CreateAShr(b.CreateShl(res, w ? (Value *)c32(r, top) : (Value *)c64(r, top)),
-                                 w ? (Value *)c32(r, top) : (Value *)c64(r, top));
+                unsigned top = 64 - width;
+                res = b.CreateAShr(b.CreateShl(res, c64(r, top)), c64(r, top));
             }
         } else if (bfxil) {
             Value *old = read(0);
             if (w)
-                old = trunc32(r, old);
-            Value *t = b.CreateAnd(b.CreateLShr(a, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb)), vm);
-            Value *kept = b.CreateAnd(old, w ? (Value *)c32(r, (uint32_t)~vmask) : (Value *)c64(r, ~vmask));
+                old = b.CreateAnd(old, c64(r, wmask));
+            Value *t = b.CreateAnd(b.CreateLShr(a, c64(r, lsb)), vm);
+            Value *kept = b.CreateAnd(old, c64(r, ~vmask & wmask));
             res = b.CreateOr(kept, t);
         } else {
             Value *old = read(0);
             if (w)
-                old = trunc32(r, old);
+                old = b.CreateAnd(old, c64(r, wmask));
             Value *t = b.CreateAnd(a, vm);
-            t = b.CreateShl(t, w ? (Value *)c32(r, lsb) : (Value *)c64(r, lsb));
-            uint64_t keep = ~(vmask << lsb);
-            if (w)
-                keep &= 0xffffffffull;
-            Value *kept =
-                b.CreateAnd(old, w ? (Value *)c32(r, (uint32_t)keep) : (Value *)c64(r, keep));
-            /* kept and t have the operand width (i32 for W forms, i64 for X);
-             * they must not be mixed, so no widening here. */
+            t = b.CreateShl(t, c64(r, lsb));
+            uint64_t keep = ~(vmask << lsb) & wmask;
+            Value *kept = b.CreateAnd(old, c64(r, keep));
             res = b.CreateOr(kept, t);
-            if (w)
-                res = b.CreateTrunc(res, i32T(r));
         }
+        if (w)
+            res = b.CreateAnd(res, c64(r, wmask));
         write(0, res);
         return false;
     }

@@ -4313,9 +4313,11 @@ struct P2Engine::Impl {
         case Cond::kLe:
             return z || n != v;
         case Cond::kAl:
-            return true;
         case Cond::kNv:
-            return false;
+            /* ARM ARM C1.2.4: condition 1111 (NV) behaves as always for the
+             * conditional instructions (CSEL/CCMP/B.cond); QEMU's arm_test_cc
+             * maps both 14 and 15 to TCG_COND_ALWAYS. */
+            return true;
         }
         return false;
     }
