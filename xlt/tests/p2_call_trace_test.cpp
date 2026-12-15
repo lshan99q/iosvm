@@ -278,7 +278,7 @@ void cold_cache_child() {
     }
     Stats stats{};
     (void)lib.run(&regs, 16, false, &stats, &err);
-    _exit(0);
+    /* Return (not _exit) so ~LibXlt flushes the disk cache; the caller exits. */
 }
 
 void case_warm_cache() {
