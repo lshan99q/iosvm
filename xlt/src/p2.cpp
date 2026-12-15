@@ -7,6 +7,7 @@
  * the exception model in the engine makes the first milestone testable without changing the
  * committed QEMU patch series.
  */
+#include "code_cache.h"
 #include "sampling.h"
 #include "p2.h"
 
@@ -584,6 +585,68 @@ inline void print_store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_
                  (unsigned long long)(value & mask));
 }
 
+/* M1.30: XLT_DUMP_VA=<va>:<len>[:<file>][,<va>:<len>[:<file>]...] dumps arbitrary guest
+ * VAs through the engine's own VA -> PA walk (read_guest_bytes).  The dump fires at the
+ * XLT_STOP_DUMP_PC stop-dump point, or at XLT_DUMP_VA_AT=<pc> (kernelcache link address or
+ * runtime VA, normalised like XLT_DUMP_AT_PC).  Each range prints
+ *   XLTM va=<va> len=<len> sha256=<hex>
+ * with a 256-byte hexdump, and, when <file> is given, writes the raw bytes there.
+ * Debug-only, default off; no semantic change. */
+struct DumpVaRange {
+    uint64_t va = 0;
+    uint64_t len = 0;
+    std::string file;
+};
+
+struct DumpVaCfg {
+    bool on = false;
+    uint64_t at_pc = 0;
+    std::vector<DumpVaRange> ranges;
+};
+
+inline DumpVaCfg dump_va_cfg()
+{
+    DumpVaCfg c;
+    const char *e = std::getenv("XLT_DUMP_VA");
+    if (e != nullptr && *e != '\0') {
+        const char *p = e;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == ',')
+                ++p;
+            if (*p == '\0')
+                break;
+            char *end = nullptr;
+            const uint64_t va = std::strtoull(p, &end, 0);
+            if (end == p || *end != ':') {
+                while (*p != ',' && *p != '\0')
+                    ++p;
+                continue;
+            }
+            p = end + 1;
+            const uint64_t len = std::strtoull(p, &end, 0);
+            DumpVaRange r;
+            r.va = va;
+            r.len = len;
+            if (end != nullptr && *end == ':') {
+                const char *fs = end + 1;
+                const char *fe = fs;
+                while (*fe != ',' && *fe != '\0')
+                    ++fe;
+                r.file.assign(fs, static_cast<size_t>(fe - fs));
+                end = const_cast<char *>(fe);
+            }
+            if (r.len != 0)
+                c.ranges.push_back(r);
+            p = (end != nullptr) ? end : p;
+        }
+    }
+    if (const char *at = std::getenv("XLT_DUMP_VA_AT")) {
+        c.at_pc = std::strtoull(at, nullptr, 0);
+    }
+    c.on = !c.ranges.empty();
+    return c;
+}
+
 inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0,
                           const HostOps *host = nullptr)
 {
@@ -694,6 +757,12 @@ struct P2Engine::Impl {
         if (kernel_anchor_ != 0)
             return;
         kernel_anchor_ = pc;
+        /* A dump channel expressed in link space needs the anchor at *compile* time: blocks
+         * compiled before the anchor was known were not split at the dump pc, so recompile
+         * them now (the split makes the pc a block boundary the dispatcher can see). */
+        if (owner != nullptr && dump_channel_active())
+            owner->bump_code_epoch();
+        announce_dump_resolution("anchor");
         if (std::getenv("XLT_TRACE_ANCHOR") != nullptr)
             std::fprintf(stderr, "xlt: TRACE-ANCHOR pc=%llx (host=%d)\n",
                          (unsigned long long)kernel_anchor_,
@@ -3227,6 +3296,134 @@ struct P2Engine::Impl {
         }
     }
 
+    /* --- M1.30: XLT_DUMP_VA channel (see dump_va_cfg) --- */
+    const DumpVaCfg &dump_va_config() const
+    {
+        /* Re-parse when either knob's environment value changes (tests and the accelerator
+         * adjust the environment between runs); the cached form keeps the dispatch-time
+         * check cheap in the steady state. */
+        static thread_local std::string cached_env;
+        static thread_local std::string cached_at;
+        static thread_local DumpVaCfg cached;
+        const char *e = std::getenv("XLT_DUMP_VA");
+        const char *at = std::getenv("XLT_DUMP_VA_AT");
+        const std::string se = (e != nullptr) ? std::string(e) : std::string();
+        const std::string sa = (at != nullptr) ? std::string(at) : std::string();
+        if (cached_env != se || cached_at != sa) {
+            cached = dump_va_cfg();
+            cached_env = se;
+            cached_at = sa;
+        }
+        return cached;
+    }
+
+    /* One line per armed channel every time the anchor becomes known: the resolved runtime
+     * pc is what the stop/dump checks compare against, so a link-space typo, a wrong anchor
+     * constant or an unset anchor is visible in the log immediately. */
+    void announce_dump_resolution(const char *why)
+    {
+        if (!dump_channel_active())
+            return;
+        const ForceRet fr = force_ret_cfg();
+        for (const ForceRet::Entry &en : fr.entries) {
+            if (!en.stop_dump || en.pc == 0)
+                continue;
+            const uint64_t rt = force_ret_va(en.pc, kernel_anchor_);
+            std::fprintf(stderr,
+                         "xlt: STOP-DUMP resolved pc=%llx -> %016llx anchor=%016llx (%s)\n",
+                         (unsigned long long)en.pc, (unsigned long long)rt,
+                         (unsigned long long)kernel_anchor_, why);
+        }
+        const DumpVaCfg &c = dump_va_config();
+        if (c.on && c.at_pc != 0) {
+            const uint64_t rt = force_ret_va(c.at_pc, kernel_anchor_);
+            std::fprintf(stderr,
+                         "xlt: DUMP-VA-AT resolved pc=%llx -> %016llx anchor=%016llx (%s)\n",
+                         (unsigned long long)c.at_pc, (unsigned long long)rt,
+                         (unsigned long long)kernel_anchor_, why);
+        }
+    }
+
+    bool dump_channel_active()
+    {
+        if (const char *e = std::getenv("XLT_STOP_DUMP_PC")) {
+            if (e != nullptr && *e != '\0')
+                return true;
+        }
+        if (const char *e = std::getenv("XLT_DUMP_AT_PC")) {
+            if (e != nullptr && *e != '\0')
+                return true;
+        }
+        const DumpVaCfg &c = dump_va_config();
+        return c.on && c.at_pc != 0;
+    }
+
+    void dump_guest_range(const DumpVaRange &r)
+    {
+        std::vector<uint8_t> buf(static_cast<size_t>(r.len), 0);
+        bool ok = true;
+        for (uint64_t i = 0; i < r.len;) {
+            const unsigned chunk = (r.len - i < 8u) ? static_cast<unsigned>(r.len - i) : 8u;
+            if (!read_guest_bytes(r.va + i, buf.data() + static_cast<size_t>(i), chunk)) {
+                ok = false;
+                break;
+            }
+            i += chunk;
+        }
+        std::fprintf(stderr, "XLTM va=%016llx len=%llu ", (unsigned long long)r.va,
+                     (unsigned long long)r.len);
+        if (!ok) {
+            std::fprintf(stderr, "<unmapped>\n");
+            return;
+        }
+        Sha256 h;
+        h.update(buf.data(), buf.size());
+        const Sha256Digest d = h.finish();
+        std::fprintf(stderr, "sha256=");
+        for (unsigned i = 0; i < d.bytes.size(); ++i)
+            std::fprintf(stderr, "%02x", static_cast<unsigned>(d.bytes[i]));
+        std::fputc('\n', stderr);
+        const size_t show = buf.size() < 256u ? buf.size() : 256u;
+        for (size_t off = 0; off < show; off += 16u) {
+            std::fprintf(stderr, "XLTM hex %08llx ", (unsigned long long)off);
+            for (size_t k = 0; k < 16u; ++k) {
+                if (off + k < show)
+                    std::fprintf(stderr, "%02x", static_cast<unsigned>(buf[off + k]));
+                else
+                    std::fprintf(stderr, "  ");
+            }
+            std::fputc('\n', stderr);
+        }
+        if (!r.file.empty()) {
+            FILE *f = std::fopen(r.file.c_str(), "wb");
+            if (f == nullptr) {
+                std::fprintf(stderr, "XLTM file=%s <open-failed>\n", r.file.c_str());
+            } else {
+                const size_t n = std::fwrite(buf.data(), 1, buf.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "XLTM file=%s wrote=%llu\n", r.file.c_str(),
+                             (unsigned long long)n);
+            }
+        }
+    }
+
+    void dump_configured_vas()
+    {
+        const DumpVaCfg &c = dump_va_config();
+        if (!c.on)
+            return;
+        for (const DumpVaRange &r : c.ranges)
+            dump_guest_range(r);
+    }
+
+    bool dump_va_at_matches(uint64_t pc)
+    {
+        const DumpVaCfg &c = dump_va_config();
+        if (!c.on || c.at_pc == 0 || kernel_anchor_ == 0)
+            return false;
+        return force_ret_va(c.at_pc, kernel_anchor_) == pc;
+    }
+
     /* Same link/file -> runtime conversion as XLT_FORCE_RET_PC (force_ret_va), so a dump pc
      * written in kernelcache link/file space matches the JIT's runtime pcs too. */
     bool dump_pc_matches(uint64_t pc) const
@@ -3246,6 +3443,10 @@ struct P2Engine::Impl {
         }
         if (dump_at_pc_ != 0) {
             return force_ret_va(dump_at_pc_, kernel_anchor_);
+        }
+        const DumpVaCfg &dvc = dump_va_config();
+        if (dvc.on && dvc.at_pc != 0) {
+            return force_ret_va(dvc.at_pc, kernel_anchor_);
         }
         /* A stop-dump pc must also become a block boundary, otherwise the JIT main loop's
          * per-block force-ret check never sees a pc in the middle of a block. */
@@ -3326,6 +3527,8 @@ struct P2Engine::Impl {
                 break;
             pos = comma + 1;
         }
+        if (!dump_va_config().at_pc)
+            dump_configured_vas();
     }
 
     static void stop_dump_thunk(CpuRegs *r)
@@ -3356,6 +3559,9 @@ struct P2Engine::Impl {
     void maybe_dump(uint64_t pc)
     {
         parse_dump_knob();
+        const bool va_at = dump_va_at_matches(pc);
+        if (va_at)
+            dump_configured_vas();
         if ((dump_vas_.empty() && dump_regs_.empty() && dump_ptr_regs_.empty()) ||
             !dump_pc_matches(pc)) {
             return;
@@ -3440,6 +3646,9 @@ struct P2Engine::Impl {
         if (anchor < 0xfffffe0000000000ull || anchor == kernel_anchor_)
             return;
         kernel_anchor_ = anchor;
+        if (owner != nullptr && dump_channel_active())
+            owner->bump_code_epoch();
+        announce_dump_resolution("vbar");
         if (std::getenv("XLT_PRINT_VBAR") != nullptr) {
             std::fprintf(stderr, "XVBAR vbar=%016llx slide=%016llx anchor=%016llx\n",
                          (unsigned long long)value, (unsigned long long)slide,
@@ -8684,8 +8893,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
         const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = insn.access_count;
+        const int elem = (op(insn, 2).vec_index >= 0 && op(insn, 2).vas == 0) ? op(insn, 2).vec_index : -1;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
-        xlt_vec_mul(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, eb, lanes);
+        xlt_vec_mul(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, eb, lanes, elem);
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
@@ -8694,9 +8904,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
         const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        const int elem = (op(insn, 2).vec_index >= 0 && op(insn, 2).vas == 0) ? op(insn, 2).vec_index : -1;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
         xlt_vec_mul_wide(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi,
-                         deb, seb, lanes, 0, so);
+                         deb, seb, lanes, 0, so, elem);
         regs->v[op(insn, 0).vec] = d;
         return true;
     }

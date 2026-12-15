@@ -567,6 +567,129 @@ int main() {
         }
     }
 
+    /* M1.30: XLT_DUMP_VA — arbitrary guest VA ranges through the VA->PA walker, sha256 +
+     * 256-byte hexdump + raw file, at the stop-dump pc (interpreter and JIT) and at
+     * XLT_DUMP_VA_AT expressed in kernelcache link space. */
+    for (int path = 0; path < 2; ++path) {
+        Host host;
+        host.put(kCode + 0x00, 0xd2800088);
+        host.put(kCode + 0x04, 0xeb08001f);
+        host.put(kCode + 0x08, 0x14000002);
+        host.put(kCode + 0x0c, 0xd503201f);
+        host.put(kCode + 0x10, 0xd503201f);
+        host.put(kCode + 0x14, 0xd503201f);
+        host.put(kCode + 0x18, 0x14000000);
+        for (unsigned i = 0; i < 32; ++i)
+            host.ram[kTag - kBase + i] = static_cast<uint8_t>(0x30 + i);
+        const std::string file = "/tmp/xlt-dump-va-test.bin";
+        std::remove(file.c_str());
+        unsetenv("XLT_DUMP_AT_PC");
+        unsetenv("XLT_DUMP_PTR");
+        setenv("XLT_STOP_DUMP_PC",
+               std::to_string((kCode + 0x10) - kCode + 0x2518000ull).c_str(), 1);
+        /* Two ranges: a mapped 32-byte tag (with file output) and an unmapped VA. */
+        const std::string spec = std::to_string(kTag) + ":32:" + file + "," +
+                                 std::to_string(kBase + (1ull << 20) + 0x1000) + ":16";
+        setenv("XLT_DUMP_VA", spec.c_str(), 1);
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        if (path == 0) {
+            HostOps h = host.ops();
+            P2Engine eng(&h, &regs);
+            for (int i = 0; i < 40 && regs.halted == 0; ++i) {
+                if (eng.step_one(&err) != 0) {
+                    break;
+                }
+            }
+        } else {
+            HostOps h = host.ops();
+            LibXlt lib(h);
+            Stats stats{};
+            (void)lib.run(&regs, 2000, false, &stats, &err);
+        }
+        unsetenv("XLT_STOP_DUMP_PC");
+        unsetenv("XLT_DUMP_VA");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        const char *name = path == 0 ? "interp" : "jit";
+        const std::string want_tag =
+            "XLTM va=fffffe0010008000 len=32 "
+            "sha256=d9c2e699586b948f4022c7994ffe14c63a4e8e312ee2aee1ebe51bed85705cfd";
+        if (out.find(want_tag) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s XLTM sha256 line missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+        if (out.find("XLTM hex 00000000 303132333435363738393a3b3c3d3e3f") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s XLTM first hexdump line missing:\n%s\n", name,
+                         out.c_str());
+            ++failures;
+        }
+        if (out.find("XLTM va=fffffe0010101000 len=16 <unmapped>") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: %s XLTM unmapped line missing:\n%s\n", name, out.c_str());
+            ++failures;
+        }
+        std::FILE *f = std::fopen(file.c_str(), "rb");
+        char fb[64] = {};
+        const size_t n = f != nullptr ? std::fread(fb, 1, sizeof(fb), f) : 0;
+        if (f != nullptr)
+            std::fclose(f);
+        std::string fhex;
+        for (size_t i = 0; i < n && i < 32; ++i) {
+            char t[4];
+            std::snprintf(t, sizeof(t), "%02x", static_cast<unsigned>(static_cast<uint8_t>(fb[i])));
+            fhex += t;
+        }
+        if (n != 32 || fhex != "303132333435363738393a3b3c3d3e3f"
+                            "404142434445464748494a4b4c4d4e4f") {
+            std::fprintf(stderr, "FAIL: %s XLTM raw file n=%zu hex=%s\n", name, n, fhex.c_str());
+            ++failures;
+        }
+    }
+    /* XLT_DUMP_VA_AT in kernelcache link space: link = runtime - anchor + 0x951c000.  The JIT
+     * splits there (dump_split_va) so the pre-block hook sees the pc. */
+    {
+        Host host;
+        host.put(kCode + 0x00, 0xd2800088);
+        host.put(kCode + 0x04, 0xeb08001f);
+        host.put(kCode + 0x08, 0x14000002);
+        host.put(kCode + 0x0c, 0xd503201f);
+        host.put(kCode + 0x10, 0xd503201f);
+        host.put(kCode + 0x14, 0xd503201f);
+        host.put(kCode + 0x18, 0x14000000);
+        for (unsigned i = 0; i < 16; ++i)
+            host.ram[kTag - kBase + i] = static_cast<uint8_t>(0x70 + i);
+        const uint64_t link_pc = (kCode + 0x10) - kCode + 0x951c000ull;
+        setenv("XLT_DUMP_VA_AT", std::to_string(link_pc).c_str(), 1);
+        setenv("XLT_DUMP_VA", (std::to_string(kTag) + ":16").c_str(), 1);
+        std::fflush(stderr);
+        CpuRegs regs{};
+        regs.pc = kCode;
+        regs.sp = kBase + 0x4000;
+        std::string err;
+        HostOps h = host.ops();
+        LibXlt lib(h);
+        Stats stats{};
+        (void)lib.run(&regs, 2000, false, &stats, &err);
+        unsetenv("XLT_DUMP_VA_AT");
+        unsetenv("XLT_DUMP_VA");
+        std::fflush(stderr);
+        const std::string out = read_file(err_path.c_str());
+        if (out.find("XLTM va=fffffe0010008000 len=16 "
+                     "sha256=fbd8c6b1cd3c16e5a21471cd88e33224c138bdcd856586f752c28bedadc181fd") ==
+            std::string::npos) {
+            std::fprintf(stderr, "FAIL: jit XLTM dump-at link pc missing:\n%s\n", out.c_str());
+            ++failures;
+        }
+        if (regs.halted != 0) {
+            std::fprintf(stderr, "FAIL: XLT_DUMP_VA_AT halted the run\n");
+            ++failures;
+        }
+        std::remove("/tmp/xlt-dump-va-test.bin");
+    }
+
     std::fflush(stderr);
     dup2(saved, 2);
     close(saved);
