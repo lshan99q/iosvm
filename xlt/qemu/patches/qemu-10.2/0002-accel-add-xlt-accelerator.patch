@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..d68019c
+index 0000000..b06b5d4
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2024 @@
+@@ -0,0 +1,2134 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -56,6 +56,9 @@ index 0000000..d68019c
 +
 +#include "system/address-spaces.h"
 +#include "system/xlt.h"
++
++extern void xlt_last_pcs_dump(void);
++extern void xlt_last_pcs_set_vcpu(unsigned vcpu);
 +#include "system/cpus.h"
 +#include "system/memory.h"
 +#include "system/runstate.h"
@@ -144,6 +147,7 @@ index 0000000..d68019c
 +    int64_t st_last_report_ns;
 +
 +    bool warned_sysreg;
++    bool warned_sysreg_bad;
 +    /* PSCI CPU_ON state: secondary APs start parked, then run from the entry the
 +     * guest handed us. */
 +    bool powered_on;
@@ -407,6 +411,123 @@ index 0000000..d68019c
 +    }
 +}
 +
++/*
++ * M1.31d: QEMU's TCG cpreg accessors dispatch ARM_CP_SPECIAL_MASK registers (NZCV,
++ * CURRENTEL, NOP, cache ops) before looking at writefn/fieldoffset, and never call
++ * raw_write() for an ARM_CP_IO register or for one with fieldoffset == 0.  The delegated
++ * path used to fall back to raw_write()/raw_read() unconditionally, which asserts in
++ * target/arm/helper.c when a guest touches such a register (the exception/panic path does
++ * write NZCV and reads/writes special registers).  Mirror the TCG rules here:
++ *  - special registers: NZCV reads/writes the env flags like gen_{get,set}_nzcv();
++ *    CURRENTEL is answered by the engine itself; NOP/WFI/cache ops are read-as-zero,
++ *    write-ignored;
++ *  - ARM_CP_CONST: read resetvalue, write ignored;
++ *  - writefn/readfn (including every ARM_CP_IO register) wins over any raw field;
++ *  - raw field access only when !(type & ARM_CP_IO) and fieldoffset != 0;
++ *  - anything without a usable handler is safely ignored with one warning, never aborted.
++ */
++static uint64_t xlt_cpreg_read(XltVcpuState *vc, CPUARMState *env,
++                               const ARMCPRegInfo *ri, uint32_t reg)
++{
++    const uint32_t special = ri->type & ARM_CP_SPECIAL_MASK;
++    uint64_t v;
++
++    if (special != 0) {
++        switch (special) {
++        case ARM_CP_NZCV:
++            return ((env->NF & (1u << 31)) |
++                    (env->ZF == 0 ? (1u << 30) : 0) |
++                    ((env->CF & 1u) << 29) |
++                    ((env->VF >> 31) << 28));
++        case ARM_CP_CURRENTEL:
++            /* The engine owns PSTATE and answers CURRENTEL itself. */
++            return 0;
++        default:
++            /* ARM_CP_NOP / WFI / cache maintenance: no state, read as zero. */
++            return 0;
++        }
++    }
++    if (ri->type & ARM_CP_CONST) {
++        return ri->resetvalue;
++    }
++    if (ri->readfn) {
++        v = ri->readfn(env, ri);
++    } else if (ri->raw_readfn) {
++        v = ri->raw_readfn(env, ri);
++    } else if ((ri->type & ARM_CP_NO_RAW) || ri->fieldoffset == 0) {
++        if (!vc->warned_sysreg_bad) {
++            vc->warned_sysreg_bad = true;
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "xlt: vCPU %u system register read 0x%04x (%s) has no read "
++                          "handler (type 0x%x); returning 0\n",
++                          vc->index, reg, ri->name ? ri->name : "?", ri->type);
++        }
++        return 0;
++    } else {
++        v = raw_read(env, ri);
++    }
++    if (!cpreg_field_is_64bit(ri)) {
++        v = (uint32_t)v;
++    }
++    return v;
++}
++
++static void xlt_cpreg_write(XltVcpuState *vc, CPUARMState *env,
++                            const ARMCPRegInfo *ri, uint32_t reg, uint64_t value)
++{
++    const uint32_t special = ri->type & ARM_CP_SPECIAL_MASK;
++
++    if (special != 0) {
++        switch (special) {
++        case ARM_CP_NZCV: {
++            const uint32_t nzcv = (uint32_t)value;
++
++            env->NF = nzcv & (1u << 31);
++            env->ZF = (nzcv & (1u << 30)) == 0;
++            env->CF = (nzcv >> 29) & 1u;
++            env->VF = (nzcv & (1u << 28)) << 3;
++            return;
++        }
++        case ARM_CP_NOP:
++        case ARM_CP_WFI:
++        case ARM_CP_CURRENTEL:
++            return; /* writes ignored (CURRENTEL is read-only) */
++        default:
++            if (!vc->warned_sysreg_bad) {
++                vc->warned_sysreg_bad = true;
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "xlt: vCPU %u system register write 0x%04x (%s) has no write "
++                              "handler (type 0x%x); ignored\n",
++                              vc->index, reg, ri->name ? ri->name : "?", ri->type);
++            }
++            return;
++        }
++    }
++    if (ri->type & ARM_CP_CONST) {
++        return; /* read-only: write ignored, as the CPU would */
++    }
++    if (ri->writefn) {
++        ri->writefn(env, ri, value);
++        return;
++    }
++    if (!(ri->type & ARM_CP_IO) && ri->fieldoffset != 0) {
++        raw_write(env, ri, value);
++        return;
++    }
++    if (ri->raw_writefn) {
++        ri->raw_writefn(env, ri, value);
++        return;
++    }
++    if (!vc->warned_sysreg_bad) {
++        vc->warned_sysreg_bad = true;
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xlt: vCPU %u system register write 0x%04x (%s) has no write handler "
++                      "(type 0x%x, fieldoffset %u); ignored\n",
++                      vc->index, reg, ri->name ? ri->name : "?", ri->type,
++                      (unsigned)ri->fieldoffset);
++    }
++}
++
 +static uint64_t xlt_accel_read_sysreg(void *opaque, uint32_t reg)
 +{
 +    XltVcpuState *vc = opaque;
@@ -437,26 +558,7 @@ index 0000000..d68019c
 +        current_cpu = cs;
 +    }
 +    if (ri != NULL) {
-+        if (ri->type & ARM_CP_CONST) {
-+            value = ri->resetvalue;
-+        } else {
-+            uint64_t v;
-+
-+            /* Mirror arm_cp_read: readfn (counter, ICC_IAR1, ...) wins over the raw field. */
-+            if (ri->readfn) {
-+                v = ri->readfn(env, ri);
-+            } else if (ri->raw_readfn) {
-+                v = ri->raw_readfn(env, ri);
-+            } else if (ri->type & ARM_CP_NO_RAW) {
-+                v = 0;
-+            } else {
-+                v = raw_read(env, ri);
-+            }
-+            if (!cpreg_field_is_64bit(ri)) {
-+                v = (uint32_t)v;
-+            }
-+            value = v;
-+        }
++        value = xlt_cpreg_read(vc, env, ri, reg);
 +    } else if (!vc->warned_sysreg) {
 +        vc->warned_sysreg = true;
 +        qemu_log_mask(LOG_GUEST_ERROR,
@@ -581,24 +683,10 @@ index 0000000..d68019c
 +    }
 +    ri = ARMCPRegTable_cget(ARM_CPU(cs)->cp_regs, key);
 +    if (ri != NULL) {
-+        if (!(ri->type & ARM_CP_CONST)) {
-+            if (!cpreg_field_is_64bit(ri)) {
-+                value = (uint32_t)value;
-+            }
-+            /*
-+             * Prefer the side-effecting write function: for ARM_CP_IO registers QEMU
-+             * installs writefn (which raises timer/GIC state) *and* raw_writefn (which only
-+             * stores the field).  Calling raw_writefn first silently skips gt_recalc_timer()
-+             * and the GIC CPU-interface updates.
-+             */
-+            if (ri->writefn) {
-+                ri->writefn(env, ri, value);
-+            } else if (ri->raw_writefn) {
-+                ri->raw_writefn(env, ri, value);
-+            } else {
-+                raw_write(env, ri, value);
-+            }
++        if (!cpreg_field_is_64bit(ri)) {
++            value = (uint32_t)value;
 +        }
++        xlt_cpreg_write(vc, env, ri, reg, value);
 +    } else if (!vc->warned_sysreg) {
 +        vc->warned_sysreg = true;
 +        qemu_log_mask(LOG_GUEST_ERROR,
@@ -667,29 +755,7 @@ index 0000000..d68019c
 +    if (current_cpu != cs) {
 +        current_cpu = cs;
 +    }
-+    if (ri->type & ARM_CP_CONST) {
-+        *value = ri->resetvalue;
-+    } else {
-+        uint64_t v;
-+
-+        /*
-+         * Mirror arm_cp_read: a readfn (e.g. the generic timer counter, ICC_IAR1) must win
-+         * over the raw field read; raw_readfn/field read is only the fallback.
-+         */
-+        if (ri->readfn) {
-+            v = ri->readfn(env, ri);
-+        } else if (ri->raw_readfn) {
-+            v = ri->raw_readfn(env, ri);
-+        } else if (ri->type & ARM_CP_NO_RAW) {
-+            v = 0;
-+        } else {
-+            v = raw_read(env, ri);
-+        }
-+        if (!cpreg_field_is_64bit(ri)) {
-+            v = (uint32_t)v;
-+        }
-+        *value = v;
-+    }
++    *value = xlt_cpreg_read(vc, env, ri, reg);
 +    handled = 1;
 +    xlt_bql_unlock_if_needed(took);
 +    return handled;
@@ -721,13 +787,7 @@ index 0000000..d68019c
 +    if (!cpreg_field_is_64bit(ri)) {
 +        value = (uint32_t)value;
 +    }
-+    if (ri->writefn) {
-+        ri->writefn(env, ri, value);
-+    } else if (ri->raw_writefn) {
-+        ri->raw_writefn(env, ri, value);
-+    } else {
-+        raw_write(env, ri, value);
-+    }
++    xlt_cpreg_write(vc, env, ri, reg, value);
 +    xlt_bql_unlock_if_needed(took);
 +    return 1;
 +}
@@ -1342,6 +1402,15 @@ index 0000000..d68019c
 +        ids[XLT_ID_AA64MMFR3_EL1] = cpu->isar.idregs[ID_AA64MMFR3_EL1_IDX];
 +        ids[XLT_ID_AA64ZFR0_EL1] = cpu->isar.idregs[ID_AA64ZFR0_EL1_IDX];
 +        ids[XLT_ID_AA64SMFR0_EL1] = cpu->isar.idregs[ID_AA64SMFR0_EL1_IDX];
++        /* M1.27 bring-up aid: force an ID value to isolate a feature path. */
++        {
++            const char *ov0 = getenv("XLT_FORCE_ISAR0");
++            const char *ov1 = getenv("XLT_FORCE_ISAR1");
++            const char *ovp = getenv("XLT_FORCE_PFR0");
++            if (ov0) ids[XLT_ID_AA64ISAR0_EL1] = strtoull(ov0, NULL, 0);
++            if (ov1) ids[XLT_ID_AA64ISAR1_EL1] = strtoull(ov1, NULL, 0);
++            if (ovp) ids[XLT_ID_AA64PFR0_EL1] = strtoull(ovp, NULL, 0);
++        }
 +        xlt_engine_set_id_regs(vc->engine, ids, XLT_ID_REG_COUNT);
 +        if (getenv("XLT_QEMU_DEBUG") || getenv("XLT_ID_DEBUG")) {
 +            info_report("xlt: vCPU %u ID regs ISAR0=%016" PRIx64 " ISAR1=%016" PRIx64
@@ -1594,7 +1663,9 @@ index 0000000..d68019c
 +            lock1 = qemu_clock_get_ns(QEMU_CLOCK_HOST);
 +        }
 +        xlt_apply_lines(vc);
-+        rc = xlt_engine_run_vcpu(vc->engine, 0, vc->slice_budget, &reason, errbuf,
++        /* M1.27: the LAST_PCS ring is per vCPU; select ours before the slice. */
++    xlt_last_pcs_set_vcpu(vc->index);
++    rc = xlt_engine_run_vcpu(vc->engine, 0, vc->slice_budget, &reason, errbuf,
 +                                 sizeof(errbuf));
 +        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (stats) {
@@ -1671,6 +1742,45 @@ index 0000000..d68019c
 +        }
 +        if (cs->halted == 1) {
 +            break;
++        }
++        /*
++         * M1.26 (t17): dump the engine's last-PC ring once a vCPU stops making
++         * progress (the XNU panic path parks the panicking CPU on a WFE spin
++         * loop, which never trips the halted paths above).  This is what lets a
++         * panic log be correlated with the code that ran just before it.
++         */
++        {
++            static uint64_t spin_pc[16];
++            static unsigned spin_n[16];
++            static bool spin_on;
++            static bool spin_init;
++            unsigned si = vc->index & 15;
++
++            if (!spin_init) {
++                spin_on = getenv("XLT_LAST_PCS") != NULL;
++                spin_init = true;
++            }
++            if (spin_on) {
++                /* The XNU panic path parks the panicking CPU on a two-instruction
++                 * loop (wfe; udf), so a plain "same PC twice" test never fires.
++                 * Count period-2 repeats instead and dump the ring on the first
++                 * one: at that point it still holds the code that ran before. */
++                static uint64_t hist_pc[16][3];
++                static unsigned hist_n[16];
++                static uint64_t dumped_pc[16];
++
++                if (hist_n[si] >= 2 && vc->regs.pc == hist_pc[si][0] &&
++                    vc->regs.pc >= 0xfffffe0000000000ULL &&
++                    dumped_pc[si] != vc->regs.pc) {
++                    dumped_pc[si] = vc->regs.pc;
++                    xlt_last_pcs_dump();
++                }
++                hist_pc[si][0] = hist_pc[si][1];
++                hist_pc[si][1] = vc->regs.pc;
++                if (hist_n[si] < 2) {
++                    hist_n[si]++;
++                }
++            }
 +        }
 +        {
 +            static bool drift_init;
