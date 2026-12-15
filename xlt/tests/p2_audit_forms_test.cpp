@@ -467,6 +467,15 @@ void case_scalar_misc()
                   m.regs.x[2] = kQ;
               },
               [](Machine &m, bool) { CHECK(m.regs.x[0] == (kQ & 0xffffffffULL)); }});
+    run_case({"extr w0,w1,w2,#5", 0x13821420u,
+              [](Machine &m) {
+                  m.regs.x[1] = kP;
+                  m.regs.x[2] = kQ;
+              },
+              [](Machine &m, bool) {
+                  const uint32_t hi = (uint32_t)kP, lo = (uint32_t)kQ;
+                  CHECK(m.regs.x[0] == (uint64_t)((lo >> 5) | (hi << 27)));
+              }});
     run_case({"extr x0,x1,x2,#63", 0x93c2fc20u,
               [](Machine &m) {
                   m.regs.x[1] = kP;
