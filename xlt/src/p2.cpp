@@ -316,6 +316,9 @@ uint64_t sext(uint64_t value, unsigned bits)
         return 0;
     if (bits >= 64)
         return value;
+    /* Mask to `bits` first: callers pass full register values, and the (v ^ m) - m
+     * trick only sign-extends when every bit above the sign bit is clear. */
+    value &= (1ULL << bits) - 1ULL;
     const uint64_t m = 1ULL << (bits - 1);
     return (value ^ m) - m;
 }
@@ -9108,6 +9111,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             xlt_vec_bsl(1, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
         else
             xlt_vec_bsl(2, &d.lo, &d.hi, old.lo, old.hi, vn.lo, vn.hi, vm.lo, vm.hi);
+        if (insn.access_width == 8)
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }

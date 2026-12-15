@@ -2415,13 +2415,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kExtr: {
         bool w = op(0).reg.width == 32;
         unsigned lsb = (unsigned)op(3).imm;
+        /* EXTR Rd,Rn,Rm,#lsb = (Rn >> lsb) | (Rm << (N-lsb)).  llvm.fshr takes the
+         * high (left-shifted) half first, so its operands are (Rm, Rn). */
         if (w) {
             Function *fn = Intrinsic::getDeclaration(r.M, Intrinsic::fshr, {i32T(r)});
-            Value *res = b.CreateCall(fn, {trunc32(r, read(1)), trunc32(r, read(2)), c32(r, lsb)});
+            Value *res = b.CreateCall(fn, {trunc32(r, read(2)), trunc32(r, read(1)), c32(r, lsb)});
             write(0, res);
         } else {
             Function *fn = Intrinsic::getDeclaration(r.M, Intrinsic::fshr, {i64T(r)});
-            write(0, b.CreateCall(fn, {read(1), read(2), c64(r, lsb)}));
+            write(0, b.CreateCall(fn, {read(2), read(1), c64(r, lsb)}));
         }
         return false;
     }
@@ -3842,7 +3844,10 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (insn.opcode == Opcode::kVecBit) { opv = 1; alo = oldlo; ahi = oldhi; blo = vnlo; bhi = vnhi; clo = vmlo; chi = vmhi; }
         else if (insn.opcode == Opcode::kVecBif) { opv = 2; alo = oldlo; ahi = oldhi; blo = vnlo; bhi = vnhi; clo = vmlo; chi = vmhi; }
         r.B.CreateCall(f, {c32(r, opv), dlo, dhi, alo, ahi, blo, bhi, clo, chi});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        Value *hi = r.B.CreateLoad(i64T(r), dhi);
+        if (insn.access_width == 8)
+            hi = c64(r, 0);
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), hi);
         return false;
     }
     case Opcode::kVecExt: {
