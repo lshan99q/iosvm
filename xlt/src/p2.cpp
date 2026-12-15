@@ -528,7 +528,7 @@ inline void print_regs_trace(const CpuRegs *regs, uint64_t pc, uint32_t insn)
     for (int i = 0; i < 31; ++i)
         std::fprintf(stderr, " x%d=%016llx", i, (unsigned long long)regs->x[i]);
     std::fprintf(stderr, " sp=%016llx nzcv=%02x", (unsigned long long)regs->sp,
-                 unsigned(regs->nzcv) & 0xf);
+                 unsigned(regs->nzcv >> 28) & 0xf);
     if (regs_trace_v_on()) {
         for (int i = 0; i < 32; ++i)
             std::fprintf(stderr, " q%d=%016llx%016llx", i,
@@ -914,8 +914,11 @@ struct P2Engine::Impl {
     }
     /* PSTATE subset: M[3:0] (EL/handler), DAIF[9:6], IL[20]. NZCV stays in CpuRegs. */
     uint32_t pstate = 0x3c5;
-    static constexpr uint32_t kPstateMask = 0x005003cf; /* PAN (22), IL, DAIF, NZCV */
+    static constexpr uint32_t kPstateMask = 0x005013cf; /* PAN (22), IL, SSBS (12), DAIF, mode */
+    /* SPSR keeps the flags in bits 31:28 (NZCV stays in CpuRegs.nzcv). */
+    static constexpr uint32_t kSpsrMask = kPstateMask | 0xf0000000u;
     static constexpr uint32_t kPstatePan = 1u << 22;
+    static constexpr uint32_t kPstateSsbs = 1u << 12;
     static constexpr uint32_t kPstateDit = 1u << 24;
     bool last_fault_write = false;
     uint32_t last_fault_fsc = 0;
@@ -1236,7 +1239,11 @@ struct P2Engine::Impl {
         uint64_t tpidr_el1 = 0;
         uint64_t pstate = 0;
         uint64_t pmask = 0;
+        /* Un-guarded exception bookkeeping across a GENTER/GEXIT round trip (M1.31e). */
+        bool in_exception = false;
     } gxf_saved;
+    /* Same bookkeeping for the in-band (TCG hint-space) GENTER/GEXIT pair. */
+    bool gxf_inband_saved_in_exception = false;
 
     /* M1.5c PSCI 0.2/1.0 and Apple HVC dispatch (implemented after the class helpers). */
     bool psci_call(uint64_t function);
@@ -3002,6 +3009,25 @@ struct P2Engine::Impl {
         return (regs->nzcv & 0xf0000000u) | (pstate & kPstateMask);
     }
 
+    /* QEMU take_aarch64_exception / gxf_genter_fast(): entering an exception (or the
+     * guarded world) masks DAIF, switches to the target mode (base = 0x3c5 for EL1h),
+     * inherits PSTATE.PAN and sets it when SCTLR_EL1.SPAN == 0, and derives
+     * PSTATE.SSBS from SCTLR_EL1.DSSBS (bit 44, FEAT_SSBS).  The pstate_write of the
+     * exception entry has no NZCV bits, so the interrupted NZCV lives only in the
+     * saved SPSR and the handler starts with NZCV == 0. */
+    void enter_exception_pstate(uint32_t base, uint64_t entry_sctlr)
+    {
+        const uint32_t old = pstate;
+        pstate = base;
+        pstate |= old & kPstatePan;
+        if ((entry_sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
+            pstate |= kPstatePan;
+        pstate &= ~kPstateSsbs;
+        if (entry_sctlr & (1ULL << 44)) /* SCTLR_EL1.DSSBS */
+            pstate |= kPstateSsbs;
+        regs->nzcv = 0;
+    }
+
     void save_active_sp()
     {
         if (uses_sp_elx()) {
@@ -3022,8 +3048,6 @@ struct P2Engine::Impl {
             regs->sp = uses_sp_elx() ? sp_el1 : sp_el0;
     }
 
-    /* Common architectural exception entry: save ELR/SPSR, mask DAIF, switch to EL1h and
-     * take the synchronous vector for the source EL. */
     /* Fault-site forensics: replay the page-table walk for a faulting VA and print
      * every level so a stale per-vCPU TTBR, an un-broadcast table update and a PTE
      * that was never written can be told apart from a log. */
@@ -4008,14 +4032,9 @@ struct P2Engine::Impl {
                 ec, (unsigned long long)trap_pc, from_el, (unsigned)from_spx,
                 (unsigned long long)regs->sp, (unsigned long long)sp_el1,
                 (unsigned long long)sp_el0, (unsigned)pstate, (unsigned long long)fault_addr);
-        const uint32_t old_pstate = pstate;
-        pstate = 0x3c0u | 0x5u; /* EL1h, DAIF masked, IL clear */
-        /* PAN is preserved across exception entry, but when the target is EL1
-         * and SCTLR_EL1.SPAN == 0 it is set to 1 (Arm ARM D1.7, QEMU
-         * take_aarch64_exception).  All exceptions in this model target EL1. */
-        pstate |= old_pstate & kPstatePan;
-        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
-            pstate |= kPstatePan;
+        /* EL1h, DAIF masked, IL clear; PAN preserved/set per SPAN; SSBS per DSSBS;
+         * NZCV cleared (QEMU take_aarch64_exception). */
+        enter_exception_pstate(0x3c0u | 0x5u, sctlr);
         load_active_sp();
         const uint64_t vec = to_guarded ? gxf_regs[kVregVbarGl11] : vbar;
         if (getenv("XLT_VEC_TRACE") != nullptr || nested_exceptions != 0)
@@ -4048,17 +4067,16 @@ struct P2Engine::Impl {
         far = address;
         gxf_regs[14 /* kVregEsrGl11 */] = syn;
         gxf_regs[16 /* kVregFarGl11 */] = address;
-        const uint32_t old_pstate = pstate;
-        pstate = 0x3c5u; /* EL1h, DAIF masked, IL clear */
-        pstate |= old_pstate & kPstatePan;
-        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
-            pstate |= kPstatePan;
+        /* EL1h, DAIF masked; PAN/SSBS/NZCV as for any exception entry. */
+        enter_exception_pstate(0x3c5u, sctlr);
         gxf_regs[2 /* kVregGxfStatus */] |= 1ULL;
         guarded = true;
         regs->sp = gxf_regs[10 /* kVregSpGl11 */];
         regs->pc = gxf_regs[4 /* kVregGxfAbort */];
         invalidate_tlb();
         has_exception = true;
+        in_exception = true;
+        in_exc_kind = 0;
     }
 
     void deliver_fault(bool instruction, uint64_t fault_pc, uint64_t address, bool write,
@@ -4188,13 +4206,9 @@ struct P2Engine::Impl {
             guarded = false;
             gxf_regs[kVregGxfStatus] &= ~1ull;
         }
-        const uint32_t old_pstate = pstate;
         if (from_el == 0) {
             save_active_sp();
-            pstate = 0x3c0u | 0x5u;
-            pstate |= old_pstate & kPstatePan;
-            if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
-                pstate |= kPstatePan;
+            enter_exception_pstate(0x3c0u | 0x5u, sctlr);
             load_active_sp();
             return async_vector_pc(fiq, from_el, true);
         }
@@ -4204,10 +4218,7 @@ struct P2Engine::Impl {
          * reused and the handler epilogue restores it. */
         const bool from_spx = uses_sp_elx();
         save_active_sp();
-        pstate = 0x3c5u;
-        pstate |= old_pstate & kPstatePan;
-        if ((sctlr & (1ULL << 23)) == 0) /* SCTLR_EL1.SPAN */
-            pstate |= kPstatePan;
+        enter_exception_pstate(0x3c5u, sctlr);
         if (!from_spx)
             load_active_sp();
         return async_vector_pc(fiq, from_el, from_spx);
@@ -4671,6 +4682,7 @@ struct P2Engine::Impl {
             }
             regs->pc = ret_elr;
             in_exception = false;
+            nested_exceptions = 0;
             return;
         }
         /* The interrupted bank was saved at exception entry.  Do NOT save the
@@ -4716,6 +4728,7 @@ struct P2Engine::Impl {
         }
         regs->pc = ret_elr;
         in_exception = false;
+        nested_exceptions = 0;
     }
 
     /* XLT_SYSREG_TRACE_PC_START/END: dump (pc, reg, value) for MRS/MSR inside a PC window.
@@ -5128,7 +5141,7 @@ struct P2Engine::Impl {
             case 0u: sp_el1 = value; return true;
             case 1u: tpidr_el1 = value; return true;
             case 2u: vbar = value; note_kernel_vbar(value); return true;
-            case 3u: spsr = value & kPstateMask; return true;
+            case 3u: spsr = value & kSpsrMask; return true;
             case 4u: gxf_regs[9 /* kVregAspsrGl11 */] = value; return true;
             case 5u: esr = value; return true;
             case 6u:
@@ -5286,7 +5299,7 @@ struct P2Engine::Impl {
             elr = value;
             return true;
         case 0xc200:
-            spsr = value & kPstateMask;
+            spsr = value & kSpsrMask;
             return true;
         case 0xc208:
             sp_el0 = value;
@@ -6857,8 +6870,11 @@ void P2Engine::Impl::gxf_enter(unsigned syndrome)
     gxf_saved.sp_el1 = sp_el1;
     gxf_saved.tpidr_el1 = tpidr_el1;
     gxf_saved.pstate = pstate;
+    gxf_saved.in_exception = in_exception;
+    in_exception = false;
+    nested_exceptions = 0;
     gxf_regs[kVregElrGl11] = regs->pc; /* GEXIT returns to the instruction after GENTER */
-    gxf_regs[kVregSpsrGl11] = pstate;
+    gxf_regs[kVregSpsrGl11] = pack_spsr(); /* full CPSR: GEXIT restores NZCV from it */
     gxf_regs[kVregEsrGl11] = syndrome;
     gxf_regs[kVregGxfStatus] |= 1ull;
 
@@ -6872,8 +6888,10 @@ void P2Engine::Impl::gxf_enter(unsigned syndrome)
      * the two banks in separate fields, so writing sp_el1 here would lose the unguarded stack
      * for any later in-band GEXIT/ERET. */
     tpidr_el1 = gxf_regs[kVregTpidrGl11];
-    /* PSTATE: EL1h with DAIF masked (gxf_genter_fast() in apple-virt.c). */
-    pstate = 0x3c5u;
+    /* PSTATE: EL1h with DAIF masked, PAN inherited/set per the old world's
+     * SCTLR_EL1.SPAN and SSBS per its SCTLR_EL1.DSSBS (gxf_genter_fast() in
+     * apple-virt.c); the guarded world starts with NZCV cleared. */
+    enter_exception_pstate(0x3c5u, gxf_saved.sctlr);
     guarded = true;
     pc_override = true;
     generation++;
@@ -6895,12 +6913,16 @@ bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
     /* The guarded world keeps its own stack bank (SP_GL1); the unguarded SP_EL1 must be
      * preserved across the switch (TCG aarch64_save_sp before aarch64_restore_sp). */
     save_active_sp();
+    gxf_inband_saved_in_exception = in_exception;
+    in_exception = false;
+    nested_exceptions = 0;
     gxf_regs[9 /* kVregAspsrGl11 */] &= ~1ull;        /* the guarded world starts unguarded-on-exit */
     gxf_regs[kVregElrGl11] = regs->pc + 4;
     gxf_regs[kVregSpsrGl11] = pack_spsr();    /* keeps NZCV for the matching GEXIT */
     gxf_regs[kVregEsrGl11] = 0xfe010000ull | tag;
     gxf_regs[kVregGxfStatus] |= 1ull;
-    pstate = 0x3c5u; /* EL1h, DAIF masked */
+    /* EL1h, DAIF masked; PAN/SSBS/NZCV as for any exception (genter) entry. */
+    enter_exception_pstate(0x3c5u, sctlr);
     guarded = true;
     generation++;
     load_active_sp();                   /* GL1 runs on SP_GL1 (zero until the guest sets it) */
@@ -6920,6 +6942,8 @@ bool P2Engine::Impl::gxf_gexit_inband()
     regs->nzcv = saved & 0xf0000000u;
     regs->pc = gxf_regs[kVregElrGl11];
     guarded = (gxf_regs[kVregGxfStatus] & 1ull) != 0;
+    in_exception = gxf_inband_saved_in_exception;
+    nested_exceptions = 0;
     generation++;
     load_active_sp();                    /* back on SP_EL1/SP_EL0 */
     return true;
@@ -6941,7 +6965,15 @@ void P2Engine::Impl::gxf_exit()
     vbar = gxf_saved.vbar;
     sp_el1 = gxf_saved.sp_el1;
     tpidr_el1 = gxf_saved.tpidr_el1;
-    pstate = static_cast<uint32_t>(gxf_saved.pstate);
+    /* QEMU aarch64_gxf_exit(): return with SPSR_GL1 -- the value GENTER saved
+     * (and the guest can rewrite through GXF writes) -- not the entry snapshot. */
+    {
+        const uint32_t saved = static_cast<uint32_t>(gxf_regs[kVregSpsrGl11]);
+        pstate = saved & kPstateMask;
+        regs->nzcv = saved & 0xf0000000u;
+    }
+    in_exception = gxf_saved.in_exception;
+    nested_exceptions = 0;
     generation++;
     regs->pc = gxf_regs[kVregElrGl11] + 4;
 }
@@ -6980,6 +7012,7 @@ bool P2Engine::Impl::gxf_eret(uint32_t imm, bool require_el0)
     sp_el1 = gxf_saved.sp_el1;
     tpidr_el1 = gxf_saved.tpidr_el1;
     pstate = target_spsr & kPstateMask;
+    regs->nzcv = target_spsr & 0xf0000000u; /* ERET restores NZCV from SPSR_GL1 */
     elr_src_why = "gxf-exit";
     elr_src_pc = target_pc;
     elr_src_val = target_pc;
@@ -6987,6 +7020,12 @@ bool P2Engine::Impl::gxf_eret(uint32_t imm, bool require_el0)
     pc_override = true;
     generation++;
     regs->pc = target_pc;
+    /* This HVC is the guarded world's exception return (QEMU virt_eret_fast): the
+     * handler is done, so the nested-exception bookkeeping must clear exactly like
+     * an architectural ERET.  Leaving it set flagged every later un-guarded fault
+     * as "nested" and let the counter park the vCPU after a normal fault burst. */
+    in_exception = false;
+    nested_exceptions = 0;
     return true;
 }
 
