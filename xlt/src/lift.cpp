@@ -89,6 +89,15 @@ bool call_trace_on()
     return on;
 }
 
+/* M1.29: XLT_STORE_TRACE=<va_lo>:<va_hi> — debug-only guest store trace.  Read at translate
+ * time (not cached: tests and long-lived processes may set it between runs); the runtime
+ * window check lives in xlt_store_trace, which no-ops when the knob is off. */
+bool store_trace_on()
+{
+    const char *e = std::getenv("XLT_STORE_TRACE");
+    return e != nullptr && e[0] != '\0' && std::strchr(e, ':') != nullptr;
+}
+
 bool block_trace_on()
 {
     static const bool on = [] {
@@ -1223,6 +1232,11 @@ Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr
 void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_exclusive = true,
                Value *base_key = nullptr)
 {
+    if (store_trace_on()) {
+        Function *tr = declFn(r, "xlt_store_trace", r.B.getVoidTy(),
+                              {i64T(r), i64T(r), i64T(r), i64T(r)});
+        r.B.CreateCall(tr, {c64(r, r.cur_insn_pc), addr, c64(r, size), val});
+    }
     if (r.mmu_on) {
         if (r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
             Region::StlbBbCacheEntry *cached =
@@ -1425,6 +1439,13 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
                    Value *base_key = nullptr)
 {
     if (r.mmu_on && r.soft_tlb && r.tlb_base != nullptr && r.tlb_epoch != nullptr) {
+        if (store_trace_on()) {
+            Function *tr = declFn(r, "xlt_store_trace", r.B.getVoidTy(),
+                                  {i64T(r), i64T(r), i64T(r), i64T(r)});
+            r.B.CreateCall(tr, {c64(r, r.cur_insn_pc), addr, c64(r, size), v0});
+            r.B.CreateCall(tr, {c64(r, r.cur_insn_pc), r.B.CreateAdd(addr, c64(r, size)),
+                                c64(r, size), v1});
+        }
         Region::StlbBbCacheEntry *cached = findStlbCache(r, base_key, true);
         Value *hit = nullptr;
         Value *ent = nullptr;

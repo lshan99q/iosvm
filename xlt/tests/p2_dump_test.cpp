@@ -366,6 +366,168 @@ int main() {
         }
     }
 
+    /* M1.29: XLT_REGS_TRACE_V=1 appends q0..q31 to the XR line; with the knob unset the
+     * line keeps its old shape (no " q" field). */
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int path = 0; path < 2; ++path) {
+            const std::string before = read_file(err_path.c_str());
+            Host host;
+            host.put(kCode + 0x00, 0xd2800088); /* mov x8, #4: kernel entry pattern */
+            host.put(kCode + 0x04, 0xeb08001f); /* cmp x8, x8 */
+            host.put(kCode + 0x08, 0x52800841); /* mov w1, #0x42 */
+            host.put(kCode + 0x0c, 0x4e010c20); /* dup v0.16b, w1 */
+            host.put(kCode + 0x10, 0xd28000e0); /* mov x0, #7 */
+            host.put(kCode + 0x14, 0x14000000); /* b . */
+            static char rt_env[64];
+            std::snprintf(rt_env, sizeof(rt_env), "0x%llx:0x%llx",
+                          (unsigned long long)kCode,
+                          (unsigned long long)(kCode + 0x14));
+            setenv("XLT_REGS_TRACE", rt_env, 1);
+            if (pass == 1) setenv("XLT_REGS_TRACE_V", "1", 1);
+            else unsetenv("XLT_REGS_TRACE_V");
+            std::fflush(stderr);
+            CpuRegs regs{};
+            regs.pc = kCode;
+            regs.sp = kBase + 0x4000;
+            std::string err;
+            if (path == 0) {
+                HostOps h = host.ops();
+                P2Engine eng(&h, &regs);
+                for (int i = 0; i < 8 && regs.halted == 0; ++i) {
+                    if (eng.step_one(&err) != 0) break;
+                }
+            } else {
+                HostOps h = host.ops();
+                LibXlt lib(h);
+                Stats stats{};
+                (void)lib.run(&regs, 5000, false, &stats, &err);
+            }
+            unsetenv("XLT_REGS_TRACE");
+            unsetenv("XLT_REGS_TRACE_V");
+            std::fflush(stderr);
+            const std::string all = read_file(err_path.c_str());
+            const std::string out = all.substr(before.size());
+            const char *name = path == 0 ? "interp" : "jit";
+            /* the mov x0 line is printed *before* executing mov x0: v0 is already dup'ed. */
+            const std::string x0line = "XR pc=fffffe0010001010 insn=d28000e0";
+            if (out.find(x0line) == std::string::npos) {
+                std::fprintf(stderr, "FAIL: %s V=%d XR line missing:\n%s\n", name, pass,
+                             out.c_str());
+                ++failures;
+                continue;
+            }
+            if (pass == 0) {
+                if (out.find(" q0=") != std::string::npos) {
+                    std::fprintf(stderr, "FAIL: %s V unset but q0 printed:\n%s\n", name,
+                                 out.c_str());
+                    ++failures;
+                }
+            } else {
+                const std::string q0 = " q0=42424242424242424242424242424242";
+                const std::string q0_hi = " q0=0";
+                if (out.find(q0) == std::string::npos) {
+                    std::fprintf(stderr, "FAIL: %s V=1 q0 missing/wrong:\n%s\n", name,
+                                 out.c_str());
+                    ++failures;
+                }
+                if (out.find(" q31=") == std::string::npos) {
+                    std::fprintf(stderr, "FAIL: %s V=1 q31 missing:\n%s\n", name,
+                                 out.c_str());
+                    ++failures;
+                }
+                (void)q0_hi;
+                /* original fields keep their order: nzcv comes before the q fields. */
+                const size_t nz = out.find(x0line);
+                const size_t qpos = out.find(" q0=", nz);
+                if (qpos != std::string::npos && out.find(" nzcv=", nz) > qpos) {
+                    std::fprintf(stderr, "FAIL: %s V=1 q field before nzcv:\n%s\n", name,
+                                 out.c_str());
+                    ++failures;
+                }
+            }
+        }
+    }
+
+    /* M1.29: XLT_STORE_TRACE=<va_lo>:<va_hi> prints one XS line per store in the window,
+     * for str/strb/strh (interpreter and JIT); windows go through force_ret_va(), so the
+     * link-VA form works too.  No XS lines when the knob is unset. */
+    for (int form = 0; form < 3; ++form) { /* 0: off, 1: runtime VA, 2: link VA */
+        for (int path = 0; path < 2; ++path) {
+            const std::string before = read_file(err_path.c_str());
+            Host host;
+            host.put(kCode + 0x00, 0xd2800088); /* mov x8, #4 */
+            host.put(kCode + 0x04, 0xeb08001f); /* cmp x8, x8 */
+            host.put(kCode + 0x08, 0xd2802462); /* mov x2, #0x123 */
+            host.put(kCode + 0x0c, 0xf9000022); /* str x2, [x1] */
+            host.put(kCode + 0x10, 0x39002022); /* strb w2, [x1, #8] */
+            host.put(kCode + 0x14, 0x79002022); /* strh w2, [x1, #16] */
+            host.put(kCode + 0x18, 0x14000000); /* b . */
+            static char st_env[96];
+            if (form == 0) {
+                unsetenv("XLT_STORE_TRACE");
+            } else if (form == 1) {
+                std::snprintf(st_env, sizeof(st_env), "0x%llx:0x%llx",
+                              (unsigned long long)(kBase + 0x6000),
+                              (unsigned long long)(kBase + 0x7000));
+                setenv("XLT_STORE_TRACE", st_env, 1);
+            } else {
+                const uint64_t lo_link = 0x951c000ull + 0x5000; /* runtime kBase+0x6000 */
+                const uint64_t hi_link = 0x951c000ull + 0x6000;
+                std::snprintf(st_env, sizeof(st_env), "0x%llx:0x%llx",
+                              (unsigned long long)lo_link, (unsigned long long)hi_link);
+                setenv("XLT_STORE_TRACE", st_env, 1);
+            }
+            setenv("XLT_STORE_TRACE_MAX", "1000", 1);
+            std::fflush(stderr);
+            CpuRegs regs{};
+            regs.pc = kCode;
+            regs.x[1] = kBase + 0x6000;
+            regs.sp = kBase + 0x4000;
+            std::string err;
+            if (path == 0) {
+                HostOps h = host.ops();
+                P2Engine eng(&h, &regs);
+                for (int i = 0; i < 16 && regs.halted == 0; ++i) {
+                    if (eng.step_one(&err) != 0) break;
+                }
+            } else {
+                HostOps h = host.ops();
+                LibXlt lib(h);
+                Stats stats{};
+                (void)lib.run(&regs, 5000, false, &stats, &err);
+            }
+            unsetenv("XLT_STORE_TRACE");
+            unsetenv("XLT_STORE_TRACE_MAX");
+            std::fflush(stderr);
+            const std::string all = read_file(err_path.c_str());
+            const std::string out = all.substr(before.size());
+            const char *name = path == 0 ? "interp" : "jit";
+            if (form == 0) {
+                if (out.find("XS " + std::string("pc=")) != std::string::npos) {
+                    std::fprintf(stderr, "FAIL: %s store-trace printed while off:\n%s\n", name,
+                                 out.c_str());
+                    ++failures;
+                }
+                continue;
+            }
+            const std::string s8 = "XS pc=fffffe001000100c addr=fffffe0010006000 size=8 val=0000000000000123";
+            const std::string s1 = "XS pc=fffffe0010001010 addr=fffffe0010006008 size=1 val=23";
+            const std::string s2 = "XS pc=fffffe0010001014 addr=fffffe0010006010 size=2 val=0123";
+            if (out.find(s8) == std::string::npos || out.find(s1) == std::string::npos ||
+                out.find(s2) == std::string::npos) {
+                std::fprintf(stderr, "FAIL: %s form=%d store-trace lines missing:\n%s\n", name,
+                             form, out.c_str());
+                ++failures;
+            }
+            if (host.ram[(kBase + 0x6000) - kBase] != 0x23 ||
+                host.ram[(kBase + 0x6008) - kBase] != 0x23 ||
+                host.ram[(kBase + 0x6010) - kBase] != 0x23) {
+                std::fprintf(stderr, "FAIL: %s form=%d store not performed\n", name, form);
+                ++failures;
+            }
+        }
+    }
+
     /* XLT_PRINT_VBAR: a kernel VA written to VBAR_EL1 derives the anchor exactly
      * (vbar = 0xfffffe0008ca7000 + slide), overriding any pattern-derived value. */
     {

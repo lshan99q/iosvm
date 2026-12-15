@@ -510,13 +510,75 @@ inline bool in_regs_trace_window(uint64_t pc, uint64_t kernel_anchor)
     return pc >= lo && pc < hi;
 }
 
+/* M1.29: XLT_REGS_TRACE_V=1 appends q0..q31 (128-bit, high half first) to each XR line.
+ * The original fields stay byte-identical so existing diff scripts keep working. */
+inline bool regs_trace_v_on()
+{
+    const char *e = std::getenv("XLT_REGS_TRACE_V");
+    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+}
+
 inline void print_regs_trace(const CpuRegs *regs, uint64_t pc, uint32_t insn)
 {
     std::fprintf(stderr, "XR pc=%016llx insn=%08x", (unsigned long long)pc, insn);
     for (int i = 0; i < 31; ++i)
         std::fprintf(stderr, " x%d=%016llx", i, (unsigned long long)regs->x[i]);
-    std::fprintf(stderr, " sp=%016llx nzcv=%02x\n", (unsigned long long)regs->sp,
+    std::fprintf(stderr, " sp=%016llx nzcv=%02x", (unsigned long long)regs->sp,
                  unsigned(regs->nzcv) & 0xf);
+    if (regs_trace_v_on()) {
+        for (int i = 0; i < 32; ++i)
+            std::fprintf(stderr, " q%d=%016llx%016llx", i,
+                         (unsigned long long)regs->v[i].hi,
+                         (unsigned long long)regs->v[i].lo);
+    }
+    std::fputc('\n', stderr);
+}
+
+/* M1.29: XLT_STORE_TRACE=<va_lo>:<va_hi> prints one XS line per guest store whose target
+ * VA is in the window (after force_ret_va() normalisation, so link/file/runtime windows all
+ * work).  XLT_STORE_TRACE_MAX caps the printed lines (default 200000). */
+struct StoreTrace {
+    bool on = false;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    uint64_t limit = 200000;
+};
+
+inline StoreTrace store_trace_cfg()
+{
+    StoreTrace c;
+    const char *e = std::getenv("XLT_STORE_TRACE");
+    if (e == nullptr || *e == '\0')
+        return c;
+    c.lo = std::strtoull(e, nullptr, 0);
+    const char *colon = std::strchr(e, ':');
+    c.hi = colon != nullptr ? std::strtoull(colon + 1, nullptr, 0) : 0;
+    c.on = c.hi > c.lo;
+    if (const char *l = std::getenv("XLT_STORE_TRACE_MAX")) {
+        const unsigned long long lim = std::strtoull(l, nullptr, 0);
+        if (lim != 0)
+            c.limit = lim;
+    }
+    return c;
+}
+
+inline bool in_store_trace_window(uint64_t addr, uint64_t kernel_anchor)
+{
+    const StoreTrace c = store_trace_cfg();
+    if (!c.on)
+        return false;
+    const uint64_t lo = force_ret_va(c.lo, kernel_anchor);
+    const uint64_t hi = force_ret_va(c.hi, kernel_anchor);
+    return addr >= lo && addr < hi;
+}
+
+inline void print_store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value)
+{
+    const unsigned bits = size >= 8 ? 64u : size * 8u;
+    const uint64_t mask = bits >= 64 ? ~0ull : ((1ull << bits) - 1);
+    std::fprintf(stderr, "XS pc=%016llx addr=%016llx size=%u val=%0*llx\n",
+                 (unsigned long long)pc, (unsigned long long)addr, size, (int)(size * 2),
+                 (unsigned long long)(value & mask));
 }
 
 inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0,
@@ -558,6 +620,8 @@ struct P2Engine::Impl {
     /* M1.27: period-2 panic-loop detection for the per-vCPU LAST-PCS ring. */
     uint64_t last_pcs_hist[2] = {0, 0};
     uint64_t last_pcs_dumped = 0;
+    /* M1.29: XLT_STORE_TRACE line counter (per engine). */
+    uint64_t store_trace_count_ = 0;
     unsigned last_pcs_n = 0;
 
     /* System registers. */
@@ -708,6 +772,15 @@ struct P2Engine::Impl {
                          (unsigned long long)p.ret, (unsigned long long)regs->x[0], w0,
                          ((int32_t)w0 < 0) ? " FAIL" : "");
         }
+    }
+    /* M1.29: XLT_STORE_TRACE — one XS line per guest store in the window. */
+    void store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value)
+    {
+        const StoreTrace c = store_trace_cfg();
+        if (!c.on || store_trace_count_ >= c.limit || !in_store_trace_window(addr, kernel_anchor_))
+            return;
+        ++store_trace_count_;
+        print_store_trace(pc, addr, size, value);
     }
     uint64_t rndr_next() const
     {
@@ -4072,6 +4145,7 @@ struct P2Engine::Impl {
 
     bool write_data(uint64_t address, unsigned size, uint64_t value)
     {
+        store_trace(cur_pc, address, size, value);
         if (access_span_ok(address, size)) {
             uint64_t pa = 0;
             uint32_t fsc = 0;
@@ -7025,6 +7099,11 @@ void P2Engine::call_trace_arm(uint64_t pc, uint64_t target)
     impl_->call_trace_arm(pc, target);
 }
 
+void P2Engine::store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value)
+{
+    impl_->store_trace(pc, addr, size, value);
+}
+
 void P2Engine::call_trace_check(uint64_t pc)
 {
     impl_->call_trace_check(pc);
@@ -7230,6 +7309,14 @@ void xlt_call_trace_check(uint64_t pc)
 {
     if (g_engine != nullptr)
         g_engine->call_trace_check(pc);
+}
+
+/* M1.29: XLT_STORE_TRACE JIT hook (lift emits a call before every guest store when the
+ * knob is set).  No-op when the window is unset or the store is outside it. */
+void xlt_store_trace(uint64_t pc, uint64_t addr, uint64_t size, uint64_t val)
+{
+    if (g_engine != nullptr)
+        g_engine->store_trace(pc, addr, (unsigned)size, val);
 }
 
 void p2_set_sysreg_trapped(bool value)

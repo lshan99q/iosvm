@@ -185,6 +185,8 @@ class P2Engine
 
     void call_trace_arm(uint64_t pc, uint64_t target);
     void call_trace_check(uint64_t pc);
+    /* M1.29: XLT_STORE_TRACE — debug-only guest store trace (JIT hook + interpreter). */
+    void store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value);
     void set_kernel_entry(uint64_t pc);
     /* M1.22 diagnostics: record one JIT block transition (pc -> successor). */
     void note_dispatch(uint64_t pc, uint64_t next);
@@ -362,6 +364,8 @@ int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc);
  * address is reached (and disarms).  No-ops when the debug knob is off. */
 void xlt_call_trace_arm(uint64_t pc, uint64_t target);
 void xlt_call_trace_check(uint64_t pc);
+/* M1.29: XLT_STORE_TRACE JIT hook: print one XS line for a guest store in the window. */
+void xlt_store_trace(uint64_t pc, uint64_t addr, uint64_t size, uint64_t val);
 
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);

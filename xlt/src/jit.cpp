@@ -237,6 +237,7 @@ bool Jit::init(std::string *error)
          * check; without these the JIT cannot materialise a block that references them. */
         add_symbol("xlt_call_trace_arm", &xlt_call_trace_arm);
         add_symbol("xlt_call_trace_check", &xlt_call_trace_check);
+        add_symbol("xlt_store_trace", &xlt_store_trace);
         add_symbol("xlt_unsupported", &xlt_unsupported);
         add_symbol("xlt_at_unsupported", &xlt_at_unsupported);
         add_symbol("xlt_semihost", &xlt_semihost);
@@ -269,6 +270,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_crc32", &xlt_crc32);
         add_symbol("xlt_call_trace_check", &xlt_call_trace_check);
         add_symbol("xlt_call_trace_arm", &xlt_call_trace_arm);
+        add_symbol("xlt_store_trace", &xlt_store_trace);
         add_symbol("xlt_vec_dup_elem", &xlt_vec_dup_elem);
         add_symbol("xlt_fp_round", &xlt_fp_round);
         add_symbol("xlt_fp_take_flags", &xlt_fp_take_flags);
@@ -532,7 +534,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         opts.regs_split_lo == ~static_cast<uint64_t>(0) &&
         opts.regs_split_hi == ~static_cast<uint64_t>(0) &&
         opts.dump_split_pc == ~static_cast<uint64_t>(0) &&
-        std::getenv("XLT_CALL_TRACE") == nullptr;
+        std::getenv("XLT_CALL_TRACE") == nullptr &&
+        std::getenv("XLT_STORE_TRACE") == nullptr;
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;
