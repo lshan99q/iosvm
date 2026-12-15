@@ -7927,7 +7927,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const unsigned lsb = static_cast<unsigned>(op(insn, 3).imm) & (w ? 31 : 63);
         const unsigned bits = w ? 32 : 64;
         const uint64_t mask = mask_width(bits);
-        const uint64_t result = lsb == 0 ? b : (((a & mask) >> lsb) | ((b & mask) << (bits - lsb)));
+        /* EXTR Rd,Rn,Rm,#lsb = concat(Rn:Rm) >> lsb = (Rm >> lsb) | (Rn << (N-lsb)); at lsb 0
+         * that is Rm (operand 2).  Rn (operand 1) is the high half. */
+        const uint64_t result = lsb == 0 ? b : (((b & mask) >> lsb) | ((a & mask) << (bits - lsb)));
         write(0, result & mask);
         return true;
     }

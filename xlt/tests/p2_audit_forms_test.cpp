@@ -444,13 +444,36 @@ void case_scalar_misc()
     run_case({"eor x0,x1,#0x0f0f..", 0xd200cc20u,
               [](Machine &m) { m.regs.x[1] = kP; },
               [](Machine &m, bool) { CHECK(m.regs.x[0] == (kP ^ 0x0f0f0f0f0f0f0f0fULL)); }});
+    /* EXTR Rd,Rn,Rm,#lsb = concat(Rn:Rm) >> lsb = (Rm >> lsb) | (Rn << (N-lsb)).  Rn (x1,
+     * kP) is the high half, Rm (x2, kQ) the low half; at lsb 0 the result is Rm.  P2 used
+     * to compute (Rn>>lsb)|(Rm<<(N-lsb)), disagreeing with the JIT for lsb > 0. */
     run_case({"extr x0,x1,x2,#5", 0x93c21420u,
               [](Machine &m) {
                   m.regs.x[1] = kP;
                   m.regs.x[2] = kQ;
               },
               [](Machine &m, bool) {
-                  CHECK(m.regs.x[0] == ((kP >> 5) | (kQ << 59)));
+                  CHECK(m.regs.x[0] == ((kQ >> 5) | (kP << 59)));
+              }});
+    run_case({"extr x0,x1,x2,#0", 0x93c20020u,
+              [](Machine &m) {
+                  m.regs.x[1] = kP;
+                  m.regs.x[2] = kQ;
+              },
+              [](Machine &m, bool) { CHECK(m.regs.x[0] == kQ); }});
+    run_case({"extr w0,w1,w2,#0", 0x13820020u,
+              [](Machine &m) {
+                  m.regs.x[1] = kP;
+                  m.regs.x[2] = kQ;
+              },
+              [](Machine &m, bool) { CHECK(m.regs.x[0] == (kQ & 0xffffffffULL)); }});
+    run_case({"extr x0,x1,x2,#63", 0x93c2fc20u,
+              [](Machine &m) {
+                  m.regs.x[1] = kP;
+                  m.regs.x[2] = kQ;
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.x[0] == ((kQ >> 63) | (kP << 1)));
               }});
 }
 

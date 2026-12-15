@@ -268,7 +268,7 @@ int main()
         f3.put(0x40010000, 0x93c22020u); // extr x0, x1, x2, #8
         f3.put(0x40010004, 0xd503201fu);
         CHECK(f3.run2() == 0, "extr runs");
-        CHECK(f3.regs.x[0] == ((0xfedcba9876543210ull << 56) | (0x0123456789abcdefull >> 8)), "extr: (x2<<56)|(x1>>8)");
+        CHECK(f3.regs.x[0] == ((0xfedcba9876543210ull >> 8) | (0x0123456789abcdefull << 56)), "extr: (x2>>8)|(x1<<56)");
 
         Fixture f4;
         f4.regs.x[1] = 0x8000000000000001ull;
