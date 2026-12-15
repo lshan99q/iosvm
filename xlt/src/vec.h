@@ -38,14 +38,14 @@ void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
 /* Integer multiply, same element width: 0=mul,1=mla,2=mls. */
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
-                 unsigned lanes);
+                 unsigned lanes, int elem);
 
 /* Widening multiply: op 0=smull,1=umull,2=smlal,3=umlal,4=smlsl,5=umlsl.
  * dst_off/src_off select the half for *2 forms. */
 void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                       uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi,
                       unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
-                      unsigned src_off);
+                      unsigned src_off, int elem);
 
 /* Widening add/sub: 0=saddl,1=uaddl,2=ssubl,3=usubl,4=saddw,5=uaddw,6=ssubw,7=usubw. */
 void xlt_vec_wide_addsub(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,

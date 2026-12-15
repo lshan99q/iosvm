@@ -176,11 +176,12 @@ void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
 
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
-                 unsigned lanes)
+                 unsigned lanes, int elem)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
     for (unsigned i = 0; i < lanes; ++i) {
-        const uint64_t x = lane(a, i, eb), y = lane(b, i, eb);
+        const uint64_t x = lane(a, i, eb);
+        const uint64_t y = elem >= 0 ? lane(b, (unsigned)elem, eb) : lane(b, i, eb);
         uint64_t r = x * y;
         if (op == 1)
             r += lane(old, i, eb);
@@ -195,7 +196,7 @@ void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
 void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                       uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi,
                       unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
-                      unsigned src_off)
+                      unsigned src_off, int elem)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
     const bool sgn = op == 0 || op == 2 || op == 4;
@@ -203,7 +204,8 @@ void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64
     const bool sub = op >= 4;
     for (unsigned i = 0; i < lanes; ++i) {
         const unsigned si = src_off + i;
-        const uint64_t ax = lane(a, si, src_eb), bx = lane(b, si, src_eb);
+        const uint64_t ax = lane(a, si, src_eb);
+        const uint64_t bx = elem >= 0 ? lane(b, (unsigned)elem, src_eb) : lane(b, si, src_eb);
         uint64_t r = sgn ? (uint64_t)(sext(ax, src_eb) * sext(bx, src_eb))
                          : (uint64_t)(ax * bx);
         if (acc) {

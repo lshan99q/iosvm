@@ -3306,30 +3306,32 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             op(2).kind != OperandKind::kVec)
             return false;
         const unsigned eb = vec_elem_size(op(0).vas), lanes = insn.access_count;
+        const int elem = (op(2).kind == OperandKind::kVec && op(2).vec_index >= 0) ? op(2).vec_index : -1;
         Function *f = declFn(r, "xlt_vec_mul", r.B.getVoidTy(),
-            {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
+            {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec), getVhi(r, op(1).vec),
                            getVlo(r, op(2).vec), getVhi(r, op(2).vec), getVlo(r, op(0).vec),
-                           getVhi(r, op(0).vec), c32(r, eb), c32(r, lanes)});
+                           getVhi(r, op(0).vec), c32(r, eb), c32(r, lanes), c32(r, static_cast<unsigned>(elem))});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
     case Opcode::kVecMulWide: {
         const unsigned deb = vec_elem_size(op(0).vas), seb = vec_elem_size(op(1).vas);
         const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        const int elem = (op(2).kind == OperandKind::kVec && op(2).vec_index >= 0) ? op(2).vec_index : -1;
         Function *f = declFn(r, "xlt_vec_mul_wide", r.B.getVoidTy(),
-            {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
+            {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
         Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec), getVhi(r, op(1).vec),
                            getVlo(r, op(2).vec), getVhi(r, op(2).vec), getVlo(r, op(0).vec),
-                           getVhi(r, op(0).vec), c32(r, deb), c32(r, seb), c32(r, lanes), c32(r, 0), c32(r, so)});
+                           getVhi(r, op(0).vec), c32(r, deb), c32(r, seb), c32(r, lanes), c32(r, 0), c32(r, so), c32(r, static_cast<unsigned>(elem))});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
