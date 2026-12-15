@@ -156,7 +156,7 @@ uint64_t max_pack_bytes()
         if (mb > 0)
             return mb * 1024ULL * 1024ULL;
     }
-    return 512ULL * 1024ULL * 1024ULL; /* 512 MiB soft cap */
+    return 2048ULL * 1024ULL * 1024ULL; /* 2 GiB soft cap */
 }
 
 } // namespace
