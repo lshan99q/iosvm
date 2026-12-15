@@ -1357,8 +1357,18 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             (regs_trace_env != nullptr && regs_trace_env[0] != '\0') ||
             (insn_off_env != nullptr && insn_off_env[0] != '\0') ||
             (insn_link_env != nullptr && insn_link_env[0] != '\0');
+        /* Dump channels (M1.30): the stop-dump / dump-at / dump-va-at hooks run in the
+         * dispatcher at block boundaries.  Chaining would musttail straight into the next
+         * block and skip that hook (and the dump pc split would be invisible), so disable
+         * chaining while any such channel is armed. */
+        bool dump_armed = false;
+        for (const char *knob : {"XLT_STOP_DUMP_PC", "XLT_DUMP_AT_PC", "XLT_DUMP_VA_AT"}) {
+            const char *v = std::getenv(knob);
+            if (v != nullptr && v[0] != '\0')
+                dump_armed = true;
+        }
         const bool chain_enabled =
-            raw_chain_budget > 0 && !has_stop_pc && !trace_window_armed &&
+            raw_chain_budget > 0 && !has_stop_pc && !trace_window_armed && !dump_armed &&
             after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
             !sampling_pc_enabled;
         const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
@@ -1508,6 +1518,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 patch_edge = nullptr;
                 continue;
             }
+            /* M1.30: stop-dump / dump-at / dump-va-at hooks must run on this (the main,
+             * chained) dispatch loop too, not only on the plain loop below. */
+            impl_->p2->note_dump_pc(pc);
             if (has_stop_before && pc == stop_before_pc) {
                 dump_gprs("STOP-BEFORE", pc, impl_->last_pc, regs);
                 regs->pc = pc;
