@@ -531,7 +531,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         opts.stop_split_pc == ~static_cast<uint64_t>(0) &&
         opts.regs_split_lo == ~static_cast<uint64_t>(0) &&
         opts.regs_split_hi == ~static_cast<uint64_t>(0) &&
-        opts.dump_split_pc == ~static_cast<uint64_t>(0);
+        opts.dump_split_pc == ~static_cast<uint64_t>(0) &&
+        std::getenv("XLT_CALL_TRACE") == nullptr;
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;

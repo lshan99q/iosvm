@@ -371,15 +371,21 @@ struct ForceRet {
 
 /* Runtime VA of a kernelcache link/file address, given the kernel entry VA.  The link
  * space is 0xfffffe0007004000 + file, the entry link is 0xfffffe000951c000, so
- * runtime = entry + file - 0x2518000. */
+ * runtime = entry + file - 0x2518000.
+ *
+ * The two spaces overlap numerically, so the split must use the link base, not a round
+ * number: kernelcache file offsets stay below the guest image size (~43 MiB), while every
+ * kernel link VA starts at __TEXT (0x7004000).  Values in [0x7004000, 0x10000000) are
+ * *link* VAs (e.g. the rsa_sig body at link 0x8c623e0); classifying them as file offsets
+ * moved every such debug window 0x7004000 too far, so XLT_CALL_TRACE never armed. */
 inline uint64_t force_ret_va(uint64_t pc, uint64_t kernel_anchor)
 {
     if (kernel_anchor == 0)
         return pc;
     if (pc >= 0xffff000000000000ull)
         return pc; /* already a runtime VA */
-    if (pc >= 0x10000000ull)
-        return kernel_anchor + pc - 0x951c000ull; /* low link VA */
+    if (pc >= 0x7004000ull)
+        return kernel_anchor + pc - 0x951c000ull; /* kernel link VA */
     return kernel_anchor + pc - 0x2518000ull;     /* kernelcache file offset */
 }
 
@@ -639,10 +645,18 @@ struct P2Engine::Impl {
     bool call_trace_on_ = false;
     uint64_t call_trace_lo_ = 0;
     uint64_t call_trace_hi_ = 0;
-    bool call_trace_armed_ = false;
-    uint64_t call_trace_site_ = 0;
-    uint64_t call_trace_tgt_ = 0;
-    uint64_t call_trace_ret_ = 0;
+    /* Pending traced calls, innermost last.  One slot is not enough: a traced bl that calls
+     * another traced function must print the inner return first and still remember the outer
+     * one afterwards (real kernel code nests).  Tracing is diagnostic, so overflow drops the
+     * oldest pending entry instead of growing without bound. */
+    struct PendingCall {
+        uint64_t site = 0;
+        uint64_t tgt = 0;
+        uint64_t ret = 0;
+    };
+    static constexpr unsigned kPendingCallSlots = 16;
+    PendingCall pending_calls_[kPendingCallSlots];
+    unsigned pending_call_count_ = 0;
     bool in_call_trace_window(uint64_t pc) const
     {
         if (!call_trace_on_ || call_trace_hi_ <= call_trace_lo_)
@@ -661,29 +675,39 @@ struct P2Engine::Impl {
     {
         if (!in_call_trace_window(cur_pc))
             return;
-        call_trace_armed_ = true;
-        call_trace_site_ = cur_pc;
-        call_trace_tgt_ = target;
-        call_trace_ret_ = cur_pc + 4;
+        if (pending_call_count_ == kPendingCallSlots) {
+            std::memmove(pending_calls_, pending_calls_ + 1,
+                         sizeof(PendingCall) * (kPendingCallSlots - 1));
+            --pending_call_count_;
+        }
+        PendingCall &p = pending_calls_[pending_call_count_++];
+        p.site = cur_pc;
+        p.tgt = target;
+        p.ret = cur_pc + 4;
         if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
-            std::fprintf(stderr, "XLTC-ARM pc=0x%llx\n", (unsigned long long)cur_pc);
+            std::fprintf(stderr, "XLTC-ARM pc=0x%llx depth=%u\n", (unsigned long long)cur_pc,
+                         pending_call_count_);
     }
     void call_trace_check(uint64_t pc)
     {
         if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
-            std::fprintf(stderr, "XLTC-CHK pc=0x%llx armed=%d ret=0x%llx\n",
-                         (unsigned long long)pc, (int)call_trace_armed_,
-                         (unsigned long long)call_trace_ret_);
-        if (!call_trace_armed_ || pc != call_trace_ret_)
-            return;
-        call_trace_armed_ = false;
-        if (regs == nullptr)
-            return;
-        const uint32_t w0 = (uint32_t)regs->x[0];
-        std::fprintf(stderr, "XLTC pc=0x%llx tgt=0x%llx ret=0x%llx x0=0x%llx w0=0x%08x%s\n",
-                     (unsigned long long)call_trace_site_, (unsigned long long)call_trace_tgt_,
-                     (unsigned long long)call_trace_ret_, (unsigned long long)regs->x[0], w0,
-                     ((int32_t)w0 < 0) ? " FAIL" : "");
+            std::fprintf(stderr, "XLTC-CHK pc=0x%llx pending=%u\n", (unsigned long long)pc,
+                         pending_call_count_);
+        /* Pop every pending call whose return point this is (nested returns can coincide).
+         * The block is entered at the return address before its first instruction runs, so
+         * x0 still holds the callee's result. */
+        while (pending_call_count_ > 0 &&
+               pending_calls_[pending_call_count_ - 1].ret == pc) {
+            const PendingCall p = pending_calls_[--pending_call_count_];
+            if (regs == nullptr)
+                continue;
+            const uint32_t w0 = (uint32_t)regs->x[0];
+            std::fprintf(stderr,
+                         "XLTC pc=0x%llx tgt=0x%llx ret=0x%llx x0=0x%llx w0=0x%08x%s\n",
+                         (unsigned long long)p.site, (unsigned long long)p.tgt,
+                         (unsigned long long)p.ret, (unsigned long long)regs->x[0], w0,
+                         ((int32_t)w0 < 0) ? " FAIL" : "");
+        }
     }
     uint64_t rndr_next() const
     {
@@ -6087,6 +6111,14 @@ void P2Engine::make_current()
 {
     /* M1.6: the slot is thread-local, so this binds only the calling thread's slice. */
     g_engine = this;
+    /* The host knows the image's LC_UNIXTHREAD entry, so the kernel anchor does not have to
+     * wait for the entry pattern (or a VBAR write) to be executed.  Without this a JIT-only
+     * run -- one that never passes through the interpreter -- has kernel_anchor_ == 0 and
+     * every link/file debug window fails to resolve (0 XLTC / 0 XR lines). */
+    if (impl_->kernel_anchor_ == 0 && impl_->host != nullptr &&
+        impl_->host->kernel_entry_pc != 0) {
+        impl_->set_kernel_anchor(impl_->host->kernel_entry_pc);
+    }
     /* A slice always starts with its own TLB epoch published, so a block that was linked
      * against the shared JitTlbState cannot hit an entry filled by another vCPU. */
     impl_->publish_tlb_epoch();
