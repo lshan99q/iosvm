@@ -3572,6 +3572,29 @@ struct P2Engine::Impl {
         return true;
     }
 
+    /* M1.32aa: XLT_REGS_TRACE_STR=1 — extend an XR line with the guest string at x0
+     * (up to 128 bytes, NUL-terminated, printable-ASCII or '.').  The panic entry points
+     * carry the reason/fmt pointer in x0, so this captures the message at the trace window. */
+    void print_regs_trace_str(CpuRegs *regs)
+    {
+        const char *e = std::getenv("XLT_REGS_TRACE_STR");
+        if (e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0)
+            return;
+        char buf[129];
+        unsigned n = 0;
+        for (; n < 128; ++n) {
+            uint8_t c = 0;
+            if (!read_guest_bytes(regs->x[0] + n, &c, 1))
+                break;
+            if (c == 0)
+                break;
+            buf[n] = (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '.';
+        }
+        buf[n] = '\0';
+        std::fprintf(stderr, "XRS x0=%016llx n=%u str=\"%s\"\n",
+                     static_cast<unsigned long long>(regs->x[0]), n, buf);
+    }
+
     /* M1.22: the stop-dump's pointers are guest VAs (e.g. the KAT's key/tag buffers), so
      * the bytes must come from read_guest_bytes (VA -> PA walk), never host->read_mem (PA). */
     void print_stop_dump(CpuRegs *r)
@@ -6005,6 +6028,7 @@ struct P2Engine::Impl {
         }
         if (in_regs_trace(cur_pc)) {
             print_regs_trace(regs, cur_pc, word);
+            print_regs_trace_str(regs);
         }
         if (kernel_anchor_ == 0 && host != nullptr && host->kernel_entry_pc != 0) {
             /* The host knows the image's entry (LC_UNIXTHREAD) exactly; the
@@ -6023,7 +6047,11 @@ struct P2Engine::Impl {
         {
             static const bool last_pcs_on = [] {
                 const char *e = std::getenv("XLT_LAST_PCS");
-                return e != nullptr && e[0] != '\0';
+                if (e != nullptr && e[0] != '\0')
+                    return true;
+                /* M1.32aa: vCPU forensics dumps the last PCs, so it arms the same ring. */
+                const char *f = std::getenv("XLT_VCPU_FORENSICS");
+                return f != nullptr && f[0] != '\0';
             }();
             static const bool last_pcs_after_set = [] {
                 const char *e = std::getenv("XLT_LAST_PCS_AFTER_OFF");
@@ -6414,6 +6442,11 @@ bool P2Engine::sysreg_read(uint32_t reg, uint64_t *value) const
 bool P2Engine::sysreg_write(uint32_t reg, uint64_t value)
 {
     return impl_->sysreg_write(reg, value);
+}
+
+bool P2Engine::read_guest_bytes(uint64_t va, uint8_t *buf, unsigned n)
+{
+    return impl_->read_guest_bytes(va, buf, n);
 }
 
 bool P2Engine::pstate_write(uint32_t pstate, uint64_t immediate)

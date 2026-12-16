@@ -72,7 +72,11 @@ bool last_pcs_on()
 {
     static const bool on = [] {
         const char *e = std::getenv("XLT_LAST_PCS");
-        return e != nullptr && e[0] != '\0';
+        if (e != nullptr && e[0] != '\0')
+            return true;
+        /* M1.32aa: vCPU forensics dumps the last PCs, so it arms the same ring. */
+        const char *f = std::getenv("XLT_VCPU_FORENSICS");
+        return f != nullptr && f[0] != '\0';
     }();
     return on;
 }

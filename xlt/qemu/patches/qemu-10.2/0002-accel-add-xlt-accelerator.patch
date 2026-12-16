@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..b06b5d4
+index 0000000..7435a85
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2134 @@
+@@ -0,0 +1,2408 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -58,6 +58,7 @@ index 0000000..b06b5d4
 +#include "system/xlt.h"
 +
 +extern void xlt_last_pcs_dump(void);
++extern void xlt_last_pcs_dump_vcpu(unsigned vcpu, unsigned last_n);
 +extern void xlt_last_pcs_set_vcpu(unsigned vcpu);
 +#include "system/cpus.h"
 +#include "system/memory.h"
@@ -129,6 +130,14 @@ index 0000000..b06b5d4
 +    bool engine_failed;
 +    bool need_reset;
 +    bool boot_logged;
++    bool slice_logged;          /* M1.32j: first slice return rc/reason logged (vCPU1) */
++
++    /* M1.32aa: the shared kernel anchor last applied to this vCPU's engine, and the
++     * one-shot vCPU forensics state (XLT_VCPU_FORENSICS). */
++    uint64_t anchor_applied;
++    bool forensics_init;
++    bool forensics_enabled;
++    bool forensics_done;
 +
 +    /* Per-vCPU instruction budget handed to one engine slice.  Threads share the engine
 +     * lock, so the SEP is given a short budget: a long AP slice that is already running must
@@ -191,6 +200,10 @@ index 0000000..b06b5d4
 +
 +    bool started;
 +    bool shutdown;
++    /* M1.32aa: kernel entry pc (host anchor) published by the boot engine and applied to
++     * every per-vCPU engine, so force_ret_va / XR / STORE_TRACE / LAST_PCS windows keyed by
++     * kernelcache link addresses also work on secondary vCPUs (vCPU1, SEP, ...). */
++    uint64_t kernel_entry_pc;
 +    bool sep_exec;
 +    bool sep_logged;
 +    bool psci_on_warned;
@@ -925,11 +938,12 @@ index 0000000..b06b5d4
 +        }
 +        tvc = &s->vcpu[tcs->cpu_index];
 +        /*
-+         * M1.16: a start-powered-off CPU is realized with halted=1 and, since M1.5h,
-+         * powered_on=1 from the first reset; it is still the firmware's CPU_ON that brings
-+         * it to its entry point.  Only a CPU that is already executing counts as ALREADY_ON.
++         * M1.32g: match the TCG path (arm-powerctl.c arm_set_cpu_on): a CPU is ALREADY_ON
++         * when its ARMCPU power_state is PSCI_ON, whether it is executing or halted in WFI.
++         * A start-powered-off CPU is PSCI_OFF until CPU_ON makes it PSCI_ON (arm_cpu_reset_hold),
++         * and CPU_OFF sets it back to PSCI_OFF.
 +         */
-+        if (tvc->powered_on && !tcs->halted) {
++        if (ARM_CPU(tcs)->power_state == PSCI_ON) {
 +            ret = PSCI_RET_ALREADY_ON;
 +            break;
 +        }
@@ -955,10 +969,10 @@ index 0000000..b06b5d4
 +    case PSCI_0_2_FN64_AFFINITY_INFO: {
 +        uint64_t target_id = regs->x[1];
 +        CPUState *it, *found = NULL;
-+        long state = 1; /* OFF */
 +
 +        if (regs->x[2] != 0) {
-+            ret = PSCI_RET_INVALID_PARAMS;
++            /* TCG psci.c: everything above affinity level 0 is always on. */
++            ret = 0;
 +            break;
 +        }
 +        CPU_FOREACH(it) {
@@ -971,10 +985,9 @@ index 0000000..b06b5d4
 +            ret = PSCI_RET_INVALID_PARAMS;
 +            break;
 +        }
-+        if (found->cpu_index == 0 || s->vcpu[found->cpu_index].powered_on) {
-+            state = 0; /* ON */
-+        }
-+        ret = (uint64_t)state;
++        /* TCG psci.c returns ARMCPU->power_state: PSCI_ON starts as 0 (CPU0 and any
++         * CPU not created start-powered-off), PSCI_OFF after CPU_OFF. */
++        ret = (uint64_t)ARM_CPU(found)->power_state;
 +        break;
 +    }
 +    case PSCI_0_2_FN_MIGRATE_INFO_TYPE:
@@ -1010,10 +1023,16 @@ index 0000000..b06b5d4
 +{
 +    XltVcpuState *vc = opaque;
 +
-+
 +    if (imm == 0) {
-+        /* PSCI conduit for vresearch101. */
++        /* PSCI conduit for vresearch101.  The engine calls this from inside a slice, i.e.
++         * with the BQL released.  QEMU's TCG PSCI path (arm_set_cpu_on in arm-powerctl.c)
++         * asserts bql_locked(): power_state/CPUState updates, qemu_cpu_kick() and
++         * qemu_system_shutdown_request() are serialized by the BQL. */
++        bool took;
++
++        xlt_bql_lock_if_needed(&took);
 +        xlt_do_psci(vc, regs);
++        xlt_bql_unlock_if_needed(took);
 +        return;
 +    }
 +    info_report("xlt: unhandled HVC #%u (x0=0x%" PRIx64 ")", imm, regs->x[0]);
@@ -1258,6 +1277,206 @@ index 0000000..b06b5d4
 +    xlt_engine_set_irq_level(vc->engine, 1, vc->fiq_level ? 1 : 0);
 +}
 +
++/*
++ * M1.32aa: kernel-anchor propagation across per-vCPU engines.
++ *
++ * CPU0's engine resolves the KASLR anchor (host kernel entry or the in-guest entry pattern /
++ * VBAR); every other vCPU runs in its own xlt_engine instance, whose kernel_anchor_ starts
++ * at zero.  Without propagation, force_ret_va() leaves a link-space trace window unnormalised
++ * on vCPU1, so XLT_REGS_TRACE / XLT_STORE_TRACE / LAST_PCS_AFTER_OFF never match its XNU
++ * execution even though the same window fires on CPU0.  The anchor is published under the
++ * engine lock after every slice, and applied to each engine before its next slice (and at
++ * engine creation / reset).  XLT_KERNEL_ENTRY_PC=<runtime VA> seeds it explicitly.
++ */
++static uint64_t xlt_kernel_anchor_shared(XltAccelState *s)
++{
++    uint64_t a = qatomic_read(&s->kernel_entry_pc);
++
++    if (a == 0) {
++        const char *e = getenv("XLT_KERNEL_ENTRY_PC");
++
++        if (e != NULL && *e) {
++            uint64_t v = g_ascii_strtoull(e, NULL, 0);
++            if (v >= 0xfffffe0000000000ULL) {
++                qatomic_set(&s->kernel_entry_pc, v);
++                a = v;
++            }
++        }
++    }
++    return a;
++}
++
++/* Called with vc->engine_lock held (or while the engine is not running). */
++static void xlt_apply_anchor(XltVcpuState *vc)
++{
++    XltAccelState *s = xlt_state();
++    uint64_t a;
++
++    if (s == NULL || vc->engine == NULL) {
++        return;
++    }
++    a = xlt_kernel_anchor_shared(s);
++    if (a != 0 && vc->anchor_applied != a) {
++        xlt_engine_set_kernel_entry(vc->engine, a);
++        vc->anchor_applied = a;
++        if (xlt_debug_level() || getenv("XLT_TRACE_ANCHOR")) {
++            fprintf(stderr, "xlt-anchor: vCPU %u kernel anchor 0x%016" PRIx64 " applied\n",
++                    vc->index, a);
++        }
++    }
++}
++
++/* Called with vc->engine_lock held, after a slice: publish the engine's resolved anchor. */
++static void xlt_publish_anchor(XltVcpuState *vc)
++{
++    XltAccelState *s = xlt_state();
++    uint64_t a;
++
++    if (s == NULL || vc->engine == NULL) {
++        return;
++    }
++    a = xlt_engine_kernel_anchor(vc->engine);
++    if (a != 0 && qatomic_read(&s->kernel_entry_pc) == 0) {
++        qatomic_set(&s->kernel_entry_pc, a);
++        if (xlt_debug_level() || getenv("XLT_TRACE_ANCHOR")) {
++            fprintf(stderr, "xlt-anchor: vCPU %u published kernel anchor 0x%016" PRIx64 "\n",
++                    vc->index, a);
++        }
++    }
++}
++
++/* M1.32aa: post-slice forensics for secondary vCPUs (XLT_VCPU_FORENSICS).  The vCPU1 early
++ * panic prints through XNU's console from a separate engine, so the accel must observe its
++ * own architectural state: on the first exception (ESR_EL1 becomes non-zero) or the first
++ * WFE slice return (reason=4) it snapshots GPRs + ELR/SPSR/ESR/FAR + the string at x0.
++ * The snapshot is read under the engine lock (the engine is quiescent between slices); the
++ * printing happens after the BQL is re-taken. */
++struct XltForensic {
++    xlt_cpu_regs regs;
++    uint64_t elr, spsr, esr, far;
++    uint64_t vbar, sctlr, ttbr0, ttbr1, tcr;
++    char str[257];
++    unsigned str_len;
++    bool str_ok;
++    char why[24];
++};
++
++static bool xlt_forensics_selected(XltVcpuState *vc)
++{
++    const char *e;
++    gchar **parts;
++    char **p;
++
++    if (vc->forensics_init) {
++        return vc->forensics_enabled;
++    }
++    vc->forensics_init = true;
++    e = getenv("XLT_VCPU_FORENSICS");
++    if (e == NULL || *e == '\0') {
++        return false;
++    }
++    /* "all"/"on": every non-boot vCPU (SEP included); otherwise a comma-separated list of
++     * vCPU indices, e.g. XLT_VCPU_FORENSICS=1 (vCPU1, the CPU_ON target) or =1,2. */
++    if (!g_ascii_strcasecmp(e, "all") || !g_ascii_strcasecmp(e, "on")) {
++        vc->forensics_enabled = vc->index != 0;
++        return vc->forensics_enabled;
++    }
++    parts = g_strsplit(e, ",", -1);
++    for (p = parts; p != NULL && *p != NULL; p++) {
++        if (*p[0] != '\0' &&
++            g_ascii_strtoull(*p, NULL, 0) == (unsigned long long)vc->index) {
++            vc->forensics_enabled = true;
++            break;
++        }
++    }
++    g_strfreev(parts);
++    return vc->forensics_enabled;
++}
++
++/* Called with vc->engine_lock held right after a successful slice. */
++static bool xlt_forensics_capture(XltVcpuState *vc, int reason, struct XltForensic *f)
++{
++    uint64_t esr = 0;
++    uint64_t regs_to_read[8] = { 0xc290, 0xc201, 0xc200, 0xc300,
++                                 0xc600, 0xc080, 0xc100, 0xc101 };
++    uint64_t *dsts[8];
++    unsigned i;
++    unsigned n;
++
++    if (vc->forensics_done || !xlt_forensics_selected(vc) || vc->engine == NULL) {
++        return false;
++    }
++    xlt_engine_read_sysreg(vc->engine, 0xc290, &esr);
++    memset(f, 0, sizeof(*f));
++    if (reason == 4) {
++        strcpy(f->why, "reason4-wfe");
++    } else if (esr != 0) {
++        strcpy(f->why, "first-exception");
++    } else {
++        return false;
++    }
++    vc->forensics_done = true;
++    f->regs = vc->regs;
++    f->esr = esr;
++    dsts[0] = &f->esr;
++    dsts[1] = &f->elr;
++    dsts[2] = &f->spsr;
++    dsts[3] = &f->far;
++    dsts[4] = &f->vbar;
++    dsts[5] = &f->sctlr;
++    dsts[6] = &f->ttbr0;
++    dsts[7] = &f->ttbr1;
++    for (i = 1; i < 8; i++) {
++        xlt_engine_read_sysreg(vc->engine, (uint32_t)regs_to_read[i], dsts[i]);
++    }
++    xlt_engine_read_sysreg(vc->engine, 0xc102, &f->tcr);
++    /* x0 as a guest string, at most 256 bytes, one byte at a time so a page boundary does
++     * not discard the readable prefix.  xlt_engine_read_guest walks the vCPU's page tables. */
++    for (n = 0; n < 256; n++) {
++        uint8_t c = 0;
++
++        if (!xlt_engine_read_guest(vc->engine, f->regs.x[0] + n, &c, 1)) {
++            break;
++        }
++        if (c == 0) {
++            break;
++        }
++        f->str[n] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++    }
++    f->str[n] = '\0';
++    f->str_len = n;
++    f->str_ok = n >= 2;
++    return true;
++}
++
++static void xlt_forensics_print(XltVcpuState *vc, const struct XltForensic *f)
++{
++    const xlt_cpu_regs *r = &f->regs;
++    unsigned i;
++
++    fprintf(stderr, "xlt-forensics: vCPU %u trigger=%s pc=0x%016" PRIx64
++            " sp=0x%016" PRIx64 " nzcv=0x%x\n",
++            vc->index, f->why, r->pc, r->sp, (r->nzcv >> 28) & 0xf);
++    for (i = 0; i < 28; i += 4) {
++        fprintf(stderr, "xlt-forensics:   x%u=0x%016" PRIx64 " x%u=0x%016" PRIx64
++                " x%u=0x%016" PRIx64 " x%u=0x%016" PRIx64 "\n",
++                i, r->x[i], i + 1, r->x[i + 1], i + 2, r->x[i + 2], i + 3, r->x[i + 3]);
++    }
++    fprintf(stderr, "xlt-forensics:   x28=0x%016" PRIx64 " x29=0x%016" PRIx64
++            " x30=0x%016" PRIx64 "\n", r->x[28], r->x[29], r->x[30]);
++    fprintf(stderr, "xlt-forensics:   ELR_EL1=0x%016" PRIx64 " SPSR_EL1=0x%016" PRIx64
++            " ESR_EL1=0x%016" PRIx64 " FAR_EL1=0x%016" PRIx64 "\n",
++            f->elr, f->spsr, f->esr, f->far);
++    fprintf(stderr, "xlt-forensics:   VBAR_EL1=0x%016" PRIx64 " SCTLR_EL1=0x%016" PRIx64
++            " TTBR0_EL1=0x%016" PRIx64 " TTBR1_EL1=0x%016" PRIx64
++            " TCR_EL1=0x%016" PRIx64 "\n",
++            f->vbar, f->sctlr, f->ttbr0, f->ttbr1, f->tcr);
++    fprintf(stderr, "xlt-forensics:   x0=0x%016" PRIx64 " guest string ok=%d len=%u: \"%s\"\n",
++            r->x[0], f->str_ok ? 1 : 0, f->str_len, f->str);
++    fflush(stderr);
++    xlt_last_pcs_dump_vcpu(vc->index, 64);
++}
++
 +static bool xlt_ensure_engine(XltVcpuState *vc, Error **errp)
 +{
 +    XltAccelState *s = xlt_state();
@@ -1442,6 +1661,7 @@ index 0000000..b06b5d4
 +        return false;
 +    }
 +    xlt_apply_lines(vc);
++    xlt_apply_anchor(vc);
 +    qemu_rec_mutex_unlock(&vc->engine_lock);
 +    if (getenv("XLT_QEMU_DEBUG")) {
 +        info_report("xlt: vCPU %u ensure: engine ready, reacquiring BQL", vc->index);
@@ -1570,6 +1790,8 @@ index 0000000..b06b5d4
 +    char errbuf[512];
 +    int reason = 0;
 +    int rc;
++    bool forensic_hit = false;
++    struct XltForensic forensic;
 +
 +    if (s->shutdown) {
 +        /* PSCI SYSTEM_OFF/RESET already scheduled this guest's exit; do not run the engine
@@ -1621,19 +1843,48 @@ index 0000000..b06b5d4
 +            return;
 +        }
 +        xlt_apply_lines(vc);
++        xlt_apply_anchor(vc);
 +        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (had_bql) {
 +            bql_lock();
 +        }
-+        xlt_load_regs(vc);
 +        if (vc->pending_start) {
++            uint64_t entry = vc->start_entry;
++            uint64_t context = vc->start_context;
++
++            /*
++             * M1.32j (D4): TCG's CPU_ON resets the target CPU in the target's own context
++             * (arm-powerctl.c arm_set_cpu_on_async_work -> cpu_reset) before resuming it.
++             * Mirror that here so a second CPU_ON (after CPU_OFF) does not carry the
++             * previous x1..x30 / SP_EL0/1 / cpregs (timers, etc.) in the QEMU env.
++             * cpu_reset() runs the accel's reset_hold hook (xlt_cpu_reset_hold), which
++             * clears pending_start and sets need_reset again; re-apply the entry/context
++             * and keep the engine reset that already happened above.  SCTLR_EL1 reset value
++             * and CPACR_EL1.FPEN still live inside the engine (engine-side D2/D4).
++             */
++            cpu_reset(cs);
++            vc->need_reset = false;
 +            vc->pending_start = false;
-+            vc->regs.pc = vc->start_entry;
-+            vc->regs.x[0] = vc->start_context;
-+            cpu_env(cs)->pc = vc->start_entry;
-+            cpu_env(cs)->xregs[0] = vc->start_context;
++            xlt_load_regs(vc);
++            vc->regs.pc = entry;
++            vc->regs.x[0] = context;
++            cpu_env(cs)->pc = entry;
++            cpu_env(cs)->xregs[0] = context;
++            ARM_CPU(cs)->power_state = PSCI_ON;
++            /*
++             * M1.32g: PSCI CPU_ON wakes this thread with qemu_cpu_kick(), whose
++             * kick_vcpu_thread hook sets cs->exit_request.  qemu_process_cpu_events() clears
++             * exit_request *before* it waits for the kick, so the flag is still set here; the
++             * loop below would break before executing a single slice, log "first slice done"
++             * with pc still at the entry point, and only run on the next thread-loop
++             * iteration.  Consume the wake-up kick here so the first slice really runs.
++             */
++            qatomic_set(&cs->exit_request, false);
++            vc->line_valid = false;
++        } else {
++            xlt_load_regs(vc);
++            vc->line_valid = false;
 +        }
-+        vc->line_valid = false;
 +    }
 +
 +    s->started = true;
@@ -1663,10 +1914,16 @@ index 0000000..b06b5d4
 +            lock1 = qemu_clock_get_ns(QEMU_CLOCK_HOST);
 +        }
 +        xlt_apply_lines(vc);
++        xlt_apply_anchor(vc);
 +        /* M1.27: the LAST_PCS ring is per vCPU; select ours before the slice. */
-+    xlt_last_pcs_set_vcpu(vc->index);
-+    rc = xlt_engine_run_vcpu(vc->engine, 0, vc->slice_budget, &reason, errbuf,
++        xlt_last_pcs_set_vcpu(vc->index);
++        forensic_hit = false;
++        rc = xlt_engine_run_vcpu(vc->engine, 0, vc->slice_budget, &reason, errbuf,
 +                                 sizeof(errbuf));
++        xlt_publish_anchor(vc);
++        if (rc == 0) {
++            forensic_hit = xlt_forensics_capture(vc, reason, &forensic);
++        }
 +        qemu_rec_mutex_unlock(&vc->engine_lock);
 +        if (stats) {
 +            int64_t done = qemu_clock_get_ns(QEMU_CLOCK_HOST);
@@ -1693,11 +1950,27 @@ index 0000000..b06b5d4
 +         */
 +        g_thread_yield();
 +        bql_lock();
++        if (forensic_hit) {
++            xlt_forensics_print(vc, &forensic);
++        }
 +        if (getenv("XLT_QEMU_DEBUG") != NULL) {
 +            fprintf(stderr, "xlt-debug: vCPU %u slice rc=%d reason=%d pc=0x%" PRIx64
 +                    " pstate=0x%x x0=0x%" PRIx64 " disp=%" PRIu64 "\n",
 +                    vc->index, rc, reason, vc->regs.pc, cpu_env(cs)->pstate,
 +                    vc->regs.x[0], xlt_engine_dispatches(vc->engine));
++        }
++        /*
++         * M1.32j: log the first slice return of vCPU1 (the AP brought up by PSCI CPU_ON)
++         * unconditionally -- the "first slice done" line only fires when the whole
++         * xlt_cpu_exec exits and does not carry rc/reason.  Needs XLT_QEMU_DEBUG only for the
++         * other vCPUs, which already have the per-slice debug line above.
++         */
++        if (!vc->slice_logged &&
++            (vc->index == 1 || getenv("XLT_QEMU_DEBUG") != NULL)) {
++            vc->slice_logged = true;
++            info_report("xlt: vCPU %u first slice return (rc=%d reason=%d pc=0x%" PRIx64
++                        " pstate=0x%x)", vc->index, rc, reason, vc->regs.pc,
++                        cpu_env(cs)->pstate);
 +        }
 +        if (rc != 0) {
 +            error_report("xlt: vCPU %u engine error: %s", vc->index,
@@ -2013,6 +2286,7 @@ index 0000000..b06b5d4
 +    vc->irq_level = 0;
 +    vc->fiq_level = 0;
 +    vc->boot_logged = false;
++    vc->slice_logged = false;
 +}
 +
 +/* ------------------------------------------------------------------------------------ */

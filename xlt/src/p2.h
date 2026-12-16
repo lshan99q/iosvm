@@ -290,6 +290,8 @@ class P2Engine
     bool sysreg_trap_check(uint32_t reg, int is_write, uint64_t pc);
     bool sysreg_read(uint32_t reg, uint64_t *value) const;
     bool sysreg_write(uint32_t reg, uint64_t value);
+    /* M1.32aa: guest memory read through the engine's own VA -> PA walk (host diagnostics). */
+    bool read_guest_bytes(uint64_t va, uint8_t *buf, unsigned n);
     bool pstate_write(uint32_t pstate, uint64_t immediate);
     void sp_write(uint64_t value);
     void fpsr_or(uint32_t value);

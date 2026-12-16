@@ -318,6 +318,21 @@ extern "C" void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_p
     engine->lib->set_kernel_entry(entry_pc);
 }
 
+extern "C" int xlt_engine_read_sysreg(xlt_engine *engine, uint32_t reg, uint64_t *value)
+{
+    if (engine == nullptr || engine->lib == nullptr || value == nullptr)
+        return 0;
+    return engine->lib->sysreg_read(0, reg, value) ? 1 : 0;
+}
+
+extern "C" int xlt_engine_read_guest(xlt_engine *engine, uint64_t va, uint8_t *buf,
+                                     uint32_t len)
+{
+    if (engine == nullptr || engine->lib == nullptr || (buf == nullptr && len != 0))
+        return 0;
+    return engine->lib->read_guest_bytes(0, va, buf, len) ? 1 : 0;
+}
+
 extern "C" void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n)
 {
     if (engine == nullptr || engine->lib == nullptr || regs == nullptr || n != XLT_ID_REG_COUNT)

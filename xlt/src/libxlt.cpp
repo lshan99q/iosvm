@@ -63,6 +63,27 @@ extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
     g_last_pcs_vcpu = vcpu;
 }
 
+static void last_pcs_dump_range(int only_vcpu, unsigned limit)
+{
+    for (unsigned v = 0; v < kLastPcVcpus; ++v) {
+        if (only_vcpu >= 0 && static_cast<int>(v) != only_vcpu)
+            continue;
+        const unsigned head = g_last_pcs_head[v].load(std::memory_order_relaxed);
+        if (head == 0)
+            continue;
+        const unsigned total = head < kLastPcCount ? head : kLastPcCount;
+        const unsigned n = (limit != 0 && limit < total) ? limit : total;
+        std::fprintf(stderr, "xlt: LAST-PCS vcpu=%u %u entries (newest last%s):\n", v, n,
+                     n < total ? ", tail" : "");
+        for (unsigned k = 0; k < n; ++k) {
+            const unsigned i = (head - n + k) & (kLastPcCount - 1);
+            const LastPcEntry &e = g_last_pcs[v][i];
+            std::fprintf(stderr, "xlt:   vcpu=%u pc=%016llx w=%08x\n", v,
+                         static_cast<unsigned long long>(e.pc), e.word);
+        }
+    }
+}
+
 extern "C" void xlt_last_pcs_dump()
 {
     /* XLT_LAST_PCS_ONCE=1: the panic loop re-triggers thousands of times (each period-2
@@ -73,21 +94,12 @@ extern "C" void xlt_last_pcs_dump()
         return;
     const char *only = std::getenv("XLT_LAST_PCS_VCPU");
     const int only_vcpu = only != nullptr ? std::atoi(only) : -1;
-    for (unsigned v = 0; v < kLastPcVcpus; ++v) {
-        if (only_vcpu >= 0 && static_cast<int>(v) != only_vcpu)
-            continue;
-        const unsigned head = g_last_pcs_head[v].load(std::memory_order_relaxed);
-        if (head == 0)
-            continue;
-        const unsigned n = head < kLastPcCount ? head : kLastPcCount;
-        std::fprintf(stderr, "xlt: LAST-PCS vcpu=%u %u entries (newest last):\n", v, n);
-        for (unsigned k = 0; k < n; ++k) {
-            const unsigned i = (head - n + k) & (kLastPcCount - 1);
-            const LastPcEntry &e = g_last_pcs[v][i];
-            std::fprintf(stderr, "xlt:   vcpu=%u pc=%016llx w=%08x\n", v,
-                         static_cast<unsigned long long>(e.pc), e.word);
-        }
-    }
+    last_pcs_dump_range(only_vcpu, 0);
+}
+
+extern "C" void xlt_last_pcs_dump_vcpu(unsigned vcpu, unsigned last_n)
+{
+    last_pcs_dump_range(static_cast<int>(vcpu % kLastPcVcpus), last_n);
 }
 
 /* Async-signal-safe-ish flush for SIGINT/SIGTERM: the ring dump is best-effort. */
@@ -695,6 +707,9 @@ struct LibXlt::Impl {
     /* M1.27: host CPU-model identification registers (XLT_ID_* order). */
     uint64_t host_id_regs[16] = {};
     bool host_id_regs_valid = false;
+    /* M1.32aa: kernel entry kept here so a vCPU engine created later (CPU_ON, SEP) gets the
+     * same anchor instead of starting from the pc heuristic. */
+    uint64_t kernel_entry_pc = 0;
     std::unique_ptr<MmuCache> mmu_cache;
     bool run_started = false;
     bool jit_ready = false;
@@ -2467,6 +2482,8 @@ int LibXlt::reset_vcpu(std::size_t index)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
         vc.p2->set_slice_mode(true);
+        if (impl_->kernel_entry_pc != 0)
+            vc.p2->set_kernel_entry(impl_->kernel_entry_pc);
     }
     vc.p2->reset_for_cpu_on();
     vc.regs->halted = 0;
@@ -2629,6 +2646,7 @@ void LibXlt::set_kernel_entry(uint64_t pc)
     if (pc < 0xfffffe0000000000ull) {
         return;
     }
+    impl_->kernel_entry_pc = pc;
     for (auto &vc : impl_->vcpus) {
         if (vc->p2 != nullptr) {
             vc->p2->set_kernel_entry(pc);
@@ -2640,10 +2658,46 @@ uint64_t LibXlt::kernel_anchor() const
 {
     for (const auto &vc : impl_->vcpus) {
         if (vc->p2 != nullptr) {
-            return vc->p2->kernel_anchor();
+            const uint64_t a = vc->p2->kernel_anchor();
+            if (a != 0) {
+                return a;
+            }
         }
     }
     return 0;
+}
+
+bool LibXlt::sysreg_read(std::size_t vcpu, uint32_t reg, uint64_t *value) const
+{
+    if (vcpu >= impl_->vcpus.size() || impl_->vcpus[vcpu]->p2 == nullptr || value == nullptr)
+        return false;
+    return impl_->vcpus[vcpu]->p2->sysreg_read(reg, value);
+}
+
+bool LibXlt::read_guest_bytes(std::size_t vcpu, uint64_t va, uint8_t *buf, unsigned n) const
+{
+    if (vcpu >= impl_->vcpus.size() || impl_->vcpus[vcpu]->p2 == nullptr ||
+        (buf == nullptr && n != 0))
+        return false;
+    return impl_->vcpus[vcpu]->p2->read_guest_bytes(va, buf, n);
+}
+
+bool LibXlt::read_guest_cstring(std::size_t vcpu, uint64_t va, std::string *out,
+                                unsigned max) const
+{
+    if (out == nullptr || vcpu >= impl_->vcpus.size() || impl_->vcpus[vcpu]->p2 == nullptr)
+        return false;
+    out->clear();
+    const unsigned limit = max > 0 ? max : 256;
+    for (unsigned i = 0; i + 1 < limit; ++i) {
+        uint8_t c = 0;
+        if (!impl_->vcpus[vcpu]->p2->read_guest_bytes(va + i, &c, 1))
+            return false;
+        if (c == 0)
+            return true;
+        out->push_back(static_cast<char>(c));
+    }
+    return true;
 }
 
 const Stats &LibXlt::stats() const

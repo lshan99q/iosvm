@@ -246,6 +246,8 @@ enum SliceReason : int {
 extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word);
 extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu);
 extern "C" void xlt_last_pcs_dump();
+/* M1.32aa: dump only the newest `last_n` entries of one vCPU's ring (0 = all). */
+extern "C" void xlt_last_pcs_dump_vcpu(unsigned vcpu, unsigned last_n);
 extern "C" void xlt_last_pcs_flush();
 extern "C" void xlt_last_pcs_install_signal_flush();
 
@@ -287,6 +289,14 @@ class LibXlt
     /* M1.22: the kernel anchor (runtime VA of the image entry) the engine settled on, or 0
      * before it has seen a kernel pc.  Diagnostics only. */
     uint64_t kernel_anchor() const;
+    /* M1.32aa: host diagnostics on one vCPU engine.  sysreg_read returns the engine's
+     * architectural value for a CP-register key (e.g. 0xc201 ELR_EL1, 0xc200 SPSR_EL1,
+     * 0xc290 ESR_EL1, 0xc300 FAR_EL1); read_guest_bytes walks the guest page tables under
+     * that vCPU's current context; read_guest_cstring stops at NUL or max-1 bytes. */
+    bool sysreg_read(std::size_t vcpu, uint32_t reg, uint64_t *value) const;
+    bool read_guest_bytes(std::size_t vcpu, uint64_t va, uint8_t *buf, unsigned n) const;
+    bool read_guest_cstring(std::size_t vcpu, uint64_t va, std::string *out,
+                            unsigned max = 256) const;
     /* M1.27: dump the XLT_LAST_PCS ring (also done automatically on a fatal exception). */
     void last_pcs_dump();
 

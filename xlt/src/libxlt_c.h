@@ -172,6 +172,15 @@ void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_pc);
  */
 uint64_t xlt_engine_kernel_anchor(xlt_engine *engine);
 
+/* M1.32aa: host diagnostics.  xlt_engine_read_sysreg() returns the engine's architectural
+ * value for a CP-register key (e.g. 0xc201 ELR_EL1, 0xc200 SPSR_EL1, 0xc290 ESR_EL1,
+ * 0xc300 FAR_EL1) and 1 on success.  xlt_engine_read_guest() reads guest memory at a VA
+ * through the engine's own page-table walk (current context of the engine's vCPU); returns
+ * 1 when all `len` bytes were read.  Both take the engine's current state; the caller must
+ * keep the vCPU from running while it uses them (the accelerator holds engine_lock). */
+int xlt_engine_read_sysreg(xlt_engine *engine, uint32_t reg, uint64_t *value);
+int xlt_engine_read_guest(xlt_engine *engine, uint64_t va, uint8_t *buf, uint32_t len);
+
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 /* M1.2 external GIC: drive one CPU's level-sensitive IRQ (fiq = 0) or FIQ (fiq = 1) line.
  * QEMU owns the controller (xlt_host_ops.external_gic), so the engine only latches the
