@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..7435a85
+index 0000000..c1074c7
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2408 @@
+@@ -0,0 +1,2465 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -93,6 +93,17 @@ index 0000000..7435a85
 +#define XLT_MAX_WINDOWS    512
 +#define XLT_MAX_VCPUS      64
 +#define XLT_MAX_RAM_REGIONS 128
++
++/*
++ * M1.32ag: optional per-vCPU PL011 TX character log.  vresearch101 maps the PL011 at
++ * VR_UART = 0x20010000 (hw/vmapple/vresearch101.c:147); UARTDR is register offset 0
++ * (pl011.c: case 0: UARTDR).  With XLT_UART_TAG=1 each byte written to UARTDR is
++ * appended to /tmp/xlt-uart-<vCPU index>.txt so the putc streams of the AP CPUs and
++ * the SEP can be told apart (each vCPU gets its own truncated file per run).  The
++ * guest-visible UART path is unchanged, and with the switch off the hot path is a
++ * single predictable branch on a per-vCPU field.
++ */
++#define XLT_PL011_TX_BASE 0x20010000ULL
 +#define XLT_DEFAULT_SLICE  200000
 +/* M1.5f: the SEP is the mailbox responder; a short slice keeps the AP's polling burst from
 + * sitting between the doorbell and the reply.  The AP keeps a longer slice so translation
@@ -168,6 +179,12 @@ index 0000000..7435a85
 +    int irq_level;
 +    int fiq_level;
 +    bool line_valid;
++
++    /* M1.32ag: XLT_UART_TAG per-vCPU PL011 TX capture.  uart_tag_mode is 0 when the
++     * feature is off (set once in xlt_accel_init_machine); uart_tag_fd is opened lazily
++     * on the first UARTDR write of this vCPU. */
++    int uart_tag_mode;
++    int uart_tag_fd;
 +        /* Debug counters (XLT_QEMU_DEBUG>=2). */
 +    uint64_t dbg_irq_events;
 +    uint64_t dbg_mmio_reads;
@@ -304,6 +321,26 @@ index 0000000..7435a85
 +    }
 +}
 +
++/* M1.32ag: append one transmitted PL011 byte to this vCPU's tag file.  Best-effort:
++ * a failure to open or write the file disables the tag log for this vCPU and never
++ * affects the guest access (which has already gone through the AddressSpace). */
++static void xlt_uart_tag_char(XltVcpuState *vc, uint8_t ch)
++{
++    if (vc->uart_tag_fd < 0) {
++        char path[64];
++
++        snprintf(path, sizeof(path), "/tmp/xlt-uart-%u.txt", vc->index);
++        vc->uart_tag_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++        if (vc->uart_tag_fd < 0) {
++            vc->uart_tag_mode = 0;
++            return;
++        }
++    }
++    if (write(vc->uart_tag_fd, &ch, 1) != 1) {
++        /* Best-effort only: a failed tag write never affects the guest. */
++    }
++}
++
 +/* ------------------------------------------------------------------------------------ */
 +/* Register state <-> CPUARMState                                                        */
 +/* ------------------------------------------------------------------------------------ */
@@ -421,6 +458,11 @@ index 0000000..7435a85
 +    if (res != MEMTX_OK) {
 +        qemu_log_mask(LOG_GUEST_ERROR, "xlt: vCPU %u write %u@0x%" PRIx64
 +                      " failed (%d)\n", vc->index, size, addr, res);
++    } else if (unlikely(vc->uart_tag_mode != 0 &&
++                        addr >= XLT_PL011_TX_BASE &&
++                        addr < XLT_PL011_TX_BASE + 4)) {
++        /* M1.32ag: PL011 UARTDR write; log the transmitted byte for this vCPU. */
++        xlt_uart_tag_char(vc, (uint8_t)value);
 +    }
 +}
 +
@@ -2356,6 +2398,21 @@ index 0000000..7435a85
 +         * executed zero guest instructions for the whole boot.
 +         */
 +        s->vcpu[i].powered_on = true;
++    }
++
++    /* M1.32ag: per-vCPU PL011 TX capture (XLT_UART_TAG=1 -> /tmp/xlt-uart-<n>.txt).
++     * Off by default: the per-vCPU mode stays 0 and the hot path only tests it. */
++    {
++        const char *uart_tag = getenv("XLT_UART_TAG");
++        int uart_tag_mode = 0;
++
++        if (uart_tag != NULL && uart_tag[0] != '\0' && strcmp(uart_tag, "0") != 0) {
++            uart_tag_mode = 1;
++        }
++        for (unsigned i = 0; i < XLT_MAX_VCPUS; i++) {
++            s->vcpu[i].uart_tag_mode = uart_tag_mode;
++            s->vcpu[i].uart_tag_fd = -1;
++        }
 +    }
 +
 +    env = getenv("XLT_QEMU_SLICE");
