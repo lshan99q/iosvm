@@ -7116,22 +7116,20 @@ void P2Engine::inject_sgi(unsigned intid)
 void P2Engine::reset_for_cpu_on()
 {
     Impl &s = *impl_;
-    /* SCTLR_EL1 resets to 0x30d00800 (RES1 bits set, MMU and caches off), not zero: a guest
-     * that reads SCTLR before programming it (the accel UNDEF smoke does) must see the
-     * architectural reset value, as TCG's arm_cpu_reset_hold() leaves it. */
-    s.sctlr = 0x30d00800ULL;
+    /* SCTLR_EL1 reset value for the apple-gxf (vresearch101) CPU model: TCG's
+     * aarch64_a57_initfn() sets reset_sctlr = 0x00c50838 (MMU/caches off, RES1 bits).
+     * A guest that reads SCTLR before programming it (the accel UNDEF smoke does) must
+     * see the same value it would under TCG. */
+    s.sctlr = 0x00c50838ULL;
     s.ttbr0 = 0;
     s.ttbr1 = 0;
     s.tcr = 0;
     s.mair = 0;
-    /* Architectural reset leaves VBAR_EL1 at 0, but a vCPU that takes an
-     * interrupt before programming its vectors would branch to 0 and fault in
-     * the empty vector table.  Seed the boot vCPU's vector base as a safety
-     * net; the guest overwrites it during bring-up. */
-    P2Engine *boot = g_boot_engine.load(std::memory_order_acquire);
-    s.vbar = (getenv("XLT_NO_SEED_VBAR") == nullptr && boot != nullptr && boot != this)
-                 ? boot->impl_->vbar
-                 : 0;
+    /* TCG's cpu_reset() leaves VBAR_EL1 at 0.  Do not seed it from the boot engine:
+     * a secondary CPU that takes an exception before programming its own VBAR must not
+     * enter CPU0's kernel vectors (that caused the AP's early data-abort handler to run
+     * with the wrong TTBR/TCR and the 4f permission-fault retry chain on vresearch101). */
+    s.vbar = 0;
     s.esr = 0;
     s.far = 0;
     s.elr = 0;
@@ -7144,7 +7142,10 @@ void P2Engine::reset_for_cpu_on()
     s.tpidrro_el0 = 0;
     s.tpidr_el1 = 0;
     s.mdscr = 0;
-    s.cpacr_el1 = 0;
+    /* PSCI CPU_ON on an ARM_FEATURE_GXF CPU (QEMU arm-powerctl.c) sets
+     * CPACR_EL1.FPEN = 0b11 after cpu_reset(): Apple's AP entry runs SPTM's GENTER
+     * path with FP/SIMD before it ever writes CPACR_EL1. */
+    s.cpacr_el1 = 0x300000ULL;
     s.contextidr_el1 = 0;
     s.fpcr = 0;
     s.fpsr = 0;
