@@ -4998,8 +4998,10 @@ struct P2Engine::Impl {
             *value = tpidrro_el0;
             return true;
         /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
-        case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31 */
-            *value = 0x80000000ull;
+        case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31; Aff0 is the
+                      * vCPU index (CPU0=0x80000000, vCPU1=0x80000001).  XNU's secondary-core
+                      * reset vector looks CpuDataEntries up by MPIDR & 0xffff. */
+            *value = 0x80000000ull | (static_cast<uint64_t>(cpu_index) & 0xffu);
             return true;
         case 0xc020: /* ID_AA64PFR0_EL1 */
             *value = 0x1100000011110012ull;
