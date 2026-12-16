@@ -4472,10 +4472,24 @@ void buildEntry(Region &r, uint64_t entry_pc)
         FunctionType *lpt = FunctionType::get(Type::getVoidTy(r.C), {i64T(r), i32T(r)}, false);
         FunctionCallee lp = r.M->getOrInsertFunction("xlt_last_pcs_record", lpt);
         /* The block's first instruction word, not a placeholder: a dump then shows what the
-         * block starts with even when the guest later patched the page. */
+         * block starts with even when the guest later patched the page.  Fetch it the same
+         * way the block body does: under MMU-on the word lives at the translated physical
+         * address (r.pa_page), and the host buffer is indexed by guest physical address
+         * relative to r.ram_base_addr, not by the 4K page base (which was the bug making
+         * every JIT entry read a NOP). */
         uint32_t entry_word = 0;
-        if (r.ram != nullptr && entry_pc >= r.page_base && entry_pc + 4 <= r.page_end)
-            std::memcpy(&entry_word, r.ram + (entry_pc - r.page_base), sizeof(entry_word));
+        if (r.mmu_on) {
+            const uint64_t pa = r.pa_page | (entry_pc & 0xfffULL);
+            if (r.ram != nullptr && pa >= r.ram_base_addr &&
+                pa + 4 <= r.ram_base_addr + r.ram_size_addr)
+                std::memcpy(&entry_word, r.ram + (pa - r.ram_base_addr), sizeof(entry_word));
+            else if (!p2_read_phys_u32(pa, &entry_word))
+                entry_word = static_cast<uint32_t>(xlt_host_probe_read(pa, 4));
+        } else if (r.ram != nullptr && entry_pc >= r.ram_base_addr &&
+                   entry_pc + 4 <= r.ram_base_addr + r.ram_size_addr) {
+            std::memcpy(&entry_word, r.ram + (entry_pc - r.ram_base_addr),
+                        sizeof(entry_word));
+        }
         r.B.CreateCall(lp, {c64(r, entry_pc), c32(r, entry_word)});
     }
     /* All guest register allocas (x0-x30, v0-v31, sp, nzcv, slow_val, loop_budget) are
