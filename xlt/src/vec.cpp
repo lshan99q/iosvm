@@ -823,16 +823,18 @@ uint64_t xlt_lse_op(unsigned op, unsigned size, uint64_t oldv, uint64_t srcv)
     case 7: /* umin */ {
         const bool sgn = op == 4 || op == 5;
         const bool want_max = op == 4 || op == 6;
-        int64_t sa = 0, sb = 0;
         if (sgn) {
+            int64_t sa, sb;
             const uint64_t sign = 1ull << (bits - 1);
             sa = static_cast<int64_t>((a ^ sign) - sign);
             sb = static_cast<int64_t>((b ^ sign) - sign);
+            v = (want_max ? (sa >= sb) : (sa <= sb)) ? a : b;
         } else {
-            sa = static_cast<int64_t>(a);
-            sb = static_cast<int64_t>(b);
+            /* Unsigned comparison must not go through int64_t: bits < 64
+               are zero-extended so the sign bit is clear, but a 64-bit
+               operand with bit 63 set would compare negative. */
+            v = (want_max ? (a >= b) : (a <= b)) ? a : b;
         }
-        v = (want_max ? (sa >= sb) : (sa <= sb)) ? a : b;
         break;
     }
     case 8: /* swp */
