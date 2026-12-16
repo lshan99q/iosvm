@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..c1074c7
+index 0000000..1580734
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2465 @@
+@@ -0,0 +1,2475 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1635,6 +1635,16 @@ index 0000000..c1074c7
 +        if (had_bql) { bql_lock(); }
 +        return false;
 +    }
++    /*
++     * M1.32am: one xlt_engine runs per guest vCPU, so each engine sees a single local
++     * vCPU (index 0) and P2Engine::cpu_index would otherwise stay 0 for every CPU.
++     * Pin the real guest vCPU number and the VM-wide CPU count (AP CPUs 0..boot_cpus-1
++     * plus the SEP core at index boot_cpus) so MPIDR_EL1 = 0x80000000|index, EXC/
++     * EXCREGS cpu= and GIC routing attribute to the right core.  Applies to engines
++     * created before or after this call (the C++ side re-applies to existing ones).
++     */
++    xlt_engine_set_vcpu_index(vc->engine, vc->index, s->boot_cpus + 1);
++
 +    /*
 +     * M1.27: hand the QEMU model's identification registers to the engine before the
 +     * first slice.  The engine used to answer these with hard-coded Cortex-A76 values,
