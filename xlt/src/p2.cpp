@@ -741,6 +741,102 @@ struct P2Engine::Impl {
     uint64_t store_trace_count_ = 0;
     unsigned last_pcs_n = 0;
 
+    /* t121 (XLT_LSE_CAS_LOG): shadow of the page-table slots an SPTM CAS just wrote. An
+     * SPTM "casl wrote=1" can still be undone by a later plain store before the faulting
+     * EL1 walk re-reads the slot; these entries let that writer (or a stale read) show up
+     * with its PC in the log. Diagnostics only: the shadow never changes guest state. */
+    struct CasShadowEntry {
+        uint64_t pa;
+        uint64_t val;
+        uint64_t cas_pc;
+        uint64_t cas_addr;
+    };
+    CasShadowEntry cas_shadow[16] = {};
+    unsigned cas_shadow_n = 0;
+    /* JIT slow-path store PC hint (see cas_shadow_on_write); valid only inside mmu_slow_write. */
+    uint64_t store_pc_hint = 0;
+    struct StorePcHintScope {
+        uint64_t *slot;
+        uint64_t saved;
+        StorePcHintScope(uint64_t *s, uint64_t v) : slot(s), saved(*s) { *slot = v; }
+        ~StorePcHintScope() { *slot = saved; }
+    };
+    static bool cas_shadow_on()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("XLT_LSE_CAS_LOG");
+            return e != nullptr && e[0] != '\0';
+        }();
+        return on;
+    }
+    void cas_shadow_note(uint64_t pa, uint64_t val, uint64_t cas_pc, uint64_t cas_addr)
+    {
+        if (!cas_shadow_on())
+            return;
+        for (unsigned i = 0; i < cas_shadow_n; i++) {
+            if (cas_shadow[i].pa == pa) {
+                cas_shadow[i].val = val;
+                cas_shadow[i].cas_pc = cas_pc;
+                cas_shadow[i].cas_addr = cas_addr;
+                return;
+            }
+        }
+        if (cas_shadow_n < 16) {
+            cas_shadow[cas_shadow_n++] = {pa, val, cas_pc, cas_addr};
+        } else {
+            std::memmove(&cas_shadow[0], &cas_shadow[1], sizeof(cas_shadow[0]) * 15);
+            cas_shadow[15] = {pa, val, cas_pc, cas_addr};
+        }
+    }
+    void cas_shadow_on_write(uint64_t pa, unsigned size, uint64_t value)
+    {
+        if (!cas_shadow_on())
+            return;
+        for (unsigned i = 0; i < cas_shadow_n; i++) {
+            CasShadowEntry &e = cas_shadow[i];
+            if (pa != e.pa)
+                continue;
+            if (value == e.val)
+                return;
+            /* cur_pc is only refreshed by the interpreter; a JIT slow-path store passes its
+             * own instruction PC through mmu_slow_write(), so prefer the store_pc_hint. */
+            const uint64_t wpc = store_pc_hint != 0 ? store_pc_hint : cur_pc;
+            std::fprintf(stderr,
+                         "xlt: LCAS-COL pa=%llx size=%u value=%llx cas_new=%llx cas_pc=%llx "
+                         "cas_addr=%llx writer_pc=%llx el=%u g=%u\n",
+                         (unsigned long long)pa, size, (unsigned long long)value,
+                         (unsigned long long)e.val, (unsigned long long)e.cas_pc,
+                         (unsigned long long)e.cas_addr, (unsigned long long)wpc, current_el(),
+                         current_guarded() ? 1u : 0u);
+            e.val = value;
+            e.cas_pc = cur_pc;
+            e.cas_addr = 0;
+            return;
+        }
+    }
+    void cas_shadow_on_read(uint64_t pa, unsigned size, const uint8_t *bytes) const
+    {
+        if (!cas_shadow_on() || size != 8)
+            return;
+        for (unsigned i = 0; i < cas_shadow_n; i++) {
+            const CasShadowEntry &e = cas_shadow[i];
+            if (pa != e.pa)
+                continue;
+            uint64_t v = 0;
+            for (unsigned b = 0; b < 8; b++)
+                v |= static_cast<uint64_t>(bytes[b]) << (8 * b);
+            if (v != e.val)
+                std::fprintf(stderr,
+                             "xlt: LCAS-RD pa=%llx read=%llx cas_new=%llx cas_pc=%llx "
+                             "read_pc=%llx el=%u g=%u\n",
+                             (unsigned long long)pa, (unsigned long long)v,
+                             (unsigned long long)e.val, (unsigned long long)e.cas_pc,
+                             (unsigned long long)cur_pc, current_el(),
+                             current_guarded() ? 1u : 0u);
+            return;
+        }
+    }
+
     /* System registers. */
     uint64_t sctlr = 0x30c50838ULL;
     uint64_t ttbr0 = 0;
@@ -2089,6 +2185,7 @@ struct P2Engine::Impl {
         uint8_t *host_bytes = nullptr;
         if (ram_lookup(addr, size, &host_bytes)) {
             std::memcpy(out, host_bytes, size);
+            cas_shadow_on_read(addr, size, out);
             return size;
         }
         if (host != nullptr && host->read_mem != nullptr && is_device_window(addr, size)) {
@@ -2103,6 +2200,7 @@ struct P2Engine::Impl {
 
     void write_phys(uint64_t addr, unsigned size, uint64_t value)
     {
+        cas_shadow_on_write(addr, size, value);
         if (gic_write(addr, size, value))
             return;
         uint8_t *host_bytes = nullptr;
@@ -3813,26 +3911,48 @@ struct P2Engine::Impl {
             const uint64_t link = vm - 0xfffffe0000000000ull - 0x7004000ull;
             return link >= link_lo && link < link_hi;
         }
-        /* XLT_INSN_TRACE_RELVBAR=<lo>:<hi>: window relative to the guarded-world
-         * vector base (VBAR_GL11) so a trace can target SPTM code whose runtime
-         * base is KASLR'd but whose offsets from the guarded vector are fixed. */
-        static const uint64_t relvb_lo = [] {
-            const char *e = std::getenv("XLT_INSN_TRACE_RELVBAR");
-            return e != nullptr ? std::strtoull(e, nullptr, 0) : 0ull;
-        }();
-        static const uint64_t relvb_hi = [] {
-            const char *e = std::getenv("XLT_INSN_TRACE_RELVBAR");
-            if (e == nullptr) return 0ull;
-            const char *c = std::strchr(e, ':');
-            return c != nullptr ? std::strtoull(c + 1, nullptr, 0) : 0ull;
-        }();
-        if (relvb_hi > relvb_lo) {
+        /* XLT_INSN_TRACE_RELVBAR=<lo>:<hi>[,<lo>:<hi>...]: windows relative to the
+         * guarded-world vector base (VBAR_GL11) so a trace can target SPTM code whose
+         * runtime base is KASLR'd but whose offsets from the guarded vector are fixed.
+         * t121: several disjoint windows let one run watch both the map_page casl and the
+         * batch-perms CAS/callback at once. */
+        static const char *const relvb_env = std::getenv("XLT_INSN_TRACE_RELVBAR");
+        if (relvb_env != nullptr && relvb_env[0] != '\0') {
             const uint64_t vb = gxf_regs[kVregVbarGl11];
             if (vb != 0 && pc >= vb) {
                 const uint64_t rel = pc - vb;
-                if (rel >= relvb_lo && rel < relvb_hi) {
-                    return true;
+                const char *s = relvb_env;
+                while (*s != '\0') {
+                    char *end = nullptr;
+                    const uint64_t lo = std::strtoull(s, &end, 0);
+                    if (end == s || *end != ':')
+                        break;
+                    const char *hs = end + 1;
+                    const uint64_t hi = std::strtoull(hs, &end, 0);
+                    if (rel >= lo && rel < hi)
+                        return true;
+                    if (*end == ',') {
+                        s = end + 1;
+                        continue;
+                    }
+                    break;
                 }
+            }
+        }
+        /* XLT_SPTM_WALK_LOG: diagnostic hooks at the SPTM page-table walker entry, its
+         * per-world config/root load and the map_page entry (t121).  Offsets are relative
+         * to VBAR_GL11: link walker 0x270b7d48, guarded vector 0x270a0000.  Also arms the
+         * interpreter for those block starts so the hooks in step_one can see them. */
+        static const bool sptm_walk_log = [] {
+            const char *e = std::getenv("XLT_SPTM_WALK_LOG");
+            return e != nullptr && e[0] != '\0';
+        }();
+        if (sptm_walk_log) {
+            const uint64_t vb = gxf_regs[kVregVbarGl11];
+            if (vb != 0 && pc >= vb) {
+                const uint64_t rel = pc - vb;
+                if (rel == 0x17d48 || rel == 0x17db4 || rel == 0x17dc4 || rel == 0x29af4)
+                    return true;
             }
         }
         static const uint64_t off_lo = [] {
@@ -5958,6 +6078,7 @@ struct P2Engine::Impl {
 
     bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
     {
+        StorePcHintScope pc_hint(&store_pc_hint, pc);
         if (soft_tlb != nullptr)
             soft_tlb->tlb_misses++;
         const bool from_el0 = current_el() == 0;
@@ -6124,6 +6245,70 @@ struct P2Engine::Impl {
                          (unsigned long long)regs->x[20], (unsigned long long)regs->x[21],
                          (unsigned long long)regs->x[24], (unsigned long long)regs->x[25],
                          (unsigned long long)regs->x[26], (unsigned)regs->x[0]);
+        }
+        /* XLT_SPTM_WALK_LOG: SPTM page-table walker / map_page entry trace (t121).  Read-only:
+         * peeks guest memory through the engine's own translate() with the TLB bypassed, so
+         * nothing in the guest state is modified. */
+        {
+            static const bool sptm_walk_log = [] {
+                const char *e = std::getenv("XLT_SPTM_WALK_LOG");
+                return e != nullptr && e[0] != '\0';
+            }();
+            const uint64_t vb = gxf_regs[kVregVbarGl11];
+            if (sptm_walk_log && vb != 0 && cur_pc >= vb) {
+                const uint64_t rel = cur_pc - vb;
+                auto peek_u64 = [&](uint64_t va) -> uint64_t {
+                    uint64_t pa = 0;
+                    uint32_t fsc = 0;
+                    if (!translate(va, false, false, &pa, &fsc, -1, nullptr, false))
+                        return 0;
+                    uint8_t b[8];
+                    if (read_phys(pa, 8, b) != 8)
+                        return 0;
+                    uint64_t v = 0;
+                    for (unsigned i = 0; i < 8; i++)
+                        v |= static_cast<uint64_t>(b[i]) << (8 * i);
+                    return v;
+                };
+                if (rel == 0x17d48) {
+                    std::fprintf(stderr,
+                                 "xlt: SWALK entry pmap=%llx va=%llx level=%llx x3=%llx x4=%llx "
+                                 "el=%u g=%u ttbr0=%llx ttbr1=%llx tcr=%llx\n",
+                                 (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                                 (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
+                                 (unsigned long long)regs->x[4], current_el(),
+                                 current_guarded() ? 1u : 0u, (unsigned long long)ttbr0,
+                                 (unsigned long long)ttbr1, (unsigned long long)tcr);
+                } else if (rel == 0x17db4) {
+                    const uint64_t cfg = regs->x[26];
+                    std::fprintf(stderr,
+                                 "xlt: SWALK cfg world=%u cfg=%llx w21=%llx "
+                                 "f0=%llx f38=%llx f40=%llx f48=%llx f50=%llx f58=%llx "
+                                 "f60=%llx f68=%llx\n",
+                                 static_cast<unsigned>(regs->x[19] != 0
+                                                           ? peek_u64(regs->x[19] + 0xc) & 0xff
+                                                           : 0),
+                                 (unsigned long long)cfg, (unsigned long long)regs->x[21],
+                                 (unsigned long long)peek_u64(cfg + 0x0),
+                                 (unsigned long long)peek_u64(cfg + 0x38),
+                                 (unsigned long long)peek_u64(cfg + 0x40),
+                                 (unsigned long long)peek_u64(cfg + 0x48),
+                                 (unsigned long long)peek_u64(cfg + 0x50),
+                                 (unsigned long long)peek_u64(cfg + 0x58),
+                                 (unsigned long long)peek_u64(cfg + 0x60),
+                                 (unsigned long long)peek_u64(cfg + 0x68));
+                } else if (rel == 0x17dc4) {
+                    std::fprintf(stderr, "xlt: SWALK root root=%llx\n",
+                                 (unsigned long long)regs->x[23]);
+                } else if (rel == 0x29af4) {
+                    std::fprintf(stderr,
+                                 "xlt: SWALK map_page pmap=%llx va=%llx desc=%llx x2=%llx "
+                                 "el=%u g=%u\n",
+                                 (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
+                                 (unsigned long long)regs->x[2], (unsigned long long)regs->x[2],
+                                 current_el(), current_guarded() ? 1u : 0u);
+                }
+            }
         }
         /* XLT_INSN_TRACE_PC=<pc>: instruction-level counterpart of XLT_PA_LOG_PC.  The JIT
          * dispatcher only sees block starts, so a stale-looking instruction that executes
@@ -8655,12 +8840,48 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             *pc_written = true;
             return true;
         }
+        /* XLT_LSE_CAS_LOG: log every CAS with the VA, the walked PA (TLB bypassed) and the
+         * TLB PA, the old value, the expected/new operands and the match decision (t121). */
+        static const bool lse_cas_log = [] {
+            const char *e = std::getenv("XLT_LSE_CAS_LOG");
+            return e != nullptr && e[0] != '\0';
+        }();
+        uint64_t cas_pa = 0;
+        uint32_t cas_fsc = 0;
+        if (lse_cas_log) {
+            const bool cas_walk_ok =
+                translate(addr, false, false, &cas_pa, &cas_fsc, -1, nullptr, false);
+            uint64_t cas_tlb_pa = 0;
+            uint32_t cas_tlb_fsc = 0;
+            const bool cas_tlb_ok =
+                translate(addr, false, false, &cas_tlb_pa, &cas_tlb_fsc, -1, nullptr, true);
+            std::fprintf(stderr,
+                         "xlt: LCAS pc=%llx addr=%llx size=%u old=%llx exp=%llx new=%llx "
+                         "walk_ok=%u pa=%llx tlb_ok=%u tpa=%llx el=%u g=%u\n",
+                         (unsigned long long)cur_pc, (unsigned long long)addr, size,
+                         (unsigned long long)old, (unsigned long long)read(0),
+                         (unsigned long long)read(1), cas_walk_ok ? 1u : 0u,
+                         (unsigned long long)cas_pa, cas_tlb_ok ? 1u : 0u,
+                         (unsigned long long)cas_tlb_pa, current_el(),
+                         current_guarded() ? 1u : 0u);
+        }
         if (xlt_lse_cas_match(size, old, read(0))) {
             xlt_excl_invalidate(addr, size);
-            if (!write_data(addr, size, read(1))) {
+            const uint64_t cas_new = read(1);
+            if (!write_data(addr, size, cas_new)) {
                 *pc_written = true;
                 return true;
             }
+            if (lse_cas_log) {
+                std::fprintf(stderr,
+                             "xlt: LCASW pc=%llx addr=%llx size=%u new=%llx pa=%llx wrote=1\n",
+                             (unsigned long long)cur_pc, (unsigned long long)addr, size,
+                             (unsigned long long)cas_new, (unsigned long long)cas_pa);
+                cas_shadow_note(cas_pa, cas_new, cur_pc, addr);
+            }
+        } else if (lse_cas_log) {
+            std::fprintf(stderr, "xlt: LCASW pc=%llx addr=%llx size=%u match=0 wrote=0\n",
+                         (unsigned long long)cur_pc, (unsigned long long)addr, size);
         }
         write(0, old);
         if (insn.lse_order != 0)
