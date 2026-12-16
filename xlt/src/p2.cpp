@@ -3813,6 +3813,28 @@ struct P2Engine::Impl {
             const uint64_t link = vm - 0xfffffe0000000000ull - 0x7004000ull;
             return link >= link_lo && link < link_hi;
         }
+        /* XLT_INSN_TRACE_RELVBAR=<lo>:<hi>: window relative to the guarded-world
+         * vector base (VBAR_GL11) so a trace can target SPTM code whose runtime
+         * base is KASLR'd but whose offsets from the guarded vector are fixed. */
+        static const uint64_t relvb_lo = [] {
+            const char *e = std::getenv("XLT_INSN_TRACE_RELVBAR");
+            return e != nullptr ? std::strtoull(e, nullptr, 0) : 0ull;
+        }();
+        static const uint64_t relvb_hi = [] {
+            const char *e = std::getenv("XLT_INSN_TRACE_RELVBAR");
+            if (e == nullptr) return 0ull;
+            const char *c = std::strchr(e, ':');
+            return c != nullptr ? std::strtoull(c + 1, nullptr, 0) : 0ull;
+        }();
+        if (relvb_hi > relvb_lo) {
+            const uint64_t vb = gxf_regs[kVregVbarGl11];
+            if (vb != 0 && pc >= vb) {
+                const uint64_t rel = pc - vb;
+                if (rel >= relvb_lo && rel < relvb_hi) {
+                    return true;
+                }
+            }
+        }
         static const uint64_t off_lo = [] {
             const char *e = std::getenv("XLT_INSN_TRACE_PC_OFF");
             return e != nullptr ? (std::strtoull(e, nullptr, 0) & 0x3fffull) : 0ull;
@@ -6089,14 +6111,17 @@ struct P2Engine::Impl {
         if (in_insn_trace_window(cur_pc) && insn_trace_hits < 400000u) {
             std::fprintf(stderr,
                          "xlt: INSNOFF pc=%llx insn=%08x el=%u sp=%llx lr=%llx "
-                         "x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx x9=%llx x16=%llx "
+                         "x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx x9=%llx x10=%llx x11=%llx "
+                         "x14=%llx x16=%llx x20=%llx x21=%llx "
                          "x24=%llx x25=%llx x26=%llx w0=%x\n",
                          (unsigned long long)cur_pc, word, current_el(),
                          (unsigned long long)regs->sp, (unsigned long long)regs->x[30],
                          (unsigned long long)regs->x[0], (unsigned long long)regs->x[1],
                          (unsigned long long)regs->x[2], (unsigned long long)regs->x[3],
                          (unsigned long long)regs->x[8], (unsigned long long)regs->x[9],
-                         (unsigned long long)regs->x[16],
+                         (unsigned long long)regs->x[10], (unsigned long long)regs->x[11],
+                         (unsigned long long)regs->x[14], (unsigned long long)regs->x[16],
+                         (unsigned long long)regs->x[20], (unsigned long long)regs->x[21],
                          (unsigned long long)regs->x[24], (unsigned long long)regs->x[25],
                          (unsigned long long)regs->x[26], (unsigned)regs->x[0]);
         }
