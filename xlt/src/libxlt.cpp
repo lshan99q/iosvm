@@ -670,6 +670,25 @@ struct LibXlt::Impl {
     };
     std::vector<std::unique_ptr<Vcpu>> vcpus;
 
+    /* M1.32al: logical vCPU identity for a host that runs one LibXlt per guest vCPU (the
+     * QEMU accelerator). Such an engine has a single local vCPU (index 0), so the local
+     * table index/count would make every guest CPU look like CPU0 (MPIDR_EL1, exception
+     * trace cpu=, TLB epoch tag, GIC routing). set_vcpu_index() pins the real guest
+     * number and VM-wide count instead. */
+    bool vcpu_identity_override = false;
+    unsigned vcpu_identity_index = 0;
+    unsigned vcpu_identity_count = 1;
+    unsigned logical_vcpu_index(std::size_t local) const
+    {
+        return vcpu_identity_override ? vcpu_identity_index + static_cast<unsigned>(local)
+                                      : static_cast<unsigned>(local);
+    }
+    unsigned logical_vcpu_count() const
+    {
+        return vcpu_identity_override ? vcpu_identity_count
+                                      : static_cast<unsigned>(vcpus.size());
+    }
+
     /* M1.5c: cooperative PSCI hooks. A host that does not provide its own callbacks (the CLI
      * and the engine tests) gets real CPU_ON semantics inside the process: the target vCPU is
      * reset to the PSCI entry state and marked on, and its next run_vcpu() slice starts at
@@ -1055,8 +1074,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
-        vc.p2->set_cpu(static_cast<unsigned>(vcpu_index),
-                       static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_cpu(impl_->logical_vcpu_index(vcpu_index), impl_->logical_vcpu_count());
         vc.p2->set_slice_mode(slice_reason != nullptr);
     }
     impl_->p2 = vc.p2.get();
@@ -1368,10 +1386,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const char *regs_trace_env = std::getenv("XLT_REGS_TRACE");
         const char *insn_off_env = std::getenv("XLT_INSN_TRACE_PC_OFF");
         const char *insn_link_env = std::getenv("XLT_INSN_TRACE_LINK");
+        const char *insn_relvb_env = std::getenv("XLT_INSN_TRACE_RELVBAR");
         const bool trace_window_armed =
             (regs_trace_env != nullptr && regs_trace_env[0] != '\0') ||
             (insn_off_env != nullptr && insn_off_env[0] != '\0') ||
-            (insn_link_env != nullptr && insn_link_env[0] != '\0');
+            (insn_link_env != nullptr && insn_link_env[0] != '\0') ||
+            (insn_relvb_env != nullptr && insn_relvb_env[0] != '\0');
         /* Dump channels (M1.30): the stop-dump / dump-at / dump-va-at hooks run in the
          * dispatcher at block boundaries.  Chaining would musttail straight into the next
          * block and skip that hook (and the dump pc split would be invisible), so disable
@@ -2462,6 +2482,21 @@ int LibXlt::add_vcpu(CpuRegs *regs)
     return static_cast<int>(impl_->vcpus.size() - 1);
 }
 
+void LibXlt::set_vcpu_index(unsigned index, unsigned count)
+{
+    impl_->vcpu_identity_override = true;
+    impl_->vcpu_identity_index = index;
+    impl_->vcpu_identity_count = count == 0 ? 1 : count;
+    /* Re-apply to engines that already exist; later-created ones pick the override up at
+     * creation time (run_impl, reset_vcpu, inject_sgi). */
+    for (std::size_t i = 0; i < impl_->vcpus.size(); i++) {
+        Impl::Vcpu &vc = *impl_->vcpus[i];
+        if (vc.p2 != nullptr) {
+            vc.p2->set_cpu(impl_->logical_vcpu_index(i), impl_->logical_vcpu_count());
+        }
+    }
+}
+
 std::size_t LibXlt::vcpu_count() const
 {
     return impl_->vcpus.size();
@@ -2480,7 +2515,7 @@ int LibXlt::reset_vcpu(std::size_t index)
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
-        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
         vc.p2->set_slice_mode(true);
         if (impl_->kernel_entry_pc != 0)
             vc.p2->set_kernel_entry(impl_->kernel_entry_pc);
@@ -2555,7 +2590,7 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
-        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
         vc.p2->make_current();
     }
     vc.p2->inject_sgi(intid);

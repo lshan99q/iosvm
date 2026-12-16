@@ -129,6 +129,13 @@ int xlt_engine_run(xlt_engine *engine, xlt_cpu_regs *regs, uint64_t max_instruct
 /* Cooperative SMP: register an additional vCPU (index 1, 2, ...) and run it for a slice.
  * reason: 0 = halted, 1 = slice budget expired, 2 = WFI/WFE stall. */
 int xlt_engine_add_vcpu(xlt_engine *engine, xlt_cpu_regs *regs);
+/* M1.32al: logical vCPU identity for a host that runs one engine per guest vCPU (the
+ * accelerator).  Every such engine has one local vCPU (index 0 for the calls above), but
+ * MPIDR_EL1, exception-trace cpu= attribution, TLB epoch tags and GIC routing must use the
+ * real guest CPU number: `index` is this engine's guest CPU number and `count` the total
+ * number of guest CPUs in the VM (0 is treated as 1).  Applies immediately to already
+ * registered vCPUs and to vCPUs created later. */
+void xlt_engine_set_vcpu_index(xlt_engine *engine, unsigned index, unsigned count);
 int xlt_engine_run_vcpu(xlt_engine *engine, unsigned index, uint64_t max_instructions, int *reason,
                         char *error, size_t error_size);
 /* PSCI CPU_ON: reset an AP to a pristine architectural state before its first slice. */

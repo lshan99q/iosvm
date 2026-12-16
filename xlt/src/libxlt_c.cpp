@@ -294,6 +294,14 @@ extern "C" int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index)
     return engine->lib->reset_vcpu(index);
 }
 
+extern "C" void xlt_engine_set_vcpu_index(xlt_engine *engine, unsigned index, unsigned count)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->set_vcpu_index(index, count);
+}
+
 extern "C" int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index)
 {
     if (engine == nullptr || engine->lib == nullptr) {

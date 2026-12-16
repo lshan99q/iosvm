@@ -273,6 +273,15 @@ class LibXlt
      * stay valid for the lifetime of the engine. */
     int add_vcpu(CpuRegs *regs);
 
+    /* M1.32al: logical vCPU identity for a host that runs one LibXlt per guest vCPU (the
+     * QEMU accelerator).  Every such engine has a single local vCPU (local index 0) but
+     * must report the real guest CPU number: MPIDR_EL1, exception-trace attribution, the
+     * TLB epoch tag and GIC routing all read the logical identity.  `index` is the guest
+     * CPU number of this engine's first local vCPU, `count` the number of guest CPUs in
+     * the VM (0 is treated as 1).  Applies to existing and later-created vCPU engines;
+     * without this call the local vCPU table index/count is used, as before. */
+    void set_vcpu_index(unsigned index, unsigned count);
+
     /* Run one vCPU for at most `budget` instructions. Returns 0 and sets *reason on a normal
      * slice end (halt/budget/wfi), -1 on an engine error with error set. */
     int run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error);
