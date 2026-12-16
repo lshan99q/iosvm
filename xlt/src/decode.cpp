@@ -608,6 +608,8 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kOrn;
     case ARM64_INS_BIC:
         return Opcode::kBic;
+    case ARM64_INS_EON:
+        return Opcode::kEon;
     case ARM64_INS_MVN:
         return Opcode::kMvn;
     case ARM64_INS_TST:
@@ -2064,6 +2066,36 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+    /* EON (shifted register): capstone 4.0.2 reports the encoding as undefined
+     * (found in the XNU IOBoot2/USB stack as 0xca315c6c = eon x12, x3, x17, lsl #23).
+     * Logical (shifted register) with opc=10 and N=1: Xd = Xn XOR NOT(Rm shift).
+     * sf=0 is the 32-bit W form; like the architectural encoding, imm6 must be
+     * below 32 there.  The 64-bit form allows imm6 up to 63. */
+    if ((word & 0x7f200000u) == 0x4a200000u) {
+        const unsigned sf = (word >> 31) & 1u;
+        const unsigned imm6 = (word >> 10) & 0x3fu;
+        if (sf || imm6 < 32) {
+            const unsigned bits = sf ? 64 : 32;
+            const auto gpr = [bits](unsigned num) {
+                return RegRef{num == 31 ? Gpr::kZr : static_cast<Gpr>(num),
+                              static_cast<uint8_t>(bits)};
+            };
+            out.opcode = Opcode::kEon;
+            out.mnemonic = "eon";
+            out.operand_count = 3;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg = gpr(word & 0x1fu);
+            out.operands[1].kind = OperandKind::kReg;
+            out.operands[1].reg = gpr((word >> 5) & 0x1fu);
+            out.operands[2].kind = OperandKind::kReg;
+            out.operands[2].reg = gpr((word >> 16) & 0x1fu);
+            static const ShiftType kShifts[4] = {ShiftType::kLsl, ShiftType::kLsr,
+                                                 ShiftType::kAsr, ShiftType::kRor};
+            out.operands[2].shift = kShifts[(word >> 22) & 3u];
+            out.operands[2].shift_amount = static_cast<uint8_t>(imm6);
+            return out;
+        }
+    }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),
         static_cast<uint8_t>(word >> 8),
@@ -3501,6 +3533,8 @@ const char *opcode_name(Opcode opcode)
         return "orn";
     case Opcode::kBic:
         return "bic";
+    case Opcode::kEon:
+        return "eon";
     case Opcode::kMvn:
         return "mvn";
     case Opcode::kTst:

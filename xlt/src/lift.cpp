@@ -2222,7 +2222,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kOrr:
     case Opcode::kEor:
     case Opcode::kOrn:
-    case Opcode::kBic: {
+    case Opcode::kBic:
+    case Opcode::kEon: {
         bool w = op(0).reg.valid() ? op(0).reg.width == 32
                                    : (op(1).reg.valid() && op(1).reg.width == 32);
         Value *a = read(1);
@@ -2244,6 +2245,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             break;
         case Opcode::kOrn:
             res = b.CreateOr(a, b.CreateNot(bv));
+            break;
+        case Opcode::kEon:
+            res = b.CreateXor(a, b.CreateNot(bv));
             break;
         default:
             res = b.CreateAnd(a, b.CreateNot(bv));

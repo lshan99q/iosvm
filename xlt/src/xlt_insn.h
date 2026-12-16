@@ -201,6 +201,7 @@ enum class Opcode : uint16_t {
     kEor,
     kOrn,
     kBic,
+    kEon,
     kMvn,
     kTst,
 

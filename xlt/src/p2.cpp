@@ -8109,7 +8109,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kOrr:
     case Opcode::kEor:
     case Opcode::kOrn:
-    case Opcode::kBic: {
+    case Opcode::kBic:
+    case Opcode::kEon: {
         const uint64_t a = read(1);
         const uint64_t b = eval(op(insn, 2), w);
         uint64_t result;
@@ -8125,6 +8126,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             break;
         case Opcode::kOrn:
             result = a | ~b;
+            break;
+        case Opcode::kEon:
+            result = a ^ ~b;
             break;
         default:
             result = a & ~b;
