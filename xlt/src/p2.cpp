@@ -2659,6 +2659,20 @@ struct P2Engine::Impl {
         }
     }
 
+    /* t105: an isolated engine (the accelerator's per-vCPU mode) is intentionally absent
+     * from g_engines, but an IS/broadcast maintenance operation must still invalidate the
+     * caller's own SoftTLB/code state - the registry only decides whether *peers* are
+     * reached.  Cooperative engines are in the registry, so for_each_engine covers self. */
+    template <typename Fn> void broadcast_engines(Fn fn)
+    {
+        if (g_isolated_engines) {
+            if (owner != nullptr)
+                fn(owner);
+            return;
+        }
+        for_each_engine(fn);
+    }
+
     /* Decode a TLBI instruction. Only the single-VA/single-ASID/range forms are selective;
      * anything else (VMALLE1/ALLE1/OS variants, unknown encodings) keeps the conservative
      * full flush. */
@@ -2683,14 +2697,14 @@ struct P2Engine::Impl {
             return;
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
-            for_each_engine([&](P2Engine *e) { e->tlbi_va(va, asid, false); });
+            broadcast_engines([&](P2Engine *e) { e->tlbi_va(va, asid, false); });
             return;
         case 0xd5088360: /* tlbi vaae1is */
         case 0xd50883e0: /* tlbi vaale1is */
-            for_each_engine([&](P2Engine *e) { e->tlbi_va(va, 0, true); });
+            broadcast_engines([&](P2Engine *e) { e->tlbi_va(va, 0, true); });
             return;
         case 0xd5088340: /* tlbi aside1is */
-            for_each_engine([&](P2Engine *e) { e->tlbi_asid(asid); });
+            broadcast_engines([&](P2Engine *e) { e->tlbi_asid(asid); });
             return;
         /* FEAT_TLBIRANGE: range by VA.  The register holds a range descriptor, not
          * an address.  QEMU handles RVAE1/RVAAE1/RVALE1/RVAALE1 identically ("we
@@ -2709,17 +2723,17 @@ struct P2Engine::Impl {
         case 0xd50882e0: /* tlbi rvaale1is, Xt */
             /* CRm 2 (inner shareable) -> CRm 6 (not shareable): bit 10.  Replaying the
              * non-shareable encoding avoids recursing back into this broadcast case. */
-            for_each_engine([&](P2Engine *e) { e->tlbi_op(raw | 0x400u); });
+            broadcast_engines([&](P2Engine *e) { e->tlbi_op(raw | 0x400u); });
             return;
         case 0xd5088700: /* tlbi vmalle1 */
             invalidate_tlb();
             return;
         case 0xd5088300: /* tlbi vmalle1is */
-            for_each_engine([](P2Engine *e) { e->tlbi(); });
+            broadcast_engines([](P2Engine *e) { e->tlbi(); });
             return;
         default:
             /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
-            for_each_engine([](P2Engine *e) { e->tlbi(); });
+            broadcast_engines([](P2Engine *e) { e->tlbi(); });
             return;
         }
     }
@@ -7911,7 +7925,13 @@ void p2_tlbi()
 {
     /* TLBI is system-wide.  Each vCPU owns a private SoftTLB epoch namespace
      * (cpu_index << 40 | counter) so a translation cached by one vCPU survives a
-     * flush performed by another; every engine must therefore advance. */
+     * flush performed by another; every engine must therefore advance.  An isolated
+     * engine is not in the registry, so it has to flush itself explicitly (t105). */
+    if (g_isolated_engines) {
+        if (g_engine != nullptr)
+            g_engine->tlbi();
+        return;
+    }
     for_each_engine([](P2Engine *engine) { engine->tlbi(); });
 }
 
@@ -7919,7 +7939,13 @@ void p2_ic_invalidate()
 {
     /* Instruction-cache invalidation is system-wide too: translated blocks are
      * shared through LibXlt's cache, so every vCPU's compiled-page digest has to
-     * be dropped, not just the caller's. */
+     * be dropped, not just the caller's.  Isolated engines are outside the
+     * registry, so the caller must at least invalidate its own engine (t105). */
+    if (g_isolated_engines) {
+        if (g_engine != nullptr)
+            (void)g_engine->ic_iallu();
+        return;
+    }
     for_each_engine([](P2Engine *engine) { (void)engine->ic_iallu(); });
 }
 
