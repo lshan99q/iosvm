@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..1580734
+index 0000000..fc0d81b
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2475 @@
+@@ -0,0 +1,2569 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -63,6 +63,7 @@ index 0000000..1580734
 +#include "system/cpus.h"
 +#include "system/memory.h"
 +#include "system/runstate.h"
++#include "system/system.h"
 +
 +#include "exec/hwaddr.h"
 +#include "exec/memattrs.h"
@@ -174,6 +175,9 @@ index 0000000..1580734
 +    bool pending_start;
 +    uint64_t start_entry;
 +    uint64_t start_context;
++    /* M1.32at: host time of the PSCI CPU_ON that started this vCPU, so the CPU_ON ->
++     * first-slice latency can be reported (0 once reported). */
++    int64_t cpu_on_ns;
 +
 +    /* Level of the QEMU GIC output lines, latched before the engine exists. */
 +    int irq_level;
@@ -225,6 +229,7 @@ index 0000000..1580734
 +    bool sep_logged;
 +    bool psci_on_warned;
 +    ShutdownCause shutdown_cause;
++    Notifier machine_init_notifier;
 +};
 +
 +static int xlt_debug_level(void)
@@ -1001,6 +1006,7 @@ index 0000000..1580734
 +        tvc->powered_on = true;
 +        ARM_CPU(tcs)->power_state = PSCI_ON;
 +        tcs->halted = 0;
++        tvc->cpu_on_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
 +        qemu_cpu_kick(tcs);
 +        info_report("xlt: PSCI CPU_ON -> vCPU %u entry 0x%" PRIx64
 +                    " ctx 0x%" PRIx64, tcs->cpu_index, entry, context_id);
@@ -1938,6 +1944,11 @@ index 0000000..1580734
 +            vc->line_valid = false;
 +        }
 +    }
++    if (vc->cpu_on_ns != 0) {
++        info_report("xlt: vCPU %u CPU_ON -> first slice start %.1f ms", vc->index,
++                    (double)(qemu_clock_get_ns(QEMU_CLOCK_HOST) - vc->cpu_on_ns) / 1e6);
++        vc->cpu_on_ns = 0;
++    }
 +
 +    s->started = true;
 +    cs->halted = 0;
@@ -2370,6 +2381,85 @@ index 0000000..1580734
 +    cs->accel = NULL;
 +}
 +
++/*
++ * M1.32at: pre-create the per-vCPU engines once the machine is realised.
++ *
++ * xlt_engine_init() loads and verifies the code-cache pack, which costs 1-3 s.  The engine
++ * used to be created lazily on a vCPU's first slice; for a secondary AP that first slice
++ * only happens inside PSCI CPU_ON, and the boot CPU gives the AP at most 1 s (XNU
++ * processor.c) to reach the start handshake -- so CPU0 regularly timed out on a cold
++ * cache.  Build every engine here, at machine-init-done: the memory topology (including
++ * the SEP's private sep_mem) is final and the vCPUs are still stopped (they start in
++ * cpu_thread_is_idle() and are only resumed by vm_start()).  The first slice then finds
++ * engine_ready and only has to reset the engine and load the registers.
++ */
++typedef struct XltPrewarmJob {
++    XltVcpuState *vc;
++    Error *err;
++    QemuThread thread;
++    int64_t elapsed_ns;
++} XltPrewarmJob;
++
++static void *xlt_prewarm_thread_fn(void *opaque)
++{
++    XltPrewarmJob *job = opaque;
++    int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_HOST);
++
++    rcu_register_thread();
++    xlt_ensure_engine(job->vc, &job->err);
++    job->elapsed_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST) - t0;
++    rcu_unregister_thread();
++    return NULL;
++}
++
++static void xlt_machine_init_done(Notifier *notifier, void *data)
++{
++    XltAccelState *s = container_of(notifier, XltAccelState, machine_init_notifier);
++    XltPrewarmJob jobs[XLT_MAX_VCPUS];
++    unsigned n = 0, precreated = 0;
++    int64_t t_all = qemu_clock_get_ns(QEMU_CLOCK_HOST);
++    CPUState *cs;
++
++    /* One thread per engine: an engine init is dominated by a code-cache pack scan, and
++     * different engines initialise independently (the per-vCPU engine_lock only guards its
++     * own slot).  This keeps the pre-creation wall time near that of a single engine. */
++    CPU_FOREACH(cs) {
++        XltVcpuState *vc = xlt_vcpu_for(s, cs);
++
++        if (vc == NULL || vc->engine_ready || vc->engine_failed ||
++            n >= ARRAY_SIZE(jobs)) {
++            continue;
++        }
++        if (xlt_vcpu_is_sep(s, vc) && !s->sep_exec) {
++            continue;   /* parked SEP thread never runs guest code */
++        }
++        memset(&jobs[n], 0, sizeof(jobs[n]));
++        jobs[n].vc = vc;
++        qemu_thread_create(&jobs[n].thread, "xlt-prewarm", xlt_prewarm_thread_fn,
++                           &jobs[n], QEMU_THREAD_JOINABLE);
++        n++;
++    }
++    for (unsigned i = 0; i < n; i++) {
++        qemu_thread_join(&jobs[i].thread);
++        if (jobs[i].err != NULL) {
++            /* Leave the failure for the vCPU's first slice, which reports it and exits
++             * for an AP; one unbuildable engine must not abort machine init. */
++            error_report_err(jobs[i].err);
++            continue;
++        }
++        precreated++;
++        info_report("xlt: vCPU %u engine pre-created before vm_start in %.2f s",
++                    jobs[i].vc->index, (double)jobs[i].elapsed_ns / 1e9);
++    }
++
++    if (precreated > 0) {
++        info_report("xlt: pre-created %u per-vCPU engine(s) in %.2f s "
++                    "(CPU_ON no longer pays engine init)",
++                    precreated,
++                    (double)(qemu_clock_get_ns(QEMU_CLOCK_HOST) - t_all) / 1e9);
++    }
++}
++
 +static int xlt_accel_init_machine(AccelState *as, MachineState *ms)
 +{
 +    XltAccelState *s = XLT_ACCEL(as);
@@ -2435,6 +2525,10 @@ index 0000000..1580734
 +                MACHINE_GET_CLASS(ms)->name, ms->smp.cpus, s->max_cpus,
 +                s->sep_exec ? "enabled" : "off",
 +                (unsigned)(s->guest_page_size >> 10));
++
++    /* M1.32at: build all per-vCPU engines before vm_start (see xlt_machine_init_done). */
++    s->machine_init_notifier.notify = xlt_machine_init_done;
++    qemu_add_machine_init_done_notifier(&s->machine_init_notifier);
 +    return 0;
 +}
 +

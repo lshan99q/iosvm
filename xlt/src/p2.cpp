@@ -4000,11 +4000,11 @@ struct P2Engine::Impl {
             const bool gl = current_guarded();
             const uint64_t vec = gl ? gxf_regs[kVregVbarGl11] : vbar;
             std::fprintf(stderr,
-                         "xlt: EXC ec=%x iss=%x pc=%llx far=%llx el=%u guarded=%d "
+                         "xlt: EXC cpu=%u ec=%x iss=%x pc=%llx far=%llx el=%u guarded=%d "
                          "vec=%llx entry=%llx spsel=%d sp=%llx sp_el0=%llx sp_el1=%llx "
                          "sp_gl1=%llx elr=%llx spsr=%llx "
                          "x0=%llx x1=%llx x2=%llx x3=%llx x16=%llx x30=%llx\n",
-                         ec, iss, (unsigned long long)trap_pc,
+                         cpu_index, ec, iss, (unsigned long long)trap_pc,
                          (unsigned long long)fault_addr, current_el(), gl ? 1 : 0,
                          (unsigned long long)vec,
                          (unsigned long long)((vec & ~0x7ffull) +
@@ -4030,9 +4030,9 @@ struct P2Engine::Impl {
             dump_pc_ring("exc", ec, trap_pc);
         if (exc_trace())
             std::fprintf(stderr,
-                         "xlt: EXC ec=%x iss=%x pc=%llx from_el=%u spsr=%llx elr=%llx "
+                         "xlt: EXC cpu=%u ec=%x iss=%x pc=%llx from_el=%u spsr=%llx elr=%llx "
                          "in_exc=%d sp=%llx\n",
-                         ec, iss, (unsigned long long)trap_pc, current_el(),
+                         cpu_index, ec, iss, (unsigned long long)trap_pc, current_el(),
                          (unsigned long long)spsr, (unsigned long long)elr, in_exception ? 1 : 0,
                          (unsigned long long)regs->sp);
         /* XLT_EXC_REGS=1: full register file on every exception (default off).  Optionally
