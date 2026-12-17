@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..121b766
+index 0000000..5f6ec0a
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2656 @@
+@@ -0,0 +1,2666 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1679,11 +1679,21 @@ index 0000000..121b766
 +     * M1.32am: one xlt_engine runs per guest vCPU, so each engine sees a single local
 +     * vCPU (index 0) and P2Engine::cpu_index would otherwise stay 0 for every CPU.
 +     * Pin the real guest vCPU number and the VM-wide CPU count (AP CPUs 0..boot_cpus-1
-+     * plus the SEP core at index boot_cpus) so MPIDR_EL1 = 0x80000000|index, EXC/
-+     * EXCREGS cpu= and GIC routing attribute to the right core.  Applies to engines
++     * plus the SEP core at index boot_cpus) so EXC/EXCREGS cpu= and GIC routing
++     * attribute to the right core.  MPIDR_EL1 itself follows mp_affinity (M1.32bf
++     * below).  Applies to engines
 +     * created before or after this call (the C++ side re-applies to existing ones).
 +     */
 +    xlt_engine_set_vcpu_index(vc->engine, vc->index, s->boot_cpus + 1);
++
++    /*
++     * M1.32bf: MPIDR_EL1 reports the CPU's mp-affinity, not its vCPU index.  The
++     * machine gives the SEP core index 2 but mp-affinity 0 (vresearch101.c), so
++     * guests that derive per-CPU addresses from MPIDR_EL1 (sepOS stage-1 stack,
++     * XNU CpuData lookup) must see Aff0=0 like TCG.  Pass the affinity through;
++     * the vCPU index above stays the routing identity (GIC, EXC, TLB, GXF).
++     */
++    xlt_engine_set_mpidr_affinity(vc->engine, ARM_CPU(cs)->mp_affinity & 0xffffff);
 +
 +    /*
 +     * M1.27: hand the QEMU model's identification registers to the engine before the
