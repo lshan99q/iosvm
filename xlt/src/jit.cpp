@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include "code_cache.h"
+#include "crash_diag.h"
 #include "fp.h"
 
 #include "exclusive.h"
@@ -703,6 +704,14 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     const uint64_t t_pass = nowNs();
     impl_->timing.pass_ns = t_pass - t1;
+    /* M1.32bs: with XLT_CRASH_DIAG on, keep this thread's block IR so a host SIGSEGV inside
+     * LLVM codegen (SimpleCompiler below) reports the IR that was being compiled. */
+    if (crash_diag_enabled()) {
+        std::string ir;
+        raw_string_ostream os(ir);
+        module->print(os, nullptr);
+        crash_diag_set_current_ir(pc, ir.c_str(), static_cast<unsigned>(ir.size()));
+    }
     if (const char *dump = std::getenv("XLT_DUMP_IR")) {
         if (!dump[0] || std::atoll(dump) == (long long)pc || !std::strcmp(dump, "all"))
             module->print(errs(), nullptr);
