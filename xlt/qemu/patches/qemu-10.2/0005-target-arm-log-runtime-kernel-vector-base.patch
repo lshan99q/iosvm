@@ -1,0 +1,33 @@
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 9ccaf89..ee5cde7 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -9322,6 +9322,28 @@ void arm_cpu_do_interrupt(CPUState *cs)
+ 
+     assert(!arm_feature(env, ARM_FEATURE_M));
+ 
++    /*
++     * Debug aid for KASLR: report each distinct kernel-space exception-vector
++     * base the guest actually uses, as exceptions are taken.  The boot chain
++     * installs VBAR_EL1 at a randomized runtime VA, but on this guest the
++     * writes do not reach vbar_write(), so hooking the exceptions is what
++     * gives arm_load_kernel()'s missing slide information.  The last distinct
++     * value is the kernel's vector base: slide = vbar - base_link_offset.
++     */
++    {
++        static uint64_t kaslr_last;
++        static int kaslr_n;
++        uint64_t vb = env->cp15.vbar_el[1];
++
++        if ((vb & 0xffffff0000000000ULL) == 0xfffffe0000000000ULL &&
++            vb != kaslr_last) {
++            kaslr_last = vb;
++            fprintf(stderr, "KASLRVBAR vbar=%#" PRIx64 " pc=%#" PRIx64
++                    " el_in=%d el_out=%d n=%d\n",
++                    vb, env->pc, arm_current_el(env), new_el, ++kaslr_n);
++        }
++    }
++
+     arm_log_exception(cs);
+     qemu_log_mask(CPU_LOG_INT, "...from EL%d to EL%d\n", arm_current_el(env),
+                   new_el);

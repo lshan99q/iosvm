@@ -129,7 +129,7 @@ void test_vae1_is_selective()
 
     const uint64_t flushes0 = engine.tlb_flushes();
     const uint64_t sel0 = engine.tlb_selective();
-    f.regs.x[0] = kVa;
+    f.regs.x[0] = (asid << 48) | ((kVa >> 12) & 0xfffffffffffULL);
     engine.tlbi_op(kTlbiVae1);
     CHECK(engine.tlb_flushes() == flushes0);       /* no full flush */
     CHECK(engine.tlb_selective() > sel0);          /* at least one slot dropped */
@@ -242,7 +242,9 @@ void test_user_kernel_switch_keeps_kernel_cache()
     const uint64_t user_a = kRamBase + 0x30000;
     const uint64_t user_b = kRamBase + 0x31000;
     const uint64_t kern = kRamBase + 0x90000;
-    const uint64_t kKernVa = 0xffffff8000000000ULL + 0x100000;
+    /* T1SZ=26 gives a 38-bit high half, whose canonical range starts at
+     * 0xffffffc000000000 (bits [63:38] all ones); 0xffffff8000000000 is in the gap. */
+    const uint64_t kKernVa = 0xffffffc000000000ULL + 0x100000;
 
     f.install_map(user_root_a, user_l3_a, kVa, user_a);
     f.install_map(user_root_b, user_l3_b, kVa, user_b);
@@ -272,9 +274,9 @@ void test_user_kernel_switch_keeps_kernel_cache()
     const uint64_t sel0 = engine.tlb_selective();
     for (int i = 0; i < 1000; i++) {
         const bool second = (i & 1) != 0;
-        CHECK(engine.sysreg_write(0xc100, (second ? user_root_b : user_root_a) |
-                                             ((second ? 6ULL : 5ULL) << 48)));
-        f.regs.x[0] = kVa;
+        const uint64_t asid = second ? 6ULL : 5ULL;
+        CHECK(engine.sysreg_write(0xc100, (second ? user_root_b : user_root_a) | (asid << 48)));
+        f.regs.x[0] = (asid << 48) | ((kVa >> 12) & 0xfffffffffffULL);
         engine.tlbi_op(kTlbiVae1);
         CHECK(engine.mmu_read(kVa, 8, 0x1000, &v));
         CHECK(v == (second ? 0xbbbbbbbbbbbbbbbbULL : 0xaaaaaaaaaaaaaaaaULL));

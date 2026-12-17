@@ -46,7 +46,14 @@ struct HostOps {
         uint64_t base = 0;
         uint64_t size = 0;
         uint8_t *host = nullptr;
-        bool exec = true;
+        /* M1.21: the C ABI view (xlt_ram_region) uses `int` for these two flags, so this
+         * struct must too: a `bool` here left `readonly` at offset 25 while the C caller
+         * stored it at offset 28 (beside `int`), so every read-only window was silently
+         * treated as read/write.  ABI-compatible layout is asserted in libxlt_c.cpp. */
+        int exec = 1;
+        /* M1.17: read-only window (ROM).  Guest stores go to write_mem() instead of the
+         * host bytes, and the inline SoftTLB never publishes a writable entry for it. */
+        int readonly = 0;
     };
     const RamRegion *ram_regions = nullptr;
     unsigned ram_region_count = 0;
@@ -124,6 +131,24 @@ struct HostOps {
      * guest writes means the same instant to both sides (no constant offset). */
     bool (*timer_read)(void *opaque, uint32_t reg, uint64_t *value) = nullptr;
     bool (*timer_write)(void *opaque, uint32_t reg, uint64_t value) = nullptr;
+
+    /* M1.22: the host's cpreg access check, consulted for *every* guest MRS/MSR before the
+     * engine's model answers (the engine's own sysreg table has no access rules).  A non-zero
+     * return means the access must trap: the engine raises EC=0x00 at `pc` with ELR=pc, IL=1,
+     * does not perform the access and does not write the destination register.  `el` is the
+     * guest's current EL (0..3); a host that owns the cpreg table (the QEMU accelerator)
+     * evaluates cp_access_ok()/accessfn with it, so an EL0 read of SCTLR_EL1 or an EL1 read
+     * of HCR_EL2 traps like TCG instead of being answered with a value.  NULL keeps the
+     * historical "every register is readable" behaviour. */
+    int (*sysreg_trap)(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el) = nullptr;
+
+    /* The kernel's runtime entry pc (the boot loader's kernel entry after the KASLR slide).
+     * The engine uses it as the kernel-text anchor for the XLT_INSN_TRACE_LINK window and the
+     * XLT_LAST_PCS_AFTER_OFF knob: the slide is then entry_pc - 0xfffffe000951c000 (the
+     * kernelcache LC_UNIXTHREAD entry in link space), so a trace window can be expressed as a
+     * stable kernelcache link address.  0 keeps the heuristic anchor (first pc in the kernel
+     * half), which the SEP's own high mapping can corrupt. */
+    uint64_t kernel_entry_pc = 0;
 };
 
 /* Install the process-wide callback table used by JIT-generated code. The table must outlive
@@ -149,8 +174,10 @@ bool p2_ram_write(uint64_t addr, unsigned size, uint64_t value);
 bool p2_ram_window(uint64_t addr, unsigned size, const uint8_t **host_out);
 /* Non-zero when a flat-block host access recorded a guest data abort; the block must exit. */
 uint32_t xlt_flat_faulted(void);
-uint64_t xlt_sysreg_read(uint32_t reg);
-void xlt_sysreg_write(uint32_t reg, uint64_t value);
+uint64_t xlt_sysreg_read(uint32_t reg, uint64_t pc);
+void xlt_sysreg_write(uint32_t reg, uint64_t value, uint64_t pc);
+/* Non-zero when the last trampoline access trapped (the block must exit without storing). */
+uint32_t xlt_sysreg_trapped();
 void xlt_fpsr_or(uint32_t value);
 void xlt_pstate_write(uint32_t pstate, uint64_t immediate);
 /* Returns the guest PC to resume at: pc+4 for a consumed trap, or the GENTER/GEXIT
@@ -208,11 +235,22 @@ struct CodeCacheStats {
 enum SliceReason : int {
     kSliceHalted = 0, /* the vCPU halted (or PSCI CPU_OFF parked it) */
     kSliceBudget = 1, /* the instruction budget for this slice expired */
-    kSliceWfi = 2,    /* WFI/WFE with no pending IRQ: the vCPU is idle */
+    kSliceWfi = 2,    /* WFI with no pending IRQ: the vCPU is idle (PC is re-executed) */
     kSliceOff = 3,    /* PSCI CPU_OFF: the vCPU is powered down */
+    kSliceWfe = 4,    /* WFE yield (TCG EXCP_YIELD): PC already advanced, just hand back */
 };
 
 /* A host-neutral translation engine over one flat guest RAM window. */
+/* M1.27: last-PC ring (XLT_LAST_PCS): the interpreter and the JIT block prologue record
+ * (pc, instruction word, vCPU); a fatal dump or the host calls xlt_last_pcs_dump(). */
+extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word);
+extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu);
+extern "C" void xlt_last_pcs_dump();
+/* M1.32aa: dump only the newest `last_n` entries of one vCPU's ring (0 = all). */
+extern "C" void xlt_last_pcs_dump_vcpu(unsigned vcpu, unsigned last_n);
+extern "C" void xlt_last_pcs_flush();
+extern "C" void xlt_last_pcs_install_signal_flush();
+
 class LibXlt
 {
   public:
@@ -235,6 +273,27 @@ class LibXlt
      * stay valid for the lifetime of the engine. */
     int add_vcpu(CpuRegs *regs);
 
+    /* M1.32al: logical vCPU identity for a host that runs one LibXlt per guest vCPU (the
+     * QEMU accelerator).  Every such engine has a single local vCPU (local index 0) but
+     * must report the real guest CPU number: MPIDR_EL1, exception-trace attribution, the
+     * TLB epoch tag and GIC routing all read the logical identity.  `index` is the guest
+     * CPU number of this engine's first local vCPU, `count` the number of guest CPUs in
+     * the VM (0 is treated as 1).  Applies to existing and later-created vCPU engines;
+     * without this call the local vCPU table index/count is used, as before. */
+    void set_vcpu_index(unsigned index, unsigned count);
+
+    /* M1.32be: MPIDR_EL1 mp-affinity override.  The QEMU machine may give a core an
+     * mp-affinity that differs from its vCPU index (the SEP runs at cpu_index 2 with
+     * mp-affinity 0), and guest code derives per-CPU addresses from MPIDR_EL1.  With an
+     * override the engine reports MPIDR_EL1 = 0x80000000 | (affinity & 0xffffff) on every
+     * vCPU engine (existing and later-created); without one it keeps the historical
+     * 0x80000000 | (cpu_index & 0xff).  The logical vCPU index/count stay the routing
+     * identity (GIC, exception trace, TLB epoch, GXF), so the override does not move
+     * which redistributor or interrupt the core owns.  clear_mpidr_affinity() restores
+     * the historical behaviour. */
+    void set_mpidr_affinity(uint64_t affinity);
+    void clear_mpidr_affinity();
+
     /* Run one vCPU for at most `budget` instructions. Returns 0 and sets *reason on a normal
      * slice end (halt/budget/wfi), -1 on an engine error with error set. */
     int run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error);
@@ -242,6 +301,25 @@ class LibXlt
     /* Drive this engine's external IRQ/FIQ line (fiq=0/1).  The engine latches the level and
      * takes the exception at the next block boundary subject to PSTATE.DAIF (external-GIC mode). */
     void set_irq_level(bool fiq, bool level);
+
+    /* M1.27: identification registers supplied by the host's CPU model (XLT_ID_* order:
+     * ISAR0, ISAR1, PFR0, MIDR, REVIDR, CTR_EL0, DCZID_EL0).  Applied to every vCPU engine
+     * that exists now or is created later; a later call replaces the values. */
+    void set_id_regs(const uint64_t *regs, unsigned n);
+    void set_kernel_entry(uint64_t pc);
+    /* M1.22: the kernel anchor (runtime VA of the image entry) the engine settled on, or 0
+     * before it has seen a kernel pc.  Diagnostics only. */
+    uint64_t kernel_anchor() const;
+    /* M1.32aa: host diagnostics on one vCPU engine.  sysreg_read returns the engine's
+     * architectural value for a CP-register key (e.g. 0xc201 ELR_EL1, 0xc200 SPSR_EL1,
+     * 0xc290 ESR_EL1, 0xc300 FAR_EL1); read_guest_bytes walks the guest page tables under
+     * that vCPU's current context; read_guest_cstring stops at NUL or max-1 bytes. */
+    bool sysreg_read(std::size_t vcpu, uint32_t reg, uint64_t *value) const;
+    bool read_guest_bytes(std::size_t vcpu, uint64_t va, uint8_t *buf, unsigned n) const;
+    bool read_guest_cstring(std::size_t vcpu, uint64_t va, std::string *out,
+                            unsigned max = 256) const;
+    /* M1.27: dump the XLT_LAST_PCS ring (also done automatically on a fatal exception). */
+    void last_pcs_dump();
 
     /* Deliver a level-sensitive INTID to every vCPU (each one's GIC filters by routing). */
     void set_irq_all(unsigned intid, bool level);

@@ -2,6 +2,8 @@
 #include "vec.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 #include <cstring>
 
@@ -174,11 +176,12 @@ void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
 
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
-                 unsigned lanes)
+                 unsigned lanes, int elem)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
     for (unsigned i = 0; i < lanes; ++i) {
-        const uint64_t x = lane(a, i, eb), y = lane(b, i, eb);
+        const uint64_t x = lane(a, i, eb);
+        const uint64_t y = elem >= 0 ? lane(b, (unsigned)elem, eb) : lane(b, i, eb);
         uint64_t r = x * y;
         if (op == 1)
             r += lane(old, i, eb);
@@ -193,7 +196,7 @@ void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
 void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                       uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi,
                       unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
-                      unsigned src_off)
+                      unsigned src_off, int elem)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
     const bool sgn = op == 0 || op == 2 || op == 4;
@@ -201,7 +204,8 @@ void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64
     const bool sub = op >= 4;
     for (unsigned i = 0; i < lanes; ++i) {
         const unsigned si = src_off + i;
-        const uint64_t ax = lane(a, si, src_eb), bx = lane(b, si, src_eb);
+        const uint64_t ax = lane(a, si, src_eb);
+        const uint64_t bx = elem >= 0 ? lane(b, (unsigned)elem, src_eb) : lane(b, si, src_eb);
         uint64_t r = sgn ? (uint64_t)(sext(ax, src_eb) * sext(bx, src_eb))
                          : (uint64_t)(ax * bx);
         if (acc) {
@@ -263,18 +267,24 @@ void xlt_vec_narrow(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t
     V a = get(alo, ahi), d = get(oldlo, oldhi);
     const uint64_t dm = lane_mask(dst_eb);
     for (unsigned i = 0; i < lanes; ++i) {
-        const int64_t x = sext(lane(a, i, src_eb), src_eb);
+        const uint64_t raw = lane(a, i, src_eb);
+        const int64_t x = sext(raw, src_eb);
         uint64_t v;
-        if (op == 0)
-            v = (uint64_t)x;
-        else if (op == 1) {
+        if (op == 0) {
+            v = raw;   /* XTN: plain truncation */
+        } else if (op == 1) {
             const int64_t lo = -(int64_t)(1ull << (dst_eb * 8 - 1));
             const int64_t hi = (int64_t)((1ull << (dst_eb * 8 - 1)) - 1);
             v = (uint64_t)(x < lo ? lo : x > hi ? hi : x);
-        } else {
+        } else if (op == 2) {
             const int64_t lo = 0;
             const int64_t hi = (int64_t)((1ull << (dst_eb * 8)) - 1);
             v = (uint64_t)(x < lo ? lo : x > hi ? hi : x);
+        } else {
+            /* UQXTN: the source is read as unsigned and saturates to the
+             * unsigned destination range. */
+            const uint64_t hi = (dst_eb * 8 >= 64) ? ~0ull : ((1ull << (dst_eb * 8)) - 1);
+            v = raw > hi ? hi : raw;
         }
         put_lane(d, dst_off + i, dst_eb, v & dm);
     }
@@ -813,16 +823,18 @@ uint64_t xlt_lse_op(unsigned op, unsigned size, uint64_t oldv, uint64_t srcv)
     case 7: /* umin */ {
         const bool sgn = op == 4 || op == 5;
         const bool want_max = op == 4 || op == 6;
-        int64_t sa = 0, sb = 0;
         if (sgn) {
+            int64_t sa, sb;
             const uint64_t sign = 1ull << (bits - 1);
             sa = static_cast<int64_t>((a ^ sign) - sign);
             sb = static_cast<int64_t>((b ^ sign) - sign);
+            v = (want_max ? (sa >= sb) : (sa <= sb)) ? a : b;
         } else {
-            sa = static_cast<int64_t>(a);
-            sb = static_cast<int64_t>(b);
+            /* Unsigned comparison must not go through int64_t: bits < 64
+               are zero-extended so the sign bit is clear, but a 64-bit
+               operand with bit 63 set would compare negative. */
+            v = (want_max ? (a >= b) : (a <= b)) ? a : b;
         }
-        v = (want_max ? (sa >= sb) : (sa <= sb)) ? a : b;
         break;
     }
     case 8: /* swp */
@@ -875,4 +887,424 @@ void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
         put_lane(d, i, eb, lane(a, i, eb) & ~v);
     *dlo = d.lo;
     *dhi = d.hi;  /* d is zero-filled, so 64-bit forms already clear the top */
+}
+
+/* ------------------------------------------------------------------ */
+/* Armv8 crypto extensions: SHA-1 and SHA-256 state updates.
+ *
+ * The lane order follows the CRYPTO_STATE layout QEMU uses: lane 0 is the low
+ * 32 bits of dlo, lane 1 the high 32 bits, lane 2 the low 32 bits of dhi, lane
+ * 3 the high 32 bits.  The operations themselves are the architectural update
+ * functions, kept instruction-for-instruction equal to the TCG helpers so that
+ * a guest hashing under xlt and under TCG sees identical digests. */
+namespace {
+
+inline uint32_t sha_ror32(uint32_t x, unsigned r) { return (x >> r) | (x << (32 - r)); }
+inline uint64_t sha_ror64(uint64_t x, unsigned r) { return (x >> r) | (x << (64 - r)); }
+inline uint32_t sha_rol32(uint32_t x, unsigned r) { return (x << r) | (x >> (32 - r)); }
+inline uint32_t sha_cho(uint32_t x, uint32_t y, uint32_t z) { return (x & (y ^ z)) ^ z; }
+inline uint32_t sha_par(uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; }
+inline uint32_t sha_maj(uint32_t x, uint32_t y, uint32_t z) { return (x & y) | ((x | y) & z); }
+/* SHA-256: capital-sigma and small-sigma rotations (FIPS 180-4, 4.1.2). */
+inline uint32_t sha256_s0(uint32_t x) { return sha_ror32(x, 2) ^ sha_ror32(x, 13) ^ sha_ror32(x, 22); }
+inline uint32_t sha256_s1(uint32_t x) { return sha_ror32(x, 6) ^ sha_ror32(x, 11) ^ sha_ror32(x, 25); }
+inline uint32_t sha256_l0(uint32_t x) { return sha_ror32(x, 7) ^ sha_ror32(x, 18) ^ (x >> 3); }
+inline uint32_t sha256_l1(uint32_t x) { return sha_ror32(x, 17) ^ sha_ror32(x, 19) ^ (x >> 10); }
+
+inline void sha_words(uint64_t lo, uint64_t hi, uint32_t w[4])
+{
+    w[0] = static_cast<uint32_t>(lo);
+    w[1] = static_cast<uint32_t>(lo >> 32);
+    w[2] = static_cast<uint32_t>(hi);
+    w[3] = static_cast<uint32_t>(hi >> 32);
+}
+
+inline void sha_store(const uint32_t w[4], uint64_t *lo, uint64_t *hi)
+{
+    *lo = (static_cast<uint64_t>(w[1]) << 32) | w[0];
+    *hi = (static_cast<uint64_t>(w[3]) << 32) | w[2];
+}
+
+/* SHA1C/SHA1P/SHA1M share this four-round body; `fn` is the round function
+ * applied to the (B, C, D) lanes. */
+inline void sha1_3reg(unsigned vec_op, uint32_t d[4], const uint32_t n[4], const uint32_t m[4])
+{
+    uint32_t e = n[0];
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t sel = vec_op == 4 ? sha_cho(d[1], d[2], d[3])
+                             : vec_op == 5 ? sha_par(d[1], d[2], d[3])
+                                           : sha_maj(d[1], d[2], d[3]);
+        const uint32_t t = sel + sha_rol32(d[0], 5) + e + m[i];
+        e = d[3];
+        d[3] = d[2];
+        d[2] = sha_ror32(d[1], 2);
+        d[1] = d[0];
+        d[0] = t;
+    }
+}
+
+/* Armv8 crypto extensions: AES round helpers.  The 16-byte state is the vector
+ * register in byte order; byte i of the state maps to register byte i, which is
+ * the layout QEMU's crypto_aese/aesd/aesmc/aesimc helpers use on little-endian
+ * hosts (AES_SH/AES_ISH below are the ShiftRows permutations). */
+const uint8_t aes_sbox[256] = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+};
+
+const uint8_t aes_isbox[256] = {
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+};
+
+inline uint8_t aes_xtime(uint8_t x)
+{
+    return static_cast<uint8_t>((x << 1) ^ ((x >> 7) != 0 ? 0x1b : 0));
+}
+
+inline uint8_t aes_mul(uint8_t a, uint8_t b)
+{
+    uint8_t r = 0;
+    while (b != 0) {
+        if ((b & 1u) != 0)
+            r = static_cast<uint8_t>(r ^ a);
+        a = aes_xtime(a);
+        b = static_cast<uint8_t>(b >> 1);
+    }
+    return r;
+}
+
+inline void aes_sb_sr(const uint8_t st[16], uint8_t out[16], bool inverse)
+{
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned src = inverse ? ((i * 13u) & 15u) : ((i * 5u) & 15u);
+        out[i] = inverse ? aes_isbox[st[src]] : aes_sbox[st[src]];
+    }
+}
+
+inline void aes_mc(const uint8_t st[16], uint8_t out[16], bool inverse)
+{
+    for (unsigned c = 0; c < 4; ++c) {
+        const uint8_t *a = st + 4 * c;
+        uint8_t *b = out + 4 * c;
+        if (!inverse) {
+            b[0] = static_cast<uint8_t>(aes_xtime(a[0]) ^ (aes_xtime(a[1]) ^ a[1]) ^ a[2] ^ a[3]);
+            b[1] = static_cast<uint8_t>(a[0] ^ aes_xtime(a[1]) ^ (aes_xtime(a[2]) ^ a[2]) ^ a[3]);
+            b[2] = static_cast<uint8_t>(a[0] ^ a[1] ^ aes_xtime(a[2]) ^ (aes_xtime(a[3]) ^ a[3]));
+            b[3] = static_cast<uint8_t>((aes_xtime(a[0]) ^ a[0]) ^ a[1] ^ a[2] ^ aes_xtime(a[3]));
+        } else {
+            b[0] = static_cast<uint8_t>(aes_mul(a[0], 0x0e) ^ aes_mul(a[1], 0x0b) ^
+                                        aes_mul(a[2], 0x0d) ^ aes_mul(a[3], 0x09));
+            b[1] = static_cast<uint8_t>(aes_mul(a[0], 0x09) ^ aes_mul(a[1], 0x0e) ^
+                                        aes_mul(a[2], 0x0b) ^ aes_mul(a[3], 0x0d));
+            b[2] = static_cast<uint8_t>(aes_mul(a[0], 0x0d) ^ aes_mul(a[1], 0x09) ^
+                                        aes_mul(a[2], 0x0e) ^ aes_mul(a[3], 0x0b));
+            b[3] = static_cast<uint8_t>(aes_mul(a[0], 0x0b) ^ aes_mul(a[1], 0x0d) ^
+                                        aes_mul(a[2], 0x09) ^ aes_mul(a[3], 0x0e));
+        }
+    }
+}
+
+} // namespace
+
+/* Carry-less multiply of two 64-bit polynomials, LSB-first (the Arm PMULL
+ * convention, identical to x86 PCLMULQDQ). */
+static inline void clmul64(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi)
+{
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        if (((b >> i) & 1u) == 0)
+            continue;
+        rl ^= a << i;
+        rh ^= (i == 0) ? 0 : (a >> (64 - i));
+    }
+    *lo = rl;
+    *hi = rh;
+}
+
+void xlt_vec_pmull(unsigned op, unsigned width, uint64_t nlo, uint64_t nhi, uint64_t mlo,
+                   uint64_t mhi, uint64_t *rlo, uint64_t *rhi)
+{
+    if (width == 8) {
+        uint64_t lo = 0, hi = 0;
+        clmul64(op ? nhi : nlo, op ? mhi : mlo, &lo, &hi);
+        *rlo = lo;
+        *rhi = hi;
+        return;
+    }
+    /* .8b form: eight independent 8x8 -> 16 products, result in 8 halfwords. */
+    uint8_t a[8], b[8], out[16];
+    std::memcpy(a, op ? reinterpret_cast<const uint8_t *>(&nhi)
+                      : reinterpret_cast<const uint8_t *>(&nlo), 8);
+    std::memcpy(b, op ? reinterpret_cast<const uint8_t *>(&mhi)
+                      : reinterpret_cast<const uint8_t *>(&mlo), 8);
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        uint16_t r = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            if (((b[lane] >> i) & 1u) != 0)
+                r ^= static_cast<uint16_t>(a[lane]) << i;
+        }
+        out[2 * lane] = static_cast<uint8_t>(r);
+        out[2 * lane + 1] = static_cast<uint8_t>(r >> 8);
+    }
+    std::memcpy(rlo, out, 8);
+    std::memcpy(rhi, out + 8, 8);
+}
+
+/* SHA-512 logical functions and rotations (FIPS 180-4), same shapes as QEMU's
+ * crypto_helper.c cho512/maj512/S0_512/S1_512/s0_512/s1_512. */
+inline uint64_t sha512_cho(uint64_t x, uint64_t y, uint64_t z) { return (x & (y ^ z)) ^ z; }
+inline uint64_t sha512_maj(uint64_t x, uint64_t y, uint64_t z) { return (x & y) | ((x | y) & z); }
+inline uint64_t sha512_S0(uint64_t x)
+{
+    return sha_ror64(x, 28) ^ sha_ror64(x, 34) ^ sha_ror64(x, 39);
+}
+inline uint64_t sha512_S1(uint64_t x)
+{
+    return sha_ror64(x, 14) ^ sha_ror64(x, 18) ^ sha_ror64(x, 41);
+}
+inline uint64_t sha512_s0(uint64_t x) { return sha_ror64(x, 1) ^ sha_ror64(x, 8) ^ (x >> 7); }
+inline uint64_t sha512_s1(uint64_t x) { return sha_ror64(x, 19) ^ sha_ror64(x, 61) ^ (x >> 6); }
+
+void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                    uint64_t mlo, uint64_t mhi)
+{
+    uint32_t d[4], n[4], m[4];
+    sha_words(*dlo, *dhi, d);
+    sha_words(nlo, nhi, n);
+    sha_words(mlo, mhi, m);
+
+    switch (vec_op) {
+    case 0: /* sha256su0: folds w[i+1..i+4] into the low four words. */
+        d[0] += sha256_l0(d[1]);
+        d[1] += sha256_l0(d[2]);
+        d[2] += sha256_l0(d[3]);
+        d[3] += sha256_l0(n[0]);
+        break;
+    case 1: /* sha256su1: completes w[i+16..i+19] from the partial sums.  Lanes 2
+             * and 3 fold in the already-updated lane 0/1, exactly as the TCG
+             * helper does (that is what links the schedule forward). */
+        d[0] += sha256_l1(m[2]) + n[1];
+        d[1] += sha256_l1(m[3]) + n[2];
+        d[2] += sha256_l1(d[0]) + n[3];
+        d[3] += sha256_l1(d[1]) + m[0];
+        break;
+    case 2: { /* sha256h: d = A..D (in/out), n = E..H, m = four round words. */
+        uint32_t a[4] = {d[0], d[1], d[2], d[3]};
+        uint32_t e[4] = {n[0], n[1], n[2], n[3]};
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t t = sha_cho(e[0], e[1], e[2]) + e[3] + sha256_s1(e[0]) + m[i];
+            e[3] = e[2];
+            e[2] = e[1];
+            e[1] = e[0];
+            e[0] = a[3] + t;
+            t += sha_maj(a[0], a[1], a[2]) + sha256_s0(a[0]);
+            a[3] = a[2];
+            a[2] = a[1];
+            a[1] = a[0];
+            a[0] = t;
+        }
+        d[0] = a[0];
+        d[1] = a[1];
+        d[2] = a[2];
+        d[3] = a[3];
+        break;
+    }
+    case 3: { /* sha256h2: d = E..H (in/out), n = the pre-round A..D. */
+        uint32_t e[4] = {d[0], d[1], d[2], d[3]};
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint32_t t = sha_cho(e[0], e[1], e[2]) + e[3] + sha256_s1(e[0]) + m[i];
+            e[3] = e[2];
+            e[2] = e[1];
+            e[1] = e[0];
+            e[0] = n[3 - i] + t;
+        }
+        d[0] = e[0];
+        d[1] = e[1];
+        d[2] = e[2];
+        d[3] = e[3];
+        break;
+    }
+    case 4: /* sha1c */
+    case 5: /* sha1p */
+    case 6: /* sha1m */
+        sha1_3reg(vec_op, d, n, m);
+        break;
+    case 7: /* sha1h: rotates word 0 right by two, clears the rest. */
+        d[0] = sha_ror32(m[0], 2);
+        d[1] = 0;
+        d[2] = 0;
+        d[3] = 0;
+        break;
+    case 8: { /* sha1su0: QEMU folds the 64-bit words, not the 32-bit lanes:
+                 d.l[0] = d.l[1] ^ d.l[0] ^ m.l[0];  d.l[1] = n.l[0] ^ d.l[1] ^ m.l[1].
+                 (The 32-bit form here produced the wrong schedule and left d1
+                 untouched, which a kernel SHA-1 KAT detects.) */
+        const uint64_t d0 = *dhi ^ *dlo ^ mlo;
+        const uint64_t d1 = nlo ^ *dhi ^ mhi;
+        *dlo = d0;
+        *dhi = d1;
+        return;
+    }
+    case 9: /* sha1su1: note that d[3] folds in the already-rotated d[0]. */
+        d[0] = sha_rol32(d[0] ^ m[1], 1);
+        d[1] = sha_rol32(d[1] ^ m[2], 1);
+        d[2] = sha_rol32(d[2] ^ m[3], 1);
+        d[3] = sha_rol32(d[3] ^ d[0], 1);
+        break;
+    case 10: /* aese: SubBytes+ShiftRows(Vn) ^ Vm (AddRoundKey). */
+    case 11: /* aesd: InvSubBytes+InvShiftRows(Vn) ^ Vm. */
+    case 12: /* aesmc: MixColumns(Vn). */
+    case 13: { /* aesimc: InvMixColumns(Vn). */
+        uint8_t st[16], out[16];
+        if (vec_op == 10 || vec_op == 11) {
+            /* aese/aesd: Vd is the state and Vn the round key — Vd = SB_SR(Vd ^ Vn). */
+            uint8_t rk[16];
+            std::memcpy(st, dlo, 8);
+            std::memcpy(st + 8, dhi, 8);
+            std::memcpy(rk, &nlo, 8);
+            std::memcpy(rk + 8, &nhi, 8);
+            for (unsigned i = 0; i < 16; ++i)
+                st[i] = static_cast<uint8_t>(st[i] ^ rk[i]);
+            aes_sb_sr(st, out, vec_op == 11);
+        } else {
+            std::memcpy(st, &nlo, 8);
+            std::memcpy(st + 8, &nhi, 8);
+            aes_mc(st, out, vec_op == 13);
+        }
+        std::memcpy(dlo, out, 8);
+        std::memcpy(dhi, out + 8, 8);
+        return;
+    }
+    case 14: { /* sha512h: Qd (in/out), Qn, Vm.2D.  d1 uses the pre-update d0. */
+        const uint64_t d0 = *dlo, d1 = *dhi;
+        uint64_t nd1 = d1 + sha512_S1(mhi) + sha512_cho(mhi, nlo, nhi);
+        uint64_t nd0 = d0 + sha512_S1(nd1 + mlo) + sha512_cho(nd1 + mlo, mhi, nlo);
+        *dlo = nd0;
+        *dhi = nd1;
+        return;
+    }
+    case 15: { /* sha512h2: d1 += S0(m0) + maj(n0, m1, m0); d0 += S0(d1) + maj(d1, m0, m1). */
+        const uint64_t d0 = *dlo, d1 = *dhi;
+        uint64_t nd1 = d1 + sha512_S0(mlo) + sha512_maj(nlo, mhi, mlo);
+        uint64_t nd0 = d0 + sha512_S0(nd1) + sha512_maj(nd1, mlo, mhi);
+        *dlo = nd0;
+        *dhi = nd1;
+        return;
+    }
+    case 16: { /* sha512su0: d0 += s0(d1); d1 += s0(n0). */
+        const uint64_t d0 = *dlo, d1 = *dhi;
+        *dlo = d0 + sha512_s0(d1);
+        *dhi = d1 + sha512_s0(nlo);
+        return;
+    }
+    case 17: { /* sha512su1: d0 += s1(n0) + m0; d1 += s1(n1) + m1. */
+        *dlo = *dlo + sha512_s1(nlo) + mlo;
+        *dhi = *dhi + sha512_s1(nhi) + mhi;
+        return;
+    }
+    case 18: { /* rax1: d = n ^ rol64(m, 1), per 64-bit lane. */
+        *dlo = nlo ^ ((mlo << 1) | (mlo >> 63));
+        *dhi = nhi ^ ((mhi << 1) | (mhi >> 63));
+        return;
+    }
+    default:
+        break;
+    }
+
+    sha_store(d, dlo, dhi);
+    /* M1.27 debug: XLT_AES_TRACE=1 prints the first AES instruction I/O pairs so the
+     * DRBG/AES KAT intermediate values can be compared with TCG. */
+    if (vec_op >= 10 && vec_op <= 13 && std::getenv("XLT_AES_TRACE") != nullptr) {
+        static std::atomic<unsigned> traced{0};
+        if (traced.fetch_add(1) < 64)
+            std::fprintf(stderr, "xlt: AES op=%u n=%016llx%016llx m=%016llx%016llx -> d=%016llx%016llx\n",
+                         vec_op, (unsigned long long)nhi, (unsigned long long)nlo,
+                         (unsigned long long)mhi, (unsigned long long)mlo,
+                         (unsigned long long)*dhi, (unsigned long long)*dlo);
+    }
+
+}
+
+extern "C" void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
+                                  uint64_t nhi, uint64_t mlo, uint64_t mhi, uint64_t alo,
+                                  uint64_t ahi)
+{
+    if (op == 0) { /* eor3: d = n ^ m ^ a */
+        *dlo = nlo ^ mlo ^ alo;
+        *dhi = nhi ^ mhi ^ ahi;
+    } else { /* bcax: d = n ^ (m & ~a) */
+        *dlo = nlo ^ (mlo & ~alo);
+        *dhi = nhi ^ (mhi & ~ahi);
+    }
+}
+
+namespace
+{
+/* Reflected CRC-32 / CRC-32C tables (poly 0xEDB88320 / 0x82F63B78), built once. */
+struct CrcTables {
+    uint32_t ieee[256];
+    uint32_t castagnoli[256];
+    CrcTables()
+    {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (unsigned b = 0; b < 8; ++b)
+                c = (c & 1u) != 0 ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+            ieee[i] = c;
+            c = i;
+            for (unsigned b = 0; b < 8; ++b)
+                c = (c & 1u) != 0 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+            castagnoli[i] = c;
+        }
+    }
+};
+const CrcTables &crc_tables()
+{
+    static const CrcTables tables;
+    return tables;
+}
+} // namespace
+
+extern "C" uint64_t xlt_crc32(unsigned op, uint64_t acc, uint64_t val)
+{
+    const CrcTables &t = crc_tables();
+    const bool castagnoli = op >= 4;
+    const uint32_t *table = castagnoli ? t.castagnoli : t.ieee;
+    const unsigned bytes = op == 0 || op == 4 ? 1 : op == 1 || op == 5 ? 2
+                          : op == 2 || op == 6 ? 4 : 8;
+    uint32_t crc = static_cast<uint32_t>(acc);
+    for (unsigned i = 0; i < bytes; ++i) {
+        const uint8_t b = static_cast<uint8_t>(val >> (8 * i));
+        crc = table[(crc ^ b) & 0xffu] ^ (crc >> 8);
+    }
+    return crc;
 }

@@ -43,6 +43,11 @@ typedef struct xlt_ram_region {
     uint64_t size;
     uint8_t *host;
     int exec;
+    /* M1.17: 1 = the window is read-only (ROM/pflash).  Guest stores do not touch `host`
+     * bytes; they are forwarded to write_mem() so the host can model the device (pflash
+     * command interface), and the JIT never emits a direct store into the window.
+     * 0 keeps the old behaviour (host bytes are written in place). */
+    int readonly;
 } xlt_ram_region;
 
 typedef struct xlt_host_ops {
@@ -103,6 +108,10 @@ typedef struct xlt_host_ops {
      * All counters the host answers must share one time base with its gt_timer. */
     int (*timer_read)(void *opaque, uint32_t reg, uint64_t *value);
     int (*timer_write)(void *opaque, uint32_t reg, uint64_t value);
+    /* M1.22: cpreg access check, consulted for every guest MRS/MSR before the engine model
+     * answers.  Non-zero = the access traps: EC=0x00 at `pc`, nothing is read or written.
+     * `el` is the guest's current EL (0..3).  NULL = every register is accessible. */
+    int (*sysreg_trap)(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el);
 } xlt_host_ops;
 
 typedef uint64_t (*xlt_block_fn)(xlt_cpu_regs *regs, uint64_t sp, uint64_t x0, uint64_t x1,
@@ -120,12 +129,73 @@ int xlt_engine_run(xlt_engine *engine, xlt_cpu_regs *regs, uint64_t max_instruct
 /* Cooperative SMP: register an additional vCPU (index 1, 2, ...) and run it for a slice.
  * reason: 0 = halted, 1 = slice budget expired, 2 = WFI/WFE stall. */
 int xlt_engine_add_vcpu(xlt_engine *engine, xlt_cpu_regs *regs);
+/* M1.32al: logical vCPU identity for a host that runs one engine per guest vCPU (the
+ * accelerator).  Every such engine has one local vCPU (index 0 for the calls above), but
+ * MPIDR_EL1, exception-trace cpu= attribution, TLB epoch tags and GIC routing must use the
+ * real guest CPU number: `index` is this engine's guest CPU number and `count` the total
+ * number of guest CPUs in the VM (0 is treated as 1).  Applies immediately to already
+ * registered vCPUs and to vCPUs created later. */
+void xlt_engine_set_vcpu_index(xlt_engine *engine, unsigned index, unsigned count);
+/* M1.32be: MPIDR_EL1 mp-affinity override.  The QEMU machine may give a core an mp-affinity
+ * that differs from its vCPU index (the SEP runs at cpu_index 2 with mp-affinity 0) and
+ * guest code derives per-CPU addresses from MPIDR_EL1.  With an override the engine reports
+ * MPIDR_EL1 = 0x80000000 | (affinity & 0xffffff); without one it keeps reporting
+ * 0x80000000 | (index & 0xff).  The vCPU index/count stay the routing identity (GIC,
+ * exception trace, TLB epoch, GXF).  Applies immediately to already registered vCPUs and to
+ * vCPUs created later; clear restores the historical value. */
+void xlt_engine_set_mpidr_affinity(xlt_engine *engine, uint64_t affinity);
+void xlt_engine_clear_mpidr_affinity(xlt_engine *engine);
 int xlt_engine_run_vcpu(xlt_engine *engine, unsigned index, uint64_t max_instructions, int *reason,
                         char *error, size_t error_size);
 /* PSCI CPU_ON: reset an AP to a pristine architectural state before its first slice. */
 int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index);
 /* PSCI CPU_OFF: stop the calling vCPU at the next block boundary. */
 int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index);
+
+/* M1.27: identification registers supplied by the host's CPU model.  The guest selects its
+ * crypto/feature code paths from these, so the accelerator must pass the same values its
+ * TCG model exposes.  `regs` holds XLT_ID_REG_COUNT entries in the order of xlt_id_reg. */
+enum {
+    XLT_ID_AA64ISAR0_EL1 = 0,
+    XLT_ID_AA64ISAR1_EL1 = 1,
+    XLT_ID_AA64PFR0_EL1 = 2,
+    XLT_ID_MIDR_EL1 = 3,
+    XLT_ID_REVIDR_EL1 = 4,
+    XLT_ID_CTR_EL0 = 5,
+    XLT_ID_DCZID_EL0 = 6,
+    XLT_ID_AA64PFR1_EL1 = 7,
+    XLT_ID_AA64PFR2_EL1 = 8,
+    XLT_ID_AA64ISAR2_EL1 = 9,
+    XLT_ID_AA64MMFR0_EL1 = 10,
+    XLT_ID_AA64MMFR1_EL1 = 11,
+    XLT_ID_AA64MMFR2_EL1 = 12,
+    XLT_ID_AA64MMFR3_EL1 = 13,
+    XLT_ID_AA64ZFR0_EL1 = 14,
+    XLT_ID_AA64SMFR0_EL1 = 15,
+    XLT_ID_REG_COUNT = 16,
+};
+/* Copies XLT_ID_REG_COUNT values; n != XLT_ID_REG_COUNT is rejected.  Call before the first
+ * run; a later call replaces the values. */
+void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n);
+/* M1.28: the kernel's runtime entry pc (KASLR-applied), used as the kernel-text anchor for
+ * the *_LINK/*_OFF trace knobs.  0 restores the heuristic anchor. */
+void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_pc);
+
+/**
+ * The kernel anchor (runtime VA of the image entry) the engine settled on, or 0 before it
+ * has executed a kernel pc.  Diagnostics/stats only; it lets the host verify the inferred
+ * KASLR slide without parsing the image.
+ */
+uint64_t xlt_engine_kernel_anchor(xlt_engine *engine);
+
+/* M1.32aa: host diagnostics.  xlt_engine_read_sysreg() returns the engine's architectural
+ * value for a CP-register key (e.g. 0xc201 ELR_EL1, 0xc200 SPSR_EL1, 0xc290 ESR_EL1,
+ * 0xc300 FAR_EL1) and 1 on success.  xlt_engine_read_guest() reads guest memory at a VA
+ * through the engine's own page-table walk (current context of the engine's vCPU); returns
+ * 1 when all `len` bytes were read.  Both take the engine's current state; the caller must
+ * keep the vCPU from running while it uses them (the accelerator holds engine_lock). */
+int xlt_engine_read_sysreg(xlt_engine *engine, uint32_t reg, uint64_t *value);
+int xlt_engine_read_guest(xlt_engine *engine, uint64_t va, uint8_t *buf, uint32_t len);
 
 void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level);
 /* M1.2 external GIC: drive one CPU's level-sensitive IRQ (fiq = 0) or FIQ (fiq = 1) line.
@@ -140,6 +210,11 @@ void xlt_engine_request_halt(xlt_engine *engine);
 int xlt_engine_halt_requested(const xlt_engine *engine);
 /* M1.5a: wake a vCPU whose slice ended on WFI/WFE. A kick never halts the guest. */
 void xlt_engine_kick(xlt_engine *engine, unsigned index);
+/* M1.6: isolate this process's engines from each other (no shared registry, SEV/TLBI-IS/
+ * IC IALLU stay local).  Process-wide and only consulted when an engine is created, so it
+ * must be called before the first xlt_engine_create(); a later call is ignored.  This is
+ * what lets a host run one engine per vCPU thread under per-vCPU locks. */
+void xlt_engine_set_isolated_engines(int isolated);
 /* Legacy process-wide halt (CLI SIGTERM/SIGINT and tests); the accelerator never calls it. */
 void xlt_request_halt(void);
 uint64_t xlt_engine_dispatches(const xlt_engine *engine);

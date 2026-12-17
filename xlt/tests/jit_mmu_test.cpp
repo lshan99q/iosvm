@@ -1480,6 +1480,61 @@ void test_ic_ivau_selective_and_smc()
     }
 }
 
+/* M1.22b: iBoot2 clears/rewrites a code page and only issues TLBI VMALLE1 (no IC IVAU at all,
+ * exactly like the 0xaca000e4 cache-clear helper).  The stale JIT translation must not be
+ * re-entered: the dispatcher keys blocks on the guest code bytes, so the second call has to
+ * recompile from RAM and observe the new instruction.  An untouched page must stay cached. */
+void test_tlbi_invalidates_stale_translation()
+{
+    unsetenv("XLT_JIT_MMU");
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+
+    GuestFixture f;
+    f.setup_tables();
+    const uint64_t target_pa = GuestFixture::kBase + 0x60000ULL; /* rewritten code page */
+    const uint64_t other_pc = GuestFixture::kBase + 0x61000ULL;  /* untouched code page */
+
+    f.write_code(target_pa, {enc_movz(0, 0x11, 0), kInsnRet});
+    f.write_code(other_pc, {enc_movz(0, 0x55, 0), kInsnRet});
+
+    std::vector<uint32_t> c;
+    f.emit_enable_mmu(c);
+    emit_mov64(c, 19, target_pa);
+    emit_mov64(c, 20, other_pc);
+
+    c.push_back(enc_blr(19));              /* compile + run target: x0 = 0x11 */
+    c.push_back(0xaa0003f6u);              /* mov x22, x0 */
+    c.push_back(enc_blr(20));              /* compile + run other: x0 = 0x55 */
+    c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0x66 */
+
+    /* Rewrite the target to movz x0, #0x22, then TLBI VMALLE1; DSB; ISB (no IC IVAU). */
+    emit_mov64(c, 1, enc_movz(0, 0x22, 0));
+    c.push_back(enc_str_uoff32(1, 19, 0));
+    c.push_back(kInsnTlbiVmalle1);
+    c.push_back(kInsnDsbSy);
+    c.push_back(kInsnIsb);
+    c.push_back(enc_blr(19));              /* must run the NEW instruction (x0 = 0x22) */
+    c.push_back(enc_add_reg64(22, 22, 0)); /* x22 = 0x88 */
+    c.push_back(enc_blr(20));              /* untouched page: still cached (x0 = 0x55) */
+    c.push_back(enc_add_reg64(0, 22, 0));  /* x0 = 0xdd */
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    CpuRegs regs{};
+    Stats stats{};
+    CodeCacheStats cs{};
+    std::string err;
+    const int rc = f.run(&regs, &stats, &err, &cs, 200000);
+    CHECK(rc == 0);
+    if (rc != 0)
+        std::fprintf(stderr, "test_tlbi_invalidates_stale_translation err: %s\n", err.c_str());
+    CHECK(regs.exit_code == 0xdd);
+    CHECK(cs.recompiles == 1);                          /* only the rewritten page re-translated */
+    CHECK(cs.l1_hits + cs.chained_hops >= 1);           /* the untouched page was not recompiled */
+}
+
 /* t236: Reprogramming CNTV_CVAL_EL0 to an already-elapsed deadline inside a JIT timer IRQ
  * handler must re-arm the virtual timer line so subsequent timer IRQs are never permanently lost. */
 void test_timer_rearm_past_deadline()
@@ -1585,6 +1640,40 @@ void test_diag_stop_pc_and_halt()
     unsetenv("XLT_STOP_PC");
 }
 
+/* t45: XLT_STOP_PC inside a straight-line JIT run must split the region at the PC (before
+ * this, only block starts were reachable and the stop PC was silently skipped). */
+void test_diag_stop_pc_inside_block()
+{
+    unsetenv("XLT_P2_FORCE");
+    unsetenv("XLT_CACHE_STATS");
+    setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+
+    GuestFixture f;
+    const uint64_t target_pc = GuestFixture::kCodeAddr + 0x40ULL;
+    std::vector<uint32_t> c;
+    for (int i = 0; i < 16; i++)
+        c.push_back(0xd503201fu); /* 16 nops: the target sits inside the first region */
+    c.push_back(enc_movz(0, 0x99, 0)); /* target: must not execute */
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(target_pc));
+    setenv("XLT_STOP_PC", buf, 1);
+
+    CpuRegs regs{};
+    Stats stats{};
+    std::string err;
+    CHECK(f.run(&regs, &stats, &err, nullptr, 10000) == 0);
+    CHECK(regs.halted == 1);
+    CHECK(regs.pc == target_pc);
+    CHECK(regs.x[0] == 0); /* the target instruction never ran */
+    unsetenv("XLT_STOP_PC");
+    unsetenv("XLT_JIT_MMU");
+    unsetenv("XLT_JIT_THRESHOLD");
+}
+
 /* P3.4: Direct block chaining via musttail table — verifies multi-block MMU call/return
  * speedup (>40x lookup drop) plus IC IVAU and TLBI invalidation safety while chained. */
 void test_direct_block_chaining_and_invalidation()
@@ -1593,7 +1682,7 @@ void test_direct_block_chaining_and_invalidation()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -1740,7 +1829,7 @@ void test_tier0_cold_filter_and_boot_storm()
     unsetenv("XLT_JIT_MMU");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
     setenv("XLT_CACHE", "off", 1);
@@ -1856,7 +1945,7 @@ void test_p35_stlb_dedup_and_vec_coalesce()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -2007,7 +2096,7 @@ void test_p35_direct_static_chaining()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -2118,7 +2207,7 @@ void test_p35_lazy_flags_and_reg_passing()
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
 
@@ -2214,9 +2303,16 @@ void test_t249_persistent_code_cache()
     unsetenv("XLT_JIT_MMU");
     unsetenv("XLT_P2_FORCE");
     unsetenv("XLT_CACHE_STATS");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_HOT_THRESHOLD");
     unsetenv("XLT_CHAIN_BUDGET");
+    /* Debug-PC hooks disable the disk cache (their split is not part of the cache key), so a
+     * leftover env from an earlier subtest would silently turn caching off here. */
+    unsetenv("XLT_STOP_PC");
+    unsetenv("XLT_WATCH_PC");
+    unsetenv("XLT_PA_LOG_PC");
+    unsetenv("XLT_P2_AFTER_PC");
+    unsetenv("XLT_P2_AFTER_PC_OFF");
     setenv("XLT_CACHE_DIR", cache_dir.c_str(), 1);
     setenv("XLT_CACHE", "on", 1);
     setenv("XLT_JIT_THRESHOLD", "1", 1); /* compile all 200 cold funcs + 1 hot loop */
@@ -2344,7 +2440,7 @@ void test_flat_bad_phys_data_abort()
 {
     setenv("XLT_JIT_MMU", "0", 1);
     unsetenv("XLT_P2_FORCE");
-    unsetenv("XLT_TIER");
+    setenv("XLT_TIER", "1", 1); /* tiering is opt-in since M1.22 */
     unsetenv("XLT_CHAIN_BUDGET");
 
     GuestFixture f;
@@ -2418,8 +2514,10 @@ int main()
     test_exclusive_pa_aliasing();
     test_softtlb_mmu_throughput_bench();
     test_ic_ivau_selective_and_smc();
+    test_tlbi_invalidates_stale_translation();
     test_timer_rearm_past_deadline();
     test_diag_stop_pc_and_halt();
+    test_diag_stop_pc_inside_block();
     test_direct_block_chaining_and_invalidation();
     test_tier0_cold_filter_and_boot_storm();
     test_p35_stlb_dedup_and_vec_coalesce();

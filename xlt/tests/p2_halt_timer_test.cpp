@@ -192,8 +192,10 @@ void test_kick_is_not_a_halt()
     CHECK(e.run_slice(64, &reason) == 0);
     CHECK(reason == 2); /* kSliceWfi */
     CHECK(e.regs.halted == 0);
+    /* M1.15: the parked slice resumes at the WFI itself (TCG re-executes only the wait),
+     * so a kick re-runs the WFI rather than the instructions before it. */
     const uint64_t pc_at_wfi = e.regs.pc;
-    CHECK(pc_at_wfi == kWait + 4);
+    CHECK(pc_at_wfi == kWait);
 
     xlt_engine_kick(e.engine, 0);
     CHECK(xlt_engine_halt_requested(e.engine) == 0);

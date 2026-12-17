@@ -431,6 +431,8 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SQXTN2:
     case ARM64_INS_SQXTUN:
     case ARM64_INS_SQXTUN2:
+    case ARM64_INS_UQXTN:
+    case ARM64_INS_UQXTN2:
         return Opcode::kVecNarrow;
     case ARM64_INS_ADDHN:
     case ARM64_INS_ADDHN2:
@@ -512,6 +514,37 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_ST3:
     case ARM64_INS_ST4:
         return Opcode::kVecStStruct;
+    /* Armv8 crypto extensions: SHA-1 and SHA-256 state update instructions.  The
+     * operand shapes are unusual (Q or S state registers plus a .4S message
+     * vector), so they get their own opcode and a dedicated shape check below. */
+    case ARM64_INS_SHA256SU0:
+    case ARM64_INS_SHA256SU1:
+    case ARM64_INS_SHA256H:
+    case ARM64_INS_SHA256H2:
+    case ARM64_INS_SHA1C:
+    case ARM64_INS_SHA1P:
+    case ARM64_INS_SHA1M:
+    case ARM64_INS_SHA1H:
+    case ARM64_INS_SHA1SU0:
+    case ARM64_INS_SHA1SU1:
+    /* Armv8 crypto extensions: AES round instructions (16-byte state in Q). */
+    case ARM64_INS_AESE:
+    case ARM64_INS_AESD:
+    case ARM64_INS_AESMC:
+    case ARM64_INS_AESIMC:
+        return Opcode::kVecCrypto;
+    case ARM64_INS_PMULL:
+    case ARM64_INS_PMULL2:
+        return Opcode::kVecPmull;
+    case ARM64_INS_CRC32B:
+    case ARM64_INS_CRC32H:
+    case ARM64_INS_CRC32W:
+    case ARM64_INS_CRC32X:
+    case ARM64_INS_CRC32CB:
+    case ARM64_INS_CRC32CH:
+    case ARM64_INS_CRC32CW:
+    case ARM64_INS_CRC32CX:
+        return Opcode::kCrc32;
     case ARM64_INS_MOV:
         return Opcode::kMov;
     case ARM64_INS_MOVZ:
@@ -575,6 +608,8 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kOrn;
     case ARM64_INS_BIC:
         return Opcode::kBic;
+    case ARM64_INS_EON:
+        return Opcode::kEon;
     case ARM64_INS_MVN:
         return Opcode::kMvn;
     case ARM64_INS_TST:
@@ -687,6 +722,10 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFmaxnm;
     case ARM64_INS_FMUL:
         return Opcode::kFmul;
+    case ARM64_INS_FMADD:
+        return Opcode::kFmadd;
+    case ARM64_INS_FMSUB:
+        return Opcode::kFmsub;
     case ARM64_INS_FDIV:
         return Opcode::kFdiv;
     case ARM64_INS_FABS:
@@ -1598,9 +1637,8 @@ bool decode_vec_imm(uint32_t word, Insn *out)
         return true;
     }
 
-    /* MOVI/MVNI.  MVNI only exists for the 32-bit lane encodings. */
-    if (op && (cmode == 8 || cmode == 10))
-        return unsupported();
+    /* MOVI/MVNI.  MVNI exists for the 32-bit encodings (cmode 0/2/4/6) and the
+     * 16-bit ones (cmode 8/10); the assembler accepts both, and so does the guest. */
     uint32_t v = imm8;
     switch (cmode) {
     case 2:
@@ -1678,6 +1716,39 @@ Insn decode(uint64_t pc, uint32_t word)
         out.operand_count = 0;
         return out;
     }
+    /* INS (element), scalar-destination form `mov <sD|dD>, <Vn>.<T>[i]`
+     * (0x5e000400 | imm5<<16 | Rn<<5 | Rd).  capstone reports it as a plain
+     * `mov` between registers, so it decoded as a full 16-byte vector copy and
+     * every SHA-1/SHA-256 sequence that moves a lane into the scalar accumulator
+     * (e.g. `mov s0, v1.s[3]`) silently read lane 0 instead. */
+    if ((word & 0xffe0fc00u) == 0x5e000400u) {
+        const unsigned imm5 = (word >> 16) & 0x1fu;
+        unsigned size = 0;
+        while (size < 4 && ((imm5 >> size) & 1u) == 0)
+            size++;
+        const unsigned width = 1u << size;
+        if (width == 4 || width == 8) {
+            /* DUP (element) with scalar destination zero-extends the lane into the
+             * whole 128-bit register (QEMU trans_DUP_element_s -> write_fp_dreg),
+             * it does not merge the lane into the old destination.  Emit kDup so
+             * both the interpreter and the JIT clear the other lanes. */
+            out.opcode = Opcode::kDup;
+            out.mnemonic = "dup";
+            out.vec_op = 1;
+            out.operand_count = 2;
+            out.operands[0].kind = OperandKind::kVec;
+            out.operands[0].vec = static_cast<uint8_t>(word & 0x1fu);
+            out.operands[0].vec_width = static_cast<uint8_t>(width);
+            out.operands[0].vec_index = 0;
+            out.operands[1].kind = OperandKind::kVec;
+            out.operands[1].vec = static_cast<uint8_t>((word >> 5) & 0x1fu);
+            out.operands[1].vec_width = static_cast<uint8_t>(width);
+            out.operands[1].vec_index = static_cast<int8_t>(imm5 >> (size + 1));
+            out.access_width = static_cast<uint8_t>(width);
+            out.access_count = 1;
+            return out;
+        }
+    }
     /* Capstone 4.0.2 fails to decode SVC/HVC/SMC immediate forms.  Decode
      * them from the encoding to keep EL0 SVC and PSCI usable. */
     if ((word & 0xffe0001fu) == 0xd4000001u || (word & 0xffe0001fu) == 0xd4000002u ||
@@ -1695,6 +1766,190 @@ Insn decode(uint64_t pc, uint32_t word)
         out.operand_count = 1;
         out.trap = true;
         return out;
+    }
+    /* M1.22: Apple in-band GXF (what TCG executes; the HVC 0x14xx form is the KVM/patcher
+     * ABI).  0x00201400|(rn<<5)|rd: rn==1 -> GENTER with the tag in rd, rn==0 -> GEXIT.
+     * capstone predates the encoding and reports it as undefined, so decode it here. */
+    if ((word & 0xffffffc0u) == 0x00201400u) {
+        const unsigned rn = (word >> 5) & 0x1fu;
+        if (rn == 1u || rn == 0u) {
+            out.opcode = rn == 1u ? Opcode::kGxfEnter : Opcode::kGxfExit;
+            out.mnemonic = opcode_name(out.opcode);
+            out.operands[0].kind = OperandKind::kImm;
+            out.operands[0].imm = rn == 1u ? (word & 0x1fu) : 0u;
+            out.operand_count = 1;
+            out.trap = true;
+            return out;
+        }
+    }
+    /* PSTATE DIT (FEAT_DIT): capstone 4.0.2 predates the encoding and reports it as
+     * undefined, so decode it here.  d503405f | (imm << 8): MSR DIT, #imm (imm 0/1). */
+    if ((word & 0xfffffe5fu) == 0xd503405fu) {
+        out.opcode = Opcode::kMsr;
+        out.mnemonic = "msr";
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kPstate;
+        out.operands[0].pstate = 0x1a;
+        out.operands[1].kind = OperandKind::kImm;
+        out.operands[1].imm = (word >> 8) & 1u;
+        return out;
+    }
+    /* FEAT_CRC32: capstone 4.0.2 reports crc32x/crc32cx as undefined and never sets the
+     * variant for the rest, so decode all eight here.  Wd = crc(Wd, Wn, Wm/Xm). */
+    {
+        const uint32_t key = word & 0xffe0fc00u;
+        unsigned variant = 8;
+        switch (key) {
+        case 0x1ac24000u: variant = 0; break; /* crc32b */
+        case 0x1ac24400u: variant = 1; break; /* crc32h */
+        case 0x1ac24800u: variant = 2; break; /* crc32w */
+        case 0x9ac24c00u: variant = 3; break; /* crc32x (sf=1) */
+        case 0x1ac25000u: variant = 4; break; /* crc32cb */
+        case 0x1ac25400u: variant = 5; break; /* crc32ch */
+        case 0x1ac25800u: variant = 6; break; /* crc32cw */
+        case 0x9ac25c00u: variant = 7; break; /* crc32cx */
+        default: break;
+        }
+        if (variant < 8u) {
+            static const char *const kCrcNames[8] = {"crc32b", "crc32h", "crc32w", "crc32x",
+                                                    "crc32cb", "crc32ch", "crc32cw", "crc32cx"};
+            const unsigned rd = word & 0x1fu, rn = (word >> 5) & 0x1fu,
+                           rm = (word >> 16) & 0x1fu;
+            const bool wide = (word >> 31) & 1u;
+            out.opcode = Opcode::kCrc32;
+            out.vec_op = variant;
+            out.mnemonic = kCrcNames[variant];
+            out.operand_count = 3;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg = RegRef{rd == 31 ? Gpr::kZr : static_cast<Gpr>(rd),
+                                         static_cast<uint8_t>(wide ? 64 : 32)};
+            out.operands[1].kind = OperandKind::kReg;
+            out.operands[1].reg = RegRef{rn == 31 ? Gpr::kZr : static_cast<Gpr>(rn), 32};
+            out.operands[2].kind = OperandKind::kReg;
+            out.operands[2].reg = RegRef{rm == 31 ? Gpr::kZr : static_cast<Gpr>(rm),
+                                         static_cast<uint8_t>(wide ? 64 : 32)};
+            return out;
+        }
+    }
+    /* FEAT_SHA512 and FEAT_SHA3: capstone 4.0.2 predates both and reports the encodings
+     * as undefined, so decode them here.  The Q bit (bit 30) selects 16B/8B for the
+     * three-register SHA3 forms; the SHA-512 forms always use Q registers. */
+    {
+        const uint32_t op = word & 0xffe0fc00u;
+        const unsigned rd = word & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rm = (word >> 16) & 0x1fu;
+        const unsigned ra = (word >> 10) & 0x1fu;
+        auto vec_operand = [](Operand &o, unsigned idx, uint8_t width, uint8_t vas) {
+            o.kind = OperandKind::kVec;
+            o.vec = static_cast<uint8_t>(idx);
+            o.vec_width = width;
+            o.vas = vas;
+            o.vec_index = -1;
+        };
+        if (op == 0xce608000u || op == 0xce608400u || op == 0xcec08000u ||
+            op == 0xce608800u) {
+            const bool two = op == 0xcec08000u;
+            out.opcode = Opcode::kVecCrypto;
+            out.vec_op = op == 0xce608000u ? 14 : op == 0xce608400u ? 15
+                         : op == 0xcec08000u ? 16 : 17;
+            out.mnemonic = op == 0xce608000u ? "sha512h"
+                           : op == 0xce608400u ? "sha512h2"
+                           : op == 0xcec08000u ? "sha512su0" : "sha512su1";
+            out.operand_count = two ? 2 : 3;
+            vec_operand(out.operands[0], rd, 16, 0);
+            vec_operand(out.operands[1], rn, 16, 0);
+            if (!two)
+                vec_operand(out.operands[2], rm, 16, 0);
+            return out;
+        }
+        const uint32_t op_q = word & 0xbfe0fc00u; /* bit 30 = Q: 16B vs 8B */
+        const bool q = ((word >> 30) & 1u) != 0;
+        const uint8_t width = q ? 16 : 8;
+        const uint8_t vas = q ? 0 : ARM64_VAS_8B;
+        if (op_q == 0x8e000800u || op_q == 0x8e200800u) { /* eor3 / bcax */
+            out.opcode = Opcode::kVecCrypto4;
+            out.vec_op = op_q == 0x8e000800u ? 0 : 1;
+            out.mnemonic = op_q == 0x8e000800u ? "eor3" : "bcax";
+            out.operand_count = 4;
+            vec_operand(out.operands[0], rd, width, vas);
+            vec_operand(out.operands[1], rn, width, vas);
+            vec_operand(out.operands[2], rm, width, vas);
+            vec_operand(out.operands[3], ra, width, vas);
+            return out;
+        }
+        if (op_q == 0x8e608c00u) { /* rax1 */
+            out.opcode = Opcode::kVecCrypto;
+            out.vec_op = 18;
+            out.mnemonic = "rax1";
+            out.operand_count = 3;
+            vec_operand(out.operands[0], rd, width, vas);
+            vec_operand(out.operands[1], rn, width, vas);
+            vec_operand(out.operands[2], rm, width, vas);
+            return out;
+        }
+    }
+    /* FEAT_LRCPC load-acquire RCpc: LDAPRB (size 0), LDAPRH (size 1) and LDAPR
+     * (size 2 = 32-bit, size 3 = 64-bit destination).  capstone 4.0.2 predates
+     * the feature and reports the encodings as undefined, so decode from the
+     * encoding.  The access itself is a plain load with release-consistent
+     * acquire ordering, which xlt cannot observe: a vCPU slice runs on a single
+     * host thread, so LDAPR is executed through the same kLdar path as LDAR.
+     * Encoding (ARM ARM C6.2.106-108): mask 0xfffffc00 for the byte/half forms
+     * and 0xbffffc00 (bit 30 = destination width) for LDAPR; bits 20:16 = Rn,
+     * bits 4:0 = Rt. */
+    if ((word & 0xfffffc00u) == 0x38bfc000u || (word & 0xfffffc00u) == 0x78bfc000u ||
+        (word & 0xbffffc00u) == 0xb8bfc000u) {
+        const unsigned rt_num = word & 0x1fu;
+        const unsigned rn_num = (word >> 5) & 0x1fu;
+        unsigned size = 8;
+        const bool byte_form = (word & 0xfffffc00u) == 0x38bfc000u;
+        const bool half_form = (word & 0xfffffc00u) == 0x78bfc000u;
+        if (byte_form)
+            size = 1;
+        else if (half_form)
+            size = 2;
+        else
+            size = ((word >> 30) & 1u) != 0 ? 8u : 4u;
+        out.opcode = Opcode::kLdapr;
+        out.mnemonic = byte_form ? "ldaprb" : half_form ? "ldaprh" : "ldapr";
+        out.access_width = static_cast<uint8_t>(size);
+        out.access_count = 1;
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rt_num == 31 ? Gpr::kZr : static_cast<Gpr>(rt_num),
+                                     static_cast<uint8_t>(size >= 8 ? 64 : 32)};
+        out.operands[1].kind = OperandKind::kMem;
+        out.operands[1].base = RegRef{rn_num == 31 ? Gpr::kSp : static_cast<Gpr>(rn_num), 64};
+        return out;
+    }
+    /* FEAT_TLBIRANGE (ARMv8.4): the range-by-VA TLBI forms.  Their single
+     * register operand holds a 64-bit range descriptor (TG in bits 47:46,
+     * SCALE 45:44, NUM 43:39, select 36, base 36:0) instead of a plain VA, but
+     * the engine only needs the resulting window, so they share Opcode::kTlbi
+     * with the single-VA forms (tlbi_op() tells them apart by the encoding).
+     * capstone 4.0.2 predates the extension and reports these encodings as
+     * undefined, so decode from the encoding: CRm 6 = not shareable (RVAE1/
+     * RVAAE1/RVALE1/RVAALE1), CRm 2 = inner shareable (the *IS forms), op2 =
+     * 1/3/5/7 for E1/AAE1/LE1/AALE1 (ARM ARM C6.2.148..C6.2.155). */
+    switch (word & 0xffffffe0u) {
+    case 0xd5088620u: /* tlbi rvae1, Xt */
+    case 0xd5088660u: /* tlbi rvaae1, Xt */
+    case 0xd50886a0u: /* tlbi rvale1, Xt */
+    case 0xd50886e0u: /* tlbi rvaale1, Xt */
+    case 0xd5088220u: /* tlbi rvae1is, Xt */
+    case 0xd5088260u: /* tlbi rvaae1is, Xt */
+    case 0xd50882a0u: /* tlbi rvale1is, Xt */
+    case 0xd50882e0u: /* tlbi rvaale1is, Xt */
+        out.opcode = Opcode::kTlbi;
+        out.mnemonic = "tlbi";
+        out.operand_count = 1;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg =
+            RegRef{(word & 0x1fu) == 31u ? Gpr::kZr : static_cast<Gpr>(word & 0x1fu), 64};
+        return out;
+    default:
+        break;
     }
     /* Pointer authentication, data-processing forms. Capstone 4.0.2 predates
      * FEAT_PAuth, so the class has to come from the encoding. xlt runs without QARMA
@@ -1721,15 +1976,20 @@ Insn decode(uint64_t pc, uint32_t word)
             return RegRef{num == 31 ? Gpr::kZr : static_cast<Gpr>(num), 64};
         };
         if (auth_op < 8) {
-            /* Modifier form: the signed/authenticated result lands in Xd, which under
-             * identity signing is simply the input pointer. */
+            /* Modifier form (PACIA Xd, Xn): the ARM pseudocode signs/authenticates
+             * X[d] itself and takes X[n] as the *modifier*, i.e. X[d] = PACIA(X[d],
+             * X[n]).  Under identity PAC the pointer bits are left alone, so Xd is
+             * unchanged.  (Reading Xn into Xd instead propagated the modifier salt
+             * into the pointer; iBoot2 signs a code pointer with `movz x17,#0xe4fe;
+             * pacia x16, x17` and then calls through it, which turned x16 into
+             * 0xe4fe and branched there.) */
             out.opcode = Opcode::kMov;
             out.mnemonic = kAuthNames[auth_op];
             out.operand_count = 2;
             out.operands[0].kind = OperandKind::kReg;
             out.operands[0].reg = gpr_ref(rd_num);
             out.operands[1].kind = OperandKind::kReg;
-            out.operands[1].reg = gpr_ref(rn_num);
+            out.operands[1].reg = gpr_ref(rd_num);
             return out;
         }
         if (auth_op <= 17 && rn_num == 31) {
@@ -1739,6 +1999,27 @@ Insn decode(uint64_t pc, uint32_t word)
             out.operand_count = 0;
             return out;
         }
+    }
+    /* PACGA (FEAT_PAuth): pointer authentication code with the generic key.  xlt has no
+     * QARMA key state, so it models the QEMU apple-gxf configuration exactly
+     * (pauth-noop / impdef, keys zero): helper_pacga() in target/arm/tcg/pauth_helper.c
+     * computes qemu_xxhash64_4(Xn, Xm, key.lo, key.hi) and writes its high half to Xd
+     * with the low half zero.  Rn is plain XZR when 11111; Rm is SP when 11111
+     * (translate-a64.c trans_PACGA uses cpu_reg_sp for the modifier). */
+    if ((word & 0xffe0fc00u) == 0x9ac03000u) {
+        const unsigned rd_num = word & 0x1fu;
+        const unsigned rn_num = (word >> 5) & 0x1fu;
+        const unsigned rm_num = (word >> 16) & 0x1fu;
+        out.opcode = Opcode::kPacga;
+        out.mnemonic = "pacga";
+        out.operand_count = 3;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rd_num == 31 ? Gpr::kZr : static_cast<Gpr>(rd_num), 64};
+        out.operands[1].kind = OperandKind::kReg;
+        out.operands[1].reg = RegRef{rn_num == 31 ? Gpr::kZr : static_cast<Gpr>(rn_num), 64};
+        out.operands[2].kind = OperandKind::kReg;
+        out.operands[2].reg = RegRef{rm_num == 31 ? Gpr::kSp : static_cast<Gpr>(rm_num), 64};
+        return out;
     }
     /* RETAA/RETAB and ERETAA/ERETAB authenticate the branch target before jumping:
      * under identity auth they are plain RET/ERET (X30 / ELR unchanged). */
@@ -1773,6 +2054,7 @@ Insn decode(uint64_t pc, uint32_t word)
             const bool z_form = ((word >> 0) & 0x1fu) == 0x1fu; /* Rm==11111 */
             const unsigned rn_num = (word >> 5) & 0x1fu;
             out.opcode = is_blr ? Opcode::kBlr : Opcode::kBr;
+            out.pac_auth = true;
             out.mnemonic = is_blr ? (key_b ? (z_form ? "blrabz" : "blrab")
                                            : (z_form ? "blraaz" : "blraa"))
                                   : (key_b ? (z_form ? "brabz" : "brab")
@@ -1781,6 +2063,36 @@ Insn decode(uint64_t pc, uint32_t word)
             out.operands[0].kind = OperandKind::kReg;
             out.operands[0].reg =
                 RegRef{rn_num == 31 ? Gpr::kZr : static_cast<Gpr>(rn_num), 64};
+            return out;
+        }
+    }
+    /* EON (shifted register): capstone 4.0.2 reports the encoding as undefined
+     * (found in the XNU IOBoot2/USB stack as 0xca315c6c = eon x12, x3, x17, lsl #23).
+     * Logical (shifted register) with opc=10 and N=1: Xd = Xn XOR NOT(Rm shift).
+     * sf=0 is the 32-bit W form; like the architectural encoding, imm6 must be
+     * below 32 there.  The 64-bit form allows imm6 up to 63. */
+    if ((word & 0x7f200000u) == 0x4a200000u) {
+        const unsigned sf = (word >> 31) & 1u;
+        const unsigned imm6 = (word >> 10) & 0x3fu;
+        if (sf || imm6 < 32) {
+            const unsigned bits = sf ? 64 : 32;
+            const auto gpr = [bits](unsigned num) {
+                return RegRef{num == 31 ? Gpr::kZr : static_cast<Gpr>(num),
+                              static_cast<uint8_t>(bits)};
+            };
+            out.opcode = Opcode::kEon;
+            out.mnemonic = "eon";
+            out.operand_count = 3;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg = gpr(word & 0x1fu);
+            out.operands[1].kind = OperandKind::kReg;
+            out.operands[1].reg = gpr((word >> 5) & 0x1fu);
+            out.operands[2].kind = OperandKind::kReg;
+            out.operands[2].reg = gpr((word >> 16) & 0x1fu);
+            static const ShiftType kShifts[4] = {ShiftType::kLsl, ShiftType::kLsr,
+                                                 ShiftType::kAsr, ShiftType::kRor};
+            out.operands[2].shift = kShifts[(word >> 22) & 3u];
+            out.operands[2].shift_amount = static_cast<uint8_t>(imm6);
             return out;
         }
     }
@@ -1880,6 +2192,30 @@ Insn decode(uint64_t pc, uint32_t word)
     case ARM64_INS_UQSHRN: case ARM64_INS_UQSHRN2: out.vec_op = 13; break;
     case ARM64_INS_SQRSHRN: case ARM64_INS_SQRSHRN2: out.vec_op = 14; break;
     case ARM64_INS_UQRSHRN: case ARM64_INS_UQRSHRN2: out.vec_op = 15; break;
+    case ARM64_INS_SHA256SU0: out.vec_op = 0; break;
+    case ARM64_INS_SHA256SU1: out.vec_op = 1; break;
+    case ARM64_INS_SHA256H: out.vec_op = 2; break;
+    case ARM64_INS_SHA256H2: out.vec_op = 3; break;
+    case ARM64_INS_SHA1C: out.vec_op = 4; break;
+    case ARM64_INS_SHA1P: out.vec_op = 5; break;
+    case ARM64_INS_SHA1M: out.vec_op = 6; break;
+    case ARM64_INS_SHA1H: out.vec_op = 7; break;
+    case ARM64_INS_SHA1SU0: out.vec_op = 8; break;
+    case ARM64_INS_SHA1SU1: out.vec_op = 9; break;
+    case ARM64_INS_AESE: out.vec_op = 10; break;
+    case ARM64_INS_AESD: out.vec_op = 11; break;
+    case ARM64_INS_AESMC: out.vec_op = 12; break;
+    case ARM64_INS_AESIMC: out.vec_op = 13; break;
+    case ARM64_INS_PMULL: out.vec_op = 0; break;
+    case ARM64_INS_PMULL2: out.vec_op = 1; break;
+    case ARM64_INS_CRC32B: out.vec_op = 0; break;
+    case ARM64_INS_CRC32H: out.vec_op = 1; break;
+    case ARM64_INS_CRC32W: out.vec_op = 2; break;
+    case ARM64_INS_CRC32X: out.vec_op = 3; break;
+    case ARM64_INS_CRC32CB: out.vec_op = 4; break;
+    case ARM64_INS_CRC32CH: out.vec_op = 5; break;
+    case ARM64_INS_CRC32CW: out.vec_op = 6; break;
+    case ARM64_INS_CRC32CX: out.vec_op = 7; break;
     default: break;
     }
     if (opcode == Opcode::kNop) {
@@ -1987,6 +2323,22 @@ Insn decode(uint64_t pc, uint32_t word)
         ++out.operand_count;
     }
 
+    /* M1.22: FMADD/FMSUB scalar (S/D) four-register form.  capstone reports the
+     * operands as S/D registers; the P2 model needs d,n,m,a plus the element width. */
+    if (out.opcode == Opcode::kFmadd || out.opcode == Opcode::kFmsub) {
+        if (out.operand_count != 4 || out.operands[0].kind != OperandKind::kVec ||
+            out.operands[1].kind != OperandKind::kVec ||
+            out.operands[2].kind != OperandKind::kVec ||
+            out.operands[3].kind != OperandKind::kVec ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.access_width = out.operands[0].vec_width;
+        out.unsupported = false;
+        return out;
+    }
+
     /* Mnemonic aliases whose XZR operand capstone omits.  MNEG Rd,Rn,Rm is
      * MSUB Rd,Rn,Rm,XZR; NGC Rd,Rm is SBC Rd,XZR,Rm; NGCS (flags-setting) shares the
      * SBC opcode because the engine always forms the carry flags.  Synthesise the
@@ -2077,7 +2429,8 @@ Insn decode(uint64_t pc, uint32_t word)
         case ARM64_INS_USUBL2: case ARM64_INS_SADDW2: case ARM64_INS_UADDW2:
         case ARM64_INS_SSUBW2: case ARM64_INS_USUBW2: case ARM64_INS_SSHLL2:
         case ARM64_INS_USHLL2: case ARM64_INS_XTN2: case ARM64_INS_SQXTN2:
-        case ARM64_INS_SQXTUN2: case ARM64_INS_ADDHN2: case ARM64_INS_RADDHN2:
+        case ARM64_INS_SQXTUN2: case ARM64_INS_UQXTN2:
+        case ARM64_INS_ADDHN2: case ARM64_INS_RADDHN2:
         case ARM64_INS_SHRN2: case ARM64_INS_RSHRN2:
         case ARM64_INS_SHLL2:
         case ARM64_INS_SQSHRN2: case ARM64_INS_UQSHRN2:
@@ -2260,10 +2613,88 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
 
+        if (out.opcode == Opcode::kVecPmull) {
+            /* pmull: three vector operands; .1d/.2d (64x64 -> 128) or .8b (8x8 -> 16). */
+            bool ok = out.operand_count == 3;
+            for (unsigned i = 0; ok && i < 3; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_index < 0 &&
+                     (o.vec_width == 16 || o.vec_width == 8);
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            /* The source element size comes from the arrangement (1d/2d vs 8b). */
+            const unsigned eb = vec_elem_bytes(static_cast<uint8_t>(out.operands[1].vas));
+            out.access_width = static_cast<uint8_t>(eb == 1 ? 1 : 8);
+            out.access_count = 1;
+            out.vec_upper = false;
+            return out;
+        }
+        if (out.opcode == Opcode::kVecCrypto && out.vec_op >= 10) {
+            /* AES rounds: the whole 16-byte state lives in a Q register. */
+            bool ok = out.operand_count == 2;
+            for (unsigned i = 0; ok && i < out.operand_count; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_width == 16 && o.vec_index < 0;
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.access_width = 16;
+            out.access_count = 1;
+            out.vec_upper = false;
+            return out;
+        }
+        if (out.opcode == Opcode::kVecCrypto) {
+            /* SHA-1/SHA-256 state update instructions.  Their operand classes do
+             * not fit the generic vector shape rules: the 128-bit state operands
+             * are reported as Q registers (VAS-less) and SHA1C/SHA1P/SHA1M name
+             * their second state register S (only word 0 is live); the message
+             * operand is always .4S.  Two-operand forms are the ones whose only
+             * source is a vector (SHA256SU0) or a single word (SHA1H). */
+            const bool two_operand = out.vec_op == 0 || out.vec_op == 7 || out.vec_op == 9;
+            bool ok = out.operand_count == (two_operand ? 2u : 3u);
+            for (unsigned i = 0; ok && i < out.operand_count; ++i) {
+                const Operand &o = out.operands[i];
+                ok = o.kind == OperandKind::kVec && o.vec_width != 0 && o.vec_index < 0 &&
+                     (o.vas == 0 || o.vas == ARM64_VAS_4S);
+            }
+            if (ok && !two_operand) {
+                /* The message vector is four 32-bit words. */
+                ok = vec_elem_bytes(static_cast<uint8_t>(out.operands[2].vas)) == 4;
+            }
+            if (!ok) {
+                out.unsupported = true;
+                return out;
+            }
+            out.access_width = 4;
+            out.access_count = 4;
+            out.vec_upper = false;
+            return out;
+        }
+
         if (out.opcode == Opcode::kVecMulWide || out.opcode == Opcode::kVecWideAddSub ||
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
             out.opcode == Opcode::kVecShiftReg || out.opcode == Opcode::kVecSat) {
+            /* Scalar (D) forms of the shift-by-immediate family — `shl d6,d5,#0x24`,
+             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra d — share their capstone
+             * ids and the kVecShiftImm opcode with the vector forms but carry
+             * VAS-less operands: a 64-bit scalar is one lane, and the upper 64 bits
+             * of the destination are zeroed by the executor's vec_is_64() rule.
+             * Label the operands 1D so the 64-bit path is taken (deb/seb = 8), and
+             * pin access_width/access_count to the scalar shape below. */
+            const bool scalar_shift =
+                out.opcode == Opcode::kVecShiftImm && out.operand_count == 3 && v0 && v1 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 &&
+                out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8;
+            if (scalar_shift) {
+                out.operands[0].vas = ARM64_VAS_1D;
+                out.operands[1].vas = ARM64_VAS_1D;
+            }
             const unsigned debit = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
             const unsigned src = (out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec)
                                      ? vec_elem_bytes(out.operands[1].vas)
@@ -2332,7 +2763,8 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if (out.opcode == Opcode::kVecNarrow) {
                 out.vec_op = (ci->id == ARM64_INS_XTN || ci->id == ARM64_INS_XTN2) ? 0
                              : (ci->id == ARM64_INS_SQXTN || ci->id == ARM64_INS_SQXTN2) ? 1
-                                                                                         : 2;
+                             : (ci->id == ARM64_INS_SQXTUN || ci->id == ARM64_INS_SQXTUN2) ? 2
+                                                                                          : 3;
             } else if (out.opcode == Opcode::kVecAddhn) {
                 out.vec_op = (ci->id == ARM64_INS_ADDHN || ci->id == ARM64_INS_ADDHN2) ? 0 : 1;
             } else if (out.opcode == Opcode::kVecShiftReg) {
@@ -2368,7 +2800,43 @@ Insn decode(uint64_t pc, uint32_t word)
             out.vec_upper = upper;
             out.access_width = static_cast<uint8_t>(debit);
             out.access_count = static_cast<uint8_t>(16 / debit);
+            if (scalar_shift) {
+                /* One 64-bit lane, not two 1D lanes: keep the shape explicit for
+                 * tests and for any consumer that reads the access pattern. */
+                out.access_width = 8;
+                out.access_count = 1;
+                /* A 64-bit right shift encodes 64 for "shift out every bit";
+                 * xlt_vec_shift_imm only takes counts below the element width, so
+                 * keep that single encoding unsupported instead of executing it with
+                 * a masked count (same gap as the 2D vector forms, tracked in the
+                 * M1.8 report rather than papered over). */
+                if (out.vec_op != 0 && out.vec_op != 10 && out.operands[2].imm >= 64) {
+                    out.unsupported = true;
+                }
+            }
             return out;
+        }
+        /* `mov bD, vN.B[index]` aliases DUP (element) with a scalar destination
+         * (encoding 0101 1110 000 imm5 000001 Rn Rd).  Capstone reports it as a plain
+         * MOV with two vector operands, and treating it as the ORR `mov vD,vN` below
+         * copies the whole source vector instead of zero-extending the selected lane.
+         * The AES-128 key expansion (`mov b1, v3.b[0]`) relies on the lane value
+         * landing in byte 0 with the remaining bytes zero. */
+        if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1 &&
+            (word & 0xffe00000u) == 0x5e000000u) {
+            const unsigned imm5 = (word >> 16) & 0x1fu;
+            unsigned size = 0;
+            while (size < 4 && ((imm5 >> size) & 1u) == 0)
+                size++;
+            if (size < 4) {
+                out.opcode = Opcode::kDup;
+                out.mnemonic = "dup";
+                out.vec_op = 1;
+                out.access_width = static_cast<uint8_t>(1u << size);
+                out.access_count = 1; /* zero-extended scalar: one lane, rest zero */
+                out.operands[1].vec_index = static_cast<int8_t>(imm5 >> (size + 1));
+                return out;
+            }
         }
         /* `mov vD,vN` is encoded as ORR but capstone reports it as MOV without a VAS. */
         if (out.opcode == Opcode::kMov && out.operand_count == 2 && v0 && v1) {
@@ -2472,7 +2940,7 @@ Insn decode(uint64_t pc, uint32_t word)
                     for (unsigned i = 0; i < 5; ++i)
                         if (out.opcode == base[i])
                             out.opcode = map[i];
-                    out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                    out.access_width = static_cast<uint8_t>(vec_is_64(out.operands[0].vas) ? 8 : 16);
                     return out;
                 }
                 if (out.opcode == Opcode::kOrr && out.operand_count == 2 && v1) {
@@ -2523,7 +2991,7 @@ Insn decode(uint64_t pc, uint32_t word)
         if (out.opcode == Opcode::kVecBsl || out.opcode == Opcode::kVecBit ||
             out.opcode == Opcode::kVecBif) {
             if (out.operand_count == 3 && v0 && v1 && v2) {
-                out.access_width = static_cast<uint8_t>(out.operands[0].vec_width == 8 ? 8 : 16);
+                out.access_width = static_cast<uint8_t>(vec_is_64(out.operands[0].vas) ? 8 : 16);
                 return out;
             }
         }
@@ -2575,11 +3043,83 @@ Insn decode(uint64_t pc, uint32_t word)
             out.access_width = a_vec ? a.vec_width : c.vec_width;
             return out;
         }
+        /* fmov sD, sN / fmov dD, dN: scalar FP register copy (the FP-register
+         * "move" compilers emit).  Same width on both sides, upper bits zeroed. */
+        if (a_vec && c_vec && a.vec_width == c.vec_width &&
+            (a.vec_width == 4 || a.vec_width == 8)) {
+            out.access_width = a.vec_width;
+            return out;
+        }
         out.unsupported = true;
+        return out;
+    }
+    if ((out.opcode == Opcode::kFadd || out.opcode == Opcode::kFsub ||
+         out.opcode == Opcode::kFmul || out.opcode == Opcode::kFdiv) &&
+        out.operand_count == 3 && out.operands[0].kind == OperandKind::kVec &&
+        out.operands[1].kind == OperandKind::kVec && out.operands[2].kind == OperandKind::kVec) {
+        /* Three-same FP arithmetic: the arrangement (4S/2D) gives the lane size;
+         * the fp16 forms stay unsupported. */
+        const unsigned eb = vec_elem_bytes(out.operands[0].vas);
+        if (eb == 4 || eb == 8) {
+            out.operands[0].vec_width = static_cast<uint8_t>(eb);
+            out.operands[1].vec_width = static_cast<uint8_t>(eb);
+            out.operands[2].vec_width = static_cast<uint8_t>(eb);
+            out.vec_lanes = true;
+            out.access_width = static_cast<uint8_t>(eb);
+            out.access_count = 1;
+            return out;
+        }
+        /* Scalar and fp16 forms keep their existing paths. */
+    }
+    if ((out.opcode == Opcode::kMvn || out.opcode == Opcode::kClz) && out.operand_count == 2 &&
+        out.operands[0].kind == OperandKind::kVec && out.operands[1].kind == OperandKind::kVec) {
+        /* MVN is a whole-register bitwise op (capstone reports no arrangement,
+         * vas=0); CLZ needs the element size to know the lane width. */
+        unsigned eb = vec_elem_bytes(out.operands[0].vas);
+        if (out.opcode == Opcode::kMvn && eb == 0)
+            eb = 1;
+        if (eb == 0) {
+            out.unsupported = true;
+            return out;
+        }
+        out.operands[0].vec_width = static_cast<uint8_t>(eb);
+        out.operands[1].vec_width = static_cast<uint8_t>(eb);
+        out.vec_lanes = true;
+        out.access_width = static_cast<uint8_t>(eb);
+        out.access_count = 1;
         return out;
     }
     if (out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf ||
         out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
+        /* Vector forms: scvtf vD.4s, vN.4s / fcvtzs vD.2d, vN.2d, both sides
+         * the same arrangement.  Capstone reports a 128-bit VAS, so map the
+         * arrangement to the element size. */
+        /* Scalar d-register forms (`ucvtf d1, d1`, `scvtf d1, d1`, ...): capstone reports
+         * both sides as scalar vectors (VAS_NONE, width 8), so neither the vec/vec nor the
+         * vec<->reg shape matches.  One 64-bit element moves; the high half stays put. */
+        if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
+            out.operands[1].kind == OperandKind::kVec && out.operands[0].vas == 0 &&
+            out.operands[1].vas == 0 && out.operands[0].vec_width == 8 &&
+            out.operands[1].vec_width == 8) {
+            out.vec_scalar = true;
+            out.access_width = 8;
+            out.access_count = 1;
+            return out;
+        }
+        if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
+            out.operands[1].kind == OperandKind::kVec) {
+            const unsigned eb = vec_elem_bytes(out.operands[0].vas);
+            if ((eb != 4 && eb != 8) || vec_elem_bytes(out.operands[1].vas) != eb) {
+                out.unsupported = true;
+                return out;
+            }
+            out.operands[0].vec_width = static_cast<uint8_t>(eb);
+            out.operands[1].vec_width = static_cast<uint8_t>(eb);
+            out.vec_lanes = true;
+            out.access_width = static_cast<uint8_t>(eb);
+            out.access_count = 1;
+            return out;
+        }
         if (out.operand_count != 2 || !((out.operands[0].kind == OperandKind::kVec &&
                                          out.operands[1].kind == OperandKind::kReg) ||
                                         (out.operands[0].kind == OperandKind::kReg &&
@@ -2656,13 +3196,27 @@ Insn decode(uint64_t pc, uint32_t word)
         out.opcode == Opcode::kFrintm || out.opcode == Opcode::kFrintz ||
         out.opcode == Opcode::kFrintx) {
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
-            out.operands[1].kind != OperandKind::kVec ||
-            out.operands[0].vec_width != out.operands[1].vec_width ||
-            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
-            out.unsupported = true;
+            out.operands[1].kind != OperandKind::kVec)
+            goto unsupported_unary;
+        /* SIMD 2-register misc: capstone reports the whole V register (width 16) and the
+         * element size in vas (2D=8, 4S/2S=4).  fabs/fneg are pure bit operations, so the
+         * whole vector is exact; fsqrt/frint need per-lane FP and stay unsupported. */
+        if (out.operands[0].vec_width == 16 || out.operands[1].vec_width == 16) {
+            const unsigned eb = vec_elem_bytes(out.operands[0].vas);
+            if (eb != 4 && eb != 8)
+                goto unsupported_unary;
+            out.operands[0].vec_width = out.operands[1].vec_width = static_cast<uint8_t>(eb);
+            out.vec_lanes = true;
+            out.access_width = static_cast<uint8_t>(eb);
             return out;
         }
+        if (out.operands[0].vec_width != out.operands[1].vec_width ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8))
+            goto unsupported_unary;
         out.access_width = out.operands[0].vec_width;
+        return out;
+    unsupported_unary:
+        out.unsupported = true;
         return out;
     }
     if (out.opcode == Opcode::kFcmp || out.opcode == Opcode::kFcmpe) {
@@ -2894,8 +3448,15 @@ Insn decode(uint64_t pc, uint32_t word)
                 last.kind == OperandKind::kImm) {
                 out.post_index = true;
                 out.writeback_disp = static_cast<int64_t>(last.imm);
+                /* Post-index: the access uses the base address *without* the offset; the
+                 * offset only updates the base afterwards.  capstone reports the offset in
+                 * the memory operand as well, so clear it here or every post-index access
+                 * would read/write base+offset. */
+                out.operands[mem_index].disp = 0;
             } else {
                 out.writeback_disp = out.operands[mem_index].disp;
+                /* Pre-index: the access itself uses base+offset. */
+                out.operands[mem_index].disp = out.writeback_disp;
             }
         }
     }
@@ -2972,6 +3533,8 @@ const char *opcode_name(Opcode opcode)
         return "orn";
     case Opcode::kBic:
         return "bic";
+    case Opcode::kEon:
+        return "eon";
     case Opcode::kMvn:
         return "mvn";
     case Opcode::kTst:
@@ -3155,6 +3718,8 @@ const char *opcode_name(Opcode opcode)
         return "vecminmax";
     case Opcode::kVecMinMaxP:
         return "vecminmaxp";
+    case Opcode::kVecCrypto:
+        return "veccrypto";
     case Opcode::kVecAdalp:
         return "vecadalp";
     case Opcode::kDup:
@@ -3281,6 +3846,10 @@ const char *opcode_name(Opcode opcode)
         return "hvc";
     case Opcode::kSmc:
         return "smc";
+    case Opcode::kGxfEnter:
+        return "genter";
+    case Opcode::kGxfExit:
+        return "gexit";
     case Opcode::kEret:
         return "eret";
     case Opcode::kTlbi:

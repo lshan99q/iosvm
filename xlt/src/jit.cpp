@@ -10,6 +10,8 @@
  */
 #include "jit.h"
 
+#include <mutex>
+
 #include "code_cache.h"
 #include "fp.h"
 
@@ -30,6 +32,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
@@ -55,6 +58,16 @@ using namespace llvm;
 using namespace llvm::orc;
 
 namespace xlt
+{
+/* PACGA (FEAT_PAuth): generic-key PAC over data/modifier; defined in p2.cpp.  xlt
+ * has no key state, so this models QEMU's apple-gxf configuration (pauth-noop /
+ * impdef, keys zero), where pauth_computepac is qemu_xxhash64_4(data, modifier,
+ * key.lo, key.hi). */
+uint64_t xlt_pacga(uint64_t data, uint64_t modifier);
+} // namespace xlt
+
+namespace xlt
+
 {
 namespace
 {
@@ -99,6 +112,8 @@ struct Jit::Impl {
     std::unordered_map<std::string, uint64_t> loaded_syms;
     std::unordered_map<uint64_t, Sha256Digest> page_digests;
     DiskCodeCache disk_cache;
+    void *const *ram_region_table = nullptr;
+    size_t ram_region_count = 0;
     void *sym_ram = nullptr;
     void *sym_tlb_state = nullptr;
     void *sym_chain_state = nullptr;
@@ -114,8 +129,13 @@ Jit::~Jit() = default;
 
 bool Jit::init(std::string *error)
 {
-    static bool targets_initialized = false;
-    if (!targets_initialized) {
+    /* Called from every engine's init, and engines are created on their own vCPU threads
+     * concurrently (AP and SEP come up in parallel), so a plain bool check raced and the
+     * second thread called ParseCommandLineOptions again -- LLVM then aborts with
+     * "Option 'h' registered more than once". std::call_once serialises it. */
+    static std::once_flag targets_once;
+    bool targets_initialized = false;
+    std::call_once(targets_once, [&]() {
         InitializeNativeTarget();
         InitializeNativeTargetAsmPrinter();
         InitializeNativeTargetAsmParser();
@@ -127,7 +147,7 @@ bool Jit::init(std::string *error)
         cl::ParseCommandLineOptions(2, cl_args, "", nullptr, nullptr,
                                     /*LongOptionsUseDoubleDash=*/false);
         targets_initialized = true;
-    }
+    });
 
     auto jtmb = JITTargetMachineBuilder::detectHost();
     if (!jtmb) {
@@ -137,8 +157,19 @@ bool Jit::init(std::string *error)
     }
     jtmb->setRelocationModel(Reloc::PIC_);
     jtmb->setCodeModel(CodeModel::Small);
-    jtmb->setCodeGenOptLevel(std::getenv("XLT_OPT") != nullptr ? CodeGenOptLevel::Default
-                                                               : CodeGenOptLevel::Less);
+    {
+        /* Default stays Less (t47 measured None 4.5x faster in the QEMU accel binary, but in
+         * this tree None is slower and fails the page-attribute regression, so it is opt-in
+         * via XLT_CODEGEN_OPT=none until that is understood). */
+        const char *cg = std::getenv("XLT_CODEGEN_OPT");
+        CodeGenOptLevel level = std::getenv("XLT_OPT") != nullptr ? CodeGenOptLevel::Default
+                                                                 : CodeGenOptLevel::Less;
+        if (cg != nullptr && std::strcmp(cg, "none") == 0)
+            level = CodeGenOptLevel::None;
+        else if (cg != nullptr && std::strcmp(cg, "default") == 0)
+            level = CodeGenOptLevel::Default;
+        jtmb->setCodeGenOptLevel(level);
+    }
     auto hot_tm = jtmb->createTargetMachine();
     if (!hot_tm) {
         if (error)
@@ -193,7 +224,20 @@ bool Jit::init(std::string *error)
             symbols[target.mangleAndIntern(name)] =
                 ExecutorSymbolDef(ExecutorAddr::fromPtr(fn), JITSymbolFlags::Exported);
         };
+        /* Published lazily: the region table address is stable for the JIT's lifetime. */
+        if (impl_->ram_region_table != nullptr) {
+            symbols[target.mangleAndIntern("xlt_sym_ram_regions")] = ExecutorSymbolDef(
+                ExecutorAddr::fromPtr(const_cast<void *const *>(impl_->ram_region_table)),
+                JITSymbolFlags::Exported);
+        }
         add_symbol("xlt_bad_mem", &xlt_bad_mem);
+        add_symbol("xlt_block_trace", &xlt_block_trace);
+        add_symbol("xlt_last_pcs_record", &xlt_last_pcs_record);
+        /* M1.27: XLT_CALL_TRACE — the bl/blr arm hook and the block-prologue return
+         * check; without these the JIT cannot materialise a block that references them. */
+        add_symbol("xlt_call_trace_arm", &xlt_call_trace_arm);
+        add_symbol("xlt_call_trace_check", &xlt_call_trace_check);
+        add_symbol("xlt_store_trace", &xlt_store_trace);
         add_symbol("xlt_unsupported", &xlt_unsupported);
         add_symbol("xlt_at_unsupported", &xlt_at_unsupported);
         add_symbol("xlt_semihost", &xlt_semihost);
@@ -204,10 +248,13 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_flat_faulted", &xlt_flat_faulted);
         add_symbol("xlt_sysreg_read", &xlt_sysreg_read);
         add_symbol("xlt_sysreg_write", &xlt_sysreg_write);
+        add_symbol("xlt_sysreg_trapped", &xlt_sysreg_trapped);
         add_symbol("xlt_pstate_write", &xlt_pstate_write);
         add_symbol("xlt_sp_write", &xlt_sp_write);
         add_symbol("xlt_fp_binary", &xlt_fp_binary);
         add_symbol("xlt_fp_unary", &xlt_fp_unary);
+        add_symbol("xlt_vec_int_op", &xlt_vec_int_op);
+        add_symbol("xlt_vec_fp_binop", &xlt_vec_fp_binop);
         add_symbol("xlt_fp_minmax", &xlt_fp_minmax);
         add_symbol("xlt_vec_fp_minmax", &xlt_vec_fp_minmax);
         add_symbol("xlt_vec_cnt", &xlt_vec_cnt);
@@ -218,6 +265,12 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_addp_scalar", &xlt_vec_addp_scalar);
         add_symbol("xlt_vec_minmax", &xlt_vec_minmax);
         add_symbol("xlt_vec_minmaxp", &xlt_vec_minmaxp);
+        add_symbol("xlt_vec_crypto", &xlt_vec_crypto);
+        add_symbol("xlt_vec_crypto4", &xlt_vec_crypto4);
+        add_symbol("xlt_crc32", &xlt_crc32);
+        add_symbol("xlt_call_trace_check", &xlt_call_trace_check);
+        add_symbol("xlt_call_trace_arm", &xlt_call_trace_arm);
+        add_symbol("xlt_store_trace", &xlt_store_trace);
         add_symbol("xlt_vec_dup_elem", &xlt_vec_dup_elem);
         add_symbol("xlt_fp_round", &xlt_fp_round);
         add_symbol("xlt_fp_take_flags", &xlt_fp_take_flags);
@@ -268,6 +321,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_tlbi", &xlt_tlbi);
         add_symbol("xlt_tlbi_op", &xlt_tlbi_op);
         add_symbol("xlt_ic_invalidate", &xlt_ic_invalidate);
+        add_symbol("xlt_pacga", &xlt_pacga);
         add_symbol("xlt_ic_ivau", &xlt_ic_ivau);
         add_symbol("xlt_mmu_excl_reserve", &xlt_mmu_excl_reserve);
         add_symbol("xlt_mmu_excl_claim", &xlt_mmu_excl_claim);
@@ -291,13 +345,21 @@ bool Jit::init(std::string *error)
     return true;
 }
 
+void Jit::set_ram_region_table(void *const *table, size_t count)
+{
+    impl_->ram_region_table = table;
+    impl_->ram_region_count = count;
+}
+
 BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size,
                  uint64_t *instruction_count, std::string *error,
-                 const TranslateOptions &opts_in, bool ram_baked)
+                 const TranslateOptions &opts_in, int ram_region_index)
 {
     TranslateOptions t_opts = opts_in;
-    if (ram_baked)
-        t_opts.ram_host_const = ram;
+    if (ram_region_index >= 0) {
+        t_opts.ram_region_index = ram_region_index;
+        t_opts.ram_region_base = ram_base;
+    }
     const TranslateOptions &opts = t_opts;
     auto define_rt_sym = [&](const char *sym_name, void *addr, void *&cached_slot) -> bool {
         if (addr == nullptr || cached_slot == addr)
@@ -320,7 +382,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     };
     /* Region-table blocks bake their host pointer as an immediate (M1.4a), so they must not
      * bind xlt_sym_ram: the symbol can only ever name one buffer per JIT. */
-    if ((!ram_baked && !define_rt_sym("xlt_sym_ram", ram, impl_->sym_ram)) ||
+    if ((ram_region_index < 0 && !define_rt_sym("xlt_sym_ram", ram, impl_->sym_ram)) ||
         !define_rt_sym("xlt_sym_tlb_state", opts.tlb_state, impl_->sym_tlb_state) ||
         !define_rt_sym("xlt_sym_chain_state", opts.chain_state, impl_->sym_chain_state)) {
         return nullptr;
@@ -397,17 +459,32 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         const std::string ver = code_cache_version_tag();
         h.update(ver.data(), ver.size());
         h.update_u64(pc);
+        /* M1.22b: mix in the dispatcher's code-page fingerprint.  page_digests caches one
+         * SHA-256 per 4 KiB page, so without this a page rewritten mid-run (self-modifying
+         * iBoot/iLLB code) would still key the disk cache with the *old* digest and could
+         * load the stale object back. */
+        h.update_u64(opts.code_fp);
         h.update_u8(tier);
         const uint32_t cfg = (opts.jit_mmu ? 1u : 0u) | (mmu_on ? 2u : 0u) | (soft_tlb ? 4u : 0u) |
                              (opts.tlb_hits_ptr != nullptr ? 8u : 0u) |
                              (opts.chain_state != nullptr ? 16u : 0u) |
                              (opts.tlb_state != nullptr ? 32u : 0u) |
+                             (std::getenv("XLT_BLOCK_TRACE") != nullptr ? 64u : 0u) |
                              (static_cast<uint32_t>(opts.mmu_mode) << 8);
         h.update_u32(cfg);
         if (!mmu_on) {
             h.update_u64(ram_base);
             h.update_u64(ram_size);
         }
+        /* Blocks compiled with a baked host RAM pointer (multi-region hosts) hold an
+         * absolute address in the object file; the pointer changes between runs, so it
+         * must be part of the key or a warm cache would execute stale pointers. */
+        if (opts.ram_region_index >= 0) {
+            h.update_u64(opts.ram_region_base);
+            h.update_u32(static_cast<uint32_t>(opts.ram_region_index));
+        }
+        if (opts.ram_host_const != nullptr)
+            h.update_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.ram_host_const)));
         h.update(page_digest.bytes.data(), 32);
         return h.finish();
     };
@@ -452,10 +529,23 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     const bool cache_active =
         impl_->disk_cache.is_open() && std::getenv("XLT_DUMP_IR") == nullptr &&
-        std::getenv("XLT_VERIFY_IR") == nullptr;
+        std::getenv("XLT_VERIFY_IR") == nullptr &&
+        opts.stop_split_pc == ~static_cast<uint64_t>(0) &&
+        opts.regs_split_lo == ~static_cast<uint64_t>(0) &&
+        opts.regs_split_hi == ~static_cast<uint64_t>(0) &&
+        opts.dump_split_pc == ~static_cast<uint64_t>(0) &&
+        std::getenv("XLT_CALL_TRACE") == nullptr &&
+        std::getenv("XLT_STORE_TRACE") == nullptr;
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;
+    /* Blocks with a baked host RAM pointer are not cacheable across processes: the object
+     * holds an absolute address that goes stale when the host re-maps its RAM (ASLR), and
+     * a warm hit would execute stale pointers.  (Remove the baking and this restriction
+     * can go away; see the multi-region note in translate_region.) */
+    /* A region split at a debug PC (XLT_STOP_PC / XLT_WATCH_PC) disables the disk cache above:
+     * cached objects were built without that split, so the PC would stay inside a block and
+     * the stop/watch hook would never fire. */
     if (cache_active && hash_guest_page(code_page, &page_digest)) {
         can_cache = true;
         req_key = make_cache_key(page_digest, req_tier);
@@ -483,8 +573,21 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 disk_hit = false;
             }
         }
+        const std::string sym_name = "xlt_b_" + hit_key.hex(12);
         if (disk_hit) {
-            const std::string sym_name = "xlt_b_" + hit_key.hex(12);
+            /* A cache file from an older build (or a partially written record) must never be
+             * executed: parse the object and fall back to a fresh compile when it is not a
+             * valid relocatable image. */
+            if (hit_res.obj_size < 4) {
+                disk_hit = false;
+            } else {
+                /* ELF magic: never execute a cached record that is not an object file. */
+                const uint8_t *p = hit_res.obj_data;
+                if (!(p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F'))
+                    disk_hit = false;
+            }
+        }
+        if (disk_hit) {
             auto buf = MemoryBuffer::getMemBufferCopy(
                 StringRef(reinterpret_cast<const char *>(hit_res.obj_data), hit_res.obj_size),
                 sym_name);
@@ -553,7 +656,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             if (!fn.isDeclaration())
                 fpm.run(fn, fam);
         }
-    } else if (opt_env == nullptr && opts.jit_mmu && opts.opt_tier != 1) {
+    } else if (opt_env == nullptr && opts.jit_mmu) {
         /* Hot-block tier: targeted scalar JIT pipeline on a lean FunctionAnalysisManager
          * without quadratic module/loop/SLP passes or full PassBuilder setup. */
         ModuleAnalysisManager mam;
@@ -592,15 +695,14 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         if (opt_env != nullptr) {
             ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(optimizationLevel());
             mpm.run(*module, mam);
-        } else if (opts.jit_mmu && opts.opt_tier == 1) {
-            ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O1);
-            mpm.run(*module, mam);
         } else {
             ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(OptimizationLevel::O2);
             mpm.run(*module, mam);
         }
     }
 
+    const uint64_t t_pass = nowNs();
+    impl_->timing.pass_ns = t_pass - t1;
     if (const char *dump = std::getenv("XLT_DUMP_IR")) {
         if (!dump[0] || std::atoll(dump) == (long long)pc || !std::strcmp(dump, "all"))
             module->print(errs(), nullptr);
@@ -617,7 +719,10 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             entry->setName(name);
     }
 
+    const uint64_t t_obj0 = nowNs();
     auto obj = compiler(*module);
+    const uint64_t t_obj1 = nowNs();
+    impl_->timing.codegen_obj_ns = t_obj1 - t_obj0;
     if (!obj) {
         if (error)
             *error = "compile " + name + ": " + toString(obj.takeError());
@@ -635,7 +740,13 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         }
     }
 
+    const uint64_t t_put0 = nowNs();
+    const uint64_t t_put1 = t_put0; /* disk put happens above; kept for symmetry */
+    (void)t_put1;
+    const uint64_t t_load0 = nowNs();
     BlockFn fn = load_object(std::move(*obj), name);
+    impl_->timing.load_ns = nowNs() - t_load0;
+    impl_->timing.diskput_ns = t_put0 - t_obj1;
     if (fn == nullptr)
         return nullptr;
     if (opts.out_tier != nullptr)
@@ -643,7 +754,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     uint64_t t2 = nowNs();
     impl_->timing.translate_ns = t1 - t0;
-    impl_->timing.opt_jit_ns = t2 - t1;
+    impl_->timing.codegen_ns = t2 - t_pass;
+    impl_->timing.opt_jit_ns = impl_->timing.pass_ns + impl_->timing.codegen_ns;
     return fn;
 }
 

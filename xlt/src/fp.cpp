@@ -267,7 +267,23 @@ extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, ui
     return generate(result, dbl, fpcr);
 }
 
-extern "C" uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
+extern "C" uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t sub,
+                     uint32_t fpcr)
+{
+    (void)fpcr;
+    if (is_double) {
+        const double da = bits_to_double(a), db = bits_to_double(b), dc = bits_to_double(c);
+        const long double p = (long double)da * (long double)db;
+        const long double r = sub ? p - (long double)dc : p + (long double)dc;
+        return double_to_bits((double)r);
+    }
+    const float fa = bits_to_float(a), fb = bits_to_float(b), fc = bits_to_float(c);
+    const long double p = (long double)fa * (long double)fb;
+    const long double r = sub ? p - (long double)fc : p + (long double)fc;
+    return float_to_bits((float)r);
+}
+
+uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
 {
     const bool dbl = is_double != 0;
     const double x = load(a, dbl);
@@ -372,6 +388,59 @@ extern "C" uint64_t xlt_fp_convert(uint64_t bits, uint32_t from_double, uint32_t
         return float_to_bits(f);
     }
     return double_to_bits(static_cast<double>(bits_to_float(bits)));
+}
+
+extern "C" void xlt_vec_int_op(uint32_t op, uint32_t eb, uint64_t lo, uint64_t hi, uint32_t fpcr,
+                               uint64_t *dlo, uint64_t *dhi)
+{
+    const unsigned bits = eb * 8;
+    const unsigned lanes = 64 / bits;
+    const uint64_t m = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    auto one = [&](uint64_t x) -> uint64_t {
+        switch (op) {
+        case 0: /* mvn */
+            return ~x & m;
+        case 1: /* clz */
+            return x == 0 ? bits
+                          : static_cast<uint64_t>(__builtin_clzll(x) - (64 - bits));
+        case 2: /* scvtf */
+            return xlt_fp_from_int(bits == 64 ? x : static_cast<uint64_t>(static_cast<int64_t>(
+                                                            static_cast<int32_t>(x))),
+                                   1, bits, bits == 64);
+        case 3: /* ucvtf */
+            return xlt_fp_from_int(x, 0, bits, bits == 64);
+        case 4: /* fcvtzs */
+            return xlt_fp_to_int(x, bits == 64, 1, bits);
+        default: /* fcvtzu */
+            return xlt_fp_to_int(x, bits == 64, 0, bits);
+        }
+    };
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        rl |= (one((lo >> (i * bits)) & m) & m) << (i * bits);
+        rh |= (one((hi >> (i * bits)) & m) & m) << (i * bits);
+    }
+    *dlo = rl;
+    *dhi = rh;
+    (void)fpcr;
+}
+
+extern "C" void xlt_vec_fp_binop(uint32_t op, uint32_t eb, uint64_t alo, uint64_t ahi, uint64_t blo,
+                                  uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi)
+{
+    const unsigned bits = eb * 8;
+    const unsigned lanes = 64 / bits;
+    const uint64_t m = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    auto one = [&](uint64_t a, uint64_t b) -> uint64_t {
+        return xlt_fp_binary(op, a, b, bits == 64, fpcr) & m;
+    };
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        rl |= one((alo >> (i * bits)) & m, (blo >> (i * bits)) & m) << (i * bits);
+        rh |= one((ahi >> (i * bits)) & m, (bhi >> (i * bits)) & m) << (i * bits);
+    }
+    *dlo = rl;
+    *dhi = rh;
 }
 
 extern "C" uint64_t xlt_fp_fmov_imm(uint64_t imm, uint32_t to_double)

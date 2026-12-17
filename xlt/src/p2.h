@@ -35,6 +35,14 @@ constexpr uint32_t kSoftTlbBits = 11;
 constexpr uint32_t kSoftTlbEntries = 1u << kSoftTlbBits;
 constexpr uint64_t kSoftTlbMask = kSoftTlbEntries - 1;
 constexpr uint64_t kSoftTlbInvalid = 1ULL; /* low bit 1 never matches a 4 KiB aligned va_page */
+/* Tag layout: bits 47:0 hold the page-aligned VA (the 48-bit VA space the guests use),
+ * bits 63:48 the ASID of the TTBR half that owns the translation.  Kernel VAs are
+ * sign-extended to 64 bits, so the bits above 47 are implied by the VA's own sign bit
+ * and must be masked off before they reach the tag.  A 52-bit-VA (LVA) guest has no room
+ * for the ASID above the page number and keeps using the slow path. */
+constexpr unsigned kSoftTlbVaBits = 48;
+constexpr uint64_t kSoftTlbVaMask = (1ULL << kSoftTlbVaBits) - 1ULL;
+constexpr unsigned kSoftTlbAsidShift = 48;
 
 struct alignas(32) JitTlbEntry {
     uint64_t tag_r = kSoftTlbInvalid;
@@ -56,6 +64,12 @@ struct JitTlbState {
     uint64_t asid_shift = 0;    /* low-half (TTBR0) ASID << 52, for the JIT tag probe */
     uint64_t asid_shift_hi = 0; /* high-half (TTBR1) ASID << 52 */
     uint64_t ptw_walks = 0;   /* multi-level stage-1 page-table walks in P2Engine::translate() */
+    /* M1.22b: bumped by every TLBI (full or selective) that may have observed changed guest
+     * code bytes.  The JIT dispatcher compares it against its last-seen value and then flushes
+     * the direct-chain table and the persistent-cache page digests, so a stale block can never
+     * be reached through the chain fast path.  (The block cache itself is keyed by the
+     * dispatcher's code fingerprint, which detects the content change directly.) */
+    uint64_t code_gen = 0;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 
@@ -112,6 +126,14 @@ class P2Engine
     bool enabled() const;
     bool p2_forced() const;
     void activate();
+    /* M1.17 diagnostics (off by default): XLT_P2_AFTER_PC_OFF switches execution to the
+     * interpreter at VBAR + offset; XLT_WATCH_REG=<n> traces every write to x[n] while the
+     * interpreter runs (ring-free: the first writes are the interesting ones). */
+    void set_p2_forced(bool forced);
+    void set_watch_reg(int reg);
+    int watch_reg() const;
+    /* Guest PSTATE (M1.22): EL/DAIF as the engine models them; useful to assert world switches. */
+    uint32_t pstate() const;
     bool mmu_on() const;
     bool jit_mmu_enabled() const;
     uint8_t mmu_mode() const;
@@ -153,6 +175,34 @@ class P2Engine
     /* XLT_SYSREG_TRACE_PC_START/END: the JIT dispatcher notes the block PC so MRS/MSR
      * tracing can report a useful address for compiled code too. */
     void note_block_pc(uint64_t pc);
+    /* M1.27: XLT_CALL_TRACE — record a bl/blr/blraa call site and print its result when the
+     * return address is reached (both no-ops unless the knob is on). */
+    /* XLT_DUMP_AT_PC as a runtime VA for block splitting (0 when unset). */
+    uint64_t dump_split_va() const;
+    /* XLT_DUMP_AT_PC set: route the whole run through the interpreter (step_one), where
+     * maybe_dump (and the kernel anchor) always fire, instead of the batched JIT path. */
+    bool force_interp_for_dump() const;
+
+    void call_trace_arm(uint64_t pc, uint64_t target);
+    void call_trace_check(uint64_t pc);
+    /* M1.29: XLT_STORE_TRACE — debug-only guest store trace (JIT hook + interpreter). */
+    void store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value);
+    void set_kernel_entry(uint64_t pc);
+    /* M1.22 diagnostics: record one JIT block transition (pc -> successor). */
+    void note_dispatch(uint64_t pc, uint64_t next);
+    /* XLT_DUMP_AT_PC check at the JIT dispatch (before the block executes). */
+    void note_dump_pc(uint64_t pc);
+    /* XLT_INSN_TRACE_PC_OFF window (pc & 0x3fff): the JIT dispatch asks these to run a
+     * window block through the interpreter, which is the only place the per-instruction
+     * trace exists (the trace inside step_one is a no-op for JIT blocks). */
+    bool insn_trace_window(uint64_t pc) const;
+    bool regs_trace_window(uint64_t pc) const;
+    /* XLT_REGS_TRACE window bounds as runtime VAs (~0 when unset/anchor unknown). */
+    uint64_t regs_split_lo() const;
+    uint64_t regs_split_hi() const;
+    uint64_t kernel_anchor() const;
+    bool insn_trace_off_active() const;
+    bool insn_trace_off_in_window(uint64_t pc) const;
     void request_p2_step();
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
     void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
@@ -167,9 +217,18 @@ class P2Engine
      * make_current() rebinds the process-wide trampoline target (g_engine) before a slice
      * executes; the constructor only claims it when no other engine owns it. */
     void make_current();
+    /* Slice end: release this thread's binding to the engine (M1.6 thread-local slot). */
+    void clear_current();
     void set_cpu(unsigned index, unsigned count);
     unsigned cpu_index() const;
     unsigned cpu_count() const;
+    /* M1.32be: MPIDR_EL1 affinity override.  The QEMU machine may give a core an mp-affinity
+     * that differs from its vCPU index (the SEP runs at cpu_index 2 with mp-affinity 0).
+     * When set, MPIDR_EL1 = 0x80000000 | (affinity & 0xffffff); without it the historical
+     * 0x80000000 | (cpu_index & 0xff) is reported.  cpu_index stays the routing identity
+     * (GIC redistributor frame, EXC attribution, TLB epoch, GXF). */
+    void set_mpidr_affinity(uint64_t affinity);
+    void clear_mpidr_affinity();
     /* Reset architectural state for a CPU brought up through PSCI CPU_ON. */
     void reset_for_cpu_on();
     /* Deliver SGI `intid` into this CPU's redistributor pending set. */
@@ -179,6 +238,13 @@ class P2Engine
     /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
     void set_slice_mode(bool enabled);
     bool take_wfi_yield();
+    /* Guest PC of the WFI that parked the vCPU (0 when none): the dispatcher resumes at that
+     * instruction so a parked vCPU re-executes only its wait, not the whole dispatch block. */
+    uint64_t wfi_resume_pc() const;
+    /* WFE is a pure yield (TCG: HELPER(yield) -> EXCP_YIELD): it must not rewind the PC and
+     * must not park the vCPU the way WFI does.  Reported separately so the dispatcher can
+     * hand the host thread back without re-executing the WFE. */
+    bool take_wfe_yield();
     /* Per-vCPU architectural state that must never be shared between slices: the exclusive
      * monitor (keyed by PA) and the event register used by SEV/WFE. */
     xlt::ExclusiveMonitor &excl();
@@ -224,9 +290,15 @@ class P2Engine
     /* Execute until halted or until SCTLR_EL1.M is cleared. Returns 0, or -1 with error set. */
     int run(uint64_t max_instructions, uint64_t *executed, std::string *error);
 
+    /* XLT_PA_LOG_PC: dump how the PC translates and its next 64 instruction bytes. */
+    void log_translation(uint64_t pc);
+
     /* System-register model shared with the JIT path through the xlt_sysreg_* trampolines. */
+    bool sysreg_trap_check(uint32_t reg, int is_write, uint64_t pc);
     bool sysreg_read(uint32_t reg, uint64_t *value) const;
     bool sysreg_write(uint32_t reg, uint64_t value);
+    /* M1.32aa: guest memory read through the engine's own VA -> PA walk (host diagnostics). */
+    bool read_guest_bytes(uint64_t va, uint8_t *buf, unsigned n);
     bool pstate_write(uint32_t pstate, uint64_t immediate);
     void sp_write(uint64_t value);
     void fpsr_or(uint32_t value);
@@ -246,6 +318,12 @@ class P2Engine
      * same ELR/SPSR/vector entry as the internal GIC path.  Only external_gic engines consume
      * these levels; internal mode keeps using its embedded controller. */
     void set_irq_level(bool fiq, bool level);
+
+    /* M1.27: host-provided identification registers (XLT_ID_* order).  The accelerator owns
+     * the CPU model, so the guest's feature detection (and therefore its crypto code paths)
+     * must see the same values it sees under TCG.  Values are copied; a later call replaces
+     * them.  n must be 16 (XLT_ID_REG_COUNT). */
+    void set_id_regs(const uint64_t *regs, unsigned n);
 
     /* Shared -M xlt device-window policy (also used by the flat JIT trampolines). */
     static bool is_device_window(uint64_t addr, unsigned size);
@@ -280,13 +358,29 @@ using P2PsciCpuOn = int (*)(unsigned cpu, uint64_t entry, uint64_t context, void
 using P2PsciAffinity = int (*)(unsigned cpu, void *opaque);
 void p2_set_psci_hooks(P2PsciCpuOn cpu_on, P2PsciAffinity affinity, void *opaque);
 
+/* M1.6: run every engine in its own registry domain (no cross-CPU SEV/TLBI-IS/IC IALLU).  Call
+ * before the first engine is created. */
+void p2_set_isolated_engines(bool isolated);
+bool p2_isolated_engines();
+
 /* JIT trampoline entry: dispatch an HVC/SMC to the currently bound engine (g_engine).
  * 1 = the engine consumed the trap and set regs->pc; 0 = not the engine's business (the host
  * conduit owns it); -1 = the engine saw a hypercall it cannot implement (reported loudly). */
 int p2_hvc_dispatch(CpuRegs *regs, uint32_t imm, uint64_t pc);
 
+/* M1.27: XLT_CALL_TRACE debug hook for the JIT'd bl/blr/blraa.  arm() records the call site
+ * when it is inside the XLT_CALL_TRACE window; check() prints one line when the return
+ * address is reached (and disarms).  No-ops when the debug knob is off. */
+void xlt_call_trace_arm(uint64_t pc, uint64_t target);
+void xlt_call_trace_check(uint64_t pc);
+/* M1.29: XLT_STORE_TRACE JIT hook: print one XS line for a guest store in the window. */
+void xlt_store_trace(uint64_t pc, uint64_t addr, uint64_t size, uint64_t val);
+
 bool p2_sysreg_read(uint32_t reg, uint64_t *value);
 bool p2_sysreg_write(uint32_t reg, uint64_t value);
+bool p2_sysreg_trap(uint32_t reg, int is_write, uint64_t pc);
+void p2_set_sysreg_trapped(bool value);
+bool p2_sysreg_trapped();
 bool p2_pstate_write(uint32_t pstate, uint64_t immediate);
 void p2_sp_write(uint64_t value);
 void p2_fpsr_or(uint32_t value);

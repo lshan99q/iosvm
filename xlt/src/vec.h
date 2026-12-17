@@ -38,14 +38,14 @@ void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, u
 /* Integer multiply, same element width: 0=mul,1=mla,2=mls. */
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
-                 unsigned lanes);
+                 unsigned lanes, int elem);
 
 /* Widening multiply: op 0=smull,1=umull,2=smlal,3=umlal,4=smlsl,5=umlsl.
  * dst_off/src_off select the half for *2 forms. */
 void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                       uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi,
                       unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
-                      unsigned src_off);
+                      unsigned src_off, int elem);
 
 /* Widening add/sub: 0=saddl,1=uaddl,2=ssubl,3=usubl,4=saddw,5=uaddw,6=ssubw,7=usubw. */
 void xlt_vec_wide_addsub(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
@@ -175,3 +175,23 @@ void xlt_vec_fmov_imm(uint64_t *dlo, uint64_t *dhi, uint64_t pattern, unsigned e
 /* BIC (vector, immediate): dest = dest & ~((imm8 & 0xff) << shift) per lane. */
 void xlt_vec_bic_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
                      unsigned eb, unsigned lanes, unsigned shift);
+
+/* Armv8 crypto SHA-1/SHA-256 state update (Opcode::kVecCrypto).  The state
+ * vector d is read and written; n and m are read-only source vectors.  vec_op:
+ * 0 sha256su0 (d, n), 1 sha256su1 (d, n, m), 2 sha256h (d=ABCD, n=EFGH, m),
+ * 3 sha256h2 (d=EFGH, n=ABCD, m), 4 sha1c, 5 sha1p, 6 sha1m (d=ABCD, n=E, m),
+ * 7 sha1h (reads the source through m), 8 sha1su0 (d, n, m), 9 sha1su1 (d, m).
+ * Every operand is four 32-bit words, lane 0 in the low half of dlo. */
+/* pmull/pmull2: carry-less multiply.  op 0 selects the low half of the source
+ * vectors, 1 the high half; width 8 is the 64x64 -> 128 form, 1 the 8x8 -> 16. */
+void xlt_vec_pmull(unsigned op, unsigned width, uint64_t nlo, uint64_t nhi, uint64_t mlo,
+                   uint64_t mhi, uint64_t *rlo, uint64_t *rhi);
+
+/* FEAT_SHA3 four-operand forms: eor3 (op 0: d = n ^ m ^ a) and bcax (op 1: d = n ^ (m & ~a)). */
+extern "C" void xlt_vec_crypto4(unsigned op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                     uint64_t mlo, uint64_t mhi, uint64_t alo, uint64_t ahi);
+/* FEAT_CRC32: op 0..3 = crc32b/h/w/x, 4..7 = the C (Castagnoli) variants. */
+extern "C" uint64_t xlt_crc32(unsigned op, uint64_t acc, uint64_t val);
+
+void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
+                    uint64_t mlo, uint64_t mhi);

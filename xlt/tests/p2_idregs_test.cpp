@@ -46,8 +46,8 @@ int main()
     check(read_reg(engine, 0xc021) == 0x10, "ID_AA64PFR1_EL1");
     check(read_reg(engine, 0xc028) == 0x10305408, "ID_AA64DFR0_EL1");
     check(read_reg(engine, 0xc029) == 0, "ID_AA64DFR1_EL1");
-    check(read_reg(engine, 0xc030) == 0x0000100010211120ull, "ID_AA64ISAR0_EL1");
-    check(read_reg(engine, 0xc031) == 0x100001, "ID_AA64ISAR1_EL1");
+    check(read_reg(engine, 0xc030) == 0x0000100000210120ull, "ID_AA64ISAR0_EL1");
+    check(read_reg(engine, 0xc031) == 0x100000, "ID_AA64ISAR1_EL1");
     check(read_reg(engine, 0xc038) == 0x101122, "ID_AA64MMFR0_EL1");
     check(read_reg(engine, 0xc039) == 0x10212122, "ID_AA64MMFR1_EL1");
     check(read_reg(engine, 0xc03a) == 0x1011, "ID_AA64MMFR2_EL1");

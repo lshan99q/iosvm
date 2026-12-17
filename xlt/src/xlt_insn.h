@@ -201,6 +201,7 @@ enum class Opcode : uint16_t {
     kEor,
     kOrn,
     kBic,
+    kEon,
     kMvn,
     kTst,
 
@@ -315,6 +316,21 @@ enum class Opcode : uint16_t {
     kVecAddp,       /* addp; vec_op 0 = vector pairwise, 1 = scalar pairwise */
     kVecMinMax,     /* smax/umax/smin/umin (three same); vec_op 0..3 */
     kVecMinMaxP,    /* smaxp/umaxp/sminp/uminp; vec_op 0..3 */
+    kVecCrypto,     /* Armv8 crypto SHA-1/SHA-256 update instructions, always .4S.
+                     * vec_op: 0 sha256su0, 1 sha256su1, 2 sha256h, 3 sha256h2,
+                     * 4 sha1c, 5 sha1p, 6 sha1m, 7 sha1h, 8 sha1su0, 9 sha1su1.
+                     * Two-operand forms (sha256su0, sha1h) carry Vd and the source
+                     * vector; three-operand forms carry Vd (state), Vn and Vm. */
+
+    kVecPmull,      /* pmull/pmull2 (FEAT_PMULL): carry-less multiply.  vec_op 0 = low
+                     * half (pmull), 1 = high half (pmull2); access_width 8 for the
+                     * .1d/.2d 64x64 form, 1 for the .8b 8x8 form. */
+
+    kVecCrypto4,    /* FEAT_SHA3 four-operand forms: eor3 (vec_op 0), bcax (vec_op 1).
+                     * Operands Vd, Vn, Vm, Va; d = n ^ m ^ a (eor3) / n ^ (m & ~a) (bcax). */
+
+    kCrc32,         /* FEAT_CRC32: crc32b/h/w/x and the C variants (vec_op 0..7).  Operands
+                     * Wd (accumulator, in/out), Wn, Wm/Xm (the data word). */
 
     /* Scalar floating point (raw low bits of v[32]). */
     kFmov,
@@ -330,6 +346,8 @@ enum class Opcode : uint16_t {
     kFminnm, /* fminnm (scalar) */
     kFmaxnm, /* fmaxnm (scalar) */
     kFmul,
+    kFmadd,
+    kFmsub,
     kFdiv,
     kFabs,
     kFneg,
@@ -364,6 +382,7 @@ enum class Opcode : uint16_t {
     kStxp,
     kStlxp,
     kLdar,
+    kLdapr, /* FEAT_LRCPC load-acquire RCpc: LDAPR/LDAPRB/LDAPRH */
     kStlr,
     kClrex,
     kLse, /* unsupported LSE atomic trap */
@@ -379,7 +398,10 @@ enum class Opcode : uint16_t {
     kSvc,
     kHvc,
     kSmc,
+    kGxfEnter, /* M1.22 Apple in-band GXF: 0x00201420|tag (TCG semantics) */
+    kGxfExit,  /* M1.22 Apple in-band GXF: 0x00201400 */
     kEret,
+    kPacga, /* pointer authentication code, generic key: Xd = PACGA(Xn, Xm)<63:32>:0 */
     kTlbi,
     kDc,
     kIc,
@@ -426,6 +448,8 @@ struct Insn {
     uint8_t access_count = 0;
     uint8_t vec_op = 0; /* vector operation selector */
     bool vec_upper = false; /* *2 half-register form */
+    bool vec_lanes = false; /* whole-vector SIMD 2-reg misc form (.2d/.4s/.2s), bit ops */
+    bool vec_scalar = false; /* scalar d-register form of the conversion ops (ucvtf d1, d1) */
     bool vec_replicate = false; /* ld1r/ld2r/ld3r/ld4r replicate form */
     bool mul_signed = false; /* scalar SMULL/SMLAL family sign-extends W sources */
 
@@ -445,6 +469,9 @@ struct Insn {
      * register operand. */
     bool is_branch = false;
     bool is_call = false;
+    /* BRAA/BRAB/BLRAA/BLRAB (and Z forms): the target register holds a PAC-signed pointer,
+     * so the branch must authenticate/strip it (QEMU pauth_auth -> pauth_original_ptr). */
+    bool pac_auth = false;
     bool is_return = false;
     bool has_target = false;
     uint64_t target = 0;

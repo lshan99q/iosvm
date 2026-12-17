@@ -38,6 +38,11 @@ struct TranslateOptions {
     uint8_t mmu_mode = 0;              /* 1=EL1/PAN0, 2=EL1/PAN1, 3=EL0 (selects SoftTLB table) */
     uint64_t pa_page = 0;              /* translated physical page of entry_pc when mmu_on */
     uint64_t code_epoch = 0;           /* current code_epoch for ORC ResourceTracker binding */
+    /* M1.22b: fingerprint of the first bytes of the guest code page (computed by the MMU
+     * dispatcher from the translated PA).  Self-modifying code changes it, which both
+     * re-keys the dispatcher's block cache and the persistent (disk) cache, so a block
+     * translated from stale page contents can never be executed again. */
+    uint64_t code_fp = 0;
     void *tlb_state = nullptr;         /* &JitTlbState (symbolized as xlt_sym_tlb_state) */
     void *tlb_table = nullptr;         /* &JitTlbState::tables[mmu_mode - 1][0] */
     uint64_t *tlb_epoch_ptr = nullptr; /* &JitTlbState::tlb_epoch */
@@ -51,6 +56,24 @@ struct TranslateOptions {
      * is then baked into the block as an immediate (a JIT can bind xlt_sym_ram only once), so
      * blocks compiled against different regions never alias each other's memory. */
     uint8_t *ram_host_const = nullptr;
+    /* Multi-region host RAM (QEMU accel): index into the host region table symbol and the
+     * region's guest base.  Generated code loads the current host pointer from the table, so
+     * the object stays relocatable across processes (and therefore cacheable). */
+    int ram_region_index = -1;
+    uint64_t ram_region_base = 0;
+    /* Debug: end the region *at* this guest PC (before executing it) so the dispatcher
+     * sees the PC.  XLT_STOP_PC / XLT_P2_AFTER_PC otherwise only match block starts, and
+     * the JIT's straight-line runs (up to 96/256 instructions) would skip a PC inside a
+     * block.  Default: no split (~0ULL). */
+    uint64_t stop_split_pc = ~0ULL;
+    /* XLT_DUMP_AT_PC as a runtime VA: same split, so a mid-block dump pc becomes a block
+     * boundary the JIT dispatch hook (note_dispatch -> maybe_dump) can see. */
+    uint64_t dump_split_pc = ~0ULL;
+    /* XLT_REGS_TRACE window as runtime VAs: end the region at both bounds so the window
+     * boundaries become block boundaries the dispatcher can see even when the window lies
+     * in the middle of a straight-line run. */
+    uint64_t regs_split_lo = ~0ULL;
+    uint64_t regs_split_hi = ~0ULL;
 };
 
 /* Translate the region starting at entry_pc. On success returns a module containing the
@@ -65,6 +88,9 @@ std::unique_ptr<llvm::Module> translate_region(llvm::LLVMContext &context, uint6
  * symbols; they are declared here so lift.cpp can emit calls with the right prototypes. */
 extern "C" {
 void xlt_bad_mem(uint64_t addr, uint64_t size);
+/* M1.22: block-entry trace hook (only emitted when XLT_BLOCK_TRACE is set). */
+void xlt_block_trace(uint64_t pc, uint64_t sp, uint64_t x0, uint64_t x1, uint64_t x2,
+                     uint64_t x3, uint32_t nzcv);
 void xlt_unsupported(uint64_t pc, uint64_t insn);
 void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_semihost(CpuRegs *regs);
@@ -74,8 +100,9 @@ uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
 uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc);
 /* Compile-time instruction-word probe: device windows only, never raises a guest fault. */
 uint64_t xlt_host_probe_read(uint64_t addr, uint64_t size);
-uint64_t xlt_sysreg_read(uint32_t reg);
-void xlt_sysreg_write(uint32_t reg, uint64_t value);
+uint64_t xlt_sysreg_read(uint32_t reg, uint64_t pc);
+void xlt_sysreg_write(uint32_t reg, uint64_t value, uint64_t pc);
+uint32_t xlt_sysreg_trapped();
 /* Returns the guest PC to resume at: pc+4 for a consumed trap, or the GENTER/GEXIT
  * target for Apple hypercalls. */
 uint64_t xlt_hvc(CpuRegs *regs, uint64_t imm, uint64_t pc);

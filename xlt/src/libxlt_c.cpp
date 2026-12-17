@@ -121,6 +121,12 @@ bool bridge_timer_write(void *opaque, uint32_t reg, uint64_t value)
     return engine->cops.timer_write(engine->cops.opaque, reg, value) != 0;
 }
 
+int bridge_sysreg_trap(void *opaque, uint32_t reg, int is_write, uint64_t pc, int el)
+{
+    auto *engine = static_cast<xlt_engine *>(opaque);
+    return engine->cops.sysreg_trap(engine->cops.opaque, reg, is_write, pc, el);
+}
+
 void bridge_psci_shutdown(void *opaque, int reset)
 {
     auto *engine = static_cast<xlt_engine *>(opaque);
@@ -177,6 +183,7 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
     engine->ops.icc_write = ops->icc_write != nullptr ? bridge_icc_write : nullptr;
     engine->ops.timer_read = ops->timer_read != nullptr ? bridge_timer_read : nullptr;
     engine->ops.timer_write = ops->timer_write != nullptr ? bridge_timer_write : nullptr;
+    engine->ops.sysreg_trap = ops->sysreg_trap != nullptr ? bridge_sysreg_trap : nullptr;
     engine->ops.host_owns_signals = ops->install_signal_handlers == 0;
     engine->ops.fatal = bridge_fatal;
     static_assert(sizeof(xlt_mmio_region) == sizeof(xlt::HostOps::MmioRegion),
@@ -189,6 +196,13 @@ extern "C" xlt_engine *xlt_engine_create(const xlt_host_ops *ops)
                   "xlt_ram_region must match xlt::HostOps::RamRegion");
     static_assert(offsetof(xlt_ram_region, exec) == offsetof(xlt::HostOps::RamRegion, exec),
                   "xlt_ram_region layout must match xlt::HostOps::RamRegion");
+    static_assert(offsetof(xlt_ram_region, readonly) ==
+                      offsetof(xlt::HostOps::RamRegion, readonly),
+                  "xlt_ram_region.readonly must sit at the same offset in both layouts");
+    static_assert(offsetof(xlt_ram_region, readonly) == 28,
+                  "xlt_ram_region.readonly is the 32-bit flag at byte 28 of the C ABI struct");
+    /* M1.21: the C and C++ structs are layout-identical (asserted above), so the pointer can
+     * be reinterpreted; copy is not possible (the engine keeps the host's region list). */
     engine->ops.ram_regions = reinterpret_cast<const xlt::HostOps::RamRegion *>(ops->ram_regions);
     engine->ops.ram_region_count = ops->ram_regions != nullptr ? ops->ram_region_count : 0;
     return engine;
@@ -280,12 +294,74 @@ extern "C" int xlt_engine_reset_vcpu(xlt_engine *engine, unsigned index)
     return engine->lib->reset_vcpu(index);
 }
 
+extern "C" void xlt_engine_set_vcpu_index(xlt_engine *engine, unsigned index, unsigned count)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->set_vcpu_index(index, count);
+}
+
+extern "C" void xlt_engine_set_mpidr_affinity(xlt_engine *engine, uint64_t affinity)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->set_mpidr_affinity(affinity);
+}
+
+extern "C" void xlt_engine_clear_mpidr_affinity(xlt_engine *engine)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->clear_mpidr_affinity();
+}
+
 extern "C" int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index)
 {
     if (engine == nullptr || engine->lib == nullptr) {
         return -1;
     }
     return engine->lib->stop_vcpu(index);
+}
+
+extern "C" uint64_t xlt_engine_kernel_anchor(xlt_engine *engine)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return 0;
+    }
+    return engine->lib->kernel_anchor();
+}
+
+extern "C" void xlt_engine_set_kernel_entry(xlt_engine *engine, uint64_t entry_pc)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->set_kernel_entry(entry_pc);
+}
+
+extern "C" int xlt_engine_read_sysreg(xlt_engine *engine, uint32_t reg, uint64_t *value)
+{
+    if (engine == nullptr || engine->lib == nullptr || value == nullptr)
+        return 0;
+    return engine->lib->sysreg_read(0, reg, value) ? 1 : 0;
+}
+
+extern "C" int xlt_engine_read_guest(xlt_engine *engine, uint64_t va, uint8_t *buf,
+                                     uint32_t len)
+{
+    if (engine == nullptr || engine->lib == nullptr || (buf == nullptr && len != 0))
+        return 0;
+    return engine->lib->read_guest_bytes(0, va, buf, len) ? 1 : 0;
+}
+
+extern "C" void xlt_engine_set_id_regs(xlt_engine *engine, const uint64_t *regs, unsigned n)
+{
+    if (engine == nullptr || engine->lib == nullptr || regs == nullptr || n != XLT_ID_REG_COUNT)
+        return;
+    engine->lib->set_id_regs(regs, n);
 }
 
 extern "C" void xlt_engine_set_irq(xlt_engine *engine, unsigned intid, int level)
@@ -323,6 +399,20 @@ extern "C" void xlt_engine_kick(xlt_engine *engine, unsigned index)
 {
     if (engine != nullptr && engine->lib != nullptr) {
         engine->lib->kick(index);
+    }
+}
+
+extern "C" void xlt_engine_set_isolated_engines(int isolated)
+{
+    /* Process-wide switch read by the engine constructor.  Set it before creating engines:
+     * an engine already in the registry keeps its cooperative behaviour. */
+    static bool latched = false;
+    if (latched) {
+        return;
+    }
+    if (isolated) {
+        xlt::p2_set_isolated_engines(true);
+        latched = true;
     }
 }
 

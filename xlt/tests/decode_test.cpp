@@ -1313,11 +1313,12 @@ static void test_undefined_encoding()
     Insn c = decode(0x40080000, 0xdeadbeefu); // unallocated
     CHECK(c.unsupported);
     CHECK(c.undefined_encoding);
-    // LDAPR is a valid instruction that the engine does not implement: host
-    // trap, not a guest undefined instruction.  (CASP used to be in this spot
-    // and is now implemented as kLseCasP.)
+    // LDAPR (FEAT_LRCPC) is implemented from the encoding (capstone 4.0.2
+    // predates it, so it must still not be reported as an undefined
+    // instruction).  (CASP used to be in this spot and is now kLseCasP.)
     Insn d = decode(0x40080000, 0xb8bfc082u); // ldapr w2, [x4]
-    CHECK(d.unsupported);
+    CHECK(!d.unsupported);
+    CHECK(d.opcode == Opcode::kLdapr);
     CHECK(!d.undefined_encoding);
     // PRFM (literal) is a prefetch hint: already a kNop, never "undefined".
     Insn e = decode(0x40080000, 0xd8000040u);
@@ -1368,7 +1369,8 @@ static void test_hint()
 
 static void test_pauth()
 {
-    // Modifier forms (auth_op 0..7): Xd = Xn under identity signing/auth.
+    // Modifier forms (auth_op 0..7): Xd = PACIA(Xd, Xn) under identity signing/auth,
+    // i.e. Xd is unchanged; Xn is only the modifier and must never be the source.
     struct {
         uint32_t raw;
         const char *mnemonic;
@@ -1394,7 +1396,7 @@ static void test_pauth()
         CHECK(i.operands[1].kind == OperandKind::kReg);
         CHECK(i.operands[0].reg.width == 64 && i.operands[1].reg.width == 64);
         CHECK(static_cast<unsigned>(i.operands[0].reg.gpr) == entry.rd);
-        CHECK(static_cast<unsigned>(i.operands[1].reg.gpr) == entry.rn);
+        CHECK(static_cast<unsigned>(i.operands[1].reg.gpr) == entry.rd);
     }
     // Z forms (auth_op 8..15) keep Xd: identity signing/authentication is a no-op.
     struct {
@@ -1695,9 +1697,12 @@ static void test_vecimm()
     // The scalar FMOV (immediate) encodings stay on the FP path.
     Insn t = decode(0x40080000, 0x1e2e1000u); // fmov s0, #1.0
     CHECK(t.opcode == Opcode::kFmov && t.access_width == 4);
-    // Unallocated: MVNI with 16-bit lanes and FMOV half with op=1.
+    // MVNI with 16-bit lanes is architectural (assembles as mvni v0.8h, #0x12);
+    // only FMOV half with op=1 is unallocated.
     Insn u = decode(0x40080000, 0x6f008640u);
-    CHECK(u.unsupported);
+    CHECK(u.opcode == Opcode::kVecMvni);
+    CHECK(u.access_width == 2 && u.access_count == 8);
+    CHECK(u.operands[1].imm == (0xffedull | (0xffedull << 16)));
     Insn v = decode(0x40080000, 0x6f03fe00u); // fmov v0.8h with op=1
     CHECK(v.unsupported);
 }

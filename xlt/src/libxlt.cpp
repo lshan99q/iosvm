@@ -32,8 +32,103 @@ namespace xlt
 
 namespace
 {
+/* M1.27: per-vCPU last-PC rings.  The SEP mailbox traffic floods a single global ring, so
+ * each vCPU keeps its own 4096-entry (pc, word) window; the dump groups by vCPU and
+ * XLT_LAST_PCS_VCPU=<n> restricts it to one. */
+struct LastPcEntry {
+    uint64_t pc;
+    uint32_t word;
+    uint32_t pad;
+};
+constexpr unsigned kLastPcCount = 4096;
+constexpr unsigned kLastPcVcpus = 8;
+LastPcEntry g_last_pcs[kLastPcVcpus][kLastPcCount];
+std::atomic<unsigned> g_last_pcs_head[kLastPcVcpus];
+/* The recording vCPU is per-thread: each vCPU's engine runs in its own host thread, so a
+ * global atomic races (two engines interleave set/record and the SEP's WFE spin lands in the
+ * AP's bucket).  The accelerator sets it once per slice in the vcpu thread. */
+thread_local unsigned g_last_pcs_vcpu = 0;
+std::atomic<bool> g_last_pcs_signal_ready{false};
+} // namespace
 
-const HostOps *g_host = nullptr;
+extern "C" void xlt_last_pcs_record(uint64_t pc, uint32_t word)
+{
+    const unsigned v = g_last_pcs_vcpu % kLastPcVcpus;
+    const unsigned i = g_last_pcs_head[v].fetch_add(1, std::memory_order_relaxed) & (kLastPcCount - 1);
+    g_last_pcs[v][i] = LastPcEntry{pc, word, 0};
+}
+
+extern "C" void xlt_last_pcs_set_vcpu(unsigned vcpu)
+{
+    g_last_pcs_vcpu = vcpu;
+}
+
+static void last_pcs_dump_range(int only_vcpu, unsigned limit)
+{
+    for (unsigned v = 0; v < kLastPcVcpus; ++v) {
+        if (only_vcpu >= 0 && static_cast<int>(v) != only_vcpu)
+            continue;
+        const unsigned head = g_last_pcs_head[v].load(std::memory_order_relaxed);
+        if (head == 0)
+            continue;
+        const unsigned total = head < kLastPcCount ? head : kLastPcCount;
+        const unsigned n = (limit != 0 && limit < total) ? limit : total;
+        std::fprintf(stderr, "xlt: LAST-PCS vcpu=%u %u entries (newest last%s):\n", v, n,
+                     n < total ? ", tail" : "");
+        for (unsigned k = 0; k < n; ++k) {
+            const unsigned i = (head - n + k) & (kLastPcCount - 1);
+            const LastPcEntry &e = g_last_pcs[v][i];
+            std::fprintf(stderr, "xlt:   vcpu=%u pc=%016llx w=%08x\n", v,
+                         static_cast<unsigned long long>(e.pc), e.word);
+        }
+    }
+}
+
+extern "C" void xlt_last_pcs_dump()
+{
+    /* XLT_LAST_PCS_ONCE=1: the panic loop re-triggers thousands of times (each period-2
+     * revisit of a different PC); a long run then fills the log.  With ONCE the first dump
+     * wins and later triggers are cheap no-ops. */
+    static std::atomic<bool> once_done{false};
+    if (std::getenv("XLT_LAST_PCS_ONCE") != nullptr && once_done.exchange(true))
+        return;
+    const char *only = std::getenv("XLT_LAST_PCS_VCPU");
+    const int only_vcpu = only != nullptr ? std::atoi(only) : -1;
+    last_pcs_dump_range(only_vcpu, 0);
+}
+
+extern "C" void xlt_last_pcs_dump_vcpu(unsigned vcpu, unsigned last_n)
+{
+    last_pcs_dump_range(static_cast<int>(vcpu % kLastPcVcpus), last_n);
+}
+
+/* Async-signal-safe-ish flush for SIGINT/SIGTERM: the ring dump is best-effort. */
+extern "C" void xlt_last_pcs_flush()
+{
+    xlt_last_pcs_dump();
+}
+
+extern "C" void xlt_last_pcs_install_signal_flush()
+{
+    if (g_last_pcs_signal_ready.exchange(true))
+        return;
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = [](int) { xlt_last_pcs_flush(); };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
+
+
+namespace
+{
+
+/* M1.6: the host ops belong to the engine, and one host thread executes one engine's slice at a
+ * time, so this slot is thread-local exactly like p2's g_engine.  Two vCPUs running on two host
+ * threads would otherwise overwrite each other's MMIO/fatal handlers. */
+thread_local const HostOps *g_host = nullptr;
 
 /* M1.5a: process-wide diagnostic halt. Only the standalone CLI (SIGTERM/SIGINT handler) and
  * tests reach it. The QEMU accelerator never installs a handler and never calls
@@ -209,8 +304,21 @@ extern "C" uint32_t xlt_flat_faulted(void)
     return xlt::p2_has_pending_fault() ? 1u : 0u;
 }
 
-extern "C" uint64_t xlt_sysreg_read(uint32_t reg)
+/* M1.22: the host's cpreg access check runs before the engine model, so an EL0 read of
+ * SCTLR_EL1 or an EL1 read of HCR_EL2 traps like TCG instead of being answered.  A trapped
+ * access parks the flag for the JIT lowering, which exits the block without storing. */
+extern "C" uint32_t xlt_sysreg_trapped(void)
 {
+    return xlt::p2_sysreg_trapped() ? 1u : 0u;
+}
+
+extern "C" uint64_t xlt_sysreg_read(uint32_t reg, uint64_t pc)
+{
+    xlt::p2_set_sysreg_trapped(false);
+    if (xlt::p2_sysreg_trap(reg, 0, pc)) {
+        xlt::p2_set_sysreg_trapped(true);
+        return 0;
+    }
     uint64_t value = 0;
     if (xlt::p2_sysreg_read(reg, &value)) {
         return value;
@@ -222,8 +330,13 @@ extern "C" uint64_t xlt_sysreg_read(uint32_t reg)
     return ops->read_sysreg(ops->opaque, reg);
 }
 
-extern "C" void xlt_sysreg_write(uint32_t reg, uint64_t value)
+extern "C" void xlt_sysreg_write(uint32_t reg, uint64_t value, uint64_t pc)
 {
+    xlt::p2_set_sysreg_trapped(false);
+    if (xlt::p2_sysreg_trap(reg, 1, pc)) {
+        xlt::p2_set_sysreg_trapped(true);
+        return;
+    }
     if (xlt::p2_sysreg_write(reg, value)) {
         return;
     }
@@ -413,6 +526,12 @@ struct BlockKey {
     uint64_t va = std::numeric_limits<uint64_t>::max();
     uint64_t pa = 0;
     uint64_t code_epoch = 0;
+    /* M1.22b: fingerprint of the guest bytes at `pa` when the block was translated (0 = the
+     * page is not host-backed RAM).  iBoot/iLLB rewrite code pages in place and then issue
+     * `tlbi vmalle1; dsb; isb`; without this a block translated from the old contents kept
+     * executing (`msr elr_el1, xzr` -> ERET to 0).  A content change re-keys the block, so
+     * the stale translation can never be hit again. */
+    uint64_t code_fp = 0;
     uint8_t mmu_mode = 0xffu;
     /* vCPU identity: a block's baked SoftTLB/TLB-epoch references are only meaningful for the
      * vCPU that compiled it, so blocks are never reused across vCPUs until the engine gains a
@@ -420,22 +539,53 @@ struct BlockKey {
     uint32_t cpu = 0xffffffffu;
     bool operator==(const BlockKey &o) const noexcept
     {
-        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && mmu_mode == o.mmu_mode &&
-               cpu == o.cpu;
+        return va == o.va && pa == o.pa && code_epoch == o.code_epoch && code_fp == o.code_fp &&
+               mmu_mode == o.mmu_mode && cpu == o.cpu;
     }
 };
 struct BlockKeyHash {
     size_t operator()(const BlockKey &k) const noexcept
     {
         uint64_t h = k.va ^ (k.pa * 0x9e3779b97f4a7c15ULL);
-        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (static_cast<uint64_t>(k.mmu_mode) << 56) ^
-             (static_cast<uint64_t>(k.cpu) << 48);
+        h ^= (k.code_epoch * 0xbf58476d1ce4e5b9ULL) ^ (k.code_fp * 0x94d049bb133111ebULL) ^
+             (static_cast<uint64_t>(k.mmu_mode) << 56) ^ (static_cast<uint64_t>(k.cpu) << 48);
         h ^= h >> 30;
         h *= 0xbf58476d1ce4e5b9ULL;
         h ^= h >> 27;
         return static_cast<size_t>(h);
     }
 };
+
+/* M1.22b: fingerprint of the guest code that a block starts with.  The MMU dispatcher already
+ * has the translated PA, so this reads the same host bytes the lifter will read.  It covers the
+ * first 128 bytes (or up to the page end), which is where the prologue/head of a self-modifying
+ * routine lives; a change anywhere in that window invalidates the cached block.  Returns 0 for
+ * pages that are not host-backed RAM (MMIO/ROM windows), which is stable across dispatches. */
+constexpr uint64_t kCodeFpBytes = 128;
+uint64_t code_page_fingerprint(const P2Engine *p2, uint64_t pa)
+{
+    if (p2 == nullptr)
+        return 0;
+    const uint64_t page_left = 4096ULL - (pa & 0xfffULL);
+    const unsigned len = static_cast<unsigned>(std::min<uint64_t>(kCodeFpBytes, page_left));
+    const uint8_t *code = nullptr;
+    if (!p2->ram_window_ptr(pa, len, &code) || code == nullptr)
+        return 0;
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    unsigned i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, code + i, sizeof(w));
+        h ^= w;
+        h *= 0x100000001b3ULL;
+        h ^= h >> 29;
+    }
+    for (; i < len; i++) {
+        h ^= code[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h == 0 ? 1 : h;
+}
 struct CachedBlock {
     BlockFn fn = nullptr;
     uint64_t insns = 0;
@@ -459,8 +609,21 @@ struct MmuCache {
     uint64_t orphan_evictions = 0;
     uint64_t reclaimed_epoch = 0;
     uint64_t chain_gen = 1;
+    /* One chain epoch per MMU mode: a mode switch (EL0/EL1 translation on/off) only selects a
+     * different set of blocks, it does not invalidate the edges compiled for the other mode.
+     * A single global epoch made every EL0<->EL1 flip flush the whole chain graph (~1.4k/s in
+     * the real VM, 95% chain misses).  Real invalidations (code pages, recompiles) still bump
+     * every mode. */
+    uint64_t chain_gen_by_mode[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    uint64_t chain_bump_page = 0;
+    uint64_t chain_bump_cep = 0;
+    uint64_t chain_bump_tlbep = 0;
+    uint64_t chain_bump_mode = 0;
     uint64_t chain_last_cepoch = 0;
     uint64_t chain_last_tlb_epoch = 0;
+    /* M1.22b: last JitTlbState::code_gen observed by the dispatcher (bumped by every TLBI). */
+    uint64_t chain_last_code_gen = 0;
+    uint64_t chain_last_p2_epoch = 0;
     uint8_t chain_last_mode = 0;
     unsigned fault_streak = 0;
     bool started = false;
@@ -478,7 +641,8 @@ struct LibXlt::Impl {
         uint8_t *host = nullptr;
         uint64_t base = 0;
         uint64_t size = 0;
-        bool baked = false;
+        /* >= 0: index into the published region table (host pointer loaded at run time). */
+        int index = -1;
     };
     RamMap ram_map_for(uint64_t pc) const
     {
@@ -486,12 +650,13 @@ struct LibXlt::Impl {
             for (unsigned i = 0; i < host.ram_region_count; i++) {
                 const HostOps::RamRegion &r = host.ram_regions[i];
                 if (r.host != nullptr && pc - r.base < r.size) {
-                    return {r.host, r.base, r.size, true};
+                    return {r.host, r.base, r.size, static_cast<int>(i)};
                 }
             }
         }
-        return {host.ram, host.ram_base, host.ram_size, false};
+        return {host.ram, host.ram_base, host.ram_size, -1};
     }
+    std::vector<void *> ram_region_hosts;
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
     std::unique_ptr<JitChainState> chain_state;
@@ -504,6 +669,38 @@ struct LibXlt::Impl {
         bool on = false;
     };
     std::vector<std::unique_ptr<Vcpu>> vcpus;
+
+    /* M1.32al: logical vCPU identity for a host that runs one LibXlt per guest vCPU (the
+     * QEMU accelerator). Such an engine has a single local vCPU (index 0), so the local
+     * table index/count would make every guest CPU look like CPU0 (MPIDR_EL1, exception
+     * trace cpu=, TLB epoch tag, GIC routing). set_vcpu_index() pins the real guest
+     * number and VM-wide count instead. */
+    bool vcpu_identity_override = false;
+    unsigned vcpu_identity_index = 0;
+    unsigned vcpu_identity_count = 1;
+    unsigned logical_vcpu_index(std::size_t local) const
+    {
+        return vcpu_identity_override ? vcpu_identity_index + static_cast<unsigned>(local)
+                                      : static_cast<unsigned>(local);
+    }
+    unsigned logical_vcpu_count() const
+    {
+        return vcpu_identity_override ? vcpu_identity_count
+                                      : static_cast<unsigned>(vcpus.size());
+    }
+
+    /* M1.32be: MPIDR_EL1 mp-affinity override.  Kept separate from the logical vCPU
+     * identity above: the index stays the GIC/EXC/TLB/GXF routing identity, while
+     * MPIDR_EL1 may need to report the machine's mp-affinity instead (the SEP core has
+     * cpu_index 2 but mp-affinity 0).  Applied to existing and later-created engines. */
+    bool mpidr_affinity_override = false;
+    uint64_t mpidr_affinity = 0;
+    void apply_mpidr_affinity(P2Engine *p2) const
+    {
+        if (mpidr_affinity_override && p2 != nullptr) {
+            p2->set_mpidr_affinity(mpidr_affinity);
+        }
+    }
 
     /* M1.5c: cooperative PSCI hooks. A host that does not provide its own callbacks (the CLI
      * and the engine tests) gets real CPU_ON semantics inside the process: the target vCPU is
@@ -539,14 +736,29 @@ struct LibXlt::Impl {
     P2Engine *p2 = nullptr; /* current vCPU's engine (non-owning) */
     /* Per-engine halt flag: AP and SEP live in one process and must not stop each other. */
     std::atomic<int> halt_requested{0};
+    /* M1.27: host CPU-model identification registers (XLT_ID_* order). */
+    uint64_t host_id_regs[16] = {};
+    bool host_id_regs_valid = false;
+    /* M1.32aa: kernel entry kept here so a vCPU engine created later (CPU_ON, SEP) gets the
+     * same anchor instead of starting from the pc heuristic. */
+    uint64_t kernel_entry_pc = 0;
     std::unique_ptr<MmuCache> mmu_cache;
     bool run_started = false;
     bool jit_ready = false;
     uint64_t slice_end = 0;
     Stats stats;
     CodeCacheStats cache_stats;
+    uint64_t chain_bump_page = 0;
+    uint64_t chain_bump_cep = 0;
+    uint64_t chain_bump_tlbep = 0;
+    uint64_t chain_bump_mode = 0;
     uint64_t wall_ns_value = 0;
     uint64_t translate_ns_value = 0;
+    uint64_t pass_ns_value = 0;
+    uint64_t codegen_ns_value = 0;
+    uint64_t codegen_obj_ns_value = 0;
+    uint64_t load_ns_value = 0;
+    uint64_t diskput_ns_value = 0;
     uint64_t opt_jit_ns_value = 0;
     uint64_t dispatch_count = 0;
     uint64_t last_pc = 0;
@@ -597,6 +809,9 @@ struct LibXlt::Impl {
     }
 
     uint64_t run_begin_ns = 0;
+    /* Last periodic XLT_CACHE_STATS emission; lives on the engine so the interval keeps
+     * counting across the accel's per-slice run_vcpu calls instead of restarting each slice. */
+    uint64_t last_stats_emit_ns = 0;
     uint64_t prev_emit_lookups = 0;
     uint64_t prev_emit_chains = 0;
     uint64_t prev_emit_opt_ns = 0;
@@ -644,9 +859,9 @@ struct LibXlt::Impl {
             impl->stats_fp,
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
             "recompiles=%llu promotes=%llu epoch_flushes=%llu live=%llu reclaimed=%llu "
-            "translate_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
+            "translate_ns=%llu pass_ns=%llu codegen_ns=%llu obj_ns=%llu load_ns=%llu diskput_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
-            "chain_gen=%llu tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
+            "chain_gen=%llu chain_flushes=%llu bump_page=%llu bump_cep=%llu bump_tlbep=%llu bump_mode=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
@@ -658,6 +873,11 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(cs.epoch_flushes),
             static_cast<unsigned long long>(live), static_cast<unsigned long long>(reclaimed),
             static_cast<unsigned long long>(impl->translate_ns_value),
+            static_cast<unsigned long long>(impl->pass_ns_value),
+            static_cast<unsigned long long>(impl->codegen_ns_value),
+            static_cast<unsigned long long>(impl->codegen_obj_ns_value),
+            static_cast<unsigned long long>(impl->load_ns_value),
+            static_cast<unsigned long long>(impl->diskput_ns_value),
             static_cast<unsigned long long>(impl->opt_jit_ns_value),
             static_cast<unsigned long long>(stlb_hits),
             static_cast<unsigned long long>(stlb_misses),
@@ -669,6 +889,14 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(chains),
             static_cast<unsigned long long>(chain_misses),
             static_cast<unsigned long long>(chain_gen),
+            static_cast<unsigned long long>(impl->cache_stats.chain_flushes),
+            static_cast<unsigned long long>(impl->chain_bump_page),
+            static_cast<unsigned long long>(impl->chain_bump_cep),
+            static_cast<unsigned long long>(impl->chain_bump_tlbep),
+            static_cast<unsigned long long>(impl->chain_bump_mode),
+            static_cast<unsigned long long>(impl->soft_tlb != nullptr ? impl->soft_tlb->tlb_epoch : 0),
+            static_cast<unsigned long long>(impl->p2->code_epoch()),
+            static_cast<unsigned>(impl->p2->mmu_mode()),
             static_cast<unsigned long long>(cs.tier0_blocks),
             static_cast<unsigned long long>(disk_hits),
             static_cast<unsigned long long>(disk_writes),
@@ -724,6 +952,17 @@ bool LibXlt::init(std::string *error)
         impl_->jit = std::make_unique<Jit>();
     }
     if (!impl_->jit_ready) {
+        /* Publish the region host pointers before init(): translated code reads them through
+         * the xlt_sym_ram_regions symbol, which keeps cached objects relocatable. */
+        if (impl_->host.ram_regions != nullptr && impl_->host.ram_region_count != 0 &&
+            impl_->ram_region_hosts.empty()) {
+            impl_->ram_region_hosts.reserve(impl_->host.ram_region_count);
+            for (unsigned i = 0; i < impl_->host.ram_region_count; i++) {
+                impl_->ram_region_hosts.push_back(impl_->host.ram_regions[i].host);
+            }
+            impl_->jit->set_ram_region_table(impl_->ram_region_hosts.data(),
+                                             impl_->ram_region_hosts.size());
+        }
         if (!impl_->jit->init(error)) {
             return false;
         }
@@ -734,9 +973,17 @@ bool LibXlt::init(std::string *error)
 
 BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error)
 {
-    const Impl::RamMap map = impl_->ram_map_for(pc);
+    Impl::RamMap map = impl_->ram_map_for(pc);
+    /* CLI / single-RAM embedders never call set_ram_region_table(); translated code still
+     * reads the region table through xlt_sym_ram_regions, so publish a one-entry fallback
+     * instead of letting the generated code load from a null table. */
+    if (impl_->ram_region_hosts.empty() && map.host != nullptr) {
+        impl_->ram_region_hosts.push_back(map.host);
+        impl_->jit->set_ram_region_table(impl_->ram_region_hosts.data(), 1);
+        map.index = 0;
+    }
     return impl_->jit->get(pc, map.host, map.base, map.size, instruction_count, error,
-                           TranslateOptions{}, map.baked);
+                           TranslateOptions{}, map.index);
 }
 
 int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_instructions,
@@ -789,6 +1036,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         impl_->stats = Stats{};
         impl_->cache_stats = CodeCacheStats{};
         impl_->translate_ns_value = 0;
+        impl_->pass_ns_value = 0;
+        impl_->codegen_ns_value = 0;
+        impl_->codegen_obj_ns_value = 0;
+        impl_->load_ns_value = 0;
+        impl_->diskput_ns_value = 0;
         impl_->opt_jit_ns_value = 0;
         impl_->dispatch_count = 0;
     }
@@ -798,14 +1050,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         BlockFn fn;
         uint64_t insns;
         bool mmu;
+        uint64_t gen;
     };
-    static DCacheEntry dc[1u << 13];
-    for (auto &entry : dc) {
-        entry.pc = std::numeric_limits<uint64_t>::max();
-        entry.fn = nullptr;
-        entry.insns = 0;
-        entry.mmu = false;
-    }
+    /* M1.6: per-thread dispatch cache — run_impl can execute on two host threads at once.
+     * Cleared by generation bump instead of a per-slice memset: the accel calls run_vcpu
+     * every slice, and wiping 8192 entries there cost ~19 us of every WFI slice. */
+    static thread_local DCacheEntry dc[1u << 13];
+    static thread_local uint64_t dc_gen = 0;
+    const uint64_t cur_dc_gen = ++dc_gen;
 
     if (impl_->soft_tlb == nullptr) {
         impl_->soft_tlb = std::make_unique<JitTlbState>();
@@ -833,11 +1085,22 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     }
     if (vc.p2 == nullptr) {
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
-        vc.p2->set_cpu(static_cast<unsigned>(vcpu_index),
-                       static_cast<unsigned>(impl_->vcpus.size()));
+        if (impl_->host_id_regs_valid)
+            vc.p2->set_id_regs(impl_->host_id_regs, 16);
+        vc.p2->set_cpu(impl_->logical_vcpu_index(vcpu_index), impl_->logical_vcpu_count());
+        impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->set_slice_mode(slice_reason != nullptr);
     }
     impl_->p2 = vc.p2.get();
+    /* M1.6: release this thread's engine binding on every exit path from the slice. */
+    struct EngineSlotGuard {
+        P2Engine *engine;
+        ~EngineSlotGuard()
+        {
+            if (engine != nullptr)
+                engine->clear_current();
+        }
+    } engine_slot_guard{impl_->p2};
     impl_->p2->make_current();
     if (slice_reason != nullptr) {
         impl_->slice_end = budget_instructions == 0
@@ -857,10 +1120,182 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     const uint64_t stop_pc = stop_env != nullptr ? std::strtoull(stop_env, nullptr, 0)
                                                  : std::numeric_limits<uint64_t>::max();
     const bool has_stop_pc = stop_env != nullptr && stop_env[0] != '\0';
+    /* M1.17 diagnostics for the iBoot 0xe4fe abort:
+     *  - XLT_STOP_BEFORE_PC=<pc>: print the full register file when the guest is about to
+     *    execute that PC, then stop (pre-state, unlike XLT_STOP_PC which stops on arrival).
+     *  - XLT_BR_TRACE=1: log any control transfer whose target is below 0x10000 (a low
+     *    branch target is never legitimate code) with prev PC and x0..x30.  Frequency is
+     *    low by construction, so it is safe on a 76k-exception boot. */
+    const char *stop_before_env = std::getenv("XLT_STOP_BEFORE_PC");
+    const uint64_t stop_before_pc =
+        stop_before_env != nullptr && stop_before_env[0] != '\0'
+            ? std::strtoull(stop_before_env, nullptr, 0)
+            : std::numeric_limits<uint64_t>::max();
+    const bool has_stop_before = stop_before_pc != std::numeric_limits<uint64_t>::max();
+    /* XLT_WATCH_PC=<pc>: block-level watch for integration bring-up.  The region split
+     * (stop_split_pc) makes the PC a block boundary, chaining is disabled so every
+     * iteration passes the dispatcher, and the first XLT_WATCH_LIMIT (default 200) hits
+     * print the full register file.  Low frequency by construction. */
+    const char *watch_pc_env = std::getenv("XLT_WATCH_PC");
+    const uint64_t watch_pc = watch_pc_env != nullptr && watch_pc_env[0] != '\0'
+                                  ? std::strtoull(watch_pc_env, nullptr, 0)
+                                  : 0ULL;
+    const char *watch_limit_env = std::getenv("XLT_WATCH_LIMIT");
+    const uint64_t watch_limit =
+        watch_limit_env != nullptr && watch_limit_env[0] != '\0'
+            ? std::strtoull(watch_limit_env, nullptr, 0)
+            : 200ULL;
+    uint64_t watch_hits = 0;
+    /* XLT_PA_LOG_PC: JIT-path counterpart of the P2 XLT_FETCH_LOG_PC.  Chaining is disabled
+     * so the PC reaches the dispatcher, and the engine reports VA->PA plus 64 instruction
+     * bytes through the live mapping. */
+    const char *pa_log_env = std::getenv("XLT_PA_LOG_PC");
+    const uint64_t pa_log_pc = pa_log_env != nullptr && pa_log_env[0] != '\0'
+                                   ? std::strtoull(pa_log_env, nullptr, 0)
+                                   : 0ULL;
+    /* A value shorter than 16 hex digits is a *prefix* pattern (XLT_PA_LOG_PC=0xfffffe00),
+     * because hot PCs in the real VM keep a fixed page offset but randomise the high bits. */
+    uint64_t pa_log_mask = ~0ULL;
+    if (pa_log_env != nullptr && pa_log_env[0] != '\0') {
+        const char *digits = pa_log_env;
+        if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
+            digits += 2;
+        unsigned n = 0;
+        while (digits[n] != '\0')
+            n++;
+        if (n > 0 && n < 16)
+            pa_log_mask = ~((1ULL << (4u * (16u - n))) - 1ULL);
+    }
+    const unsigned pa_log_digits = [&] {
+        const char *d = pa_log_env != nullptr ? pa_log_env : "";
+        if (d[0] == '0' && (d[1] == 'x' || d[1] == 'X'))
+            d += 2;
+        unsigned n = 0;
+        while (d[n] != '\0')
+            n++;
+        return n;
+    }();
+    /* A short pattern names the *high* bits: XLT_PA_LOG_PC=0xfffffe00 matches every
+     * 0xfffffe00_xxxxxxxx address. */
+    const uint64_t pa_log_want = pa_log_digits > 0 && pa_log_digits < 16
+                                     ? (pa_log_pc << (4u * (16u - pa_log_digits)))
+                                     : pa_log_pc;
+    const char *pa_log_limit_env = std::getenv("XLT_PA_LOG_LIMIT");
+    const unsigned long pa_log_limit =
+        pa_log_limit_env != nullptr && pa_log_limit_env[0] != '\0'
+            ? std::strtoul(pa_log_limit_env, nullptr, 0)
+            : 1UL;
+    unsigned long pa_log_hits = 0;
+    auto pa_log_match = [&](uint64_t addr) {
+        return pa_log_pc != 0 && (addr & pa_log_mask) == pa_log_want;
+    };
+    bool pa_logged = false;
+    const char *br_env = std::getenv("XLT_BR_TRACE");
+    const bool br_trace = br_env != nullptr && br_env[0] != '\0' && br_env[0] != '0';
+
     const char *after_env = std::getenv("XLT_P2_AFTER_PC");
     const uint64_t after_pc = after_env != nullptr ? std::strtoull(after_env, nullptr, 0)
                                                    : std::numeric_limits<uint64_t>::max();
     bool after_hit = false;
+
+    /* M1.17: XLT_P2_AFTER_PC_OFF=<offset from VBAR> switches to the interpreter once the guest
+     * reaches VBAR+offset (the iBoot image base is randomised, VBAR+offset is not), and
+     * XLT_WATCH_REG=<n> then reports every interpreter instruction that changes x[n]. */
+    const char *watch_env = std::getenv("XLT_WATCH_REG");
+    if (watch_env != nullptr && watch_env[0] != '\0') {
+        impl_->p2->set_watch_reg(std::atoi(watch_env));
+    }
+    const char *watch_arm_env = std::getenv("XLT_WATCH_ARM_OFF");
+    const uint64_t watch_arm_off = watch_arm_env != nullptr && watch_arm_env[0] != '\0'
+                                       ? std::strtoull(watch_arm_env, nullptr, 0)
+                                       : std::numeric_limits<uint64_t>::max();
+    const char *watch_arm_pc_env = std::getenv("XLT_WATCH_ARM_PC");
+    const uint64_t watch_arm_pc = watch_arm_pc_env != nullptr && watch_arm_pc_env[0] != '\0'
+                                      ? std::strtoull(watch_arm_pc_env, nullptr, 0)
+                                      : std::numeric_limits<uint64_t>::max();
+    const char *watch_skip_env = std::getenv("XLT_WATCH_ARM_SKIP");
+    const uint64_t watch_skip = watch_skip_env != nullptr ? std::strtoull(watch_skip_env, nullptr, 0)
+                                                          : 0ULL;
+    /* Process-static: a run slice is a short function call, so arming state must survive
+     * across slices (otherwise every slice re-arms and SKIP loses its meaning). */
+    static bool watch_armed = watch_arm_off == std::numeric_limits<uint64_t>::max() &&
+                              watch_arm_pc == std::numeric_limits<uint64_t>::max();
+    static uint64_t watch_arms = 0;
+    /* M1.17: JIT block-level watch — compares x[watch_reg] before/after every compiled block and
+     * prints the block that changed it (no interpreter switch, so the guest keeps its rate).
+     * Arming (optional): XLT_WATCH_ARM_PC=<abs pc> or XLT_WATCH_ARM_OFF=<pc-vbar offset> with
+     * XLT_WATCH_ARM_SKIP=<n> to skip earlier images that share the same offset. */
+    auto watch_block_report = [&](uint64_t blk, uint64_t oldv, uint64_t newv, uint64_t vbar) {
+        std::fprintf(stderr,
+                     "xlt: WATCHBLK x%d blk=0x%llx off=0x%llx old=0x%llx new=0x%llx sp=0x%llx\n",
+                     impl_->p2->watch_reg(), (unsigned long long)blk,
+                     (unsigned long long)(blk - vbar), (unsigned long long)oldv,
+                     (unsigned long long)newv, (unsigned long long)regs->sp);
+        for (int i = 0; i < 24; i++) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (impl_->p2->mmu_on()) {
+                if (!impl_->p2->mmu_translate_fetch(blk + 4ULL * (uint64_t)i, &pa, &fsc))
+                    break;
+            } else {
+                pa = blk + 4ULL * (uint64_t)i;
+            }
+            if (impl_->host.read_mem == nullptr)
+                break;
+            const uint32_t word = static_cast<uint32_t>(
+                impl_->host.read_mem(impl_->host.opaque, pa, sizeof(word)));
+            std::fprintf(stderr, "xlt:   +0x%02x %08x\n", i * 4u, word);
+        }
+    };
+    auto watch_block = [&](uint64_t blk, uint64_t oldv, bool after) {
+        if (!after || impl_->p2->watch_reg() < 0 || !watch_armed)
+            return;
+        const uint64_t newv = regs->x[impl_->p2->watch_reg()];
+        if (newv == oldv)
+            return;
+        uint64_t vb = 0;
+        impl_->p2->sysreg_read(0xc600, &vb);
+        watch_block_report(blk, oldv, newv, vb);
+    };
+    auto watch_arm_check = [&](uint64_t blk) {
+        if (watch_armed)
+            return;
+        uint64_t vb = 0;
+        impl_->p2->sysreg_read(0xc600, &vb);
+        if (vb < 0xff00000000000000ULL)
+            return;
+        bool hit = false;
+        if (watch_arm_pc != std::numeric_limits<uint64_t>::max())
+            hit = blk >= watch_arm_pc;
+        else if (watch_arm_off != std::numeric_limits<uint64_t>::max())
+            hit = blk >= vb + watch_arm_off;
+        if (hit && watch_arms++ >= watch_skip) {
+            watch_armed = true;
+            std::fprintf(stderr, "xlt: WATCH-ARMED blk=0x%llx vbar=0x%llx skip=%llu\n",
+                         (unsigned long long)blk, (unsigned long long)vb,
+                         (unsigned long long)watch_skip);
+        }
+    };
+    const char *after_off_env = std::getenv("XLT_P2_AFTER_PC_OFF");
+    const uint64_t after_off = after_off_env != nullptr && after_off_env[0] != '\0'
+                                  ? std::strtoull(after_off_env, nullptr, 0)
+                                  : std::numeric_limits<uint64_t>::max();
+    const bool has_after_off = after_off != std::numeric_limits<uint64_t>::max();
+
+    auto dump_gprs = [&](const char *tag, uint64_t at, uint64_t prev, CpuRegs *r) {
+        std::fprintf(stderr, "xlt: %s at=%016llx prev=%016llx sp=%016llx nzcv=%08x\n", tag,
+                     (unsigned long long)at, (unsigned long long)prev,
+                     (unsigned long long)r->sp, r->nzcv);
+        for (unsigned base = 0; base < 31; base += 8) {
+            char line[512];
+            size_t off = 0;
+            for (unsigned i = base; i < base + 8 && i < 31; i++)
+                off += static_cast<size_t>(std::snprintf(line + off, sizeof(line) - off,
+                                                         "x%u=%016llx ", i,
+                                                         (unsigned long long)r->x[i]));
+            std::fprintf(stderr, "xlt: %s   %s\n", tag, line);
+        }
+    };
 
     const char *cache_stats_env = std::getenv("XLT_CACHE_STATS");
     const bool cache_stats_en = cache_stats_env != nullptr && cache_stats_env[0] != '\0' &&
@@ -881,7 +1316,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             close_stats_fp = true;
         }
     }
-    uint64_t last_stats_ns = begin;
+    uint64_t &last_stats_ns = impl_->last_stats_emit_ns;
+    if (last_stats_ns == 0)
+        last_stats_ns = begin;
     impl_->stats_fp = stats_fp;
     impl_->close_stats_fp = close_stats_fp;
     impl_->emit_final_stats = cache_stats_en || stats_interval_ns != 0;
@@ -938,9 +1375,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             stlb_env == nullptr || (stlb_env[0] != '\0' && std::strcmp(stlb_env, "0") != 0);
         const char *tier_env = std::getenv("XLT_TIER");
         const bool opt_override = std::getenv("XLT_OPT") != nullptr;
+        /* Tier promotion is opt-in (XLT_TIER=1): a promoted block is recompiled from
+         * scratch, and on real firmware the second compile dominated the run (15 s of a
+         * 25 s boot, 755 promotions x ~20 ms) while the measured throughput gain was
+         * negative.  Non-tiered blocks are compiled once with the lean hot pipeline. */
         const bool tiered =
-            !opt_override &&
-            (tier_env == nullptr || (tier_env[0] != '\0' && std::strcmp(tier_env, "0") != 0));
+            !opt_override && tier_env != nullptr && tier_env[0] != '\0' &&
+            std::strcmp(tier_env, "0") != 0;
         const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
         const uint32_t hot_threshold =
             hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;
@@ -953,8 +1394,30 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
         const uint64_t raw_chain_budget =
             chain_env != nullptr ? std::strtoull(chain_env, nullptr, 0) : 64ULL;
+        /* Per-instruction traces live in the interpreter and need the dispatcher to see
+         * every pc inside the window.  Chaining would musttail straight into a traced block
+         * (and a warm cached block may not even carry the window split), so disable it. */
+        const char *regs_trace_env = std::getenv("XLT_REGS_TRACE");
+        const char *insn_off_env = std::getenv("XLT_INSN_TRACE_PC_OFF");
+        const char *insn_link_env = std::getenv("XLT_INSN_TRACE_LINK");
+        const char *insn_relvb_env = std::getenv("XLT_INSN_TRACE_RELVBAR");
+        const bool trace_window_armed =
+            (regs_trace_env != nullptr && regs_trace_env[0] != '\0') ||
+            (insn_off_env != nullptr && insn_off_env[0] != '\0') ||
+            (insn_link_env != nullptr && insn_link_env[0] != '\0') ||
+            (insn_relvb_env != nullptr && insn_relvb_env[0] != '\0');
+        /* Dump channels (M1.30): the stop-dump / dump-at / dump-va-at hooks run in the
+         * dispatcher at block boundaries.  Chaining would musttail straight into the next
+         * block and skip that hook (and the dump pc split would be invisible), so disable
+         * chaining while any such channel is armed. */
+        bool dump_armed = false;
+        for (const char *knob : {"XLT_STOP_DUMP_PC", "XLT_DUMP_AT_PC", "XLT_DUMP_VA_AT"}) {
+            const char *v = std::getenv(knob);
+            if (v != nullptr && v[0] != '\0')
+                dump_armed = true;
+        }
         const bool chain_enabled =
-            raw_chain_budget > 0 && !has_stop_pc &&
+            raw_chain_budget > 0 && !has_stop_pc && !trace_window_armed && !dump_armed &&
             after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
             !sampling_pc_enabled;
         const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
@@ -972,6 +1435,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_gen = impl_->chain_state->active_epoch_mode;
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
+            mc.chain_last_p2_epoch = impl_->p2->epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
@@ -986,6 +1451,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.reclaimed_epoch = impl_->p2->code_epoch();
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
+            mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
+            mc.chain_last_p2_epoch = impl_->p2->epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
             mc.fault_streak = 0;
         }
@@ -999,9 +1466,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         auto &chain_gen = mc.chain_gen;
         auto &chain_last_cepoch = mc.chain_last_cepoch;
         auto &chain_last_tlb_epoch = mc.chain_last_tlb_epoch;
+        auto &chain_last_code_gen = mc.chain_last_code_gen;
+        auto &chain_last_p2_epoch = mc.chain_last_p2_epoch;
         auto &chain_last_mode = mc.chain_last_mode;
         auto &fault_streak = mc.fault_streak;
 
+        /* M1.22b: fingerprint of the block's first guest bytes, recomputed per dispatch and
+         * folded into the block key (and the persistent-cache key via make_opts). */
+        uint64_t cur_code_fp = 0;
         auto make_opts = [&](bool mmu_now, uint64_t pa, uint64_t cepoch, uint8_t mode,
                              uint8_t tier) -> TranslateOptions {
             TranslateOptions opts;
@@ -1012,16 +1484,33 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             opts.mmu_mode = mode;
             opts.pa_page = pa & ~0xfffULL;
             opts.code_epoch = cepoch;
+            opts.code_fp = cur_code_fp;
             if (opts.soft_tlb) {
                 opts.tlb_state = impl_->soft_tlb.get();
                 opts.tlb_table = &impl_->soft_tlb->tables[mode - 1][0];
                 opts.tlb_epoch_ptr = &impl_->soft_tlb->tlb_epoch;
                 opts.tlb_hits_ptr = count_tlb_hits ? &impl_->soft_tlb->tlb_hits : nullptr;
             }
-            if (chain_enabled) {
+            if (chain_enabled && watch_pc == 0) {
                 opts.chain_state = impl_->chain_state.get();
             }
             opts.page_splits = &impl_->cache_stats.page_splits;
+            /* Debug PC hook: split the region at XLT_STOP_PC / XLT_P2_AFTER_PC so those PCs
+             * are block boundaries even inside a straight-line JIT run. */
+            if (watch_pc != 0)
+                opts.stop_split_pc = watch_pc;
+            else if (has_stop_pc)
+                opts.stop_split_pc = stop_pc;
+            else if (after_pc != std::numeric_limits<uint64_t>::max())
+                opts.stop_split_pc = after_pc;
+            /* XLT_DUMP_AT_PC: also split there, so the JIT dispatch hook sees the pc and the
+             * dump fires on the batch path too (the anchor is set by then). */
+            if (impl_->p2 != nullptr)
+                opts.dump_split_pc = impl_->p2->dump_split_va();
+            if (impl_->p2 != nullptr) {
+                opts.regs_split_lo = impl_->p2->regs_split_lo();
+                opts.regs_split_hi = impl_->p2->regs_split_hi();
+            }
             return opts;
         };
 
@@ -1049,6 +1538,16 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         };
 
         bool diag_halted = false;
+        /* WFE back-off: consecutive yields before a short sleep (env override for tuning). */
+        static const unsigned wfe_backoff = [] {
+            const char *v = std::getenv("XLT_WFE_BACKOFF");
+            const long n = v != nullptr ? std::strtol(v, nullptr, 0) : 64;
+            return static_cast<unsigned>(n > 0 ? n : 1);
+        }();
+        unsigned wfe_yields = 0;
+        /* XLT_DISP_PROF: default-off per-segment dispatch timing (M1.13 throughput work). */
+        const bool disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
+        uint64_t prof_pre = 0, prof_call = 0, prof_post = 0, prof_loop_ts = 0;
         JitDirectEdge *patch_edge = nullptr;
         impl_->chain_state->pending_patch_edge = nullptr;
         while (regs->halted == 0) {
@@ -1067,6 +1566,17 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 pc = regs->pc;
                 patch_edge = nullptr;
                 continue;
+            }
+            /* M1.30: stop-dump / dump-at / dump-va-at hooks must run on this (the main,
+             * chained) dispatch loop too, not only on the plain loop below. */
+            impl_->p2->note_dump_pc(pc);
+            if (has_stop_before && pc == stop_before_pc) {
+                dump_gprs("STOP-BEFORE", pc, impl_->last_pc, regs);
+                regs->pc = pc;
+                regs->halted = 1;
+                regs->exit_code = kDiagHaltExitCode;
+                diag_halted = true;
+                break;
             }
             if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
                 if (has_stop_pc && pc == stop_pc)
@@ -1106,8 +1616,25 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 continue;
             }
             if (slice_reason != nullptr && impl_->p2->take_wfi_yield()) {
-                regs->pc = pc;
+                /* WFI: the vCPU is idle, so re-execute the wait on the next slice.  Resume at
+                 * the wait instruction itself (TCG re-executes only the WFI), not at the block
+                 * start: replaying the whole block would re-run its loads/stores and vpiop
+                 * polls, which is exactly the SEP-ROM livelock this work fixes. */
+                const uint64_t wait_pc = impl_->p2->wfi_resume_pc();
+                regs->pc = wait_pc != 0 ? wait_pc : pc;
                 *slice_reason = kSliceWfi;
+                break;
+            }
+            if (slice_reason != nullptr && impl_->p2->take_wfe_yield()) {
+                /* WFE is a pure yield (TCG HELPER(yield) -> EXCP_YIELD): the PC already points
+                 * past the wait and no state parks the vCPU.  Bounded back-off keeps a polling
+                 * guest from pinning the host thread while it waits for its mailbox. */
+                *slice_reason = kSliceWfe;
+                if (++wfe_yields >= wfe_backoff) {
+                    wfe_yields = 0;
+                    const struct timespec delay = {0, 200000};
+                    nanosleep(&delay, nullptr);
+                }
                 break;
             }
             if (impl_->p2->has_illegal_state()) {
@@ -1122,6 +1649,18 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 continue;
             }
 
+            if (has_after_off && !impl_->p2->p2_forced()) {
+                uint64_t vb = 0;
+                impl_->p2->sysreg_read(0xc600, &vb);
+                /* Only the high (kernel/iBoot) mapping is interesting here: the bootROM
+                 * installs VBAR at 0x100800 early in boot and would otherwise trip the
+                 * offset before the image under study has even been mapped. */
+                if (vb >= 0xff00000000000000ULL && pc >= vb + after_off) {
+                    std::fprintf(stderr, "xlt: P2-AFTER-OFF pc=%016llx vbar=%016llx\n",
+                                 (unsigned long long)pc, (unsigned long long)vb);
+                    impl_->p2->set_p2_forced(true);
+                }
+            }
             const bool mmu_now = impl_->p2->mmu_on();
             uint64_t pa = pc;
             if (mmu_now) {
@@ -1160,6 +1699,35 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 fault_streak = 0;
             }
+            /* XLT_FETCH_TRACE=<pc>: report the VA->PA the engine uses for one guest pc and the
+             * instruction words it fetches there, so a wrong translation can be told apart
+             * from a page whose contents disagree with the guest's view (capped at 32 hits). */
+            static const char *fetch_trace_env = std::getenv("XLT_FETCH_TRACE");
+            static const uint64_t fetch_trace_pc =
+                fetch_trace_env != nullptr ? std::strtoull(fetch_trace_env, nullptr, 0) : 0;
+            static unsigned fetch_trace_hits = 0;
+            if (fetch_trace_pc != 0 && pc == fetch_trace_pc && fetch_trace_hits < 32) {
+                fetch_trace_hits++;
+                std::fprintf(stderr, "xlt: FETCH pc=%016llx pa=%016llx mmu=%d hit=%u win:",
+                             (unsigned long long)pc, (unsigned long long)pa, mmu_now ? 1 : 0,
+                             fetch_trace_hits);
+                for (unsigned i = 0; i < 8; i++) {
+                    const uint64_t va = pc + 4ULL * i;
+                    uint64_t wpa = va;
+                    uint32_t wfsc = 0;
+                    if (mmu_now && !impl_->p2->mmu_translate_fetch(va, &wpa, &wfsc))
+                        break;
+                    uint32_t word = 0;
+                    if (!impl_->p2->read_phys_u32(wpa, &word))
+                        break;
+                    std::fprintf(stderr, " %08x", word);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            /* M1.22b: the guest may have rewritten this code page since it was translated
+             * (iBoot/iLLB zero a page and issue TLBI).  Fold the current content into the
+             * block key so the stale translation is a different key and is never executed. */
+            cur_code_fp = code_page_fingerprint(impl_->p2, pa);
 
             bool had_page_invalidation = false;
             if (impl_->p2->has_pending_invalid_pages()) {
@@ -1201,14 +1769,39 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (cepoch > reclaimed_epoch)
                 patch_edge = nullptr;
             reclaim_stale_epochs(cepoch);
+            if (l2.size() >= (1u << 17)) {
+                /* Safety valve for the extra keys introduced by M1.22b: a guest that rewrites
+                 * executable pages very often would otherwise grow the hash map without bound.
+                 * One epoch bump reclaims every module and forces a clean re-key; the next
+                 * iteration's reclaim_stale_epochs() clears l1/l2/tier0 and the chain is
+                 * flushed because chain_last_cepoch is left stale. */
+                impl_->p2->bump_code_epoch();
+                patch_edge = nullptr;
+                continue;
+            }
 
             const uint8_t mode = impl_->p2->mmu_mode();
             const uint64_t tlb_ep = impl_->soft_tlb->tlb_epoch;
-            if (had_page_invalidation || cepoch != chain_last_cepoch) {
+            const uint64_t code_gen = impl_->soft_tlb->code_gen;
+            const bool code_gen_changed = code_gen != chain_last_code_gen;
+            const uint64_t p2_ep = impl_->p2->epoch();
+            if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed) {
+                /* A TLBI/IC may have changed guest code bytes in place; drop the per-page
+                 * SHA-256 digests so the next compile re-hashes and re-keys the persistent
+                 * cache instead of loading an object built from the old contents. */
                 impl_->jit->invalidate_page_digests();
             }
-            if (had_page_invalidation || cepoch != chain_last_cepoch ||
-                tlb_ep != chain_last_tlb_epoch || mode != chain_last_mode) {
+            if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
+                tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
+                mode != chain_last_mode) {
+                if (had_page_invalidation)
+                    impl_->chain_bump_page++;
+                if (cepoch != chain_last_cepoch)
+                    impl_->chain_bump_cep++;
+                if (tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch)
+                    impl_->chain_bump_tlbep++;
+                if (mode != chain_last_mode)
+                    impl_->chain_bump_mode++;
                 chain_gen++;
                 if (chain_gen == 0)
                     chain_gen = 1;
@@ -1216,10 +1809,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 impl_->cache_stats.chain_flushes++;
                 chain_last_cepoch = cepoch;
                 chain_last_tlb_epoch = tlb_ep;
+                chain_last_code_gen = code_gen;
+                chain_last_p2_epoch = p2_ep;
                 chain_last_mode = mode;
                 patch_edge = nullptr;
             }
-            const BlockKey key{pc, pa, cepoch, mode,
+            const BlockKey key{pc, pa, cepoch, cur_code_fp, mode,
                                static_cast<uint32_t>(impl_->p2->cpu_index())};
             const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
             L1Slot &slot = l1[slot_idx];
@@ -1244,8 +1839,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     const Impl::RamMap hot_map = impl_->ram_map_for(pc);
                     BlockFn hot_fn =
                         impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
-                                        &hot_insns, error, hot_opts, hot_map.baked);
+                                        &hot_insns, error, hot_opts, hot_map.index);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                    impl_->pass_ns_value += impl_->jit->timing().pass_ns;
+                    impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
+                    impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
+                    impl_->load_ns_value += impl_->jit->timing().load_ns;
+                    impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
                     if (hot_fn != nullptr) {
@@ -1262,9 +1862,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         impl_->cache_stats.tier_promotions++;
                         impl_->cache_stats.live_modules = impl_->jit->live_modules();
                         if (chain_enabled) {
-                            chain_gen++;
-                            if (chain_gen == 0)
-                                chain_gen = 1;
+                            if (++mc.chain_gen_by_mode[mode] == 0)
+                                mc.chain_gen_by_mode[mode] = 1;
+                            chain_gen = mc.chain_gen_by_mode[mode];
                             impl_->chain_state->active_epoch_mode = chain_gen;
                         }
                     }
@@ -1284,7 +1884,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         const Impl::RamMap hot_map = impl_->ram_map_for(pc);
                         BlockFn hot_fn =
                             impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
-                                            &hot_insns, error, hot_opts, hot_map.baked);
+                                            &hot_insns, error, hot_opts, hot_map.index);
                         impl_->translate_ns_value += impl_->jit->timing().translate_ns;
                         impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                         dbg_compile_ns =
@@ -1296,9 +1896,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             impl_->cache_stats.tier_promotions++;
                             impl_->cache_stats.live_modules = impl_->jit->live_modules();
                             if (chain_enabled) {
-                                chain_gen++;
-                                if (chain_gen == 0)
-                                    chain_gen = 1;
+                                if (++mc.chain_gen_by_mode[mode] == 0)
+                                    mc.chain_gen_by_mode[mode] = 1;
+                                chain_gen = mc.chain_gen_by_mode[mode];
                                 impl_->chain_state->active_epoch_mode = chain_gen;
                             }
                         }
@@ -1381,8 +1981,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;
                     fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
-                                         map.baked);
+                                         map.index);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                    impl_->pass_ns_value += impl_->jit->timing().pass_ns;
+                    impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
+                    impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
+                    impl_->load_ns_value += impl_->jit->timing().load_ns;
+                    impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
                     impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
                     dbg_compile_ns =
                         impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
@@ -1491,7 +2096,57 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->chain_state->pending_patch_edge = nullptr;
             impl_->p2->note_block_pc(pc);
             impl_->p2->clear_exit_reason();
+            watch_arm_check(pc);
+            const uint64_t watch_before = impl_->p2->watch_reg() >= 0 ? regs->x[impl_->p2->watch_reg()] : 0;
+            const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
+            if (disp_prof && prof_loop_ts != 0)
+                prof_pre += prof_t_call - prof_loop_ts;
+            if (pa_log_hits < pa_log_limit && pa_log_match(pc)) {
+                pa_log_hits++;
+                pa_logged = true;
+                impl_->p2->log_translation(pc);
+            }
+            if (watch_pc != 0 && pc == watch_pc && watch_hits < watch_limit) {
+                ++watch_hits;
+                dump_gprs("WATCH", pc, impl_->last_pc, regs);
+            }
+            /* XLT_INSN_TRACE_PC_OFF: the per-instruction trace lives in the interpreter
+             * (step_one), so a window block is executed there instead of through the JIT
+             * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
+             * dispatcher at the next pc, where the window check runs again. */
+            if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc) ||
+                impl_->p2->force_interp_for_dump()) {
+                uint64_t step_cap = 64ULL;
+                if (max_instructions != 0) {
+                    const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                             ? (max_instructions - impl_->stats.instructions_executed)
+                                             : 0ULL;
+                    if (rem == 0) {
+                        if (error != nullptr) {
+                            *error = "instruction limit exceeded at " + hex_value(pc);
+                        }
+                        close_stats();
+                        return -1;
+                    }
+                    step_cap = std::min<uint64_t>(step_cap, rem);
+                }
+                regs->pc = pc;
+                uint64_t stepped = 0;
+                if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                    close_stats();
+                    return -1;
+                }
+                impl_->stats.instructions_executed += stepped;
+                impl_->stats.blocks_executed++;
+                pc = regs->pc;
+                patch_edge = nullptr;
+                continue;
+            }
             const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            watch_block(pc, watch_before, true);
+            const uint64_t prof_t_post = disp_prof ? now_ns() : 0;
+            if (disp_prof)
+                prof_call += prof_t_post - prof_t_call;
             impl_->lost_pc.note(pc, next);
             if (g_hvc_failed) {
                 g_hvc_failed = false;
@@ -1560,11 +2215,32 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 diag_halted = true;
                 break;
             }
+            if (br_trace && next < 0x10000ULL) {
+                dump_gprs("BRTRACE", next, pc, regs);
+            }
             impl_->dispatch_count++;
             pc = next;
             regs->pc = pc;
             patch_edge = returned_patch_edge;
             (void)trace;
+            if (disp_prof) {
+                const uint64_t t = now_ns();
+                prof_post += t - prof_t_post;
+                prof_loop_ts = t;
+            }
+        }
+        if (disp_prof) {
+            std::fprintf(stderr,
+                         "XLTPROF dispatches=%llu pre_ms=%.2f call_ms=%.2f post_ms=%.2f "
+                         "promotes=%llu hops=%llu l1hits=%llu misses=%llu tier0=%llu p2steps=%llu\n",
+                         (unsigned long long)impl_->dispatch_count, prof_pre / 1e6, prof_call / 1e6,
+                         prof_post / 1e6,
+                         (unsigned long long)impl_->cache_stats.tier_promotions,
+                         (unsigned long long)impl_->cache_stats.chained_hops,
+                         (unsigned long long)impl_->cache_stats.l1_hits,
+                         (unsigned long long)impl_->cache_stats.misses,
+                         (unsigned long long)impl_->cache_stats.tier0_blocks,
+                         (unsigned long long)impl_->cache_stats.p2_steps);
         }
 
         /* A CPU_OFF executed inside a block halts the vCPU; report the slice reason the
@@ -1575,10 +2251,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         reclaim_stale_epochs(impl_->p2->code_epoch());
         impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
         impl_->cache_stats.live_modules = impl_->jit->live_modules();
-        impl_->cache_stats.softtlb_hits = impl_->soft_tlb->tlb_hits;
-        impl_->cache_stats.softtlb_misses = impl_->soft_tlb->tlb_misses;
-        impl_->cache_stats.softtlb_fills = impl_->soft_tlb->tlb_fills;
-        impl_->cache_stats.softtlb_flushes = impl_->soft_tlb->tlb_flushes;
+        /* The Inline SoftTLB state is created with the first vCPU; a slice that runs before
+         * any vCPU was added (or an engine driven through the C ABI only) must not fault
+         * while reporting statistics. */
+        if (impl_->soft_tlb != nullptr) {
+            impl_->cache_stats.softtlb_hits = impl_->soft_tlb->tlb_hits;
+            impl_->cache_stats.softtlb_misses = impl_->soft_tlb->tlb_misses;
+            impl_->cache_stats.softtlb_fills = impl_->soft_tlb->tlb_fills;
+            impl_->cache_stats.softtlb_flushes = impl_->soft_tlb->tlb_flushes;
+        }
         impl_->cache_stats.ptw_walks = impl_->p2->ptw_walks();
         impl_->jit->flush_disk_cache();
         impl_->cache_stats.disk_cache_hits = impl_->jit->disk_cache_hits();
@@ -1601,6 +2282,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     bool prev_mmu = impl_->p2->mmu_on();
     bool legacy_diag_halted = false;
     while (regs->halted == 0) {
+        /* XLT_DUMP_AT_PC: check at the dispatch (pre-block), so the dump shows the block's
+         * entry state; the block split (dump_split_pc) makes a mid-block pc a boundary. */
+        impl_->p2->note_dump_pc(pc);
         if (slice_reason != nullptr && impl_->p2->take_off_request()) {
             *slice_reason = kSliceOff;
             break;
@@ -1612,6 +2296,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         if (impl_->vcpus[vcpu_index]->kick_pending.exchange(0, std::memory_order_relaxed) != 0) {
             pc = regs->pc;
             continue;
+        }
+        if (has_stop_before && pc == stop_before_pc) {
+            dump_gprs("STOP-BEFORE", pc, impl_->last_pc, regs);
+            regs->pc = pc;
+            regs->halted = 1;
+            regs->exit_code = kDiagHaltExitCode;
+            legacy_diag_halted = true;
+            break;
         }
         if (halt_requested() || (has_stop_pc && pc == stop_pc)) {
             if (has_stop_pc && pc == stop_pc)
@@ -1651,13 +2343,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             return -1;
         }
         const bool mmu_now = impl_->p2->mmu_on();
-        if (mmu_now != prev_mmu) {
-            for (auto &entry : dc)
-                entry.fn = nullptr;
-            prev_mmu = mmu_now;
-        }
+        prev_mmu = mmu_now;
         DCacheEntry &slot = dc[(pc ^ (pc >> 12)) & 0x1fffu];
-        if (slot.pc != pc || slot.fn == nullptr || slot.mmu != mmu_now) {
+        if (slot.pc != pc || slot.fn == nullptr || slot.mmu != mmu_now ||
+            slot.gen != cur_dc_gen) {
             uint64_t insns = 0;
             const uint64_t t0 = now_ns();
             const BlockFn fn = get(pc, &insns, error);
@@ -1682,6 +2371,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             slot.fn = fn;
             slot.mmu = mmu_now;
             slot.insns = insns;
+            slot.gen = cur_dc_gen;
             impl_->stats.blocks_translated++;
             impl_->stats.instructions_translated += insns;
             if (trace) {
@@ -1694,6 +2384,29 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const uint64_t insns = slot.insns;
         impl_->p2->note_block_pc(pc);
         impl_->p2->clear_exit_reason();
+        if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc)) {
+            uint64_t step_cap = 64ULL;
+            if (max_instructions != 0) {
+                const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                         ? (max_instructions - impl_->stats.instructions_executed)
+                                         : 0ULL;
+                if (rem == 0) {
+                    if (error != nullptr) {
+                        *error = "instruction limit exceeded at " + hex_value(pc);
+                    }
+                    return -1;
+                }
+                step_cap = std::min<uint64_t>(step_cap, rem);
+            }
+            regs->pc = pc;
+            uint64_t stepped = 0;
+            if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                return -1;
+            }
+            impl_->stats.instructions_executed += stepped;
+            impl_->stats.blocks_executed++;
+            continue;
+        }
         const uint64_t next = fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
         if (g_hvc_failed) {
             /* The block called xlt_hvc() and the engine could not implement the hypercall. */
@@ -1703,6 +2416,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             return -1;
         }
+        if (pa_log_hits < pa_log_limit && pa_log_match(pc)) {
+            pa_log_hits++;
+            pa_logged = true;
+            impl_->p2->log_translation(pc);
+        }
+        impl_->p2->note_dispatch(pc, next);
         impl_->lost_pc.note(pc, next);
         if (impl_->p2->exit_reason() == JitExitReason::kSyncFault) {
             impl_->p2->commit_pending_fault();
@@ -1732,6 +2451,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                              (unsigned long long)regs->pc, (int)regs->exit_code);
             legacy_diag_halted = true;
             break;
+        }
+        if (br_trace && next < 0x10000ULL) {
+            dump_gprs("BRTRACE", next, pc, regs);
         }
         impl_->dispatch_count++;
         pc = next;
@@ -1774,6 +2496,45 @@ int LibXlt::add_vcpu(CpuRegs *regs)
     return static_cast<int>(impl_->vcpus.size() - 1);
 }
 
+void LibXlt::set_vcpu_index(unsigned index, unsigned count)
+{
+    impl_->vcpu_identity_override = true;
+    impl_->vcpu_identity_index = index;
+    impl_->vcpu_identity_count = count == 0 ? 1 : count;
+    /* Re-apply to engines that already exist; later-created ones pick the override up at
+     * creation time (run_impl, reset_vcpu, inject_sgi). */
+    for (std::size_t i = 0; i < impl_->vcpus.size(); i++) {
+        Impl::Vcpu &vc = *impl_->vcpus[i];
+        if (vc.p2 != nullptr) {
+            vc.p2->set_cpu(impl_->logical_vcpu_index(i), impl_->logical_vcpu_count());
+        }
+    }
+}
+
+void LibXlt::set_mpidr_affinity(uint64_t affinity)
+{
+    impl_->mpidr_affinity_override = true;
+    impl_->mpidr_affinity = affinity & 0xffffffull;
+    for (std::size_t i = 0; i < impl_->vcpus.size(); i++) {
+        Impl::Vcpu &vc = *impl_->vcpus[i];
+        if (vc.p2 != nullptr) {
+            vc.p2->set_mpidr_affinity(impl_->mpidr_affinity);
+        }
+    }
+}
+
+void LibXlt::clear_mpidr_affinity()
+{
+    impl_->mpidr_affinity_override = false;
+    impl_->mpidr_affinity = 0;
+    for (std::size_t i = 0; i < impl_->vcpus.size(); i++) {
+        Impl::Vcpu &vc = *impl_->vcpus[i];
+        if (vc.p2 != nullptr) {
+            vc.p2->clear_mpidr_affinity();
+        }
+    }
+}
+
 std::size_t LibXlt::vcpu_count() const
 {
     return impl_->vcpus.size();
@@ -1790,8 +2551,13 @@ int LibXlt::reset_vcpu(std::size_t index)
             impl_->soft_tlb = std::make_unique<JitTlbState>();
         }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
-        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        if (impl_->host_id_regs_valid)
+            vc.p2->set_id_regs(impl_->host_id_regs, 16);
+        vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
+        impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->set_slice_mode(true);
+        if (impl_->kernel_entry_pc != 0)
+            vc.p2->set_kernel_entry(impl_->kernel_entry_pc);
     }
     vc.p2->reset_for_cpu_on();
     vc.regs->halted = 0;
@@ -1861,7 +2627,10 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
             impl_->soft_tlb = std::make_unique<JitTlbState>();
         }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
-        vc.p2->set_cpu(static_cast<unsigned>(index), static_cast<unsigned>(impl_->vcpus.size()));
+        if (impl_->host_id_regs_valid)
+            vc.p2->set_id_regs(impl_->host_id_regs, 16);
+        vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
+        impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->make_current();
     }
     vc.p2->inject_sgi(intid);
@@ -1876,6 +2645,26 @@ void LibXlt::set_irq_level(bool fiq, bool level)
         return;
     }
     p2_set_irq_level(fiq, level);
+}
+
+void LibXlt::last_pcs_dump()
+{
+    xlt_last_pcs_dump();
+}
+
+void LibXlt::set_id_regs(const uint64_t *regs, unsigned n)
+{
+    if (regs == nullptr || n != 16)
+        return;
+    for (unsigned i = 0; i < 16; i++)
+        impl_->host_id_regs[i] = regs[i];
+    impl_->host_id_regs_valid = true;
+    if (impl_->p2 != nullptr)
+        impl_->p2->set_id_regs(impl_->host_id_regs, 16);
+    for (auto &vc : impl_->vcpus) {
+        if (vc != nullptr && vc->p2 != nullptr)
+            vc->p2->set_id_regs(impl_->host_id_regs, 16);
+    }
 }
 
 void LibXlt::set_irq_all(unsigned intid, bool level)
@@ -1925,6 +2714,65 @@ int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::strin
     }
     CpuRegs *regs = index < impl_->vcpus.size() ? impl_->vcpus[index]->regs : nullptr;
     return run_impl(index, regs, budget, false, nullptr, error, reason);
+}
+
+void LibXlt::set_kernel_entry(uint64_t pc)
+{
+    if (pc < 0xfffffe0000000000ull) {
+        return;
+    }
+    impl_->kernel_entry_pc = pc;
+    for (auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            vc->p2->set_kernel_entry(pc);
+        }
+    }
+}
+
+uint64_t LibXlt::kernel_anchor() const
+{
+    for (const auto &vc : impl_->vcpus) {
+        if (vc->p2 != nullptr) {
+            const uint64_t a = vc->p2->kernel_anchor();
+            if (a != 0) {
+                return a;
+            }
+        }
+    }
+    return 0;
+}
+
+bool LibXlt::sysreg_read(std::size_t vcpu, uint32_t reg, uint64_t *value) const
+{
+    if (vcpu >= impl_->vcpus.size() || impl_->vcpus[vcpu]->p2 == nullptr || value == nullptr)
+        return false;
+    return impl_->vcpus[vcpu]->p2->sysreg_read(reg, value);
+}
+
+bool LibXlt::read_guest_bytes(std::size_t vcpu, uint64_t va, uint8_t *buf, unsigned n) const
+{
+    if (vcpu >= impl_->vcpus.size() || impl_->vcpus[vcpu]->p2 == nullptr ||
+        (buf == nullptr && n != 0))
+        return false;
+    return impl_->vcpus[vcpu]->p2->read_guest_bytes(va, buf, n);
+}
+
+bool LibXlt::read_guest_cstring(std::size_t vcpu, uint64_t va, std::string *out,
+                                unsigned max) const
+{
+    if (out == nullptr || vcpu >= impl_->vcpus.size() || impl_->vcpus[vcpu]->p2 == nullptr)
+        return false;
+    out->clear();
+    const unsigned limit = max > 0 ? max : 256;
+    for (unsigned i = 0; i + 1 < limit; ++i) {
+        uint8_t c = 0;
+        if (!impl_->vcpus[vcpu]->p2->read_guest_bytes(va + i, &c, 1))
+            return false;
+        if (c == 0)
+            return true;
+        out->push_back(static_cast<char>(c));
+    }
+    return true;
 }
 
 const Stats &LibXlt::stats() const
