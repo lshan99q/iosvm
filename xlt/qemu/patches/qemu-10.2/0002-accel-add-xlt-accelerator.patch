@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..fc0d81b
+index 0000000..c17b6cd
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2569 @@
+@@ -0,0 +1,2634 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -125,6 +125,7 @@ index 0000000..fc0d81b
 +    xlt_host_ops cops;          /* must outlive the engine */
 +    AddressSpace as;
 +    bool as_ready;
++    bool topo_ready;            /* M1.32ax: RAM/MMIO topology built (under BQL) */
 +
 +    xlt_mmio_region windows[XLT_MAX_WINDOWS];
 +    unsigned num_windows;
@@ -1525,27 +1526,18 @@ index 0000000..fc0d81b
 +    xlt_last_pcs_dump_vcpu(vc->index, 64);
 +}
 +
-+static bool xlt_ensure_engine(XltVcpuState *vc, Error **errp)
++/*
++ * M1.32ax (t134): the memory-topology setup touches BQL-protected QEMU memory-core
++ * state: address_space_init() inserts into the global address_spaces list and looks
++ * up/inserts in the global flat_views hash table (system/memory.c), and the flatview
++ * walks in xlt_build_ram_regions()/xlt_build_windows() read that topology.  Callers
++ * hold the BQL, or take it around the call; it is never called with engine_lock held,
++ * so the engine_lock -> BQL order of a running slice is preserved.
++ */
++static bool xlt_prepare_memory_topology(XltVcpuState *vc, Error **errp)
 +{
-+    XltAccelState *s = xlt_state();
 +    CPUState *cs = vc->cs;
-+    char errbuf[512];
-+    xlt_cpu_regs *regs;
 +    unsigned boot_idx = 0;
-+    const char *env;
-+    bool had_bql;
-+
-+    if (vc->engine_ready) {
-+        return true;
-+    }
-+    if (vc->engine_failed) {
-+        error_setg(errp, "xlt vCPU %u engine failed to initialise", vc->index);
-+        return false;
-+    }
-+
-+    env = getenv("XLT_QEMU_SLICE");
-+    s->slice_budget = env && g_ascii_strtoull(env, NULL, 0)
-+                          ? g_ascii_strtoull(env, NULL, 0) : XLT_DEFAULT_SLICE;
 +
 +    if (!vc->as_ready) {
 +        /* AP CPUs use system_memory, the SEP CPU uses the machine's sep_mem. */
@@ -1574,6 +1566,48 @@ index 0000000..fc0d81b
 +    vc->ram_base = vc->ram_regions[boot_idx].base;
 +    vc->ram_size = vc->ram_regions[boot_idx].size;
 +    vc->ram_host = vc->ram_regions[boot_idx].host;
++    return true;
++}
++
++static bool xlt_ensure_engine(XltVcpuState *vc, Error **errp)
++{
++    XltAccelState *s = xlt_state();
++    CPUState *cs = vc->cs;
++    char errbuf[512];
++    xlt_cpu_regs *regs;
++    const char *env;
++    bool had_bql;
++
++    if (vc->engine_ready) {
++        return true;
++    }
++    if (vc->engine_failed) {
++        error_setg(errp, "xlt vCPU %u engine failed to initialise", vc->index);
++        return false;
++    }
++
++    env = getenv("XLT_QEMU_SLICE");
++    s->slice_budget = env && g_ascii_strtoull(env, NULL, 0)
++                          ? g_ascii_strtoull(env, NULL, 0) : XLT_DEFAULT_SLICE;
++
++    if (!vc->topo_ready) {
++        bool got_bql = !bql_locked();
++
++        /* The prewarm threads run without the BQL, so take it for the topology. */
++        if (got_bql) {
++            bql_lock();
++        }
++        if (!xlt_prepare_memory_topology(vc, errp)) {
++            if (got_bql) {
++                bql_unlock();
++            }
++            return false;
++        }
++        vc->topo_ready = true;
++        if (got_bql) {
++            bql_unlock();
++        }
++    }
 +
 +    memset(&vc->cops, 0, sizeof(vc->cops));
 +    vc->cops.opaque = vc;
@@ -2419,6 +2453,37 @@ index 0000000..fc0d81b
 +    unsigned n = 0, precreated = 0;
 +    int64_t t_all = qemu_clock_get_ns(QEMU_CLOCK_HOST);
 +    CPUState *cs;
++
++    /*
++     * M1.32ax (t134): the memory-topology setup (xlt_prepare_memory_topology) is
++     * BQL-protected QEMU memory-core state, so it is built here serially on the main
++     * thread (machine init done runs under the BQL) before any prewarm thread is
++     * started.  The prewarm threads then only create and initialise the engines.
++     */
++    bool got_bql = !bql_locked();
++
++    if (got_bql) {
++        bql_lock();
++    }
++    CPU_FOREACH(cs) {
++        XltVcpuState *vc = xlt_vcpu_for(s, cs);
++        Error *prep_err = NULL;
++
++        if (vc == NULL || vc->engine_ready || vc->engine_failed || vc->topo_ready) {
++            continue;
++        }
++        if (xlt_vcpu_is_sep(s, vc) && !s->sep_exec) {
++            continue;   /* parked SEP thread never runs guest code */
++        }
++        if (!xlt_prepare_memory_topology(vc, &prep_err)) {
++            error_report_err(prep_err);
++            continue;   /* leave the failure for the vCPU's first slice */
++        }
++        vc->topo_ready = true;
++    }
++    if (got_bql) {
++        bql_unlock();
++    }
 +
 +    /* One thread per engine: an engine init is dominated by a code-cache pack scan, and
 +     * different engines initialise independently (the per-vCPU engine_lock only guards its
