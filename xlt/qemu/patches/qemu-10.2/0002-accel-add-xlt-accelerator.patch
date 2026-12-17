@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..c17b6cd
+index 0000000..121b766
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2634 @@
+@@ -0,0 +1,2656 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1837,12 +1837,22 @@ index 0000000..c17b6cd
 +     * Wake a halted vCPU.  The engine only samples the lines at block boundaries.
 +     * With the BQL held (device models) this goes through the accel handle_interrupt
 +     * hook; otherwise set the pending bit and kick the thread directly.
++     *
++     * Mirror TCG's arm_cpu_set_irq(): the CPU_INTERRUPT_HARD/FIQ bit
++     * tracks the *level* of the GIC line.  Setting it on a level=0 edge
++     * (as this code used to) leaves the request permanently set:
++     * arm_cpu_has_work() stays true, cpu_thread_is_idle() stays false and a
++     * halted vCPU spins on zero-instruction slices (~66k-100k/s).
 +     */
-+    if (bql_locked()) {
-+        cpu_interrupt(vc->cs, fiq ? CPU_INTERRUPT_FIQ : CPU_INTERRUPT_HARD);
++    if (level) {
++        if (bql_locked()) {
++            cpu_interrupt(vc->cs, fiq ? CPU_INTERRUPT_FIQ : CPU_INTERRUPT_HARD);
++        } else {
++            cpu_set_interrupt(vc->cs, fiq ? CPU_INTERRUPT_FIQ : CPU_INTERRUPT_HARD);
++            qemu_cpu_kick(vc->cs);
++        }
 +    } else {
-+        cpu_set_interrupt(vc->cs, fiq ? CPU_INTERRUPT_FIQ : CPU_INTERRUPT_HARD);
-+        qemu_cpu_kick(vc->cs);
++        cpu_reset_interrupt(vc->cs, fiq ? CPU_INTERRUPT_FIQ : CPU_INTERRUPT_HARD);
 +    }
 +}
 +
@@ -1893,6 +1903,7 @@ index 0000000..c17b6cd
 +    if (!vc->powered_on) {
 +        /* Secondary AP waiting for PSCI CPU_ON. */
 +        cs->halted = 1;
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
 +        return;
 +    }
 +    if (!xlt_ensure_engine(vc, &err)) {
@@ -1932,6 +1943,7 @@ index 0000000..c17b6cd
 +            error_report("xlt: could not reset vCPU %u", vc->index);
 +            vc->engine_failed = true;
 +            cs->halted = 1;
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
 +            return;
 +        }
 +        xlt_apply_lines(vc);
@@ -2074,6 +2086,7 @@ index 0000000..c17b6cd
 +                         errbuf[0] ? errbuf : "unknown");
 +            vc->engine_failed = true;
 +            cs->halted = 1;
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
 +            if (!xlt_vcpu_is_sep(s, vc)) {
 +                exit(1);
 +            }
@@ -2088,6 +2101,7 @@ index 0000000..c17b6cd
 +                xlt_dbg_dump(vc, "halted");
 +            }
 +            cs->halted = 1;
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
 +            break;
 +        }
 +        switch (reason) {
@@ -2111,6 +2125,14 @@ index 0000000..c17b6cd
 +            break;
 +        }
 +        if (cs->halted == 1) {
++            /*
++             * The engine halted without consuming an interrupt request (WFI,
++             * off, nested-exception limit).  Drop stale HARD/FIQ bits so
++             * cpu_thread_is_idle() lets this vCPU thread sleep instead of
++             * re-entering xlt_cpu_exec() in a zero-instruction spin loop.
++             * A fresh line edge (sink handler) or a CPU_ON kick wakes it again.
++             */
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
 +            break;
 +        }
 +        /*
