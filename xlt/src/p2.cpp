@@ -2999,6 +2999,36 @@ struct P2Engine::Impl {
             }
             return true;
         }
+        /* QEMU get_phys_addr_lpae() / aa64_va_parameters() validate the TCR before it
+         * reads any descriptor (target/arm/ptw.c, helper.c):
+         *  - the range is selected with VA bit 55 (not bit 63);
+         *  - TxSZ is clamped to the implemented range for the granule and out-of-range
+         *    values (tsz_oob) are a level 0 translation fault;
+         *  - the bits above the VA size must sign-extend the select bit (gap);
+         *  - EPD0/EPD1 disable the walk (and E0PD0/E0PD1 do so for EL0): level 0 fault;
+         *  - a TTBR base above the output address size is an address size fault.
+         * The SEP's SEPOS TCR (T0SZ=28, TG0=16K, EPD0=1; T1SZ=32, TG1=16K, E0PD1=1)
+         * hits the EPD0 case: QEMU reports ESR 0x86000004 for VA 0x6004830 while xlt
+         * used to ignore EPD and walk TTBR0=0, faulting at level 2. */
+        const bool use_ttbr1 = ((va >> 55) & 1u) != 0;
+        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        const unsigned raw_tsz = static_cast<unsigned>((tcr >> (use_ttbr1 ? 16 : 0)) & 0x3f);
+        /* apple-gxf (max) has FEAT_TTST and FEAT_LVA but no stage-1 LPA2: 16K/4K
+         * clamp TxSZ to 16..48, 64K to 12..47. */
+        const unsigned min_tsz = page_shift == kGranule64KShift ? 12u : 16u;
+        const unsigned max_tsz = page_shift == kGranule64KShift ? 47u : 48u;
+        const bool tsz_oob = raw_tsz < min_tsz || raw_tsz > max_tsz;
+        const unsigned tsz = raw_tsz < min_tsz ? min_tsz : (raw_tsz > max_tsz ? max_tsz : raw_tsz);
+        const bool epd = ((tcr >> (use_ttbr1 ? 23 : 7)) & 1u) != 0;
+        const bool e0pd = ((tcr >> (use_ttbr1 ? 56 : 55)) & 1u) != 0;
+        const bool el0_tcr = el0_override >= 0 ? el0_override != 0 : current_el() == 0;
+        /* E0PD is evaluated per EL in QEMU (aa64_va_parameters takes the caller's EL and
+         * an EL1-filled TLB entry is never reused by EL0, which has its own mmu_idx), so
+         * the EL0 gate has to run before the single shared TLB lookup below. */
+        if (e0pd && el0_tcr) {
+            *fsc = 0x04; /* translation fault, level 0 */
+            return false;
+        }
         if (allow_tlb && tlb_lookup(va, write, execute, pa, extra))
             return true;
 
@@ -3006,13 +3036,33 @@ struct P2Engine::Impl {
         if (soft_tlb != nullptr)
             soft_tlb->ptw_walks++;
 
-        const bool use_ttbr1 = (va >> 63) != 0;
-        const unsigned page_shift = granule_shift_for(use_ttbr1);
+        if (tsz_oob || epd) {
+            *fsc = 0x04; /* translation fault, level 0; no descriptor is read */
+            return false;
+        }
+        const unsigned va_bits = 64u - tsz;
+        /* QEMU: top_bits = sextract64(va, inputsize, addrsize - inputsize); -top_bits
+         * must equal select.  addrsize is 64 (xlt does not model TBI), so a high-half
+         * VA needs bits above the VA size to be all ones in that width. */
+        if (va_bits < 64u && (va >> va_bits) != (use_ttbr1 ? mask_width(64u - va_bits) : 0ULL)) {
+            *fsc = 0x04; /* translation fault, level 0 (VA in the gap) */
+            return false;
+        }
+        /* Effective output size: min(PARANGE=6, TCR.IPS) through pamax_map, capped at
+         * 48 unless the granule is 64K (TCR.DS is RES0 without stage-1 LPA2). */
+        static const unsigned kPamax[7] = {32, 36, 40, 42, 44, 48, 52};
+        const unsigned ips = static_cast<unsigned>((tcr >> 32) & 7u);
+        unsigned outputsize = kPamax[ips > 6u ? 6u : ips];
+        if (page_shift != kGranule64KShift && outputsize > 48u)
+            outputsize = 48u;
+        uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & 0x0000ffffffffffffULL;
+        if (outputsize < 48u && (table >> outputsize) != 0u) {
+            *fsc = 0x00; /* address size fault, level 0 */
+            return false;
+        }
         const unsigned index_bits = index_bits_for(page_shift);
         const uint64_t page_mask = mask_width(page_shift);
-        const unsigned va_bits = va_bits_for(use_ttbr1);
         const int first = start_level(va_bits, index_bits);
-        uint64_t table = use_ttbr1 ? ttbr1 : ttbr0;
         table &= root_table_base(va_bits, first, index_bits);
         uint32_t fault = 0;
         bool valid = false;
@@ -3169,11 +3219,16 @@ struct P2Engine::Impl {
      * that was never written can be told apart from a log. */
     void dump_fault_walk(uint64_t va)
     {
-        const bool use_ttbr1 = (va >> 63) != 0;
+        const bool use_ttbr1 = ((va >> 55) & 1u) != 0;
         const unsigned page_shift = granule_shift_for(use_ttbr1);
         const unsigned index_bits = index_bits_for(page_shift);
         const uint64_t page_mask = mask_width(page_shift);
-        const unsigned va_bits = va_bits_for(use_ttbr1);
+        const unsigned raw_tsz =
+            static_cast<unsigned>((tcr >> (use_ttbr1 ? 16 : 0)) & 0x3f);
+        const unsigned min_tsz = page_shift == kGranule64KShift ? 12u : 16u;
+        const unsigned max_tsz = page_shift == kGranule64KShift ? 47u : 48u;
+        const unsigned va_bits =
+            64u - (raw_tsz < min_tsz ? min_tsz : raw_tsz > max_tsz ? max_tsz : raw_tsz);
         const int first = start_level(va_bits, index_bits);
         uint64_t table = (use_ttbr1 ? ttbr1 : ttbr0) & root_table_base(va_bits, first, index_bits);
         std::fprintf(stderr,

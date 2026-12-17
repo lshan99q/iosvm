@@ -242,7 +242,10 @@ void test_el1t_check_kernel_stack_nested_fault()
     /* SCTLR_EL1: M=1 plus SPAN (bit 23) and DSSBS (bit 44), so the handler's SPSR keeps
      * PAN and SSBS the way the t112 forensics shows. */
     CHECK(engine.sysreg_write(0xc080, 0x30c50838ULL | 1ULL | (1ULL << 23) | (1ULL << 44)));
-    CHECK(engine.sysreg_write(0xc102, 16ULL | (2ULL << 14))); /* TCR_EL1: T0SZ=16, TG0=16K */
+    /* TCR_EL1: T0SZ=16, TG0=16K, IPS=5 (48-bit PA: the tables and the 128 GiB RAM
+     * window live above 32 bits, and QEMU raises an address size fault at level 0 when
+     * the TTBR base is wider than TCR.IPS/PARANGE). */
+    CHECK(engine.sysreg_write(0xc102, 16ULL | (2ULL << 14) | (5ULL << 32)));
     CHECK(engine.sysreg_write(0xc100, l0));                   /* TTBR0_EL1 */
     CHECK(engine.sysreg_write(0xc684, cpu_data));
     CHECK(engine.sysreg_write(0xc208, sp0));

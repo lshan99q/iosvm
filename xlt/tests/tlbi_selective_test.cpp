@@ -242,7 +242,9 @@ void test_user_kernel_switch_keeps_kernel_cache()
     const uint64_t user_a = kRamBase + 0x30000;
     const uint64_t user_b = kRamBase + 0x31000;
     const uint64_t kern = kRamBase + 0x90000;
-    const uint64_t kKernVa = 0xffffff8000000000ULL + 0x100000;
+    /* T1SZ=26 gives a 38-bit high half, whose canonical range starts at
+     * 0xffffffc000000000 (bits [63:38] all ones); 0xffffff8000000000 is in the gap. */
+    const uint64_t kKernVa = 0xffffffc000000000ULL + 0x100000;
 
     f.install_map(user_root_a, user_l3_a, kVa, user_a);
     f.install_map(user_root_b, user_l3_b, kVa, user_b);
