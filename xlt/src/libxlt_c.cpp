@@ -302,6 +302,22 @@ extern "C" void xlt_engine_set_vcpu_index(xlt_engine *engine, unsigned index, un
     engine->lib->set_vcpu_index(index, count);
 }
 
+extern "C" void xlt_engine_set_mpidr_affinity(xlt_engine *engine, uint64_t affinity)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->set_mpidr_affinity(affinity);
+}
+
+extern "C" void xlt_engine_clear_mpidr_affinity(xlt_engine *engine)
+{
+    if (engine == nullptr || engine->lib == nullptr) {
+        return;
+    }
+    engine->lib->clear_mpidr_affinity();
+}
+
 extern "C" int xlt_engine_stop_vcpu(xlt_engine *engine, unsigned index)
 {
     if (engine == nullptr || engine->lib == nullptr) {

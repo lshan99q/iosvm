@@ -282,6 +282,18 @@ class LibXlt
      * without this call the local vCPU table index/count is used, as before. */
     void set_vcpu_index(unsigned index, unsigned count);
 
+    /* M1.32be: MPIDR_EL1 mp-affinity override.  The QEMU machine may give a core an
+     * mp-affinity that differs from its vCPU index (the SEP runs at cpu_index 2 with
+     * mp-affinity 0), and guest code derives per-CPU addresses from MPIDR_EL1.  With an
+     * override the engine reports MPIDR_EL1 = 0x80000000 | (affinity & 0xffffff) on every
+     * vCPU engine (existing and later-created); without one it keeps the historical
+     * 0x80000000 | (cpu_index & 0xff).  The logical vCPU index/count stay the routing
+     * identity (GIC, exception trace, TLB epoch, GXF), so the override does not move
+     * which redistributor or interrupt the core owns.  clear_mpidr_affinity() restores
+     * the historical behaviour. */
+    void set_mpidr_affinity(uint64_t affinity);
+    void clear_mpidr_affinity();
+
     /* Run one vCPU for at most `budget` instructions. Returns 0 and sets *reason on a normal
      * slice end (halt/budget/wfi), -1 on an engine error with error set. */
     int run_vcpu(std::size_t index, uint64_t budget, int *reason, std::string *error);

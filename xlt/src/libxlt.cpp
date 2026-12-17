@@ -689,6 +689,19 @@ struct LibXlt::Impl {
                                       : static_cast<unsigned>(vcpus.size());
     }
 
+    /* M1.32be: MPIDR_EL1 mp-affinity override.  Kept separate from the logical vCPU
+     * identity above: the index stays the GIC/EXC/TLB/GXF routing identity, while
+     * MPIDR_EL1 may need to report the machine's mp-affinity instead (the SEP core has
+     * cpu_index 2 but mp-affinity 0).  Applied to existing and later-created engines. */
+    bool mpidr_affinity_override = false;
+    uint64_t mpidr_affinity = 0;
+    void apply_mpidr_affinity(P2Engine *p2) const
+    {
+        if (mpidr_affinity_override && p2 != nullptr) {
+            p2->set_mpidr_affinity(mpidr_affinity);
+        }
+    }
+
     /* M1.5c: cooperative PSCI hooks. A host that does not provide its own callbacks (the CLI
      * and the engine tests) gets real CPU_ON semantics inside the process: the target vCPU is
      * reset to the PSCI entry state and marked on, and its next run_vcpu() slice starts at
@@ -1075,6 +1088,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(impl_->logical_vcpu_index(vcpu_index), impl_->logical_vcpu_count());
+        impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->set_slice_mode(slice_reason != nullptr);
     }
     impl_->p2 = vc.p2.get();
@@ -2497,6 +2511,30 @@ void LibXlt::set_vcpu_index(unsigned index, unsigned count)
     }
 }
 
+void LibXlt::set_mpidr_affinity(uint64_t affinity)
+{
+    impl_->mpidr_affinity_override = true;
+    impl_->mpidr_affinity = affinity & 0xffffffull;
+    for (std::size_t i = 0; i < impl_->vcpus.size(); i++) {
+        Impl::Vcpu &vc = *impl_->vcpus[i];
+        if (vc.p2 != nullptr) {
+            vc.p2->set_mpidr_affinity(impl_->mpidr_affinity);
+        }
+    }
+}
+
+void LibXlt::clear_mpidr_affinity()
+{
+    impl_->mpidr_affinity_override = false;
+    impl_->mpidr_affinity = 0;
+    for (std::size_t i = 0; i < impl_->vcpus.size(); i++) {
+        Impl::Vcpu &vc = *impl_->vcpus[i];
+        if (vc.p2 != nullptr) {
+            vc.p2->clear_mpidr_affinity();
+        }
+    }
+}
+
 std::size_t LibXlt::vcpu_count() const
 {
     return impl_->vcpus.size();
@@ -2516,6 +2554,7 @@ int LibXlt::reset_vcpu(std::size_t index)
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
+        impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->set_slice_mode(true);
         if (impl_->kernel_entry_pc != 0)
             vc.p2->set_kernel_entry(impl_->kernel_entry_pc);
@@ -2591,6 +2630,7 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
+        impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->make_current();
     }
     vc.p2->inject_sgi(intid);

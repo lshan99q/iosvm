@@ -136,6 +136,15 @@ int xlt_engine_add_vcpu(xlt_engine *engine, xlt_cpu_regs *regs);
  * number of guest CPUs in the VM (0 is treated as 1).  Applies immediately to already
  * registered vCPUs and to vCPUs created later. */
 void xlt_engine_set_vcpu_index(xlt_engine *engine, unsigned index, unsigned count);
+/* M1.32be: MPIDR_EL1 mp-affinity override.  The QEMU machine may give a core an mp-affinity
+ * that differs from its vCPU index (the SEP runs at cpu_index 2 with mp-affinity 0) and
+ * guest code derives per-CPU addresses from MPIDR_EL1.  With an override the engine reports
+ * MPIDR_EL1 = 0x80000000 | (affinity & 0xffffff); without one it keeps reporting
+ * 0x80000000 | (index & 0xff).  The vCPU index/count stay the routing identity (GIC,
+ * exception trace, TLB epoch, GXF).  Applies immediately to already registered vCPUs and to
+ * vCPUs created later; clear restores the historical value. */
+void xlt_engine_set_mpidr_affinity(xlt_engine *engine, uint64_t affinity);
+void xlt_engine_clear_mpidr_affinity(xlt_engine *engine);
 int xlt_engine_run_vcpu(xlt_engine *engine, unsigned index, uint64_t max_instructions, int *reason,
                         char *error, size_t error_size);
 /* PSCI CPU_ON: reset an AP to a pristine architectural state before its first slice. */

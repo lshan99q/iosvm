@@ -1293,6 +1293,10 @@ struct P2Engine::Impl {
     /* Cooperative SMP state. */
     unsigned cpu_index = 0;
     unsigned cpu_count = 1;
+    /* M1.32be: host-supplied MPIDR_EL1 affinity (mp-affinity).  Only valid when the
+     * override flag is set; cpu_index stays the routing identity. */
+    bool mpidr_affinity_override = false;
+    uint64_t mpidr_affinity = 0;
     bool slice_mode = false;
     /* Per-vCPU architectural state (F3): the exclusive monitor and the event register belong to
      * the guest PE, not to the host thread that happens to run its slice. */
@@ -5179,8 +5183,13 @@ struct P2Engine::Impl {
         /* Cortex-A76 identification registers as reported by QEMU 8.2.2 with this CPU model. */
         case 0xc005: /* MPIDR_EL1: QEMU virt/cortex-a76 reports RES1 in bit 31; Aff0 is the
                       * vCPU index (CPU0=0x80000000, vCPU1=0x80000001).  XNU's secondary-core
-                      * reset vector looks CpuDataEntries up by MPIDR & 0xffff. */
-            *value = 0x80000000ull | (static_cast<uint64_t>(cpu_index) & 0xffu);
+                      * reset vector looks CpuDataEntries up by MPIDR & 0xffff.
+                      * M1.32be: a host may pin the real mp-affinity instead (the SEP core
+                      * has cpu_index 2 but mp-affinity 0 on the machine); without an
+                      * override keep the historical cpu_index-based value. */
+            *value = 0x80000000ull |
+                     (mpidr_affinity_override ? (mpidr_affinity & 0xffffffull)
+                                              : (static_cast<uint64_t>(cpu_index) & 0xffu));
             return true;
         case 0xc020: /* ID_AA64PFR0_EL1 */
             *value = 0x1100000011110012ull;
@@ -6836,6 +6845,18 @@ unsigned P2Engine::cpu_index() const
 unsigned P2Engine::cpu_count() const
 {
     return impl_->cpu_count;
+}
+
+void P2Engine::set_mpidr_affinity(uint64_t affinity)
+{
+    impl_->mpidr_affinity_override = true;
+    impl_->mpidr_affinity = affinity & 0xffffffull;
+}
+
+void P2Engine::clear_mpidr_affinity()
+{
+    impl_->mpidr_affinity_override = false;
+    impl_->mpidr_affinity = 0;
 }
 
 void P2Engine::set_slice_mode(bool enabled)

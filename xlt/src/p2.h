@@ -222,6 +222,13 @@ class P2Engine
     void set_cpu(unsigned index, unsigned count);
     unsigned cpu_index() const;
     unsigned cpu_count() const;
+    /* M1.32be: MPIDR_EL1 affinity override.  The QEMU machine may give a core an mp-affinity
+     * that differs from its vCPU index (the SEP runs at cpu_index 2 with mp-affinity 0).
+     * When set, MPIDR_EL1 = 0x80000000 | (affinity & 0xffffff); without it the historical
+     * 0x80000000 | (cpu_index & 0xff) is reported.  cpu_index stays the routing identity
+     * (GIC redistributor frame, EXC attribution, TLB epoch, GXF). */
+    void set_mpidr_affinity(uint64_t affinity);
+    void clear_mpidr_affinity();
     /* Reset architectural state for a CPU brought up through PSCI CPU_ON. */
     void reset_for_cpu_on();
     /* Deliver SGI `intid` into this CPU's redistributor pending set. */

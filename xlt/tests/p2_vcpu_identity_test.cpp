@@ -12,6 +12,11 @@
  * engine.  Two independent engines, each with one add_vcpu(), must report CPU0 and CPU1
  * respectively, the override must survive PSCI CPU_ON reset and apply to engines that
  * already exist, and the EXCREGS attribution line (cpu=) must show the logical number.
+ *
+ * M1.32be: the QEMU machine can give a core an mp-affinity different from its vCPU index
+ * (the SEP core: cpu_index 2, mp-affinity 0).  MPIDR_EL1 must report the real mp-affinity,
+ * so xlt_engine_set_mpidr_affinity() overrides only MPIDR_EL1 while the logical cpu_index
+ * remains the routing identity (EXCREGS cpu= still shows 2).
  */
 #include "libxlt.h"
 #include "libxlt_c.h"
@@ -231,6 +236,85 @@ std::string run_capturing_stderr(OneEngine &e)
     return out;
 }
 
+/* M1.32be: MPIDR_EL1 mp-affinity override.  The QEMU machine gives the SEP core
+ * cpu_index 2 but mp-affinity 0, so guest code deriving per-CPU addresses from MPIDR_EL1
+ * must see 0x80000000.  The override only changes MPIDR_EL1; the logical cpu_index stays
+ * the routing identity (EXCREGS attribution below is still cpu=2). */
+void test_mpidr_affinity_override()
+{
+    OneEngine e;
+    e.put_mpidr_guest();
+    CHECK(xlt_engine_add_vcpu(e.engine, &e.regs) == 0);
+    xlt_engine_set_vcpu_index(e.engine, 2, 3); /* the SEP: index 2 of a 3-vCPU VM */
+    e.regs.pc = kCode;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.halted != 0);
+    CHECK(e.regs.x[0] == 0x80000002ULL); /* no override: historical index-based value */
+
+    xlt_engine_set_mpidr_affinity(e.engine, 0); /* affinity 0 must be distinguishable from unset */
+    e.regs.pc = kCode;
+    e.regs.halted = 0;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.x[0] == 0x80000000ULL);
+
+    xlt_engine_set_mpidr_affinity(e.engine, 2); /* override != cpu_index */
+    e.regs.pc = kCode;
+    e.regs.halted = 0;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.x[0] == 0x80000002ULL);
+
+    xlt_engine_set_mpidr_affinity(e.engine, 0x12345678ULL); /* bits 23:0 only, RES1 bit31 */
+    e.regs.pc = kCode;
+    e.regs.halted = 0;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.x[0] == (0x80000000ULL | 0x345678ULL));
+
+    /* PSCI CPU_ON reset keeps the pinned affinity. */
+    CHECK(xlt_engine_reset_vcpu(e.engine, 0) == 0);
+    e.regs.pc = kCode;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.x[0] == (0x80000000ULL | 0x345678ULL));
+
+    xlt_engine_clear_mpidr_affinity(e.engine); /* back to the historical value */
+    e.regs.pc = kCode;
+    e.regs.halted = 0;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.x[0] == 0x80000002ULL);
+}
+
+/* The affinity override is set before the vCPU exists (the accelerator calls it right after
+ * engine creation): a p2 created later must still report the pinned affinity. */
+void test_mpidr_affinity_before_vcpu()
+{
+    OneEngine e;
+    e.put_mpidr_guest();
+    xlt_engine_set_mpidr_affinity(e.engine, 0);
+    CHECK(xlt_engine_add_vcpu(e.engine, &e.regs) == 0);
+    xlt_engine_set_vcpu_index(e.engine, 2, 3);
+    e.regs.pc = kCode;
+    CHECK(e.run() == 0);
+    CHECK(e.regs.halted != 0);
+    CHECK(e.regs.x[0] == 0x80000000ULL);
+}
+
+/* The override changes MPIDR_EL1 only: EXCREGS attribution keeps the logical cpu_index. */
+void test_mpidr_override_keeps_routing_identity()
+{
+    OneEngine e;
+    e.put_brk_guest();
+    CHECK(xlt_engine_add_vcpu(e.engine, &e.regs) == 0);
+    xlt_engine_set_vcpu_index(e.engine, 2, 3);
+    xlt_engine_set_mpidr_affinity(e.engine, 0);
+    e.regs.pc = kCode;
+    const std::string out = run_capturing_stderr(e);
+    const std::string want = "xlt: EXCREGS cpu=2 ec=3c ";
+    if (out.find(want) == std::string::npos) {
+        std::fprintf(stderr, "p2_vcpu_identity_test: missing '%s' in:\n%s\n", want.c_str(),
+                     out.c_str());
+    }
+    CHECK(out.find(want) != std::string::npos);
+}
+
 /* EXCREGS attribution shows the logical CPU number for each engine. */
 void test_excregs_cpu_is_logical()
 {
@@ -260,6 +344,9 @@ int main()
     test_reset_keeps_identity();
     test_override_after_run();
     test_excregs_cpu_is_logical();
+    test_mpidr_affinity_override();
+    test_mpidr_affinity_before_vcpu();
+    test_mpidr_override_keeps_routing_identity();
     if (g_failures != 0) {
         std::fprintf(stderr, "p2_vcpu_identity_test: %d check(s) failed\n", g_failures);
         return 1;
