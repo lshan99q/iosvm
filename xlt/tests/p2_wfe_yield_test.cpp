@@ -215,7 +215,7 @@ void test_wfe_slice_does_not_rewind()
     CHECK(f.read_u64(kData) == 0x1234);
 }
 
-void test_wfi_slice_rewinds_and_parks()
+void test_wfi_slice_parks_after_wait()
 {
     Fixture f;
     build_program(f, kWfi);
@@ -232,8 +232,13 @@ void test_wfi_slice_rewinds_and_parks()
     CHECK(reason == kSliceWfi);
     std::fprintf(stderr, "wfi slice: pc=%llx pc_wfi=%llx\n", (unsigned long long)regs.pc,
                  (unsigned long long)pc_wfi);
-    CHECK(regs.pc <= pc_wfi); /* parked: the wait is re-executed on the next slice */
+    /* M1.32bv: the parked slice resumes at WFI+4 (woken WFI is complete, KVM/TCG), without
+     * replaying the instructions before it; the store after the wait has not run yet. */
+    CHECK(regs.pc == pc_wfi + 4);
     CHECK(f.read_u64(kData) == 0);
+    /* The next slice resumes after the wait and runs the store. */
+    CHECK(lib.run_vcpu(idx, 100, &reason, &err) == 0);
+    CHECK(f.read_u64(kData) == 0x1234);
 }
 
 /* Accel mode (external GIC): a guest stuck in `wfe; b .` must not spin the host.  After a
@@ -286,7 +291,7 @@ int main()
     test_wfi_sets_wfi_stall();
     test_event_makes_wfe_noop();
     test_wfe_slice_does_not_rewind();
-    test_wfi_slice_rewinds_and_parks();
+    test_wfi_slice_parks_after_wait();
     test_wfe_streak_throttles_in_accel_mode();
     test_reason_values_distinct();
     std::printf("p2_wfe_yield_test: %s (%d checks, %d failures)\n",
