@@ -11,6 +11,7 @@
 #ifndef XLT_EXCLUSIVE_H
 #define XLT_EXCLUSIVE_H
 
+#include <atomic>
 #include <cstdint>
 
 namespace xlt
@@ -29,20 +30,43 @@ class ExclusiveMonitor
 
     bool valid() const
     {
-        return valid_;
+        lock();
+        const bool v = valid_;
+        unlock();
+        return v;
     }
     uint64_t reserved_addr() const
     {
-        return addr_;
+        lock();
+        const uint64_t v = addr_;
+        unlock();
+        return v;
     }
     uint32_t reserved_size() const
     {
-        return size_;
+        lock();
+        const uint32_t v = size_;
+        unlock();
+        return v;
     }
 
   private:
-    bool contains(uint64_t addr, uint32_t size) const;
+    /* An accel host runs each vCPU on its own thread, and a store on one vCPU invalidates
+     * the monitors of all the others (xlt_excl_invalidate -> peer invalidator).  The
+     * fields below therefore have to be accessed under a lock; the critical sections are
+     * a handful of instructions and exclusive instructions are not on a normal-boot hot
+     * path, so a plain spinlock is enough. */
+    void lock() const;
+    void unlock() const;
 
+    bool contains_locked(uint64_t addr, uint32_t size) const;
+    void clear_locked();
+    void reserve_locked(uint64_t addr, uint32_t size);
+    bool claim_locked(uint64_t addr, uint32_t size);
+    bool claim_pair_locked(uint64_t addr, uint32_t size);
+    void invalidate_locked(uint64_t addr, uint32_t size);
+
+    mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
     bool valid_ = false;
     uint64_t addr_ = 0;
     uint32_t size_ = 0;

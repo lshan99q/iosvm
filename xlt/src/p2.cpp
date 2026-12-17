@@ -216,6 +216,13 @@ std::mutex g_engines_mutex;
  * global lock; it is only valid when the guest does not use SGI/SEV for cross-CPU coordination. */
 bool g_isolated_engines = false;
 
+/* Every engine, isolated or not.  Exclusive-monitor invalidation is a coherence requirement,
+ * not a cooperative broadcast: a store from one vCPU has to drop every other vCPU's
+ * reservation on the same 128-byte block, including when the accel host runs each vCPU on
+ * its own thread with g_engines left empty (g_isolated_engines==true).  Guarded by the same
+ * registry mutex. */
+std::vector<P2Engine *> g_excl_engines;
+
 std::vector<P2Engine *> snapshot_engines()
 {
     std::lock_guard<std::mutex> lock(g_engines_mutex);
@@ -4055,6 +4062,10 @@ struct P2Engine::Impl {
     void take_exception(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr,
                         bool set_far)
     {
+        /* Architectural exceptions clear the local exclusive monitor; the JIT sync-fault path
+         * (commit_pending_fault) already does this, and the interpreter path had been missing
+         * it, leaving a reservation armed across an exception. */
+        excl.clear();
         if (exc_trace_enabled()) {
             const bool gl = current_guarded();
             const uint64_t vec = gl ? gxf_regs[kVregVbarGl11] : vbar;
@@ -4900,6 +4911,9 @@ struct P2Engine::Impl {
             dump_pc_ring("eret0", 0, regs->pc);
             dump_eret0_trace();
         }
+        /* TCG's helper_exception_return calls arm_clear_exclusive(env) for every ERET, legal
+         * or not; match it so a reservation cannot survive an exception return. */
+        excl.clear();
         const bool illegal = target_el > cur_el || (saved & 0x10u) != 0 || (saved & 0x2u) != 0 ||
                              (saved & 0xfu) == 1u;
         if (illegal) {
@@ -6642,9 +6656,11 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
     /* M1.6: isolated engines stay out of the process-wide registry so SEV/TLBI-IS/IC IALLU do
      * not have to reach a vCPU that another host thread is executing right now.  The default
      * (cooperative) mode registers every engine, as before. */
-    if (!g_isolated_engines) {
+    {
         std::lock_guard<std::mutex> lock(g_engines_mutex);
-        g_engines.push_back(this);
+        g_excl_engines.push_back(this);
+        if (!g_isolated_engines)
+            g_engines.push_back(this);
     }
     /* No slot writes here: g_engine is thread-local and belongs to whichever thread is about to
      * run a slice (make_current), not to the thread that happened to construct the engine. */
@@ -6662,6 +6678,12 @@ P2Engine::~P2Engine()
         for (auto it = g_engines.begin(); it != g_engines.end(); ++it) {
             if (*it == this) {
                 g_engines.erase(it);
+                break;
+            }
+        }
+        for (auto it = g_excl_engines.begin(); it != g_excl_engines.end(); ++it) {
+            if (*it == this) {
+                g_excl_engines.erase(it);
                 break;
             }
         }
@@ -6846,7 +6868,14 @@ bool P2Engine::consume_event()
  * other vCPU watching this physical block must drop its reservation too. */
 static void excl_invalidate_peers(uint64_t addr, uint32_t size)
 {
-    for_each_engine([&](P2Engine *engine) { engine->excl().invalidate(addr, size); });
+    /* Every engine, isolated included: g_engines is the SEV/TLBI/IC broadcast set and is
+     * empty in accel mode, which would leave the other vCPUs' monitors armed across a
+     * conflicting store (ticket locks then hand out the same ticket twice).  The registry
+     * lock is held while the snapshot is used, like for_each_engine, so an engine cannot be
+     * destroyed under the call; the callback only takes the target monitor's spinlock. */
+    std::lock_guard<std::mutex> lock(g_engines_mutex);
+    for (P2Engine *engine : g_excl_engines)
+        engine->excl().invalidate(addr, size);
 }
 
 void P2Engine::request_halt()

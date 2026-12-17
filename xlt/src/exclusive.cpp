@@ -21,18 +21,26 @@ ExclusiveMonitor &fallback_monitor()
     return monitor;
 }
 
-unsigned g_armed = 0;
+/* Multithreaded accel: every vCPU arms/disarms its own monitor, so the count and the
+ * JIT-visible word it publishes have to be atomics. */
+std::atomic<unsigned> g_armed{0};
 
 void note_armed()
 {
-    if (g_armed++ == 0)
-        xlt_excl_active = 1;
+    if (g_armed.fetch_add(1, std::memory_order_acq_rel) == 0)
+        __atomic_store_n(&xlt_excl_active, 1u, __ATOMIC_RELEASE);
 }
 
 void note_disarmed()
 {
-    if (g_armed > 0 && --g_armed == 0)
-        xlt_excl_active = 0;
+    unsigned cur = g_armed.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (g_armed.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            if (cur == 1)
+                __atomic_store_n(&xlt_excl_active, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 }
 
 uint64_t granule_base(uint64_t addr)
@@ -47,7 +55,30 @@ bool overlaps(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size)
 
 } // namespace
 
+void ExclusiveMonitor::lock() const
+{
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+void ExclusiveMonitor::unlock() const
+{
+    lock_.clear(std::memory_order_release);
+}
+
 void ExclusiveMonitor::clear()
+{
+    lock();
+    clear_locked();
+    unlock();
+}
+
+void ExclusiveMonitor::clear_locked()
 {
     if (valid_)
         note_disarmed();
@@ -56,7 +87,7 @@ void ExclusiveMonitor::clear()
     size_ = 0;
 }
 
-void ExclusiveMonitor::reserve(uint64_t addr, uint32_t size)
+void ExclusiveMonitor::reserve_locked(uint64_t addr, uint32_t size)
 {
     if (size == 0)
         return;
@@ -67,7 +98,14 @@ void ExclusiveMonitor::reserve(uint64_t addr, uint32_t size)
     size_ = size;
 }
 
-bool ExclusiveMonitor::contains(uint64_t addr, uint32_t size) const
+void ExclusiveMonitor::reserve(uint64_t addr, uint32_t size)
+{
+    lock();
+    reserve_locked(addr, size);
+    unlock();
+}
+
+bool ExclusiveMonitor::contains_locked(uint64_t addr, uint32_t size) const
 {
     if (!valid_ || size == 0)
         return false;
@@ -80,28 +118,48 @@ bool ExclusiveMonitor::contains(uint64_t addr, uint32_t size) const
 
 bool ExclusiveMonitor::claim(uint64_t addr, uint32_t size)
 {
-    const bool ok = contains(addr, size);
+    lock();
+    const bool ok = claim_locked(addr, size);
+    unlock();
+    return ok;
+}
+
+bool ExclusiveMonitor::claim_locked(uint64_t addr, uint32_t size)
+{
+    const bool ok = contains_locked(addr, size);
     /* An exclusive store consumes the reservation whether it succeeds or fails. */
-    clear();
+    clear_locked();
     return ok;
 }
 
 bool ExclusiveMonitor::claim_pair(uint64_t addr, uint32_t size)
 {
-    if (size == 0 || size > (UINT32_MAX / 2))
-        return claim(addr, size);
-    const bool ok = contains(addr, size * 2);
-    clear();
+    lock();
+    bool ok;
+    if (size == 0 || size > (UINT32_MAX / 2)) {
+        ok = claim_locked(addr, size);
+    } else {
+        ok = contains_locked(addr, size * 2);
+        clear_locked();
+    }
+    unlock();
     return ok;
 }
 
 void ExclusiveMonitor::invalidate(uint64_t addr, uint32_t size)
 {
+    lock();
+    invalidate_locked(addr, size);
+    unlock();
+}
+
+void ExclusiveMonitor::invalidate_locked(uint64_t addr, uint32_t size)
+{
     if (!valid_ || size == 0)
         return;
     /* Same monitor block or a real overlap: either way the reservation is gone. */
     if (granule_base(addr) == granule_base(addr_) || overlaps(addr, size, addr_, size_))
-        clear();
+        clear_locked();
 }
 
 ExclusiveMonitor &current_exclusive_monitor()
@@ -135,18 +193,21 @@ extern "C" uint32_t xlt_excl_claim_pair(uint64_t addr, uint32_t size)
 /* Cross-vCPU monitor invalidation: a store by one PE invalidates the reservation of every
  * other PE that watches the same physical block. The accelerator registers this hook once;
  * a single-vCPU build leaves it null and pays nothing. */
-static void (*g_peer_invalidator)(uint64_t addr, uint32_t size) = nullptr;
+/* The hook is installed once when the first engine is created, but a store may already be
+ * running on another vCPU thread, so publish/read it atomically. */
+static std::atomic<void (*)(uint64_t addr, uint32_t size)> g_peer_invalidator{nullptr};
 
 extern "C" void xlt_excl_set_peer_invalidator(void (*fn)(uint64_t addr, uint32_t size))
 {
-    g_peer_invalidator = fn;
+    g_peer_invalidator.store(fn, std::memory_order_release);
 }
 
 extern "C" void xlt_excl_invalidate(uint64_t addr, uint32_t size)
 {
     xlt::current_exclusive_monitor().invalidate(addr, size);
-    if (g_peer_invalidator != nullptr)
-        g_peer_invalidator(addr, size);
+    void (*fn)(uint64_t, uint32_t) = g_peer_invalidator.load(std::memory_order_acquire);
+    if (fn != nullptr)
+        fn(addr, size);
 }
 
 extern "C" void xlt_excl_clrex()

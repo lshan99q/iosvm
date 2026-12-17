@@ -2734,6 +2734,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         /* The monitor passed: the architecture guarantees the alignment fault. */
         emitAlignFaultCheck(r, addr, size, pc, true);
         emitStore(r, addr, read(1), size, false);
+        /* A successful store-exclusive is a store: it must invalidate other PEs' monitors on
+         * this block (QEMU checks the monitor value on STXR; xlt relies on invalidation).
+         * emitStore's gated notify cannot be used here: STXR's claim has already cleared this
+         * vCPU's reservation, so xlt_excl_active may read 0 and skip the peer hook. */
+        {
+            Function *inv =
+                declFn(r, "xlt_excl_invalidate", r.B.getVoidTy(), {i64T(r), i64T(r)});
+            r.B.CreateCall(inv, {addr, c64(r, size)});
+        }
         BasicBlock *okend = b.GetInsertBlock();
         b.CreateBr(donebb);
         b.SetInsertPoint(failbb);
@@ -2763,6 +2772,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         emitAlignFaultCheck(r, addr, size * 2, pc, true);
         emitStore(r, addr, read(1), size, false);
         emitStore(r, b.CreateAdd(addr, c64(r, size)), read(2), size, false);
+        {
+            Function *inv =
+                declFn(r, "xlt_excl_invalidate", r.B.getVoidTy(), {i64T(r), i64T(r)});
+            r.B.CreateCall(inv, {addr, c64(r, size * 2)});
+        }
         BasicBlock *okend = b.GetInsertBlock();
         b.CreateBr(donebb);
         b.SetInsertPoint(failbb);

@@ -148,6 +148,83 @@ void test_pa_keying_and_aliases()
     CHECK(!m.claim(0x40201000, 8)); // different PA page still fails
 }
 
+int g_peer_calls = 0;
+
+void count_peer_invalidation(uint64_t, uint32_t)
+{
+    ++g_peer_calls;
+}
+
+/* M1.32bz: a successful JIT STXR/STXP is a store and must notify the peer monitors.
+ * (The interpreter path calls xlt_excl_invalidate from write_data; the JIT path used to pass
+ * notify_exclusive=false, and even xlt_excl_active would read 0 after the claim had already
+ * consumed this vCPU's reservation.) */
+void test_stxr_notifies_peers()
+{
+    static const uint32_t code[] = {
+        0xc85f7c01u, // ldxr x1, [x0]
+        0xc8027c03u, // stxr w2, x3, [x0]
+        0xd65f03c0u, // ret
+    };
+    static const uint32_t code_pair[] = {
+        0xc87f380du, // ldxp x13, x14, [x0]
+        0xc82f4410u, // stxp w15, x16, x17, [x0]
+        0xd65f03c0u, // ret
+    };
+
+    auto *ram = static_cast<uint8_t *>(std::aligned_alloc(4096, 0x1000));
+    CHECK(ram != nullptr);
+    if (!ram)
+        return;
+    std::memset(ram, 0, 0x1000);
+    std::memcpy(ram + 0x100, code, sizeof(code));
+    std::memcpy(ram + 0x180, code_pair, sizeof(code_pair));
+    *reinterpret_cast<uint64_t *>(ram + 0x200) = 0x1000;
+
+    Jit jit;
+    std::string error;
+    CHECK(jit.init(&error));
+    if (!error.empty())
+        std::fprintf(stderr, "jit init: %s\n", error.c_str());
+    uint64_t translated = 0;
+    BlockFn fn = jit.get(xlt::kRamBase + 0x100, ram, xlt::kRamBase, 0x1000, &translated, &error);
+    BlockFn fn_pair = jit.get(xlt::kRamBase + 0x180, ram, xlt::kRamBase, 0x1000, &translated, &error);
+    CHECK(fn != nullptr);
+    CHECK(fn_pair != nullptr);
+    if (!fn || !fn_pair) {
+        std::fprintf(stderr, "jit get: %s\n", error.c_str());
+        std::free(ram);
+        return;
+    }
+
+    exclusive_monitor().clear();
+    xlt_excl_set_peer_invalidator(count_peer_invalidation);
+    g_peer_calls = 0;
+
+    CpuRegs regs = {};
+    regs.x[0] = xlt::kRamBase + 0x200;
+    regs.x[3] = 0x3333;
+    fn(&regs, regs.sp, regs.x[0], regs.x[1], regs.x[2], regs.x[3]);
+    CHECK(regs.x[2] == 0);        // STXR succeeded
+    CHECK(g_peer_calls >= 1);     // and told the other vCPUs
+    CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x3333);
+
+    exclusive_monitor().clear();
+    g_peer_calls = 0;
+    CpuRegs regs2 = {};
+    regs2.x[0] = xlt::kRamBase + 0x200;
+    regs2.x[16] = 0x4444;
+    regs2.x[17] = 0x5555;
+    fn_pair(&regs2, regs2.sp, regs2.x[0], regs2.x[1], regs2.x[2], regs2.x[3]);
+    CHECK(regs2.x[15] == 0);      // STXP succeeded
+    CHECK(g_peer_calls >= 1);     // and notified again
+    CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x4444);
+
+    xlt_excl_set_peer_invalidator(nullptr);
+    exclusive_monitor().clear();
+    std::free(ram);
+}
+
 void test_clrex_and_c_api()
 {
     ExclusiveMonitor &m = exclusive_monitor();
@@ -173,6 +250,7 @@ int main()
     test_clrex_and_c_api();
     test_pa_keying_and_aliases();
     test_exclusive_jit();
+    test_stxr_notifies_peers();
     if (g_failures != 0) {
         std::fprintf(stderr, "exclusive_test: %d of %d checks failed\n", g_failures, g_checks);
         return 1;
