@@ -469,6 +469,50 @@ extern "C" uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, 
     return xlt::p2_mmu_slow_st(addr, size, pc, val) ? 0u : 1u;
 }
 
+/* M1.32cg (t171): guest LSE read-modify-write on the JIT path.  Each returns 1 when a guest
+ * fault ended the instruction (the block must exit to the dispatcher), 0 otherwise; the old
+ * value(s) are written through the out pointers. */
+extern "C" uint32_t xlt_lse_atomic_rmw(uint64_t addr, uint32_t size, uint32_t op, uint32_t order,
+                                       uint64_t src, uint64_t pc, uint64_t *out_old)
+{
+    uint64_t old = 0;
+    if (!xlt::p2_lse_atomic_rmw(addr, size, op, order, src, pc, &old))
+        return 1u;
+    if (out_old != nullptr)
+        *out_old = old;
+    return 0u;
+}
+
+extern "C" uint32_t xlt_lse_atomic_cas(uint64_t addr, uint32_t size, uint32_t order, uint64_t cmp,
+                                       uint64_t newv, uint64_t pc, uint64_t *out_old)
+{
+    uint64_t old = 0;
+    uint32_t wrote = 0;
+    if (!xlt::p2_lse_atomic_cas(addr, size, order, cmp, newv, pc, &old, &wrote))
+        return 1u;
+    if (out_old != nullptr)
+        *out_old = old;
+    return 0u;
+}
+
+extern "C" uint32_t xlt_lse_atomic_casp(uint64_t addr, uint32_t size, uint32_t order,
+                                        uint64_t cmp_lo, uint64_t cmp_hi, uint64_t new_lo,
+                                        uint64_t new_hi, uint64_t pc, uint64_t *out_lo,
+                                        uint64_t *out_hi)
+{
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    uint32_t wrote = 0;
+    if (!xlt::p2_lse_atomic_casp(addr, size, order, cmp_lo, cmp_hi, new_lo, new_hi, pc, &lo, &hi,
+                                 &wrote))
+        return 1u;
+    if (out_lo != nullptr)
+        *out_lo = lo;
+    if (out_hi != nullptr)
+        *out_hi = hi;
+    return 0u;
+}
+
 extern "C" void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far,
                                       uint32_t set_far)
 {

@@ -332,6 +332,9 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
         add_symbol("xlt_lse_align_fault", &xlt_lse_align_fault);
         add_symbol("xlt_mmu_slow_ld", &xlt_mmu_slow_ld);
+        add_symbol("xlt_lse_atomic_rmw", &xlt_lse_atomic_rmw);
+        add_symbol("xlt_lse_atomic_cas", &xlt_lse_atomic_cas);
+        add_symbol("xlt_lse_atomic_casp", &xlt_lse_atomic_casp);
         add_symbol("xlt_mmu_slow_st", &xlt_mmu_slow_st);
         add_symbol("xlt_record_sync_fault", &xlt_record_sync_fault);
         add_symbol("xlt_record_align_fault", &xlt_record_align_fault);

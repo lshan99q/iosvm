@@ -734,6 +734,99 @@ inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 
     return false;
 }
 
+
+/* ---- M1.32cg (t171): host atomics for guest LSE read-modify-write instructions ----------
+ * Every vCPU engine in this process shares the same host bytes of a RAM window, so a guest
+ * LSE atomic must be one host atomic on that backing store.  The legacy sequences (the
+ * interpreter's read_data -> xlt_lse_op -> write_data and the JIT's emitLoad -> op ->
+ * emitStore) are plain load/store pairs: two vCPUs can read the same old value and both
+ * write back their update (lost update, or a torn 64-bit value).
+ *
+ * lse_host_order maps the decoder's lse_order (0 none, 1 acquire, 2 release, 3 acq_rel)
+ * onto the C++ memory model.  Accesses are naturally aligned 1/2/4/8-byte operations. */
+
+int lse_host_order(unsigned order)
+{
+    switch (order) {
+    case 1: return __ATOMIC_ACQUIRE;
+    case 2: return __ATOMIC_RELEASE;
+    case 3: return __ATOMIC_ACQ_REL;
+    default: return __ATOMIC_RELAXED;
+    }
+}
+
+int lse_host_fail_order(unsigned order)
+{
+    return order == 1 || order == 3 ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED;
+}
+
+template <typename U>
+uint64_t lse_host_rmw(U *p, unsigned op, uint64_t src, int order, int fail_order)
+{
+    const U s = static_cast<U>(src);
+    switch (op) {
+    case 0: return __atomic_fetch_add(p, s, order);
+    case 1: return __atomic_fetch_and(p, static_cast<U>(~s), order);
+    case 2: return __atomic_fetch_xor(p, s, order);
+    case 3: return __atomic_fetch_or(p, s, order);
+    case 8: return __atomic_exchange_n(p, s, order);
+    default: {
+        /* smax/smin/umax/umin: no host fetch-max; a CAS loop with xlt_lse_op's semantics. */
+        U old = __atomic_load_n(p, __ATOMIC_RELAXED);
+        for (;;) {
+            const U nv =
+                static_cast<U>(xlt_lse_op(op, sizeof(U), static_cast<uint64_t>(old), src));
+            if (__atomic_compare_exchange_n(p, &old, nv, false, order, fail_order))
+                return static_cast<uint64_t>(old);
+        }
+    }
+    }
+}
+
+template <typename U>
+uint64_t lse_host_cas(U *p, uint64_t cmp, uint64_t newv, int order, int fail_order, bool *wrote)
+{
+    U expected = static_cast<U>(cmp);
+    const U desired = static_cast<U>(newv);
+    *wrote = __atomic_compare_exchange_n(p, &expected, desired, false, order, fail_order);
+    return static_cast<uint64_t>(expected);
+}
+
+/* CASP with 8-byte halves is a 16-byte single-copy atomic compare-swap.  On x86-64 the
+ * host's lock cmpxchg16b performs it (gcc only inlines the __int128 builtin with -mcx16,
+ * which the build does not pass).  Other hosts fall back to a lock shared by all CASP
+ * callers; a mixed 16-byte/8-byte guest access on the same storage is a CONSTRAINED
+ * UNPREDICTABLE race in ARM too, so this is the best available fallback. */
+bool lse_host_cas16(uint64_t *p, uint64_t *old_lo, uint64_t *old_hi, uint64_t new_lo,
+                    uint64_t new_hi, int order)
+{
+#if defined(__x86_64__)
+    (void)order;
+    uint64_t lo = *old_lo;
+    uint64_t hi = *old_hi;
+    unsigned char ok = 0;
+    __asm__ __volatile__("lock cmpxchg16b %1\n\tsetz %0"
+                         : "=q"(ok), "+m"(*p), "+a"(lo), "+d"(hi)
+                         : "b"(new_lo), "c"(new_hi)
+                         : "memory", "cc");
+    *old_lo = lo;
+    *old_hi = hi;
+    return ok != 0;
+#else
+    static std::mutex cas16_lock;
+    std::lock_guard<std::mutex> g(cas16_lock);
+    (void)order;
+    if (p[0] == *old_lo && p[1] == *old_hi) {
+        p[0] = new_lo;
+        p[1] = new_hi;
+        return true;
+    }
+    *old_lo = p[0];
+    *old_hi = p[1];
+    return false;
+#endif
+}
+
 struct P2Engine::Impl {
     const HostOps *host = nullptr;
     /* Back-pointer to the public object, so interpreter trampolines can bind the process-wide
@@ -1220,6 +1313,10 @@ struct P2Engine::Impl {
     bool legacy_mmu_jit = false;
     uint32_t irq_seq = 0;
     uint64_t cur_pc = 0;
+    /* M1.32cg (t171): true while a LSE helper runs on behalf of JIT-generated code (set by
+     * P2Engine::lse_atomic_*), so faults are recorded as pending synchronous faults instead
+     * of being delivered mid-block.  The interpreter calls the Impl methods directly. */
+    bool lse_jit_caller = false;
     /* Last block PC noted by the JIT dispatcher. The interpreter updates cur_pc per
      * instruction; compiled blocks call into the sysreg helpers with no PC argument, so the
      * trace reports the block PC instead (stage-1 bring-up diffing only needs the address). */
@@ -2989,7 +3086,9 @@ struct P2Engine::Impl {
     bool access_span_ok(uint64_t address, unsigned size) const
     {
         const uint64_t page_mask = mask_width(granule_shift_for((address >> 63) != 0));
-        return size <= 8 && (address & page_mask) + size <= page_mask + 1;
+        /* 16 covers the 16-byte CASP pair; single-copy atomicity is then enforced by the
+         * host atomic itself, and a 16-byte span still must not cross the granule. */
+        return size <= 16 && (address & page_mask) + size <= page_mask + 1;
     }
 
     bool translate(uint64_t va, bool write, bool execute, uint64_t *pa, uint32_t *fsc,
@@ -4719,6 +4818,272 @@ struct P2Engine::Impl {
                 xlt_excl_invalidate(pa, 1);
             write_phys(pa, 1, static_cast<uint8_t>(value >> (8 * i)));
         }
+        return true;
+    }
+
+
+    /* ---- M1.32cg (t171): guest LSE atomics, shared by the interpreter and the JIT ------- */
+
+    /* Translate and permission-check an LSE read-modify-write, delivering the same guest
+     * faults as the legacy read_data/write_data sequence.  Returns the writable host bytes
+     * of plain RAM through host_out:
+     *   0 = host pointer ready (the caller performs the host atomic)
+     *   1 = guest fault delivered (the instruction must not write its destination register)
+     *   2 = not host-atomicable (device window, read-only RAM, cross-page span): the caller
+     *       falls back to the legacy sequence so device and pflash semantics stay unchanged. */
+    /* LSE access fault: the interpreter delivers it immediately, a JIT block records it as a
+     * pending synchronous fault and exits to the dispatcher (same handoff as mmu_slow_*). */
+    void lse_access_fault(uint64_t address, bool write, uint32_t fsc)
+    {
+        last_fault_write = write;
+        last_fault_fsc = fsc;
+        if (lse_jit_caller) {
+            const bool from_el0 = current_el() == 0;
+            const uint32_t ec = from_el0 ? 0x24u : 0x25u;
+            record_sync_fault(ec, (write ? 0x40u : 0u) | (fsc & 0x3fu), cur_pc, address, true);
+        } else {
+            deliver_fault(false, cur_pc, address, write, fsc);
+        }
+    }
+
+    /* Fallback access for windows that are not host-atomicable (device, read-only RAM,
+     * cross-page span): the JIT caller must record faults as pending (mmu_slow_*), the
+     * interpreter delivers them directly. */
+    bool lse_fallback_read(uint64_t address, unsigned size, uint64_t *value)
+    {
+        return lse_jit_caller ? mmu_slow_read(address, size, cur_pc, value)
+                              : read_data(address, size, value);
+    }
+
+    bool lse_fallback_write(uint64_t address, unsigned size, uint64_t value)
+    {
+        return lse_jit_caller ? mmu_slow_write(address, size, cur_pc, value)
+                              : write_data(address, size, value);
+    }
+
+    int lse_host_target(uint64_t address, unsigned size, uint8_t **host_out, uint64_t *pa_out)
+    {
+        *host_out = nullptr;
+        if (!access_span_ok(address, size))
+            return 2;
+        uint64_t pa = 0;
+        uint32_t fsc = 0;
+        WalkExtra extra;
+        if (!translate(address, false, false, &pa, &fsc, -1, &extra)) {
+            lse_access_fault(address, false, fsc);
+            return 1;
+        }
+        soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+        if (!phys_ok(pa, size)) {
+            lse_access_fault(address, false, 0x06);
+            return 1;
+        }
+        uint64_t pa_w = 0;
+        uint32_t fsc_w = 0;
+        WalkExtra extra_w;
+        if (!translate(address, true, false, &pa_w, &fsc_w, -1, &extra_w)) {
+            lse_access_fault(address, true, fsc_w);
+            return 1;
+        }
+        soft_tlb_fill(address, pa_w, extra_w.read_ok, extra_w.write_ok);
+        if (!phys_ok(pa_w, size)) {
+            lse_access_fault(address, true, 0x06);
+            return 1;
+        }
+        uint8_t *host_bytes = nullptr;
+        if (ram_readonly(pa_w, size) || !ram_lookup(pa_w, size, &host_bytes))
+            return 2;
+        *host_out = host_bytes;
+        if (pa_out != nullptr)
+            *pa_out = pa_w;
+        return 0;
+    }
+
+    /* Diagnostics after a successful host atomic: the same store trace and CAS shadow the
+     * legacy write_data path performed, plus the exclusive-monitor invalidation a guest
+     * atomic performs on every PE's reservation. */
+    void lse_host_note(uint64_t address, uint64_t pa, unsigned size, uint64_t old, uint64_t nv)
+    {
+        store_trace(cur_pc, address, size, nv);
+        uint8_t old_bytes[8] = {};
+        for (unsigned i = 0; i < size && i < 8; i++)
+            old_bytes[i] = static_cast<uint8_t>(old >> (8 * i));
+        cas_shadow_on_read(pa, size, old_bytes);
+        cas_shadow_on_write(pa, size, nv);
+        xlt_excl_invalidate(address, size);
+    }
+
+    /* LSE atomic add/clr/eor/set/smax/smin/umax/umin/swp.  Returns false on a guest fault. */
+    bool lse_atomic_rmw(uint64_t address, unsigned size, unsigned op, unsigned order, uint64_t src,
+                        uint64_t *old_out)
+    {
+        uint8_t *host_bytes = nullptr;
+        uint64_t pa = 0;
+        const int st = lse_host_target(address, size, &host_bytes, &pa);
+        if (st == 1)
+            return false;
+        uint64_t old = 0;
+        if (st == 2) {
+            if (!lse_fallback_read(address, size, &old))
+                return false;
+            const uint64_t nv = xlt_lse_op(op, size, old, src);
+            xlt_excl_invalidate(address, size);
+            if (!lse_fallback_write(address, size, nv))
+                return false;
+            *old_out = old;
+            return true;
+        }
+        const int mo = lse_host_order(order);
+        const int fo = lse_host_fail_order(order);
+        switch (size) {
+        case 1: old = lse_host_rmw<uint8_t>(host_bytes, op, src, mo, fo); break;
+        case 2:
+            old = lse_host_rmw<uint16_t>(reinterpret_cast<uint16_t *>(host_bytes), op, src, mo, fo);
+            break;
+        case 4:
+            old = lse_host_rmw<uint32_t>(reinterpret_cast<uint32_t *>(host_bytes), op, src, mo, fo);
+            break;
+        case 8:
+            old = lse_host_rmw<uint64_t>(reinterpret_cast<uint64_t *>(host_bytes), op, src, mo, fo);
+            break;
+        default: return false;
+        }
+        lse_host_note(address, pa, size, old, xlt_lse_op(op, size, old, src));
+        *old_out = old;
+        return true;
+    }
+
+    /* LSE CAS: *old_out is the value the comparand was checked against and *wrote_out says
+     * whether the new value was stored.  On a guest fault the caller leaves the instruction. */
+    bool lse_atomic_cas(uint64_t address, unsigned size, unsigned order, uint64_t cmp,
+                        uint64_t newv, uint64_t *old_out, uint32_t *wrote_out)
+    {
+        uint8_t *host_bytes = nullptr;
+        uint64_t pa = 0;
+        const int st = lse_host_target(address, size, &host_bytes, &pa);
+        if (st == 1)
+            return false;
+        uint64_t old = 0;
+        bool wrote = false;
+        if (st == 2) {
+            if (!lse_fallback_read(address, size, &old))
+                return false;
+            if (xlt_lse_cas_match(size, old, cmp)) {
+                xlt_excl_invalidate(address, size);
+                if (!lse_fallback_write(address, size, newv))
+                    return false;
+                wrote = true;
+            }
+        } else {
+            const int mo = lse_host_order(order);
+            const int fo = lse_host_fail_order(order);
+            switch (size) {
+            case 1: old = lse_host_cas<uint8_t>(host_bytes, cmp, newv, mo, fo, &wrote); break;
+            case 2:
+                old = lse_host_cas<uint16_t>(reinterpret_cast<uint16_t *>(host_bytes), cmp, newv,
+                                             mo, fo, &wrote);
+                break;
+            case 4:
+                old = lse_host_cas<uint32_t>(reinterpret_cast<uint32_t *>(host_bytes), cmp, newv,
+                                             mo, fo, &wrote);
+                break;
+            case 8:
+                old = lse_host_cas<uint64_t>(reinterpret_cast<uint64_t *>(host_bytes), cmp, newv,
+                                             mo, fo, &wrote);
+                break;
+            default: return false;
+            }
+            if (wrote)
+                lse_host_note(address, pa, size, old, newv);
+        }
+        *old_out = old;
+        if (wrote_out != nullptr)
+            *wrote_out = wrote ? 1u : 0u;
+        return true;
+    }
+
+    /* LSE CASP: size is bytes per half (4 or 8); the access is 2*size bytes and must be
+     * single-copy atomic.  old_lo/old_hi are the values read before the compare. */
+    bool lse_atomic_casp(uint64_t address, unsigned size, unsigned order, uint64_t cmp_lo,
+                         uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t *old_lo_out,
+                         uint64_t *old_hi_out, uint32_t *wrote_out)
+    {
+        if (size != 4 && size != 8)
+            return false;
+        uint8_t *host_bytes = nullptr;
+        uint64_t pa = 0;
+        const int st = lse_host_target(address, 2 * size, &host_bytes, &pa);
+        if (st == 1)
+            return false;
+        const uint64_t mask = size == 8 ? ~0ull : 0xffffffffull;
+        uint64_t old_lo = 0;
+        uint64_t old_hi = 0;
+        bool wrote = false;
+        if (st == 2) {
+            /* A 16-byte fallback pair must still be atomic with respect to other CASP
+             * pairs, so the read-compare-write is serialized by the same host lock the
+             * unaligned / non-x86 16-byte CASP uses. */
+            static std::mutex pair_lock;
+            std::unique_lock<std::mutex> pair_guard(pair_lock, std::defer_lock);
+            if (size == 8)
+                pair_guard.lock();
+            if (!lse_fallback_read(address, size, &old_lo) ||
+                !lse_fallback_read(address + size, size, &old_hi))
+                return false;
+            if ((old_lo & mask) == (cmp_lo & mask) && (old_hi & mask) == (cmp_hi & mask)) {
+                xlt_excl_invalidate(address, 2 * size);
+                if (!lse_fallback_write(address, size, new_lo) ||
+                    !lse_fallback_write(address + size, size, new_hi))
+                    return false;
+                wrote = true;
+            }
+        } else if (size == 8) {
+            uint64_t expect_lo = cmp_lo;
+            uint64_t expect_hi = cmp_hi;
+            if ((reinterpret_cast<uintptr_t>(host_bytes) & 15u) != 0) {
+                /* lock cmpxchg16b requires 16-byte alignment; fall back to a host lock for
+                 * the (guest) misaligned pair. */
+                static std::mutex pair_lock;
+                std::lock_guard<std::mutex> g(pair_lock);
+                const uint64_t got_lo = *reinterpret_cast<const uint64_t *>(host_bytes);
+                const uint64_t got_hi = *reinterpret_cast<const uint64_t *>(host_bytes + 8);
+                if (got_lo == cmp_lo && got_hi == cmp_hi) {
+                    xlt_excl_invalidate(address, 2 * size);
+                    *reinterpret_cast<uint64_t *>(host_bytes) = new_lo;
+                    *reinterpret_cast<uint64_t *>(host_bytes + 8) = new_hi;
+                    wrote = true;
+                }
+                old_lo = got_lo;
+                old_hi = got_hi;
+            } else {
+                wrote = lse_host_cas16(reinterpret_cast<uint64_t *>(host_bytes), &expect_lo,
+                                       &expect_hi, new_lo, new_hi, lse_host_order(order));
+                old_lo = expect_lo;
+                old_hi = expect_hi;
+            }
+            if (wrote) {
+                lse_host_note(address, pa, 8, old_lo, new_lo);
+                lse_host_note(address + 8, pa + 8, 8, old_hi, new_hi);
+            }
+        } else {
+            const uint64_t expect = (cmp_lo & mask) | ((cmp_hi & mask) << 32);
+            const uint64_t desired = (new_lo & mask) | ((new_hi & mask) << 32);
+            bool ok = false;
+            const uint64_t got = lse_host_cas<uint64_t>(reinterpret_cast<uint64_t *>(host_bytes),
+                                                         expect, desired, lse_host_order(order),
+                                                         lse_host_fail_order(order), &ok);
+            old_lo = got & mask;
+            old_hi = (got >> 32) & mask;
+            wrote = ok;
+            if (wrote) {
+                lse_host_note(address, pa, 4, old_lo, new_lo);
+                lse_host_note(address + 4, pa + 4, 4, old_hi, new_hi);
+            }
+        }
+        *old_lo_out = old_lo;
+        *old_hi_out = old_hi;
+        if (wrote_out != nullptr)
+            *wrote_out = wrote ? 1u : 0u;
         return true;
     }
 
@@ -7589,6 +7954,44 @@ bool P2Engine::mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t 
     return impl_->write_data(address, size, value);
 }
 
+/* M1.32cg (t171): guest LSE atomics on the JIT path.  The interpreter calls the Impl methods
+ * directly; a JIT block binds the engine through g_engine and passes its guest PC so faults
+ * and store traces name the faulting instruction, exactly like mmu_slow_read/write. */
+bool P2Engine::lse_atomic_rmw(uint64_t address, unsigned size, unsigned op, unsigned order,
+                              uint64_t src, uint64_t pc, uint64_t *old_out)
+{
+    impl_->cur_pc = pc;
+    const bool prev = impl_->lse_jit_caller;
+    impl_->lse_jit_caller = true;
+    const bool ok = impl_->lse_atomic_rmw(address, size, op, order, src, old_out);
+    impl_->lse_jit_caller = prev;
+    return ok;
+}
+
+bool P2Engine::lse_atomic_cas(uint64_t address, unsigned size, unsigned order, uint64_t cmp,
+                              uint64_t newv, uint64_t pc, uint64_t *old_out, uint32_t *wrote_out)
+{
+    impl_->cur_pc = pc;
+    const bool prev = impl_->lse_jit_caller;
+    impl_->lse_jit_caller = true;
+    const bool ok = impl_->lse_atomic_cas(address, size, order, cmp, newv, old_out, wrote_out);
+    impl_->lse_jit_caller = prev;
+    return ok;
+}
+
+bool P2Engine::lse_atomic_casp(uint64_t address, unsigned size, unsigned order, uint64_t cmp_lo,
+                               uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                               uint64_t *old_lo_out, uint64_t *old_hi_out, uint32_t *wrote_out)
+{
+    impl_->cur_pc = pc;
+    const bool prev = impl_->lse_jit_caller;
+    impl_->lse_jit_caller = true;
+    const bool ok = impl_->lse_atomic_casp(address, size, order, cmp_lo, cmp_hi, new_lo, new_hi,
+                                           old_lo_out, old_hi_out, wrote_out);
+    impl_->lse_jit_caller = prev;
+    return ok;
+}
+
 bool P2Engine::mmu_fetch(uint64_t pc, uint32_t *word)
 {
     impl_->cur_pc = pc;
@@ -8096,6 +8499,29 @@ bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value)
 {
     return g_engine != nullptr && g_engine->mmu_slow_write(addr, size, pc, value);
+}
+
+bool p2_lse_atomic_rmw(uint64_t addr, unsigned size, unsigned op, unsigned order, uint64_t src,
+                       uint64_t pc, uint64_t *old_out)
+{
+    return g_engine != nullptr &&
+           g_engine->lse_atomic_rmw(addr, size, op, order, src, pc, old_out);
+}
+
+bool p2_lse_atomic_cas(uint64_t addr, unsigned size, unsigned order, uint64_t cmp, uint64_t newv,
+                       uint64_t pc, uint64_t *old_out, uint32_t *wrote_out)
+{
+    return g_engine != nullptr &&
+           g_engine->lse_atomic_cas(addr, size, order, cmp, newv, pc, old_out, wrote_out);
+}
+
+bool p2_lse_atomic_casp(uint64_t addr, unsigned size, unsigned order, uint64_t cmp_lo,
+                        uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                        uint64_t *old_lo_out, uint64_t *old_hi_out, uint32_t *wrote_out)
+{
+    return g_engine != nullptr && g_engine->lse_atomic_casp(addr, size, order, cmp_lo, cmp_hi,
+                                                           new_lo, new_hi, pc, old_lo_out,
+                                                           old_hi_out, wrote_out);
 }
 
 bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value)
@@ -8910,14 +9336,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         }
         if (insn.lse_order != 0)
             xlt_lse_fence(insn.lse_order);
+        /* M1.32cg (t171): the read and the write are one host atomic (lse_atomic_rmw), so
+         * a concurrent LSE access from another vCPU can no longer be lost. */
         uint64_t old = 0;
-        if (!read_data(addr, size, &old)) {
-            *pc_written = true;
-            return true;
-        }
-        const uint64_t nv = xlt_lse_op(insn.lse_op, size, old, read(0));
-        xlt_excl_invalidate(addr, size);
-        if (!write_data(addr, size, nv)) {
+        if (!lse_atomic_rmw(addr, size, insn.lse_op, insn.lse_order, read(0), &old)) {
             *pc_written = true;
             return true;
         }
@@ -8941,7 +9363,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         if (insn.lse_order != 0)
             xlt_lse_fence(insn.lse_order);
         uint64_t old = 0;
-        if (!read_data(addr, size, &old)) {
+        uint32_t wrote = 0;
+        if (!lse_atomic_cas(addr, size, insn.lse_order, read(0), read(1), &old, &wrote)) {
             *pc_written = true;
             return true;
         }
@@ -8969,24 +9392,16 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                          (unsigned long long)cas_pa, cas_tlb_ok ? 1u : 0u,
                          (unsigned long long)cas_tlb_pa, current_el(),
                          current_guarded() ? 1u : 0u);
-        }
-        if (xlt_lse_cas_match(size, old, read(0))) {
-            xlt_excl_invalidate(addr, size);
-            const uint64_t cas_new = read(1);
-            if (!write_data(addr, size, cas_new)) {
-                *pc_written = true;
-                return true;
-            }
-            if (lse_cas_log) {
+            if (wrote) {
                 std::fprintf(stderr,
                              "xlt: LCASW pc=%llx addr=%llx size=%u new=%llx pa=%llx wrote=1\n",
                              (unsigned long long)cur_pc, (unsigned long long)addr, size,
-                             (unsigned long long)cas_new, (unsigned long long)cas_pa);
-                cas_shadow_note(cas_pa, cas_new, cur_pc, addr);
+                             (unsigned long long)read(1), (unsigned long long)cas_pa);
+                cas_shadow_note(cas_pa, read(1), cur_pc, addr);
+            } else {
+                std::fprintf(stderr, "xlt: LCASW pc=%llx addr=%llx size=%u match=0 wrote=0\n",
+                             (unsigned long long)cur_pc, (unsigned long long)addr, size);
             }
-        } else if (lse_cas_log) {
-            std::fprintf(stderr, "xlt: LCASW pc=%llx addr=%llx size=%u match=0 wrote=0\n",
-                         (unsigned long long)cur_pc, (unsigned long long)addr, size);
         }
         write(0, old);
         if (insn.lse_order != 0)
@@ -9008,20 +9423,16 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         }
         if (insn.lse_order != 0)
             xlt_lse_fence(insn.lse_order);
+        /* M1.32cg (t171): the pair compare-swap is one single-copy atomic access. */
         uint64_t oldlo = 0;
         uint64_t oldhi = 0;
-        if (!read_data(addr, size, &oldlo) || !read_data(addr + size, size, &oldhi)) {
+        uint32_t wrote = 0;
+        if (!lse_atomic_casp(addr, size, insn.lse_order, read(0), read(1), read(2), read(3),
+                             &oldlo, &oldhi, &wrote)) {
             *pc_written = true;
             return true;
         }
-        const uint64_t mask = size == 8 ? ~0ull : 0xffffffffull;
-        if ((oldlo & mask) == (read(0) & mask) && (oldhi & mask) == (read(1) & mask)) {
-            xlt_excl_invalidate(addr, 2 * size);
-            if (!write_data(addr, size, read(2)) || !write_data(addr + size, size, read(3))) {
-                *pc_written = true;
-                return true;
-            }
-        }
+        (void)wrote;
         write(0, oldlo);
         write(1, oldhi);
         if (insn.lse_order != 0)

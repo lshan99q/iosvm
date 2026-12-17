@@ -2825,12 +2825,22 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
             b.CreateCall(fence, {c32(r, insn.lse_order)});
         }
-        Value *old = emitLoad(r, addr, size);
-        Value *old64 = size < 8 ? b.CreateZExt(old, i64T(r)) : old;
-        Function *f = declFn(r, "xlt_lse_op", i64T(r),
-                             {i32T(r), i32T(r), i64T(r), i64T(r)});
-        Value *nv = b.CreateCall(f, {c32(r, insn.lse_op), c32(r, size), old64, read(0)});
-        emitStore(r, addr, nv, size);
+        /* M1.32cg (t171): one host atomic replaces the emitLoad -> xlt_lse_op -> emitStore
+         * sequence, so a concurrent LSE access from another vCPU cannot be lost.  The helper
+         * delivers guest faults itself; a non-zero return exits the block to the dispatcher. */
+        AllocaInst *old_slot = ensureSlowVal(r);
+        Function *f = declFn(r, "xlt_lse_atomic_rmw", i32T(r),
+                             {i64T(r), i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r)});
+        Value *faulted = b.CreateCall(f, {addr, c32(r, size), c32(r, insn.lse_op),
+                                          c32(r, insn.lse_order), read(0), c64(r, r.cur_insn_pc),
+                                          old_slot});
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "lse.fault", r.F);
+        BasicBlock *okbb = BasicBlock::Create(r.C, "lse.ok", r.F);
+        createWeightedBr(r, b.CreateICmpNE(faulted, c32(r, 0)), faultbb, okbb, false);
+        b.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
+        b.SetInsertPoint(okbb);
+        Value *old64 = b.CreateAlignedLoad(i64T(r), old_slot, Align(8));
         if (op(2).kind == OperandKind::kReg && op(2).reg.valid() && !op(2).reg.is_zero())
             write(2, old64);
         if (insn.lse_order != 0) {
@@ -2849,17 +2859,18 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
             b.CreateCall(fence, {c32(r, insn.lse_order)});
         }
-        Value *old = emitLoad(r, addr, size);
-        Value *old64 = size < 8 ? b.CreateZExt(old, i64T(r)) : old;
-        Function *f = declFn(r, "xlt_lse_cas_match", i32T(r), {i32T(r), i64T(r), i64T(r)});
-        Value *match = b.CreateCall(f, {c32(r, size), old64, read(0)});
+        AllocaInst *old_slot = ensureSlowVal(r);
+        Function *f = declFn(r, "xlt_lse_atomic_cas", i32T(r),
+                             {i64T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), ptrT(r)});
+        Value *faulted = b.CreateCall(f, {addr, c32(r, size), c32(r, insn.lse_order), read(0),
+                                          read(1), c64(r, r.cur_insn_pc), old_slot});
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "cas.fault", r.F);
         BasicBlock *okbb = BasicBlock::Create(r.C, "cas.ok", r.F);
-        BasicBlock *donebb = BasicBlock::Create(r.C, "cas.done", r.F);
-        b.CreateCondBr(b.CreateICmpNE(match, c32(r, 0)), okbb, donebb);
+        createWeightedBr(r, b.CreateICmpNE(faulted, c32(r, 0)), faultbb, okbb, false);
+        b.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
         b.SetInsertPoint(okbb);
-        emitStore(r, addr, read(1), size);
-        b.CreateBr(donebb);
-        b.SetInsertPoint(donebb);
+        Value *old64 = b.CreateAlignedLoad(i64T(r), old_slot, Align(8));
         write(0, old64);
         if (insn.lse_order != 0) {
             Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
@@ -2877,22 +2888,24 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             Function *fence = declFn(r, "xlt_lse_fence", b.getVoidTy(), {i32T(r)});
             b.CreateCall(fence, {c32(r, insn.lse_order)});
         }
-        Value *addrhi = b.CreateAdd(addr, c64(r, size));
-        Value *oldlo = emitLoad(r, addr, size);
-        Value *oldhi = emitLoad(r, addrhi, size);
-        Value *oldlo64 = size < 8 ? b.CreateZExt(oldlo, i64T(r)) : oldlo;
-        Value *oldhi64 = size < 8 ? b.CreateZExt(oldhi, i64T(r)) : oldhi;
-        Value *mask = c64(r, size == 8 ? ~0ull : 0xffffffffull);
-        Value *eqlo = b.CreateICmpEQ(b.CreateAnd(read(0), mask), b.CreateAnd(oldlo64, mask));
-        Value *eqhi = b.CreateICmpEQ(b.CreateAnd(read(1), mask), b.CreateAnd(oldhi64, mask));
+        /* M1.32cg (t171): the pair compare-swap is a single-copy atomic 2*size access;
+         * the 16-byte case uses the host's cmpxchg16b (see lse_host_cas16). */
+        AllocaInst *old_slot = ensureSlowVal(r);
+        AllocaInst *old2_slot = ensureSlowVal2(r);
+        Function *f = declFn(r, "xlt_lse_atomic_casp", i32T(r),
+                             {i64T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              i64T(r), ptrT(r), ptrT(r)});
+        Value *faulted = b.CreateCall(f, {addr, c32(r, size), c32(r, insn.lse_order), read(0),
+                                          read(1), read(2), read(3), c64(r, r.cur_insn_pc),
+                                          old_slot, old2_slot});
+        BasicBlock *faultbb = BasicBlock::Create(r.C, "casp.fault", r.F);
         BasicBlock *okbb = BasicBlock::Create(r.C, "casp.ok", r.F);
-        BasicBlock *donebb = BasicBlock::Create(r.C, "casp.done", r.F);
-        b.CreateCondBr(b.CreateAnd(eqlo, eqhi), okbb, donebb);
+        createWeightedBr(r, b.CreateICmpNE(faulted, c32(r, 0)), faultbb, okbb, false);
+        b.SetInsertPoint(faultbb);
+        emitExit(r, c64(r, r.cur_insn_pc));
         b.SetInsertPoint(okbb);
-        emitStore(r, addr, read(2), size);
-        emitStore(r, addrhi, read(3), size);
-        b.CreateBr(donebb);
-        b.SetInsertPoint(donebb);
+        Value *oldlo64 = b.CreateAlignedLoad(i64T(r), old_slot, Align(8));
+        Value *oldhi64 = b.CreateAlignedLoad(i64T(r), old2_slot, Align(8));
         write(0, oldlo64);
         write(1, oldhi64);
         if (insn.lse_order != 0) {

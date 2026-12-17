@@ -162,6 +162,14 @@ class P2Engine
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */
     bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
     bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
+    /* M1.32cg (t171): cross-vCPU atomic LSE helpers (JIT slow path, g_engine-bound). */
+    bool lse_atomic_rmw(uint64_t address, unsigned size, unsigned op, unsigned order,
+                        uint64_t src, uint64_t pc, uint64_t *old_out);
+    bool lse_atomic_cas(uint64_t address, unsigned size, unsigned order, uint64_t cmp,
+                        uint64_t newv, uint64_t pc, uint64_t *old_out, uint32_t *wrote_out);
+    bool lse_atomic_casp(uint64_t address, unsigned size, unsigned order, uint64_t cmp_lo,
+                         uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                         uint64_t *old_lo_out, uint64_t *old_hi_out, uint32_t *wrote_out);
     bool mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc);
     bool read_phys_u32(uint64_t pa, uint32_t *word) const;
     /* M1.4a region-aware RAM access (any region, no GIC/device side effects). */
@@ -399,6 +407,13 @@ bool p2_set_irq(unsigned intid, bool level);
 bool p2_set_irq_level(bool fiq, bool level);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
+bool p2_lse_atomic_rmw(uint64_t addr, unsigned size, unsigned op, unsigned order, uint64_t src,
+                       uint64_t pc, uint64_t *old_out);
+bool p2_lse_atomic_cas(uint64_t addr, unsigned size, unsigned order, uint64_t cmp, uint64_t newv,
+                       uint64_t pc, uint64_t *old_out, uint32_t *wrote_out);
+bool p2_lse_atomic_casp(uint64_t addr, unsigned size, unsigned order, uint64_t cmp_lo,
+                        uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                        uint64_t *old_lo_out, uint64_t *old_hi_out, uint32_t *wrote_out);
 bool p2_read_phys_u32(uint64_t pa, uint32_t *word);
 /* M1.4a: resolve a guest physical range against the engine's RAM region table. */
 bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value);
