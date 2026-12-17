@@ -11,6 +11,7 @@
 #include "libxlt.h"
 #include "sampling.h"
 
+#include "crash_diag.h"
 #include "jit.h"
 #include "p2.h"
 
@@ -667,6 +668,11 @@ struct LibXlt::Impl {
         std::atomic<int> kick_pending{0};
         /* M1.5c: PSCI power state. The boot CPU is ON; the others are OFF until CPU_ON. */
         bool on = false;
+        /* M1.32bk: host line levels delivered before p2 exists.  A sink callback (GIC
+         * update) can arrive on another vCPU's thread while this vCPU has not yet run its
+         * first slice; the level must be latched here and applied when p2 is created. */
+        int pending_irq_level = 0;
+        int pending_fiq_level = 0;
     };
     std::vector<std::unique_ptr<Vcpu>> vcpus;
 
@@ -1006,6 +1012,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     }
     Impl::Vcpu &vc = *impl_->vcpus[vcpu_index];
     regs = vc.regs;
+    /* M1.32bs: default-off host crash diagnostics.  The first slice installs the handlers
+     * when XLT_CRASH_DIAG is set; the identity is per-thread and refreshed on every slice. */
+    crash_diag_install_once();
+    crash_diag_set_thread_engine(impl_->logical_vcpu_index(vcpu_index),
+                                 impl_->logical_vcpu_count());
     /* In slice mode the per-slice budget is enforced by slice_end so a slice can return
      * kSliceBudget without being reported as an engine error; the per-call hard limit only
      * applies to the top-level run(). */
@@ -1090,6 +1101,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         vc.p2->set_cpu(impl_->logical_vcpu_index(vcpu_index), impl_->logical_vcpu_count());
         impl_->apply_mpidr_affinity(vc.p2.get());
         vc.p2->set_slice_mode(slice_reason != nullptr);
+        if (vc.pending_irq_level != 0 || vc.pending_fiq_level != 0) {
+            vc.p2->set_irq_level(false, vc.pending_irq_level != 0);
+            vc.p2->set_irq_level(true, vc.pending_fiq_level != 0);
+            vc.pending_irq_level = 0;
+            vc.pending_fiq_level = 0;
+        }
     }
     impl_->p2 = vc.p2.get();
     /* M1.6: release this thread's engine binding on every exit path from the slice. */
@@ -2095,6 +2112,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t cinsns_before = impl_->chain_state->chained_insns;
             impl_->chain_state->pending_patch_edge = nullptr;
             impl_->p2->note_block_pc(pc);
+            crash_diag_note_block(pc);
             impl_->p2->clear_exit_reason();
             watch_arm_check(pc);
             const uint64_t watch_before = impl_->p2->watch_reg() >= 0 ? regs->x[impl_->p2->watch_reg()] : 0;
@@ -2383,6 +2401,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const BlockFn fn = slot.fn;
         const uint64_t insns = slot.insns;
         impl_->p2->note_block_pc(pc);
+        crash_diag_note_block(pc);
         impl_->p2->clear_exit_reason();
         if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc)) {
             uint64_t step_cap = 64ULL;
@@ -2642,6 +2661,23 @@ void LibXlt::set_irq_level(bool fiq, bool level)
      * thread: QEMU injects a line from its own (BQL) thread while the vCPU thread runs. */
     if (impl_->p2 != nullptr) {
         impl_->p2->set_irq_level(fiq, level);
+        return;
+    }
+    /* M1.32bk: QEMU's accel gives every guest vCPU its own LibXlt with one local vCPU.
+     * "Current vCPU" (impl_->p2) is only bound once a slice has run through this object;
+     * a GIC sink callback that fires before that (a vCPU whose thread has not started
+     * yet, e.g. the second AP core while vCPU0 rings the GICv2m doorbell) used to fall
+     * back to the calling thread's *current* engine -- i.e. the engine of the vCPU that
+     * IS running.  vCPU1's idle line=0 update then cleared vCPU0's ext_irq_line and the
+     * MSI was lost.  Latch the level on the single owned vCPU and target its engine. */
+    if (impl_->vcpus.size() == 1) {
+        Impl::Vcpu &vc = *impl_->vcpus[0];
+        if (fiq)
+            vc.pending_fiq_level = level ? 1 : 0;
+        else
+            vc.pending_irq_level = level ? 1 : 0;
+        if (vc.p2 != nullptr)
+            vc.p2->set_irq_level(fiq, level);
         return;
     }
     p2_set_irq_level(fiq, level);
