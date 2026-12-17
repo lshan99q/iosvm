@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -657,6 +658,11 @@ struct LibXlt::Impl {
         }
         return {host.ram, host.ram_base, host.ram_size, -1};
     }
+    /* M1.32bu: guards creation/initialisation of `jit` and the one-time publication of
+     * `ram_region_hosts`.  vCPU threads of one engine can enter run_impl() together; without
+     * this lock both could create the Jit and call Jit::init() concurrently (double init of
+     * the same LLJIT).  Lock order: jit_init_mu -> Jit's internal mutex; never the reverse. */
+    std::mutex jit_init_mu;
     std::vector<void *> ram_region_hosts;
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
@@ -954,6 +960,7 @@ LibXlt::~LibXlt()
 
 bool LibXlt::init(std::string *error)
 {
+    std::lock_guard<std::mutex> init_lk(impl_->jit_init_mu);
     if (impl_->jit == nullptr) {
         impl_->jit = std::make_unique<Jit>();
     }
@@ -980,13 +987,17 @@ bool LibXlt::init(std::string *error)
 BlockFn LibXlt::get(uint64_t pc, uint64_t *instruction_count, std::string *error)
 {
     Impl::RamMap map = impl_->ram_map_for(pc);
-    /* CLI / single-RAM embedders never call set_ram_region_table(); translated code still
-     * reads the region table through xlt_sym_ram_regions, so publish a one-entry fallback
-     * instead of letting the generated code load from a null table. */
-    if (impl_->ram_region_hosts.empty() && map.host != nullptr) {
-        impl_->ram_region_hosts.push_back(map.host);
-        impl_->jit->set_ram_region_table(impl_->ram_region_hosts.data(), 1);
-        map.index = 0;
+    {
+        /* M1.32bu: serialise the one-time fallback publication against a concurrent init(). */
+        std::lock_guard<std::mutex> init_lk(impl_->jit_init_mu);
+        /* CLI / single-RAM embedders never call set_ram_region_table(); translated code still
+         * reads the region table through xlt_sym_ram_regions, so publish a one-entry fallback
+         * instead of letting the generated code load from a null table. */
+        if (impl_->ram_region_hosts.empty() && map.host != nullptr) {
+            impl_->ram_region_hosts.push_back(map.host);
+            impl_->jit->set_ram_region_table(impl_->ram_region_hosts.data(), 1);
+            map.index = 0;
+        }
     }
     return impl_->jit->get(pc, map.host, map.base, map.size, instruction_count, error,
                            TranslateOptions{}, map.index);
@@ -1028,17 +1039,22 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     if (impl_->p2 != nullptr) {
         impl_->p2->make_current();
     }
-    if (impl_->jit == nullptr) {
-        impl_->jit = std::make_unique<Jit>();
-    }
-    if (!impl_->jit_ready) {
-        /* Jit::init() rebuilds both LLJIT instances and their ThreadSafeContext, which would
-         * orphan every module already registered in the code cache; in slice mode a vCPU
-         * re-enters run_impl thousands of times, so initialise exactly once. */
-        if (!impl_->jit->init(error)) {
-            return -1;
+    {
+        /* M1.32bu: the first slice of two vCPU threads can race here.  Serialise creation and
+         * init; the rest of the slice (Jit::get / P2) is guarded per component. */
+        std::lock_guard<std::mutex> init_lk(impl_->jit_init_mu);
+        if (impl_->jit == nullptr) {
+            impl_->jit = std::make_unique<Jit>();
         }
-        impl_->jit_ready = true;
+        if (!impl_->jit_ready) {
+            /* Jit::init() rebuilds both LLJIT instances and their ThreadSafeContext, which would
+             * orphan every module already registered in the code cache; in slice mode a vCPU
+             * re-enters run_impl thousands of times, so initialise exactly once. */
+            if (!impl_->jit->init(error)) {
+                return -1;
+            }
+            impl_->jit_ready = true;
+        }
     }
     sampling_init();
     const bool top_level = !impl_->run_started;

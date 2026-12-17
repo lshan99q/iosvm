@@ -98,7 +98,23 @@ OptimizationLevel optimizationLevel()
 
 } // namespace
 
+/* M1.32bu: one Jit (and with it one LLVMContext, LLJIT, two TargetMachines and their
+ * SimpleCompilers) belongs to a single LibXlt / engine and is shared by all of that
+ * engine's vCPUs.  The QEMU accelerator runs each vCPU on its own host thread and holds
+ * only a per-vCPU engine lock around xlt_engine_run_vcpu(), so two vCPUs of the same
+ * engine can reach Jit::get() at the same time.  LLVM's context, the ORC LLJIT object
+ * layer, the TargetMachine and the analysis managers are not thread-safe, and the
+ * timing/digest/symbol maps below are plain containers: concurrent get() calls raced and
+ * produced the t150a/b/c SIGSEGV (EVT::isExtendedVector with a null LLVMTy -> LLVM
+ * unreachable/segfault, non-deterministic 2/3).  Every public Jit entry point therefore
+ * takes the per-Jit mutex `mu`; the lock is never recursive (no Jit entry point calls
+ * another public Jit entry point), and it is leaf-most in the lock order: it is taken
+ * after the accelerator's per-vCPU engine lock and never wraps back to it (callbacks
+ * into p2 look up the thread-local engine, and those touch only that vCPU's P2Engine).
+ * A cache hit still goes through LLJIT::lookup / the digest + symbol maps, so it is
+ * serialized as well; the critical section is a hash lookup + an ORC lookup, no compile. */
 struct Jit::Impl {
+    mutable std::mutex mu;
     struct EpochTracker {
         ResourceTrackerSP rt;
         uint64_t modules = 0;
@@ -130,6 +146,7 @@ Jit::~Jit() = default;
 
 bool Jit::init(std::string *error)
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     /* Called from every engine's init, and engines are created on their own vCPU threads
      * concurrently (AP and SEP come up in parallel), so a plain bool check raced and the
      * second thread called ParseCommandLineOptions again -- LLVM then aborts with
@@ -348,6 +365,7 @@ bool Jit::init(std::string *error)
 
 void Jit::set_ram_region_table(void *const *table, size_t count)
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->ram_region_table = table;
     impl_->ram_region_count = count;
 }
@@ -356,6 +374,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                  uint64_t *instruction_count, std::string *error,
                  const TranslateOptions &opts_in, int ram_region_index)
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     TranslateOptions t_opts = opts_in;
     if (ram_region_index >= 0) {
         t_opts.ram_region_index = ram_region_index;
@@ -770,6 +789,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
 uint64_t Jit::reclaim_before(uint64_t min_live_epoch)
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     uint64_t freed = 0;
     for (auto it = impl_->epoch_trackers.begin(); it != impl_->epoch_trackers.end();) {
         if (it->first < min_live_epoch) {
@@ -798,41 +818,49 @@ uint64_t Jit::reclaim_before(uint64_t min_live_epoch)
 
 void Jit::invalidate_page_digests()
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->page_digests.clear();
 }
 
 void Jit::flush_disk_cache()
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->disk_cache.flush();
 }
 
 uint64_t Jit::disk_cache_hits() const
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->disk_cache.hits();
 }
 
 uint64_t Jit::disk_cache_writes() const
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->disk_cache.writes();
 }
 
 uint64_t Jit::live_modules() const
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->live_module_count;
 }
 
 uint64_t Jit::reclaimed_modules() const
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->reclaimed_module_count;
 }
 
 uint64_t Jit::reclaimed_epochs() const
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->reclaimed_epoch_count;
 }
 
-const Jit::Timing &Jit::timing() const
+Jit::Timing Jit::timing() const
 {
+    std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->timing;
 }
 

@@ -17,7 +17,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace xlt
 {
@@ -131,7 +133,21 @@ bool write_all(int fd, const void *buf, size_t len)
     return true;
 }
 
-/* Global registry of live DiskCodeCache instances so QEMU's direct exit() still flushes. */
+/* Global registry of live DiskCodeCache instances so QEMU's direct exit() still flushes.
+ *
+ * M1.32bu: a QEMU process runs one xlt engine per vCPU, each with its own Jit and therefore
+ * its own DiskCodeCache.  The engines are created and destroyed on different host threads
+ * concurrently (PSCI CPU_ON, machine teardown), so the registry itself is shared mutable
+ * state: push_back/erase without a lock corrupted the vector (and g_atexit_hooked raced).
+ * Guard the registry with its own small mutex; it is leaf-most and never nests with the
+ * Jit mutex (a Jit's DiskCodeCache is constructed before the Jit takes any lock and
+ * destroyed after). */
+std::mutex &live_caches_mu()
+{
+    static std::mutex m;
+    return m;
+}
+
 std::vector<DiskCodeCache *> &live_caches()
 {
     static std::vector<DiskCodeCache *> v;
@@ -142,7 +158,12 @@ bool g_atexit_hooked = false;
 
 void flush_all_live_caches()
 {
-    for (DiskCodeCache *c : live_caches()) {
+    std::vector<DiskCodeCache *> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(live_caches_mu());
+        snapshot = live_caches();
+    }
+    for (DiskCodeCache *c : snapshot) {
         if (c != nullptr)
             c->flush();
     }
@@ -504,18 +525,26 @@ struct DiskCodeCache::Impl {
 
 DiskCodeCache::DiskCodeCache() : impl_(new Impl())
 {
-    live_caches().push_back(this);
-    if (!g_atexit_hooked) {
-        g_atexit_hooked = true;
-        std::atexit(flush_all_live_caches);
+    bool hook = false;
+    {
+        std::lock_guard<std::mutex> lk(live_caches_mu());
+        live_caches().push_back(this);
+        hook = !g_atexit_hooked;
+        if (hook)
+            g_atexit_hooked = true;
     }
+    if (hook)
+        std::atexit(flush_all_live_caches);
 }
 
 DiskCodeCache::~DiskCodeCache()
 {
     close();
-    auto &v = live_caches();
-    v.erase(std::remove(v.begin(), v.end(), this), v.end());
+    {
+        std::lock_guard<std::mutex> lk(live_caches_mu());
+        auto &v = live_caches();
+        v.erase(std::remove(v.begin(), v.end(), this), v.end());
+    }
     delete impl_;
 }
 
