@@ -6,6 +6,11 @@
  * the guest arms CNTV_TVAL/CNTV_CTL with a 100 us period, unmasks IRQ, and runs
  * "wfi" in a loop.  Every wake-up must enter VBAR_EL1+0x280 with ICC_IAR1_EL1 == 27
  * (PPI 27), the handler re-arms TVAL and counts; the guest then prints the count.
+ * The printed count can exceed 512 by one or two entries: if the host takes longer
+ * than 100 us between "msr cntv_ctl_el0" and the first "wfi" (a cold engine
+ * dispatch does), the timer is already expired when IRQ is unmasked, so the
+ * handler runs at ELR=0x1000c0 before the loop starts.  Those extra entries are
+ * legal interrupts, not lost wake-ups; run-wfi-stress.sh accepts 512..520.
  *
  * Why this is the t149/t153 race test: QEMU's timer asserts the GIC line while the
  * xlt vCPU thread has released the BQL.  The accelerator's sink latches level=1 and

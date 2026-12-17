@@ -8,6 +8,14 @@
 # be counted; the payload prints the count and bad-INTID count and powers off.
 # This is the stress target for the accelerator's park path (see wfi-stress.S).
 #
+# The count is the number of PPI-27 handler entries, not the loop count: the timer
+# can already have expired when the interrupt is unmasked (CNTV_CTL enable sees
+# ISTATUS=1), and a cold engine dispatch can take longer than the 100 us period, so
+# one or two handler entries may land before the loop's first "wfi".  The loop runs
+# exactly 512 "wfi" and each wake-up is one more entry, so a healthy run has
+# count >= 512; TCG observes exactly 512, xlt 514 on a cold boot.  A tiny upper
+# bound still catches an interrupt storm, and bad must be zero.
+#
 #   QEMU=/path/to/qemu-system-aarch64 ./run-wfi-stress.sh xlt
 #   ./run-wfi-stress.sh tcg          # same payload on TCG, for parity
 #
@@ -51,12 +59,21 @@ if [ $rc -ne 0 ]; then
     echo "run-wfi-stress.sh: $accel exited $rc (timeout ${timeout_s}s)" >&2
     exit 1
 fi
-if ! tr -d '\r' < "$log" | grep -q '^XLT-WFI-STRESS count=0x0000000000000200 bad=0x0000000000000000$'; then
-    echo "run-wfi-stress.sh: $accel did not complete 512 WFI wake-ups (expected count=0x200 bad=0)" >&2
+line=$(tr -d '\r' < "$log" | grep '^XLT-WFI-STRESS count=0x' | tail -1 || true)
+if [ -z "$line" ]; then
+    echo "run-wfi-stress.sh: $accel printed no XLT-WFI-STRESS count line" >&2
+    exit 1
+fi
+count_hex=${line#*count=0x}; count_hex=${count_hex%% *}
+bad_hex=${line##*bad=0x}
+count=$((16#$count_hex))
+bad=$((16#$bad_hex))
+if [ "$bad" -ne 0 ] || [ "$count" -lt 512 ] || [ "$count" -gt 520 ]; then
+    echo "run-wfi-stress.sh: $accel bad wake-up count (count=$count bad=$bad; need 512<=count<=520, bad=0)" >&2
     exit 1
 fi
 if ! tr -d '\r' < "$log" | grep -q '^XLT-WFI-STRESS-OK$'; then
     echo "run-wfi-stress.sh: $accel missing XLT-WFI-STRESS-OK" >&2
     exit 1
 fi
-echo "run-wfi-stress.sh: $accel completed 512 PPI-27 WFI wake-ups and powered off (exit 0)"
+echo "run-wfi-stress.sh: $accel completed 512 WFI wake-ups ($count PPI-27 entries, bad=0) and powered off (exit 0)"
