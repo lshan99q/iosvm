@@ -446,6 +446,29 @@ void test_cas()
              0xdeadbeefdeadbeefULL, true);
 }
 
+void test_extra()
+{
+    const uint64_t n = kIters;
+    /* acquire-only and release-only forms (the rest of the cases use acq_rel). */
+    run_case("ldadd.x acq", rmw_prog(8, 0, 1), 0, 0, 1, 1, 2 * n, 0, false);
+    run_case("ldadd.x rel", rmw_prog(8, 0, 2), 0, 0, 1, 1, 2 * n, 0, false);
+    /* SWP: both threads swap the same value in, so the final word is the source value. */
+    run_case("swp.x", rmw_prog(8, 8, 3), 0x1122334455667788ULL, 0, 0xfeedfacecafebeefULL,
+             0xfeedfacecafebeefULL, 0xfeedfacecafebeefULL, 0, false);
+    /* LDUMIN / LDSMAX: both threads converge on the source, so the count is exact. */
+    run_case("umin.x", rmw_prog(8, 7, 3), 0xffffffffffffffffULL, 0, 0x30, 0x30, 0x30, 0, false);
+    run_case("smax.x", rmw_prog(8, 4, 3), 0, 0, 0x30, 0x30, 0x30, 0, false);
+    /* 4-byte LDSET / LDCLR / LDEOR: the upper word of the qword is never touched. */
+    run_case("ldset.w", rmw_prog(4, 3, 3), 0, 0, 0xaaaaaaaaULL, 0x55555555ULL, 0xffffffffULL, 0,
+             false);
+    run_case("ldclr.w", rmw_prog(4, 1, 3), 0xffffffffffffffffULL, 0, 0xaaaaaaaaULL, 0x55555555ULL,
+             0xffffffff00000000ULL, 0, false);
+    /* LDEOR.W with even per-thread counts: each source XORs an even number of times, so the
+     * word returns to its initial value (the same identity as the 64-bit LDEOR.X case). */
+    run_case("ldeor.w", rmw_prog(4, 2, 3), 0xffffffffULL, 0, 0xaaaaaaaaULL, 0x55555555ULL,
+             0xffffffffULL, 0, false);
+}
+
 } // namespace
 
 int main()
@@ -459,6 +482,7 @@ int main()
 
     test_rmw_words();
     test_cas();
+    test_extra();
 
     unsetenv("XLT_JIT_THRESHOLD");
     std::free(g_ram);
