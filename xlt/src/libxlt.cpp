@@ -1649,12 +1649,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 continue;
             }
             if (slice_reason != nullptr && impl_->p2->take_wfi_yield()) {
-                /* WFI: the vCPU is idle, so re-execute the wait on the next slice.  Resume at
-                 * the wait instruction itself (TCG re-executes only the WFI), not at the block
-                 * start: replaying the whole block would re-run its loads/stores and vpiop
-                 * polls, which is exactly the SEP-ROM livelock this work fixes. */
+                /* WFI: the vCPU is idle and returns to the host.  When a wake event arrives the
+                 * wait is complete (KVM "Complete WFI/WFE instructions", TCG trans_WFI advances
+                 * PC before parking), so resume at WFI+4: an interrupt taken at the wake boundary
+                 * records ELR = WFI+4 and the handler's ERET continues after the wait instead of
+                 * re-entering WFI forever (M1.32bv, t153 wfi-stress).  Resume at the wait+4, not
+                 * at the block start: replaying the whole block would re-run its loads/stores and
+                 * vpiop polls, which is exactly the SEP-ROM livelock the M1.15 work fixed. */
                 const uint64_t wait_pc = impl_->p2->wfi_resume_pc();
-                regs->pc = wait_pc != 0 ? wait_pc : pc;
+                regs->pc = wait_pc != 0 ? wait_pc + 4 : pc;
                 *slice_reason = kSliceWfi;
                 break;
             }
