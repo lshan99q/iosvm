@@ -328,6 +328,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_ld_struct", &xlt_vec_ld_struct);
         add_symbol("xlt_vec_st_struct", &xlt_vec_st_struct);
         add_symbol("xlt_fp_fmov_imm", &xlt_fp_fmov_imm);
+        add_symbol("xlt_fp_fma", &xlt_fp_fma);
         add_symbol("xlt_hvc", &xlt_hvc);
         add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
         add_symbol("xlt_lse_align_fault", &xlt_lse_align_fault);
