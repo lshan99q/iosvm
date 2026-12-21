@@ -170,6 +170,42 @@ int main()
         }
     }
 
+    {
+        /* XLT_BAD_FAULT_LOG: silent on normal L3 demand paging / COW writes,
+         * deduplicated output on abnormal EL0 faults (align, low VA, non-canonical). */
+        xlt::HostOps host{};
+        xlt::CpuRegs regs{};
+        xlt::P2Engine engine(&host, &regs);
+
+        unsetenv("XLT_BAD_FAULT_LOG");
+        const std::string off_out = capture_stderr([&]() {
+            engine.record_sync_fault(0x24u, 0x21u, 0x180001000ULL, 0x180002003ULL, true);
+        });
+        check(count_substr(off_out, "BAD-FAULT") == 0,
+              "XLT_BAD_FAULT_LOG default off emits nothing");
+
+        setenv("XLT_BAD_FAULT_LOG", "1", 1);
+        const std::string on_out = capture_stderr([&]() {
+            /* Normal L3 demand paging (fsc=7) and COW write (fsc=0xf, w=1): suppressed */
+            engine.record_sync_fault(0x24u, 0x07u, 0x180001000ULL, 0x16fd00000ULL, true);
+            engine.record_sync_fault(0x24u, 0x4fu, 0x180001004ULL, 0x16fd00000ULL, true);
+            /* Alignment fault (fsc=0x21), repeated twice -> logged once */
+            engine.record_sync_fault(0x24u, 0x21u, 0x180001010ULL, 0x16fd00003ULL, true);
+            engine.record_sync_fault(0x24u, 0x21u, 0x180001010ULL, 0x16fd00007ULL, true);
+            /* Non-canonical / PAC failure VA -> logged once */
+            engine.record_sync_fault(0x24u, 0x04u, 0x180001020ULL, 0x0040000180000000ULL, true);
+            /* Low-4GiB NULL deref -> logged once */
+            engine.record_sync_fault(0x24u, 0x07u, 0x180001030ULL, 0x18ULL, true);
+        });
+        check(count_substr(on_out, "xlt: BAD-FAULT ") == 3,
+              "XLT_BAD_FAULT_LOG emits 3 deduplicated entries for align/pac/low_va only");
+        check(count_substr(on_out, "reason=data_align") == 1 &&
+                  count_substr(on_out, "reason=non_canonical_or_pac") == 1 &&
+                  count_substr(on_out, "reason=low_va") == 1,
+              "XLT_BAD_FAULT_LOG tags align, non_canonical_or_pac, and low_va reasons");
+        unsetenv("XLT_BAD_FAULT_LOG");
+    }
+
     if (failures != 0) {
         std::fprintf(stdout, "p2_fault_log_test: %d/%d checks failed\n", failures, checks);
         return 1;

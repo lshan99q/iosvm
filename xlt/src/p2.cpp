@@ -1326,6 +1326,8 @@ struct P2Engine::Impl {
     unsigned exc_prints = 0;
     std::unordered_set<uint64_t> undef_diag_seen;
     bool undef_diag_suppressed = false;
+    std::unordered_set<uint64_t> bad_fault_seen;
+    bool bad_fault_suppressed = false;
     /* XLT_DUMP_AT_PC=<pc> XLT_DUMP_VA=<va>[,<va>...] XLT_DUMP_LEN=<n>: when execution
      * reaches <pc> (a kernelcache link address or a full vm address), dump the first <n>
      * (default 16) bytes of each <va> to stderr as `XLTD vcpu=.. pc=.. va=.. bytes=..`.
@@ -4205,6 +4207,7 @@ struct P2Engine::Impl {
          * (commit_pending_fault) already does this, and the interpreter path had been missing
          * it, leaving a reservation armed across an exception. */
         excl.clear();
+        log_bad_fault_diag(ec, iss, trap_pc, fault_addr);
         if (exc_trace_enabled()) {
             const bool gl = current_guarded();
             const uint64_t vec = gl ? gxf_regs[kVregVbarGl11] : vbar;
@@ -6479,9 +6482,90 @@ struct P2Engine::Impl {
         std::fflush(stderr);
     }
 
+    /* XLT_BAD_FAULT_LOG=1: deduplicated, low-noise diagnostic for abnormal EL0 faults
+     * that typically terminate guest processes with SIGBUS/SIGSEGV (alignment faults,
+     * NULL/low-4GiB derefs, non-canonical/PAC-corrupted VAs, L0/L1 unmapped translation
+     * faults, read-permission guard-page faults, and NX instruction-permission faults),
+     * skipping normal L2/L3 demand paging and COW write faults. */
+    void log_bad_fault_diag(uint32_t ec, uint32_t iss, uint64_t trap_pc, uint64_t fault_addr)
+    {
+        if (!env_flag_enabled(std::getenv("XLT_BAD_FAULT_LOG")))
+            return;
+        const uint32_t fsc = iss & 0x3fu;
+        const bool is_write = (iss & 0x40u) != 0;
+        bool bad = false;
+        const char *reason = nullptr;
+        if (ec == 0x22u || ec == 0x26u) {
+            bad = true;
+            reason = ec == 0x22u ? "pc_align" : "sp_align";
+        } else if (ec == 0x24u || ec == 0x20u) {
+            if (fsc == 0x21u) {
+                bad = true;
+                reason = "data_align";
+            } else if (fault_addr < 0x100000000ULL) {
+                bad = true;
+                reason = "low_va";
+            } else if ((fault_addr >> 47) != 0) {
+                bad = true;
+                reason = "non_canonical_or_pac";
+            } else if (fsc == 0x04u || fsc == 0x05u) {
+                bad = true;
+                reason = "l0_l1_unmapped";
+            } else if (ec == 0x20u && fsc >= 0x0cu && fsc <= 0x0fu) {
+                bad = true;
+                reason = "nx_perm";
+            } else if (ec == 0x24u && !is_write && fsc >= 0x0cu && fsc <= 0x0fu) {
+                bad = true;
+                reason = "read_perm_guard";
+            }
+        }
+        if (!bad)
+            return;
+        const uint64_t key =
+            (static_cast<uint64_t>(ec & 0x3fu) << 56) | (static_cast<uint64_t>(fsc) << 48) |
+            (trap_pc & 0x0000ffffffffffffULL);
+        if (bad_fault_seen.count(key) != 0)
+            return;
+        constexpr size_t kBadFaultMax = 256u;
+        if (bad_fault_seen.size() >= kBadFaultMax) {
+            if (!bad_fault_suppressed) {
+                bad_fault_suppressed = true;
+                std::fprintf(stderr, "xlt: BAD-FAULT cpu=%u suppressed after %zu unique entries\n",
+                             cpu_index, kBadFaultMax);
+                std::fflush(stderr);
+            }
+            return;
+        }
+        bad_fault_seen.insert(key);
+        uint32_t insn = 0;
+        uint64_t ipa = 0;
+        uint32_t ir = 0;
+        uint8_t raw[4] = {};
+        if (translate(trap_pc, false, false, &ipa, &ir, 0, nullptr, false) &&
+            read_phys(ipa, 4, raw) == 4) {
+            for (unsigned i = 0; i < 4; ++i)
+                insn |= static_cast<uint32_t>(raw[i]) << (8 * i);
+        }
+        std::fprintf(stderr,
+                     "xlt: BAD-FAULT reason=%s cpu=%u ec=%02x iss=%02x fsc=%02x w=%u "
+                     "pc=%016llx far=%016llx insn=%08x lr=%016llx sp=%016llx "
+                     "x0=%016llx x1=%016llx pte_far=%016llx ttbr0=%016llx (#%zu)\n",
+                     reason, cpu_index, ec, iss, fsc, is_write ? 1u : 0u,
+                     static_cast<unsigned long long>(trap_pc),
+                     static_cast<unsigned long long>(fault_addr), insn,
+                     static_cast<unsigned long long>(regs != nullptr ? regs->x[30] : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->sp : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->x[0] : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->x[1] : 0ULL),
+                     static_cast<unsigned long long>(diag_pte(fault_addr)),
+                     static_cast<unsigned long long>(ttbr0), bad_fault_seen.size());
+        std::fflush(stderr);
+    }
+
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr_pc, uint64_t fault_addr,
                            bool set_far_flag)
     {
+        log_bad_fault_diag(ec, iss, elr_pc, fault_addr);
         const bool log_fault = env_flag_enabled(std::getenv("XLT_FAULT_LOG"));
         const bool log_diag = log_fault || env_flag_enabled(std::getenv("XLT_FAULT_DIAG"));
         if (log_fault) {
