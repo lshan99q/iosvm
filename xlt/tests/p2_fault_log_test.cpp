@@ -133,6 +133,42 @@ int main()
     unsetenv("XLT_FAULT_LOG");
     unsetenv("XLT_FAULT_DIAG");
     unsetenv("XLT_FAULT_DIAG_MAX");
+    unsetenv("XLT_UNDEF_LOG");
+
+    {
+        /* XLT_UNDEF_LOG default off vs deduplicated logging when enabled. */
+        uint8_t ram[4096] = {};
+        /* 0x00000000 = UDF #0; repeat twice at 0x40000000 and 0x40000004. */
+        xlt::HostOps host{};
+        host.ram = ram;
+        host.ram_base = 0x40000000ULL;
+        host.ram_size = sizeof(ram);
+        host.sysreg_trap = [](void *, uint32_t, int, uint64_t, int) -> int { return 1; };
+
+        {
+            xlt::CpuRegs regs{};
+            xlt::P2Engine engine(&host, &regs);
+            const std::string out = capture_stderr([&]() {
+                (void)engine.sysreg_trap_check(0xc000u, 0, 0x40000000ULL);
+            });
+            check(count_substr(out, "UNDEF-DIAG") == 0,
+                  "XLT_UNDEF_LOG default off emits no UNDEF-DIAG");
+        }
+
+        {
+            setenv("XLT_UNDEF_LOG", "1", 1);
+            xlt::CpuRegs regs{};
+            xlt::P2Engine engine(&host, &regs);
+            const std::string out = capture_stderr([&]() {
+                (void)engine.sysreg_trap_check(0xc000u, 0, 0x40000000ULL);
+                (void)engine.sysreg_trap_check(0xc000u, 0, 0x40000004ULL);
+                (void)engine.sysreg_trap_check(0xc001u, 1, 0x40000008ULL);
+            });
+            check(count_substr(out, "xlt: UNDEF-DIAG kind=sysreg_trap") == 2,
+                  "XLT_UNDEF_LOG=1 deduplicates identical (el, extra, code) entries");
+            unsetenv("XLT_UNDEF_LOG");
+        }
+    }
 
     if (failures != 0) {
         std::fprintf(stdout, "p2_fault_log_test: %d/%d checks failed\n", failures, checks);

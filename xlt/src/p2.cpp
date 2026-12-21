@@ -1324,6 +1324,8 @@ struct P2Engine::Impl {
     uint64_t block_pc_hint = 0;
     std::atomic<uint64_t> epoch{0};
     unsigned exc_prints = 0;
+    std::unordered_set<uint64_t> undef_diag_seen;
+    bool undef_diag_suppressed = false;
     /* XLT_DUMP_AT_PC=<pc> XLT_DUMP_VA=<va>[,<va>...] XLT_DUMP_LEN=<n>: when execution
      * reaches <pc> (a kernelcache link address or a full vm address), dump the first <n>
      * (default 16) bytes of each <va> to stderr as `XLTD vcpu=.. pc=.. va=.. bytes=..`.
@@ -4532,6 +4534,7 @@ struct P2Engine::Impl {
 
     void deliver_illegal_state(uint64_t pc)
     {
+        log_undef_diag("illegal_state", pc, pstate, 0x0eu);
         take_exception(0x0e, 0, pc, 0, false);
     }
 
@@ -5456,6 +5459,7 @@ struct P2Engine::Impl {
         if (host->sysreg_trap(host->opaque, reg, is_write, pc, current_el()) == 0)
             return false;
         /* Same shape as TCG's cp_access_check_el(): ELR=pc, IL=1, and no access performed. */
+        log_undef_diag("sysreg_trap", pc, reg, static_cast<uint32_t>(is_write ? 1u : 0u));
         take_exception(0x00, 0, pc, 0, false);
         return true;
     }
@@ -6294,6 +6298,7 @@ struct P2Engine::Impl {
                     if (exc_trace())
                         std::fprintf(stderr, "xlt: UNDEFINED pc=%llx insn=%08x el=%u\n",
                                      (unsigned long long)cur_pc, insn.raw, current_el());
+                    log_undef_diag("decode_step", cur_pc, insn.raw, 0u);
                     take_exception(0x00, 0, cur_pc, 0, false);
                     count++;
                     at_block_start = true;
@@ -6428,6 +6433,40 @@ struct P2Engine::Impl {
     static bool env_flag_enabled(const char *val)
     {
         return val != nullptr && val[0] != '\0' && std::strcmp(val, "0") != 0;
+    }
+
+    /* XLT_UNDEF_LOG=1: deduplicated, bounded diagnostic for every architectural UNDEF
+     * (EC=0x00) / illegal-state (EC=0x0e) injection so missing ARMv8.2+ encodings that
+     * Capstone falls through to undefined_encoding (turning into guest SIGILL) are visible
+     * immediately without enabling noisy XLT_EXC_TRACE. */
+    void log_undef_diag(const char *kind, uint64_t trap_pc, uint32_t code, uint32_t extra)
+    {
+        if (!env_flag_enabled(std::getenv("XLT_UNDEF_LOG")))
+            return;
+        const uint64_t key = (static_cast<uint64_t>(current_el()) << 48) |
+                             (static_cast<uint64_t>(extra & 0xffffu) << 32) |
+                             static_cast<uint64_t>(code);
+        if (undef_diag_seen.count(key) != 0)
+            return;
+        constexpr size_t kUndefDiagMax = 256u;
+        if (undef_diag_seen.size() >= kUndefDiagMax) {
+            if (!undef_diag_suppressed) {
+                undef_diag_suppressed = true;
+                std::fprintf(stderr, "xlt: UNDEF-DIAG cpu=%u suppressed after %zu unique entries\n",
+                             cpu_index, kUndefDiagMax);
+                std::fflush(stderr);
+            }
+            return;
+        }
+        undef_diag_seen.insert(key);
+        std::fprintf(stderr,
+                     "xlt: UNDEF-DIAG kind=%s cpu=%u el=%u pc=%016llx insn=%08x extra=%x "
+                     "lr=%016llx sp=%016llx ttbr0=%016llx (#%zu)\n",
+                     kind, cpu_index, current_el(), static_cast<unsigned long long>(trap_pc), code,
+                     extra, static_cast<unsigned long long>(regs != nullptr ? regs->x[30] : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->sp : 0ULL),
+                     static_cast<unsigned long long>(ttbr0), undef_diag_seen.size());
+        std::fflush(stderr);
     }
 
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr_pc, uint64_t fault_addr,
@@ -7069,6 +7108,7 @@ struct P2Engine::Impl {
                 if (exc_trace())
                     std::fprintf(stderr, "xlt: UNDEFINED pc=%llx insn=%08x el=%u\n",
                                  (unsigned long long)cur_pc, insn.raw, current_el());
+                log_undef_diag("decode_p2", cur_pc, insn.raw, 0u);
                 take_exception(0x00, 0, cur_pc, 0, false);
                 return 0;
             }
@@ -11105,6 +11145,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             if (exc_trace())
                 std::fprintf(stderr, "xlt: UNDEFINED genter tag=%u pc=%016llx el=%u\n", tag,
                              (unsigned long long)insn.pc, current_el());
+            log_undef_diag("genter", insn.pc, insn.raw, tag);
             take_exception(0x00, 0, insn.pc, 0, false);
         }
         *pc_written = true;
@@ -11115,6 +11156,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             if (exc_trace())
                 std::fprintf(stderr, "xlt: UNDEFINED gexit pc=%016llx el=%u\n",
                              (unsigned long long)insn.pc, current_el());
+            log_undef_diag("gexit", insn.pc, insn.raw, 0u);
             take_exception(0x00, 0, insn.pc, 0, false);
         }
         *pc_written = true;

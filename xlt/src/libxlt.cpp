@@ -1872,7 +1872,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     if (n >= 256ULL)
                         return static_cast<uint64_t>(n);
                 }
-                return static_cast<uint64_t>(1u << 17);
+                return static_cast<uint64_t>(1u << 19);
             }();
             if (l2.size() >= max_live_modules || impl_->jit->live_modules() >= max_live_modules) {
                 /* Safety valve for both M1.22b extra keys and orphan-evicted ORC modules:
