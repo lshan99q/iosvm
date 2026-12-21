@@ -41,63 +41,235 @@ uint64_t float_to_bits(float value)
     return low;
 }
 
+/* Precision selector passed via the legacy `is_double` uint32_t argument:
+ * 0 = single (32-bit S), 1 = double (64-bit D), 2 = half (16-bit H, FEAT_FP16). */
+double half_to_double(uint16_t h)
+{
+    const uint64_t sign = static_cast<uint64_t>(h >> 15) << 63;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t frac = h & 0x3ffu;
+    if (exp == 0) {
+        if (frac == 0)
+            return bits_to_double(sign);
+        const double v = std::ldexp(static_cast<double>(frac), -24);
+        return sign ? -v : v;
+    }
+    if (exp == 0x1fu) {
+        if (frac == 0)
+            return bits_to_double(sign | 0x7ff0000000000000ull);
+        return bits_to_double(sign | 0x7ff8000000000000ull | (static_cast<uint64_t>(frac) << 42));
+    }
+    const uint64_t exp_d = static_cast<uint64_t>(exp + (1023u - 15u)) << 52;
+    const uint64_t frac_d = static_cast<uint64_t>(frac) << 42;
+    return bits_to_double(sign | exp_d | frac_d);
+}
+
+uint16_t double_to_half(double value, uint32_t fpcr)
+{
+    const uint64_t bits = double_to_bits(value);
+    const uint16_t sign = static_cast<uint16_t>((bits >> 63) << 15);
+    const uint32_t exp = static_cast<uint32_t>((bits >> 52) & 0x7ffu);
+    const uint64_t frac = bits & ((1ull << 52) - 1ull);
+    const uint32_t rmode = (fpcr >> 22) & 3u; /* 0=RN, 1=RP, 2=RM, 3=RZ */
+    const bool neg = sign != 0;
+    const bool fz16 = (fpcr & (1u << 19)) != 0;
+
+    if (exp == 0x7ffu) {
+        if (frac == 0)
+            return static_cast<uint16_t>(sign | 0x7c00u);
+        if ((fpcr & (1u << 25)) != 0)
+            return 0x7e00u;
+        return static_cast<uint16_t>(sign | 0x7e00u | static_cast<uint16_t>((frac >> 42) & 0x3ffu));
+    }
+    if (exp == 0 && frac == 0)
+        return sign;
+
+    const int e = (exp == 0) ? -1022 : (static_cast<int>(exp) - 1023);
+    const uint64_t sig = (exp == 0) ? frac : ((1ull << 52) | frac);
+
+    if (e > 15) {
+        const bool to_inf = (rmode == 0) || (rmode == 1 && !neg) || (rmode == 2 && neg);
+        return static_cast<uint16_t>(sign | (to_inf ? 0x7c00u : 0x7bffu));
+    }
+    if (e >= -14) {
+        uint32_t hexp = static_cast<uint32_t>(e + 15);
+        uint32_t hfrac = static_cast<uint32_t>(sig >> 42); /* 11-bit with implicit 1 */
+        const uint64_t rem = sig & ((1ull << 42) - 1ull);
+        const uint64_t half_bit = 1ull << 41;
+        bool round_up = false;
+        if (rmode == 0)
+            round_up = (rem > half_bit) || (rem == half_bit && (hfrac & 1u) != 0);
+        else if (rmode == 1)
+            round_up = !neg && rem != 0;
+        else if (rmode == 2)
+            round_up = neg && rem != 0;
+        if (round_up) {
+            hfrac++;
+            if (hfrac == (1u << 11)) {
+                hfrac = 0;
+                hexp++;
+                if (hexp >= 31u)
+                    return static_cast<uint16_t>(sign | 0x7c00u);
+            }
+        }
+        return static_cast<uint16_t>(sign | (hexp << 10) | (hfrac & 0x3ffu));
+    }
+
+    /* Subnormal / underflow range (e < -14). */
+    if (fz16)
+        return sign;
+    const int rshift = 42 + (-14 - e);
+    uint32_t hfrac = 0;
+    bool round_up = false;
+    if (rshift >= 54) {
+        round_up = (rmode == 1 && !neg) || (rmode == 2 && neg);
+    } else {
+        hfrac = static_cast<uint32_t>(sig >> rshift);
+        const uint64_t half_bit = 1ull << (rshift - 1);
+        const uint64_t rem = sig & ((1ull << rshift) - 1ull);
+        if (rmode == 0)
+            round_up = (rem > half_bit) || (rem == half_bit && (hfrac & 1u) != 0);
+        else if (rmode == 1)
+            round_up = !neg && rem != 0;
+        else if (rmode == 2)
+            round_up = neg && rem != 0;
+    }
+    if (round_up)
+        hfrac++;
+    return static_cast<uint16_t>(sign | (hfrac & 0x7fffu));
+}
+
+double load_prec(uint64_t bits, uint32_t prec)
+{
+    if (prec == 1)
+        return bits_to_double(bits);
+    if (prec == 2)
+        return half_to_double(static_cast<uint16_t>(bits));
+    return static_cast<double>(bits_to_float(bits));
+}
+
 double load(uint64_t bits, bool is_double)
 {
-    return is_double ? bits_to_double(bits) : static_cast<double>(bits_to_float(bits));
+    return load_prec(bits, is_double ? 1u : 0u);
+}
+
+uint64_t quiet_nan_prec(uint64_t bits, uint32_t prec)
+{
+    if (prec == 1)
+        return bits | (1ull << 51);
+    if (prec == 2)
+        return (bits & 0xffffu) | (1u << 9);
+    return (bits & 0xffffffffu) | (1u << 22);
 }
 
 uint64_t quiet_nan(uint64_t bits, bool is_double)
 {
-    return bits | (is_double ? (1ull << 51) : (1ull << 22));
+    return quiet_nan_prec(bits, is_double ? 1u : 0u);
+}
+
+uint64_t default_nan_prec(uint32_t prec)
+{
+    if (prec == 1)
+        return 0x7ff8000000000000ull;
+    if (prec == 2)
+        return 0x7e00u;
+    return 0x7fc00000u;
 }
 
 uint64_t default_nan(bool is_double)
 {
-    return is_double ? 0x7ff8000000000000ull : 0x7fc00000u;
+    return default_nan_prec(is_double ? 1u : 0u);
+}
+
+bool is_nan_prec(uint64_t bits, uint32_t prec)
+{
+    if (prec == 1)
+        return (bits & 0x7fffffffffffffffull) > 0x7ff0000000000000ull;
+    if (prec == 2)
+        return (bits & 0x7fffu) > 0x7c00u;
+    return (bits & 0x7fffffffu) > 0x7f800000u;
 }
 
 bool is_nan_bits(uint64_t bits, bool is_double)
 {
-    return is_double ? ((bits & 0x7fffffffffffffffull) > 0x7ff0000000000000ull)
-                     : ((bits & 0x7fffffffu) > 0x7f800000u);
+    return is_nan_prec(bits, is_double ? 1u : 0u);
+}
+
+bool is_quiet_nan_prec(uint64_t bits, uint32_t prec)
+{
+    if (!is_nan_prec(bits, prec))
+        return false;
+    if (prec == 1)
+        return (bits & (1ull << 51)) != 0;
+    if (prec == 2)
+        return (bits & (1u << 9)) != 0;
+    return (bits & (1u << 22)) != 0;
 }
 
 bool is_quiet_nan_bits(uint64_t bits, bool is_double)
 {
-    return is_nan_bits(bits, is_double) &&
-           (bits & (is_double ? (1ull << 51) : (1u << 22))) != 0;
+    return is_quiet_nan_prec(bits, is_double ? 1u : 0u);
+}
+
+bool is_subnormal_prec(uint64_t bits, uint32_t prec)
+{
+    if (prec == 1) {
+        const uint64_t abs = bits & 0x7fffffffffffffffull;
+        return (abs >> 52) == 0 && (abs & ((1ull << 52) - 1)) != 0;
+    }
+    if (prec == 2) {
+        const uint32_t abs = static_cast<uint32_t>(bits) & 0x7fffu;
+        return (abs >> 10) == 0 && (abs & 0x3ffu) != 0;
+    }
+    const uint32_t abs = static_cast<uint32_t>(bits) & 0x7fffffffu;
+    return (abs >> 23) == 0 && (abs & ((1u << 23) - 1)) != 0;
 }
 
 bool is_subnormal_bits(uint64_t bits, bool is_double)
 {
-    const uint64_t abs = bits & (is_double ? 0x7fffffffffffffffull : 0x7fffffffu);
-    const uint64_t exp = is_double ? (abs >> 52) : (abs >> 23);
-    const uint64_t mant = is_double ? (abs & ((1ull << 52) - 1)) : (abs & ((1ull << 23) - 1));
-    return exp == 0 && mant != 0;
+    return is_subnormal_prec(bits, is_double ? 1u : 0u);
+}
+
+uint64_t flush_input_prec(uint64_t bits, uint32_t prec, uint32_t fpcr)
+{
+    if (prec == 2) {
+        if ((fpcr & (1u << 19)) != 0 && is_subnormal_prec(bits, 2))
+            return bits & 0x8000u;
+        return bits & 0xffffu;
+    }
+    if ((fpcr & (1u << 24)) != 0 && is_subnormal_prec(bits, prec))
+        return bits & (prec == 1 ? (1ull << 63) : 0x80000000u);
+    return prec == 1 ? bits : (bits & 0xffffffffu);
 }
 
 uint64_t flush_input(uint64_t bits, bool is_double, uint32_t fpcr)
 {
-    if ((fpcr & (1u << 24)) != 0 && is_subnormal_bits(bits, is_double))
-        return bits & (is_double ? (1ull << 63) : 0x80000000u);
+    return flush_input_prec(bits, is_double ? 1u : 0u, fpcr);
+}
+
+uint64_t store_prec(double value, uint32_t prec, uint32_t fpcr)
+{
+    if (std::isnan(value))
+        return default_nan_prec(prec);
+    if (prec == 2)
+        return double_to_half(value, fpcr);
+    uint64_t bits =
+        prec == 1 ? double_to_bits(value) : float_to_bits(static_cast<float>(value));
+    if ((fpcr & (1u << 24)) != 0 && is_subnormal_prec(bits, prec))
+        bits &= prec == 1 ? (1ull << 63) : 0x80000000u;
     return bits;
 }
 
-uint64_t store(double value, bool is_double, uint32_t fpcr)
+uint64_t generate_prec(double value, uint32_t prec, uint32_t fpcr)
 {
     if (std::isnan(value))
-        return (fpcr & (1u << 25)) != 0 ? default_nan(is_double) : default_nan(is_double);
-    uint64_t bits = is_double ? double_to_bits(value) : float_to_bits(static_cast<float>(value));
-    if ((fpcr & (1u << 24)) != 0 && is_subnormal_bits(bits, is_double))
-        bits &= is_double ? (1ull << 63) : 0x80000000u;
-    return bits;
+        return default_nan_prec(prec);
+    return store_prec(value, prec, fpcr);
 }
 
 uint64_t generate(double value, bool is_double, uint32_t fpcr)
 {
-    if (std::isnan(value))
-        return (fpcr & (1u << 25)) != 0 ? default_nan(is_double) : default_nan(is_double);
-    return store(value, is_double, fpcr);
+    return generate_prec(value, is_double ? 1u : 0u, fpcr);
 }
 
 } // namespace
@@ -105,25 +277,25 @@ uint64_t generate(double value, bool is_double, uint32_t fpcr)
 extern "C" uint64_t xlt_fp_binary(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double,
                                   uint32_t fpcr)
 {
-    const bool dbl = is_double != 0;
-    a = flush_input(a, dbl, fpcr);
-    b = flush_input(b, dbl, fpcr);
-    if (is_nan_bits(a, dbl) || is_nan_bits(b, dbl)) {
+    const uint32_t prec = is_double;
+    a = flush_input_prec(a, prec, fpcr);
+    b = flush_input_prec(b, prec, fpcr);
+    if (is_nan_prec(a, prec) || is_nan_prec(b, prec)) {
         if ((fpcr & (1u << 25)) != 0)
-            return default_nan(dbl);
-        return quiet_nan(is_nan_bits(a, dbl) ? a : b, dbl);
+            return default_nan_prec(prec);
+        return quiet_nan_prec(is_nan_prec(a, prec) ? a : b, prec);
     }
-    const double x = load(a, dbl);
-    const double y = load(b, dbl);
+    const double x = load_prec(a, prec);
+    const double y = load_prec(b, prec);
     switch (static_cast<FpBinOp>(op)) {
     case FpBinOp::kAdd:
-        return generate(x + y, dbl, fpcr);
+        return generate_prec(x + y, prec, fpcr);
     case FpBinOp::kSub:
-        return generate(x - y, dbl, fpcr);
+        return generate_prec(x - y, prec, fpcr);
     case FpBinOp::kMul:
-        return generate(x * y, dbl, fpcr);
+        return generate_prec(x * y, prec, fpcr);
     case FpBinOp::kDiv:
-        return generate(x / y, dbl, fpcr);
+        return generate_prec(x / y, prec, fpcr);
     default:
         return 0;
     }
@@ -131,15 +303,16 @@ extern "C" uint64_t xlt_fp_binary(uint32_t op, uint64_t a, uint64_t b, uint32_t 
 
 extern "C" uint64_t xlt_fp_unary(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr)
 {
-    const bool dbl = is_double != 0;
+    const uint32_t prec = is_double;
     if (static_cast<FpBinOp>(op) == FpBinOp::kFabs)
-        return dbl ? (a & ~(1ull << 63)) : (a & 0x7fffffffu);
+        return prec == 1 ? (a & ~(1ull << 63)) : (prec == 2 ? (a & 0x7fffu) : (a & 0x7fffffffu));
     if (static_cast<FpBinOp>(op) == FpBinOp::kFneg)
-        return dbl ? (a ^ (1ull << 63)) : (a ^ 0x80000000u);
-    a = flush_input(a, dbl, fpcr);
-    if (is_nan_bits(a, dbl))
-        return (fpcr & (1u << 25)) != 0 ? default_nan(dbl) : quiet_nan(a, dbl);
-    return generate(std::sqrt(load(a, dbl)), dbl, fpcr);
+        return prec == 1 ? (a ^ (1ull << 63))
+                         : (prec == 2 ? ((a ^ 0x8000u) & 0xffffu) : ((a ^ 0x80000000u) & 0xffffffffu));
+    a = flush_input_prec(a, prec, fpcr);
+    if (is_nan_prec(a, prec))
+        return (fpcr & (1u << 25)) != 0 ? default_nan_prec(prec) : quiet_nan_prec(a, prec);
+    return generate_prec(std::sqrt(load_prec(a, prec)), prec, fpcr);
 }
 
 namespace
@@ -147,51 +320,61 @@ namespace
 
 /* ARM NaN propagation (FPProcessNaNs): a sNaN wins, then b sNaN, then a qNaN,
  * else b. A signalling NaN is quietened. */
+uint64_t pick_nan_prec(uint64_t a, uint64_t b, uint32_t prec)
+{
+    if (is_nan_prec(a, prec) && !is_quiet_nan_prec(a, prec))
+        return quiet_nan_prec(a, prec);
+    if (is_nan_prec(b, prec) && !is_quiet_nan_prec(b, prec))
+        return quiet_nan_prec(b, prec);
+    if (is_nan_prec(a, prec))
+        return a;
+    return quiet_nan_prec(b, prec);
+}
+
 uint64_t pick_nan_bits(uint64_t a, uint64_t b, bool is_double)
 {
-    if (is_nan_bits(a, is_double) && !is_quiet_nan_bits(a, is_double))
-        return quiet_nan(a, is_double);
-    if (is_nan_bits(b, is_double) && !is_quiet_nan_bits(b, is_double))
-        return quiet_nan(b, is_double);
-    if (is_nan_bits(a, is_double))
-        return a;
-    return quiet_nan(b, is_double);
+    return pick_nan_prec(a, b, is_double ? 1u : 0u);
 }
 
 /* op: 0 fmin, 1 fmax, 2 fminnm, 3 fmaxnm.  Matches QEMU's partsN(minmax):
  * FMIN/FMAX always propagate a NaN; FMINNM/FMAXNM return the numeric operand
  * when the other side is a qNaN, but still propagate an sNaN.  Minus zero is
  * less than plus zero for both forms. */
-uint64_t minmax_bits(uint32_t op, uint64_t a, uint64_t b, bool is_double, uint32_t fpcr)
+uint64_t minmax_prec(uint32_t op, uint64_t a, uint64_t b, uint32_t prec, uint32_t fpcr)
 {
     const bool want_max = (op & 1u) != 0;
     const bool is_nm = (op & 2u) != 0;
-    a = flush_input(a, is_double, fpcr);
-    b = flush_input(b, is_double, fpcr);
-    const bool a_nan = is_nan_bits(a, is_double);
-    const bool b_nan = is_nan_bits(b, is_double);
+    a = flush_input_prec(a, prec, fpcr);
+    b = flush_input_prec(b, prec, fpcr);
+    const bool a_nan = is_nan_prec(a, prec);
+    const bool b_nan = is_nan_prec(b, prec);
     if (a_nan || b_nan) {
-        const bool a_snan = a_nan && !is_quiet_nan_bits(a, is_double);
-        const bool b_snan = b_nan && !is_quiet_nan_bits(b, is_double);
+        const bool a_snan = a_nan && !is_quiet_nan_prec(a, prec);
+        const bool b_snan = b_nan && !is_quiet_nan_prec(b, prec);
         if (a_snan || b_snan)
             g_flags |= 1u; /* IOC */
         if ((fpcr & (1u << 25)) != 0)
-            return default_nan(is_double);
+            return default_nan_prec(prec);
         if (is_nm && !a_snan && !b_snan && a_nan != b_nan)
             return a_nan ? b : a;
-        return pick_nan_bits(a, b, is_double);
+        return pick_nan_prec(a, b, prec);
     }
-    const double x = load(a, is_double);
-    const double y = load(b, is_double);
+    const double x = load_prec(a, prec);
+    const double y = load_prec(b, prec);
     if (x == y) {
         if (x == 0.0) {
-            const uint64_t sign = is_double ? (1ull << 63) : 0x80000000u;
+            const uint64_t sign = prec == 1 ? (1ull << 63) : (prec == 2 ? 0x8000u : 0x80000000u);
             /* min: any -0 wins (sign OR); max: -0 only if both are -0 (sign AND). */
             return want_max ? (a & b) : (a | b | sign);
         }
         return a;
     }
     return (want_max ? x > y : x < y) ? a : b;
+}
+
+uint64_t minmax_bits(uint32_t op, uint64_t a, uint64_t b, bool is_double, uint32_t fpcr)
+{
+    return minmax_prec(op, a, b, is_double ? 1u : 0u, fpcr);
 }
 
 uint64_t fabd_bits(uint64_t a, uint64_t b, bool is_double, uint32_t fpcr)
@@ -208,7 +391,7 @@ uint64_t fabd_bits(uint64_t a, uint64_t b, bool is_double, uint32_t fpcr)
 extern "C" uint64_t xlt_fp_minmax(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double,
                                   uint32_t fpcr)
 {
-    return minmax_bits(op, a, b, is_double != 0, fpcr);
+    return minmax_prec(op, a, b, is_double, fpcr);
 }
 
 extern "C" void xlt_vec_fp_minmax(uint32_t op, uint32_t eb, uint32_t lanes, uint64_t alo,
@@ -236,11 +419,11 @@ extern "C" void xlt_vec_fp_minmax(uint32_t op, uint32_t eb, uint32_t lanes, uint
 
 extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr)
 {
-    const bool dbl = is_double != 0;
-    a = flush_input(a, dbl, fpcr);
-    const double value = load(a, dbl);
+    const uint32_t prec = is_double;
+    a = flush_input_prec(a, prec, fpcr);
+    const double value = load_prec(a, prec);
     if (std::isnan(value))
-        return (fpcr & (1u << 25)) != 0 ? default_nan(dbl) : quiet_nan(a, dbl);
+        return (fpcr & (1u << 25)) != 0 ? default_nan_prec(prec) : quiet_nan_prec(a, prec);
     double result;
     switch (op) {
     case 0:
@@ -304,14 +487,31 @@ extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, ui
         }
         break;
     }
-    return generate(result, dbl, fpcr);
+    return generate_prec(result, prec, fpcr);
 }
 
 extern "C" uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t sub,
                      uint32_t fpcr)
 {
+    if (is_double == 2u) {
+        a = flush_input_prec(a, 2, fpcr);
+        b = flush_input_prec(b, 2, fpcr);
+        c = flush_input_prec(c, 2, fpcr);
+        if (is_nan_prec(a, 2) || is_nan_prec(b, 2) || is_nan_prec(c, 2)) {
+            if ((fpcr & (1u << 25)) != 0)
+                return default_nan_prec(2);
+            if (is_nan_prec(c, 2))
+                return quiet_nan_prec(c, 2);
+            return quiet_nan_prec(is_nan_prec(a, 2) ? a : b, 2);
+        }
+        const double da = half_to_double(static_cast<uint16_t>(a));
+        const double db = half_to_double(static_cast<uint16_t>(b));
+        const double dc = half_to_double(static_cast<uint16_t>(c));
+        const double r = std::fma(da, db, sub ? -dc : dc);
+        return generate_prec(r, 2, fpcr);
+    }
     (void)fpcr;
-    if (is_double) {
+    if (is_double == 1u) {
         const double da = bits_to_double(a), db = bits_to_double(b), dc = bits_to_double(c);
         const long double p = (long double)da * (long double)db;
         const long double r = sub ? p - (long double)dc : p + (long double)dc;
@@ -325,9 +525,8 @@ extern "C" uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_d
 
 uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
 {
-    const bool dbl = is_double != 0;
-    const double x = load(a, dbl);
-    const double y = load(b, dbl);
+    const double x = load_prec(a, is_double);
+    const double y = load_prec(b, is_double);
     uint32_t flags = 0;
     if (std::isnan(x) || std::isnan(y)) {
         flags = (1u << 1) | 1u;
@@ -344,19 +543,22 @@ uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
 extern "C" uint64_t xlt_fp_from_fixed(uint64_t value, uint32_t is_signed, uint32_t width,
                                       uint32_t to_double, uint32_t fbits)
 {
-    const bool dbl = to_double != 0;
     const int shift = -static_cast<int>(fbits);
     if (is_signed != 0) {
         const int64_t signed_value = width == 32 ? static_cast<int64_t>(static_cast<int32_t>(value))
                                                  : static_cast<int64_t>(value);
-        if (dbl)
+        if (to_double == 1u)
             return generate(std::ldexp(static_cast<double>(signed_value), shift), true, 0);
+        if (to_double == 2u)
+            return double_to_half(std::ldexp(static_cast<double>(signed_value), shift), 0);
         return float_to_bits(std::ldexp(static_cast<float>(signed_value), shift));
     }
     const uint64_t unsigned_value =
         width == 32 ? static_cast<uint64_t>(static_cast<uint32_t>(value)) : value;
-    if (dbl)
+    if (to_double == 1u)
         return generate(std::ldexp(static_cast<double>(unsigned_value), shift), true, 0);
+    if (to_double == 2u)
+        return double_to_half(std::ldexp(static_cast<double>(unsigned_value), shift), 0);
     return float_to_bits(std::ldexp(static_cast<float>(unsigned_value), shift));
 }
 
@@ -369,8 +571,7 @@ extern "C" uint64_t xlt_fp_from_int(uint64_t value, uint32_t is_signed, uint32_t
 extern "C" uint64_t xlt_fp_to_fixed(uint64_t bits, uint32_t is_double, uint32_t is_signed,
                                     uint32_t width, uint32_t fbits)
 {
-    const bool dbl = is_double != 0;
-    double value = load(bits, dbl);
+    double value = load_prec(bits, is_double);
     if (std::isnan(value)) {
         g_flags |= 1u; /* IOC */
         return 0;
@@ -420,8 +621,7 @@ static double round_ties_even(double v)
 extern "C" uint64_t xlt_fp_to_int_rmode(uint64_t bits, uint32_t is_double, uint32_t is_signed,
                                         uint32_t width, uint32_t rmode)
 {
-    const bool dbl = is_double != 0;
-    const double value = load(bits, dbl);
+    const double value = load_prec(bits, is_double);
     if (std::isnan(value)) {
         g_flags |= 1u; /* IOC */
         return 0;
@@ -518,20 +718,37 @@ extern "C" uint64_t xlt_fp_fjcvtzs(uint64_t bits)
 extern "C" uint64_t xlt_fp_convert(uint64_t bits, uint32_t from_double, uint32_t to_double,
                                    uint32_t fpcr)
 {
-    const bool from_dbl = from_double != 0;
-    const bool to_dbl = to_double != 0;
-    if (from_dbl == to_dbl)
+    const uint32_t from_prec = from_double;
+    const uint32_t to_prec = to_double;
+    if (from_prec == to_prec)
         return bits;
-    if (is_nan_bits(bits, from_dbl)) {
-        if (!from_dbl) {
-            const uint64_t quiet = quiet_nan(bits, false);
-            const uint64_t payload = (quiet & 0x7fffffu) << 29;
+    if (is_nan_prec(bits, from_prec)) {
+        if ((fpcr & (1u << 25)) != 0)
+            return default_nan_prec(to_prec);
+        const uint64_t q = quiet_nan_prec(bits, from_prec);
+        if (from_prec == 2) {
+            const uint64_t sign = (q >> 15) & 1u;
+            const uint64_t frac = q & 0x3ffu;
+            if (to_prec == 1)
+                return (sign << 63) | 0x7ff8000000000000ull | (frac << 42);
+            return (sign << 31) | 0x7fc00000u | (frac << 13);
+        }
+        if (to_prec == 2) {
+            const uint64_t sign = from_prec == 1 ? ((q >> 63) & 1u) : ((q >> 31) & 1u);
+            const uint64_t frac = from_prec == 1 ? ((q >> 42) & 0x3ffu) : ((q >> 13) & 0x3ffu);
+            return (sign << 15) | 0x7e00u | frac;
+        }
+        if (from_prec == 0) {
+            const uint64_t payload = (q & 0x7fffffu) << 29;
             return 0x7ff8000000000000ull | payload;
         }
         return default_nan(false);
     }
-    double value = load(bits, from_dbl);
-    if (from_dbl) {
+    const double value = load_prec(bits, from_prec);
+    if (to_prec == 2) {
+        return double_to_half(value, fpcr);
+    }
+    if (to_prec == 0) {
         float f = static_cast<float>(value);
         if ((fpcr & (1u << 24)) != 0 && value != 0.0 && std::fpclassify(f) == FP_SUBNORMAL) {
             g_flags |= 0x18u;
@@ -556,7 +773,7 @@ extern "C" uint64_t xlt_fp_convert(uint64_t bits, uint32_t from_double, uint32_t
         }
         return float_to_bits(f);
     }
-    return double_to_bits(static_cast<double>(bits_to_float(bits)));
+    return double_to_bits(value);
 }
 
 extern "C" void xlt_vec_int_op(uint32_t op, uint32_t eb, uint64_t lo, uint64_t hi, uint32_t fpcr,
@@ -902,7 +1119,11 @@ extern "C" void xlt_vec_fp_recip(uint32_t op, uint32_t eb, uint32_t lanes, uint6
 extern "C" uint64_t xlt_fp_fmov_imm(uint64_t imm, uint32_t to_double)
 {
     const double value = bits_to_double(imm);
-    return to_double != 0 ? double_to_bits(value) : float_to_bits(static_cast<float>(value));
+    if (to_double == 1u)
+        return double_to_bits(value);
+    if (to_double == 2u)
+        return double_to_half(value, 0);
+    return float_to_bits(static_cast<float>(value));
 }
 
 extern "C" uint32_t xlt_fp_take_flags(void)

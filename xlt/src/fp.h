@@ -17,7 +17,8 @@ enum class FpBinOp : uint32_t {
 };
 
 /* Scalar FP helpers. A64 values are raw low-bit patterns (64 bits for D,
- * 32 bits for S); fpcr carries FZ/DN/RMode for the few operations that need it. */
+ * 32 bits for S, 16 bits for H); prec/is_double encodes 0=S (32-bit), 1=D (64-bit),
+ * 2=H (16-bit FP16). fpcr carries FZ/FZ16/DN/RMode for the operations that need it. */
 extern "C" {
 uint64_t xlt_fp_binary(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double, uint32_t fpcr);
 uint64_t xlt_fp_unary(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr);

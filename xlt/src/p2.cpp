@@ -2369,12 +2369,19 @@ struct P2Engine::Impl {
         }
     }
 
+    static uint32_t fp_prec(uint8_t width)
+    {
+        return width == 8 ? 1u : (width == 2 ? 2u : 0u);
+    }
+
     uint64_t read_fp(const Operand &operand) const
     {
         if (operand.kind != OperandKind::kVec || operand.vec >= 32)
             return 0;
         /* vec_index 1 names the top lane (fmov xN, vD.d[1]). */
         const uint64_t lo = operand.vec_index > 0 ? regs->v[operand.vec].hi : regs->v[operand.vec].lo;
+        if (operand.vec_width == 2)
+            return static_cast<uint16_t>(lo);
         return operand.vec_width == 4 ? static_cast<uint32_t>(lo) : lo;
     }
 
@@ -2382,7 +2389,10 @@ struct P2Engine::Impl {
     {
         if (operand.kind != OperandKind::kVec || operand.vec >= 32)
             return;
-        regs->v[operand.vec].lo = operand.vec_width == 4 ? static_cast<uint32_t>(value) : value;
+        if (operand.vec_width == 2)
+            regs->v[operand.vec].lo = static_cast<uint16_t>(value);
+        else
+            regs->v[operand.vec].lo = operand.vec_width == 4 ? static_cast<uint32_t>(value) : value;
         regs->v[operand.vec].hi = 0;
     }
 
@@ -9770,7 +9780,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return true;
         }
         if (op(insn, 0).kind == OperandKind::kVec && op(insn, 1).kind == OperandKind::kImm) {
-            write_fp(op(insn, 0), xlt_fp_fmov_imm(op(insn, 1).imm, op(insn, 0).vec_width == 8));
+            write_fp(op(insn, 0), xlt_fp_fmov_imm(op(insn, 1).imm, fp_prec(op(insn, 0).vec_width)));
             return true;
         }
         return false;
@@ -9784,10 +9794,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         if (insn.vec_scalar) {
             /* Scalar SIMD S/D conversion: write_fp zeros the upper bits of vD. */
             const uint32_t bits = insn.access_width * 8u;
-            const uint32_t is_dbl = insn.access_width == 8 ? 1u : 0u;
+            const uint32_t prec = fp_prec(insn.access_width);
             write_fp(op(insn, 0),
                      xlt_fp_from_fixed(read_fp(op(insn, 1)),
-                                       insn.opcode == Opcode::kScvtf, bits, is_dbl, fbits));
+                                       insn.opcode == Opcode::kScvtf, bits, prec, fbits));
             return true;
         }
         if (insn.vec_lanes) {
@@ -9805,7 +9815,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         write_fp(op(insn, 0),
                  xlt_fp_from_fixed(read_reg(op(insn, 1).reg), insn.opcode == Opcode::kScvtf,
-                                   op(insn, 1).reg.width, op(insn, 0).vec_width == 8, fbits));
+                                   op(insn, 1).reg.width, fp_prec(op(insn, 0).vec_width), fbits));
         return true;
     }
     case Opcode::kFcvtzs:
@@ -9817,12 +9827,12 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                 : 0u;
         if (insn.vec_scalar) {
             const uint32_t bits = insn.access_width * 8u;
-            const uint32_t is_dbl = insn.access_width == 8 ? 1u : 0u;
+            const uint32_t prec = fp_prec(insn.access_width);
             const uint64_t res =
                 rmode != 0
-                    ? xlt_fp_to_int_rmode(read_fp(op(insn, 1)), is_dbl,
+                    ? xlt_fp_to_int_rmode(read_fp(op(insn, 1)), prec,
                                           insn.opcode == Opcode::kFcvtzs, bits, rmode)
-                    : xlt_fp_to_fixed(read_fp(op(insn, 1)), is_dbl,
+                    : xlt_fp_to_fixed(read_fp(op(insn, 1)), prec,
                                       insn.opcode == Opcode::kFcvtzs, bits, fbits);
             write_fp(op(insn, 0), res);
             return true;
@@ -9843,9 +9853,9 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         const uint64_t res =
             rmode != 0
-                ? xlt_fp_to_int_rmode(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
+                ? xlt_fp_to_int_rmode(read_fp(op(insn, 1)), fp_prec(op(insn, 1).vec_width),
                                       insn.opcode == Opcode::kFcvtzs, op(insn, 0).reg.width, rmode)
-                : xlt_fp_to_fixed(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
+                : xlt_fp_to_fixed(read_fp(op(insn, 1)), fp_prec(op(insn, 1).vec_width),
                                   insn.opcode == Opcode::kFcvtzs, op(insn, 0).reg.width, fbits);
         write_reg(op(insn, 0).reg, res);
         return true;
@@ -9871,6 +9881,37 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                 }
                 return true;
             }
+            if (op(insn, 0).vec_width == 2 && op(insn, 1).vec_width == 4) {
+                /* FCVTN/FCVTN2 Vd.4H/8H, Vn.4S */
+                const uint64_t slo = regs->v[op(insn, 1).vec].lo;
+                const uint64_t shi = regs->v[op(insn, 1).vec].hi;
+                const uint32_t f = static_cast<uint32_t>(fpcr);
+                const uint64_t h0 = xlt_fp_convert(slo & 0xffffffffull, 0, 2, f) & 0xffffull;
+                const uint64_t h1 = xlt_fp_convert((slo >> 32) & 0xffffffffull, 0, 2, f) & 0xffffull;
+                const uint64_t h2 = xlt_fp_convert(shi & 0xffffffffull, 0, 2, f) & 0xffffull;
+                const uint64_t h3 = xlt_fp_convert((shi >> 32) & 0xffffffffull, 0, 2, f) & 0xffffull;
+                const uint64_t packed = h0 | (h1 << 16) | (h2 << 32) | (h3 << 48);
+                if (insn.vec_upper) {
+                    regs->v[op(insn, 0).vec].hi = packed;
+                } else {
+                    regs->v[op(insn, 0).vec].lo = packed;
+                    regs->v[op(insn, 0).vec].hi = 0;
+                }
+                return true;
+            }
+            if (op(insn, 0).vec_width == 4 && op(insn, 1).vec_width == 2) {
+                /* FCVTL/FCVTL2 Vd.4S, Vn.4H/8H */
+                const uint64_t src =
+                    insn.vec_upper ? regs->v[op(insn, 1).vec].hi : regs->v[op(insn, 1).vec].lo;
+                const uint32_t f = static_cast<uint32_t>(fpcr);
+                const uint64_t s0 = xlt_fp_convert(src & 0xffffull, 2, 0, f) & 0xffffffffull;
+                const uint64_t s1 = xlt_fp_convert((src >> 16) & 0xffffull, 2, 0, f) & 0xffffffffull;
+                const uint64_t s2 = xlt_fp_convert((src >> 32) & 0xffffull, 2, 0, f) & 0xffffffffull;
+                const uint64_t s3 = xlt_fp_convert((src >> 48) & 0xffffull, 2, 0, f) & 0xffffffffull;
+                regs->v[op(insn, 0).vec].lo = s0 | (s1 << 32);
+                regs->v[op(insn, 0).vec].hi = s2 | (s3 << 32);
+                return true;
+            }
             const uint64_t src =
                 insn.vec_upper ? regs->v[op(insn, 1).vec].hi : regs->v[op(insn, 1).vec].lo;
             const uint64_t d0 =
@@ -9882,8 +9923,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return true;
         }
         write_fp(op(insn, 0),
-                 xlt_fp_convert(read_fp(op(insn, 1)), op(insn, 1).vec_width == 8,
-                                op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+                 xlt_fp_convert(read_fp(op(insn, 1)), fp_prec(op(insn, 1).vec_width),
+                                fp_prec(op(insn, 0).vec_width), static_cast<uint32_t>(fpcr)));
         return true;
     }
     case Opcode::kFadd:
@@ -9918,7 +9959,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                                                                    : 3u;
             write_fp(op(insn, 0),
                      xlt_fp_minmax(mmop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
-                                   op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+                                   fp_prec(op(insn, 0).vec_width), static_cast<uint32_t>(fpcr)));
             return true;
         }
         uint32_t fop = insn.opcode == Opcode::kFadd   ? 0
@@ -9927,17 +9968,17 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                                                       : 3;
         write_fp(op(insn, 0),
                  xlt_fp_binary(fop, read_fp(op(insn, 1)), read_fp(op(insn, 2)),
-                               op(insn, 0).vec_width == 8, static_cast<uint32_t>(fpcr)));
+                               fp_prec(op(insn, 0).vec_width), static_cast<uint32_t>(fpcr)));
         return true;
     }
     case Opcode::kFnmul: {
         if (n != 3 || op(insn, 0).kind != OperandKind::kVec ||
             op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec)
             return false;
-        const uint32_t dbl = op(insn, 0).vec_width == 8 ? 1u : 0u;
+        const uint32_t prec = fp_prec(op(insn, 0).vec_width);
         const uint32_t f = static_cast<uint32_t>(fpcr);
-        const uint64_t prod = xlt_fp_binary(2, read_fp(op(insn, 1)), read_fp(op(insn, 2)), dbl, f);
-        write_fp(op(insn, 0), xlt_fp_unary(5, prod, dbl, f));
+        const uint64_t prod = xlt_fp_binary(2, read_fp(op(insn, 1)), read_fp(op(insn, 2)), prec, f);
+        write_fp(op(insn, 0), xlt_fp_unary(5, prod, prec, f));
         return true;
     }
     case Opcode::kFmadd:
@@ -9949,14 +9990,14 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec ||
             op(insn, 3).kind != OperandKind::kVec)
             return false;
-        const uint32_t dbl = op(insn, 0).vec_width == 8 ? 1u : 0u;
+        const uint32_t prec = fp_prec(op(insn, 0).vec_width);
         const uint32_t sub =
             (insn.opcode == Opcode::kFmsub || insn.opcode == Opcode::kFnmsub) ? 1u : 0u;
         const uint32_t f = static_cast<uint32_t>(fpcr);
         uint64_t res =
-            xlt_fp_fma(read_fp(op(insn, 1)), read_fp(op(insn, 2)), read_fp(op(insn, 3)), dbl, sub, f);
+            xlt_fp_fma(read_fp(op(insn, 1)), read_fp(op(insn, 2)), read_fp(op(insn, 3)), prec, sub, f);
         if (insn.opcode == Opcode::kFnmadd)
-            res = xlt_fp_unary(5, res, dbl, f);
+            res = xlt_fp_unary(5, res, prec, f);
         write_fp(op(insn, 0), res);
         return true;
     }
@@ -9990,7 +10031,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                                                                 : 5;
         if (!insn.vec_lanes && is_round) {
             write_fp(op(insn, 0),
-                     xlt_fp_round(rop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
+                     xlt_fp_round(rop, read_fp(op(insn, 1)), fp_prec(op(insn, 0).vec_width),
                                   static_cast<uint32_t>(fpcr)));
             return true;
         }
@@ -10033,7 +10074,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return true;
         }
         uint32_t fop = insn.opcode == Opcode::kFabs ? 4 : insn.opcode == Opcode::kFneg ? 5 : 6;
-        write_fp(op(insn, 0), xlt_fp_unary(fop, read_fp(op(insn, 1)), op(insn, 0).vec_width == 8,
+        write_fp(op(insn, 0), xlt_fp_unary(fop, read_fp(op(insn, 1)), fp_prec(op(insn, 0).vec_width),
                                            static_cast<uint32_t>(fpcr)));
         return true;
     }
@@ -10091,7 +10132,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         const uint64_t rhs =
             op(insn, 1).kind == OperandKind::kImm ? 0ULL : read_fp(op(insn, 1));
         const uint64_t flags =
-            xlt_fp_compare(read_fp(op(insn, 0)), rhs, op(insn, 0).vec_width == 8);
+            xlt_fp_compare(read_fp(op(insn, 0)), rhs, fp_prec(op(insn, 0).vec_width));
         set_flags((flags & 8u) != 0, (flags & 4u) != 0, (flags & 2u) != 0, (flags & 1u) != 0);
         return true;
     }
@@ -10102,7 +10143,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             return false;
         if (condition(insn.cond)) {
             const uint64_t flags = xlt_fp_compare(read_fp(op(insn, 0)), read_fp(op(insn, 1)),
-                                                  op(insn, 0).vec_width == 8);
+                                                  fp_prec(op(insn, 0).vec_width));
             set_flags((flags & 8u) != 0, (flags & 4u) != 0, (flags & 2u) != 0, (flags & 1u) != 0);
         } else {
             regs->nzcv = static_cast<uint32_t>(op(insn, 2).imm & 0xfu) << 28;
