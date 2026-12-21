@@ -1796,7 +1796,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         r.B.CreateCall(f, {c32(r, op_id), c32(r, insn.access_width), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
                            r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               vec_is_64(op(0).vas) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
         flushFpFlags(r);
         return false;
     }
@@ -3270,17 +3271,20 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (insn.vec_lanes) {
             /* Whole-vector SIMD 2-reg misc: fabs/fneg are bit operations on every lane;
              * fsqrt/frint run the scalar helper once per lane. */
-            const bool dbl = insn.operands[0].vec_width == 8;
+            const uint8_t eb = insn.operands[0].vec_width;
+            const bool is64 = vec_is_64(insn.operands[0].vas);
             Value *lo = getVlo(r, insn.operands[1].vec);
             Value *hi = getVhi(r, insn.operands[1].vec);
             if (insn.opcode == Opcode::kFabs || insn.opcode == Opcode::kFneg) {
-                const uint64_t mask = dbl ? 0x8000000000000000ULL : 0x8000000080000000ULL;
+                const uint64_t mask = eb == 8   ? 0x8000000000000000ULL
+                                      : eb == 2 ? 0x8000800080008000ULL
+                                                : 0x8000000080000000ULL;
                 if (insn.opcode == Opcode::kFneg) {
                     lo = r.B.CreateXor(lo, c64(r, mask));
-                    hi = r.B.CreateXor(hi, c64(r, mask));
+                    hi = is64 ? c64(r, 0) : r.B.CreateXor(hi, c64(r, mask));
                 } else {
                     lo = r.B.CreateAnd(lo, c64(r, ~mask));
-                    hi = r.B.CreateAnd(hi, c64(r, ~mask));
+                    hi = is64 ? c64(r, 0) : r.B.CreateAnd(hi, c64(r, ~mask));
                 }
             } else {
                 const bool round =
@@ -3295,28 +3299,44 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                                      : insn.opcode == Opcode::kFrint64z ? 8
                                      : insn.opcode == Opcode::kFrint64x ? 9
                                                                         : 5;
+                const uint32_t prec = fpPrec(eb);
                 Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
                 Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
                 Function *f = round ? declFn(r, "xlt_fp_round", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)})
                                     : declFn(r, "xlt_fp_unary", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
-                auto lane = [&](Value *x, bool wide) -> Value * {
+                auto lane = [&](Value *x) -> Value * {
                     const uint32_t op0 = round ? rop : 6; /* 6 = fsqrt */
-                    return b.CreateCall(f, {c32(r, op0), x, c32(r, wide ? 1 : 0), b.CreateTrunc(fpcr, i32T(r))});
+                    return b.CreateCall(f, {c32(r, op0), x, c32(r, prec), b.CreateTrunc(fpcr, i32T(r))});
                 };
-                if (dbl) {
-                    lo = lane(lo, true);
-                    hi = lane(hi, true);
+                if (eb == 8) {
+                    lo = lane(lo);
+                    hi = is64 ? c64(r, 0) : lane(hi);
+                } else if (eb == 2) {
+                    auto four = [&](Value *x) -> Value * {
+                        Value *acc = c64(r, 0);
+                        for (unsigned i = 0; i < 4; ++i) {
+                            Value *lx = i == 0 ? x : r.B.CreateLShr(x, c64(r, i * 16));
+                            Value *lv = r.B.CreateAnd(lx, c64(r, 0xffffULL));
+                            Value *rv = r.B.CreateAnd(lane(lv), c64(r, 0xffffULL));
+                            if (i != 0)
+                                rv = r.B.CreateShl(rv, c64(r, i * 16));
+                            acc = r.B.CreateOr(acc, rv);
+                        }
+                        return acc;
+                    };
+                    lo = four(lo);
+                    hi = is64 ? c64(r, 0) : four(hi);
                 } else {
                     const uint64_t m32 = 0xffffffffULL;
                     auto two = [&](Value *x) -> Value * {
                         Value *l0 = r.B.CreateAnd(x, c64(r, m32));
                         Value *l1 = r.B.CreateLShr(x, c64(r, 32));
-                        Value *r0 = r.B.CreateAnd(lane(l0, false), c64(r, m32));
-                        Value *r1 = r.B.CreateAnd(lane(l1, false), c64(r, m32));
+                        Value *r0 = r.B.CreateAnd(lane(l0), c64(r, m32));
+                        Value *r1 = r.B.CreateAnd(lane(l1), c64(r, m32));
                         return r.B.CreateOr(r0, r.B.CreateShl(r1, c64(r, 32)));
                     };
                     lo = two(lo);
-                    hi = two(hi);
+                    hi = is64 ? c64(r, 0) : two(hi);
                 }
             }
             setVec(r, insn.operands[0].vec, lo, hi);
@@ -3930,7 +3950,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if ((n != 2 && n != 3) || op(0).kind != OperandKind::kVec ||
             op(1).kind != OperandKind::kVec || (n == 3 && op(2).kind != OperandKind::kVec))
             return false;
-        const uint32_t mode = n == 3 ? 0u : (insn.access_count == 4 ? 2u : 1u);
+        const uint32_t mode = n == 3 ? 0u : (insn.access_count >= 4 ? 2u : 1u);
         Function *f = declFn(r, "xlt_vec_fp_pair", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r),
                               i64T(r), i32T(r), ptrT(r), ptrT(r)});

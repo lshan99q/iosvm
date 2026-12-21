@@ -2819,6 +2819,274 @@ Insn decode(uint64_t pc, uint32_t word)
                 return out;
             }
         }
+        /* 7. AdvSIMD Vector & Scalar-SIMD FEAT_FP16 (ARMv8.2-FP16, rejected by
+         * Capstone 4.0.2; e.g. t178ac 0x0e422400 = `fcmeq v0.4h, v0.4h, v2.4h`). */
+        auto set_fp16_vec = [](Operand &o, unsigned reg, uint8_t vas, int elem = -1) {
+            o.kind = OperandKind::kVec;
+            o.vec = static_cast<uint8_t>(reg);
+            o.vec_width = 2;
+            o.vas = vas;
+            o.vec_index = static_cast<int8_t>(elem);
+        };
+        /* 7a. Three-same FP16 (vector 4H/8H & scalar H):
+         *   vec: 0 Q U 01110 a 1 0 Rm 00 opc3 1 Rn Rd (mask 0x9f60c400 == 0x0e400400)
+         *   sca: 0 1 U 11110 a 1 0 Rm 00 opc3 1 Rn Rd (mask 0xdf60c400 == 0x5e400400) */
+        const bool fp16_3s_vec = (word & 0x9f60c400u) == 0x0e400400u;
+        const bool fp16_3s_sca = (word & 0xdf60c400u) == 0x5e400400u;
+        if (fp16_3s_vec || fp16_3s_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned a = (word >> 23) & 1u;
+            const unsigned rm = (word >> 16) & 0x1fu;
+            const unsigned opc3 = (word >> 11) & 0x7u;
+            const uint8_t vas = fp16_3s_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+            const uint8_t lanes = fp16_3s_sca ? 1u : (q ? 8u : 4u);
+            bool matched = true;
+            if (fp16_3s_vec && u == 0 && opc3 == 2u) {
+                out.opcode = a ? Opcode::kFsub : Opcode::kFadd;
+                out.mnemonic = a ? "fsub" : "fadd";
+                out.vec_lanes = true;
+            } else if (fp16_3s_vec && u == 1 && a == 0 && (opc3 == 3u || opc3 == 7u)) {
+                out.opcode = opc3 == 3u ? Opcode::kFmul : Opcode::kFdiv;
+                out.mnemonic = opc3 == 3u ? "fmul" : "fdiv";
+                out.vec_lanes = true;
+            } else if (fp16_3s_vec && u == 0 && opc3 == 1u) {
+                out.opcode = Opcode::kVecFpMul;
+                out.vec_op = static_cast<uint8_t>(a); /* 0=fmla, 1=fmls */
+                out.mnemonic = a ? "fmls" : "fmla";
+            } else if (u == 0 && a == 0 && opc3 == 3u) {
+                out.opcode = Opcode::kVecFpMul;
+                out.vec_op = 3u; /* fmulx */
+                out.mnemonic = "fmulx";
+            } else if (fp16_3s_vec && u == 0 && (opc3 == 0u || opc3 == 6u)) {
+                out.opcode = Opcode::kVecFpMinMax;
+                out.vec_op = opc3 == 0u ? (a ? 2u : 3u) : (a ? 0u : 1u); /* 0=fmin,1=fmax,2=fminnm,3=fmaxnm */
+                out.mnemonic = opc3 == 0u ? (a ? "fminnm" : "fmaxnm") : (a ? "fmin" : "fmax");
+            } else if (u == 1 && a == 1 && opc3 == 2u) {
+                out.opcode = Opcode::kVecFpMinMax;
+                out.vec_op = 4u; /* fabd */
+                out.mnemonic = "fabd";
+            } else if ((u == 0 && a == 0 && opc3 == 4u) ||
+                       (u == 1 && (opc3 == 4u || opc3 == 5u))) {
+                out.opcode = Opcode::kVecFpCmp;
+                if (u == 0) { out.vec_op = 0u; out.mnemonic = "fcmeq"; }
+                else if (opc3 == 4u && a == 0) { out.vec_op = 1u; out.mnemonic = "fcmge"; }
+                else if (opc3 == 4u && a == 1) { out.vec_op = 2u; out.mnemonic = "fcmgt"; }
+                else if (opc3 == 5u && a == 0) { out.vec_op = 5u; out.mnemonic = "facge"; }
+                else { out.vec_op = 6u; out.mnemonic = "facgt"; }
+            } else if (fp16_3s_vec && u == 1 &&
+                       ((a == 0 && opc3 == 2u) || opc3 == 0u || opc3 == 6u)) {
+                out.opcode = Opcode::kVecFpPair;
+                if (opc3 == 2u) { out.vec_op = 0u; out.mnemonic = "faddp"; }
+                else if (opc3 == 6u && a == 0) { out.vec_op = 1u; out.mnemonic = "fmaxp"; }
+                else if (opc3 == 6u && a == 1) { out.vec_op = 2u; out.mnemonic = "fminp"; }
+                else if (opc3 == 0u && a == 0) { out.vec_op = 3u; out.mnemonic = "fmaxnmp"; }
+                else { out.vec_op = 4u; out.mnemonic = "fminnmp"; }
+            } else if (u == 0 && opc3 == 7u) {
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = static_cast<uint8_t>(2u + a); /* 2=frecps, 3=frsqrts */
+                out.mnemonic = a ? "frsqrts" : "frecps";
+            } else {
+                matched = false;
+            }
+            if (matched) {
+                out.access_width = 2;
+                out.access_count = lanes;
+                out.operand_count = 3;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                set_fp16_vec(out.operands[2], rm, vas);
+                return out;
+            }
+        }
+        /* 7b. Indexed element FP16 FMLA/FMLS/FMUL/FMULX (vector 4H/8H & scalar H):
+         *   vec: 0 Q U 01111 00 L M Rm[3:0] opc[3:0] H 0 Rn Rd
+         *   sca: 0 1 U 11111 00 L M Rm[3:0] opc[3:0] H 0 Rn Rd */
+        const bool fp16_idx_vec = (word & 0x9fc00400u) == 0x0f000000u;
+        const bool fp16_idx_sca = (word & 0xdfc00400u) == 0x5f000000u;
+        if (fp16_idx_vec || fp16_idx_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned l = (word >> 21) & 1u;
+            const unsigned m = (word >> 20) & 1u;
+            const unsigned rm = (word >> 16) & 0xfu; /* V0..V15 */
+            const unsigned opc = (word >> 12) & 0xfu;
+            const unsigned h = (word >> 11) & 1u;
+            int fop = -1;
+            const char *mn = nullptr;
+            if (u == 0 && opc == 1u) { fop = 0; mn = "fmla"; }
+            else if (u == 0 && opc == 5u) { fop = 1; mn = "fmls"; }
+            else if (u == 0 && opc == 9u) { fop = 2; mn = "fmul"; }
+            else if (u == 1 && opc == 9u) { fop = 3; mn = "fmulx"; }
+            if (fop >= 0) {
+                const uint8_t vas = fp16_idx_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+                const uint8_t lanes = fp16_idx_sca ? 1u : (q ? 8u : 4u);
+                const int elem = static_cast<int>((h << 2) | (l << 1) | m);
+                out.opcode = Opcode::kVecFpMul;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(fop);
+                out.access_width = 2;
+                out.access_count = lanes;
+                out.operand_count = 3;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                set_fp16_vec(out.operands[2], rm, 0, elem);
+                return out;
+            }
+        }
+        /* 7c. Two-reg misc FP16 (vector 4H/8H & scalar H):
+         *   vec: 0 Q U 01110 a 111100 opc5 10 Rn Rd (mask 0x9f7e0c00 == 0x0e780800)
+         *   sca: 0 1 U 11110 a 111100 opc5 10 Rn Rd (mask 0xdf7e0c00 == 0x5e780800) */
+        const bool fp16_2r_vec = (word & 0x9f7e0c00u) == 0x0e780800u;
+        const bool fp16_2r_sca = (word & 0xdf7e0c00u) == 0x5e780800u;
+        if (fp16_2r_vec || fp16_2r_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned a = (word >> 23) & 1u;
+            const unsigned opc5 = (word >> 12) & 0x1fu;
+            const uint8_t vas = fp16_2r_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+            const uint8_t lanes = fp16_2r_sca ? 1u : (q ? 8u : 4u);
+            bool matched = true;
+            if (a == 1 && (opc5 == 0x0cu || opc5 == 0x0du || (opc5 == 0x0eu && u == 0))) {
+                out.opcode = Opcode::kVecFpCmp;
+                if (opc5 == 0x0cu && u == 0) { out.vec_op = 2u; out.mnemonic = "fcmgt"; }
+                else if (opc5 == 0x0cu && u == 1) { out.vec_op = 1u; out.mnemonic = "fcmge"; }
+                else if (opc5 == 0x0du && u == 0) { out.vec_op = 0u; out.mnemonic = "fcmeq"; }
+                else if (opc5 == 0x0du && u == 1) { out.vec_op = 3u; out.mnemonic = "fcmle"; }
+                else { out.vec_op = 4u; out.mnemonic = "fcmlt"; }
+            } else if (fp16_2r_vec && a == 1 && opc5 == 0x0fu) {
+                out.opcode = u ? Opcode::kFneg : Opcode::kFabs;
+                out.mnemonic = u ? "fneg" : "fabs";
+                out.vec_lanes = true;
+            } else if (fp16_2r_vec && u == 1 && a == 1 && opc5 == 0x1fu) {
+                out.opcode = Opcode::kFsqrt;
+                out.mnemonic = "fsqrt";
+                out.vec_lanes = true;
+            } else if (fp16_2r_sca && u == 0 && a == 1 && opc5 == 0x1fu) {
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = 4u; /* frecpx */
+                out.mnemonic = "frecpx";
+            } else if (fp16_2r_vec && (opc5 == 0x18u || opc5 == 0x19u) &&
+                       !(u == 1 && a == 1 && opc5 == 0x18u)) {
+                out.vec_lanes = true;
+                if (u == 0 && a == 0 && opc5 == 0x18u) { out.opcode = Opcode::kFrintn; out.mnemonic = "frintn"; }
+                else if (u == 0 && a == 1 && opc5 == 0x18u) { out.opcode = Opcode::kFrintp; out.mnemonic = "frintp"; }
+                else if (u == 0 && a == 0 && opc5 == 0x19u) { out.opcode = Opcode::kFrintm; out.mnemonic = "frintm"; }
+                else if (u == 0 && a == 1 && opc5 == 0x19u) { out.opcode = Opcode::kFrintz; out.mnemonic = "frintz"; }
+                else if (u == 1 && a == 0 && opc5 == 0x18u) { out.opcode = Opcode::kFrinta; out.mnemonic = "frinta"; }
+                else if (u == 1 && a == 0 && opc5 == 0x19u) { out.opcode = Opcode::kFrintx; out.mnemonic = "frintx"; }
+                else { out.opcode = Opcode::kFrinti; out.mnemonic = "frinti"; }
+            } else if (a == 0 && opc5 == 0x1du) {
+                out.opcode = u ? Opcode::kUcvtf : Opcode::kScvtf;
+                out.mnemonic = u ? "ucvtf" : "scvtf";
+                out.vec_lanes = fp16_2r_vec;
+                out.vec_scalar = fp16_2r_sca;
+            } else if (a == 1 && opc5 == 0x1du) {
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = static_cast<uint8_t>(u); /* 0=frecpe, 1=frsqrte */
+                out.mnemonic = u ? "frsqrte" : "frecpe";
+            } else if (opc5 == 0x1au || opc5 == 0x1bu || (opc5 == 0x1cu && a == 0)) {
+                out.opcode = u ? Opcode::kFcvtzu : Opcode::kFcvtzs;
+                out.vec_lanes = fp16_2r_vec;
+                out.vec_scalar = fp16_2r_sca;
+                if (opc5 == 0x1au && a == 0) { out.vec_op = 3u; out.mnemonic = u ? "fcvtnu" : "fcvtns"; }
+                else if (opc5 == 0x1au && a == 1) { out.vec_op = 4u; out.mnemonic = u ? "fcvtpu" : "fcvtps"; }
+                else if (opc5 == 0x1bu && a == 0) { out.vec_op = 2u; out.mnemonic = u ? "fcvtmu" : "fcvtms"; }
+                else if (opc5 == 0x1bu && a == 1) { out.vec_op = 0u; out.mnemonic = u ? "fcvtzu" : "fcvtzs"; }
+                else { out.vec_op = 1u; out.mnemonic = u ? "fcvtau" : "fcvtas"; }
+            } else {
+                matched = false;
+            }
+            if (matched) {
+                out.access_width = 2;
+                out.access_count = lanes;
+                out.operand_count = 2;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                return out;
+            }
+        }
+        /* 7d. Shift-by-immediate fixed-point FP16 SCVTF/UCVTF/FCVTZS/FCVTZU
+         * (immh=001x -> imm7 in 16..31, fbits = 32 - imm7):
+         *   vec: 0 Q U 011110 001 imm4 111001/111111 Rn Rd
+         *   sca: 0 1 U 111110 001 imm4 111001/111111 Rn Rd */
+        const bool fp16_fix_vec = (word & 0x9ff0e400u) == 0x0f10e400u;
+        const bool fp16_fix_sca = (word & 0xdff0e400u) == 0x5f10e400u;
+        if (fp16_fix_vec || fp16_fix_sca) {
+            const unsigned op15 = word & 0xfc00u;
+            if (op15 == 0xe400u || op15 == 0xfc00u) {
+                const unsigned q = (word >> 30) & 1u;
+                const unsigned u = (word >> 29) & 1u;
+                const unsigned imm7 = (word >> 16) & 0x7fu;
+                const uint32_t fbits = 32u - imm7;
+                const bool to_fp = (op15 == 0xe400u);
+                const uint8_t vas =
+                    fp16_fix_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+                out.opcode = to_fp ? (u ? Opcode::kUcvtf : Opcode::kScvtf)
+                                   : (u ? Opcode::kFcvtzu : Opcode::kFcvtzs);
+                out.mnemonic = to_fp ? (u ? "ucvtf" : "scvtf") : (u ? "fcvtzu" : "fcvtzs");
+                out.vec_lanes = fp16_fix_vec;
+                out.vec_scalar = fp16_fix_sca;
+                out.access_width = 2;
+                out.access_count = fp16_fix_sca ? 1u : (q ? 8u : 4u);
+                out.operand_count = 3;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                out.operands[2].kind = OperandKind::kImm;
+                out.operands[2].imm = fbits;
+                return out;
+            }
+        }
+        /* 7e. Scalar pairwise (.2H) and across-lanes (.4H/.8H) FP16:
+         *   sca pair: 010 11110 op23 0110000 op15 Rn Rd (mask 0xff7fcc00 == 0x5e30c800)
+         *   across:   0 Q 0 01110 op23 0110000 op15 Rn Rd (mask 0xbf7fcc00 == 0x0e30c800) */
+        const bool fp16_spair = (word & 0xff7fcc00u) == 0x5e30c800u;
+        const bool fp16_across = (word & 0xbf7fcc00u) == 0x0e30c800u;
+        if (fp16_spair || fp16_across) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned op15 = word & 0xfc00u;
+            int pop = -1;
+            const char *mn = nullptr;
+            if (fp16_spair && op23 == 0 && op15 == 0xd800u) { pop = 0; mn = "faddp"; }
+            else if (op23 == 0 && op15 == 0xf800u) { pop = 1; mn = fp16_spair ? "fmaxp" : "fmaxv"; }
+            else if (op23 == 1 && op15 == 0xf800u) { pop = 2; mn = fp16_spair ? "fminp" : "fminv"; }
+            else if (op23 == 0 && op15 == 0xc800u) { pop = 3; mn = fp16_spair ? "fmaxnmp" : "fmaxnmv"; }
+            else if (op23 == 1 && op15 == 0xc800u) { pop = 4; mn = fp16_spair ? "fminnmp" : "fminnmv"; }
+            if (pop >= 0) {
+                out.opcode = Opcode::kVecFpPair;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(pop);
+                out.access_width = 2;
+                out.access_count = fp16_spair ? 2u : (q ? 8u : 4u);
+                out.operand_count = 2;
+                set_fp16_vec(out.operands[0], rd, 0);
+                set_fp16_vec(out.operands[1], rn, 0);
+                return out;
+            }
+        }
+        /* 7f. Vector modified immediate FMOV vD.4h/8h, #imm:
+         *   0 Q 0 0111100000 a b c 111111 d e f g h Rd (mask 0xbff8fc00 == 0x0f00fc00) */
+        if ((word & 0xbff8fc00u) == 0x0f00fc00u) {
+            const unsigned q = (word >> 30) & 1u;
+            const uint8_t imm8 =
+                static_cast<uint8_t>((((word >> 16) & 0x7u) << 5) | ((word >> 5) & 0x1fu));
+            const uint16_t sign = static_cast<uint16_t>((imm8 >> 7) & 1u);
+            const uint16_t b = static_cast<uint16_t>((imm8 >> 6) & 1u);
+            const uint16_t exp5 = static_cast<uint16_t>(
+                ((b ^ 1u) << 4) | (b << 3) | (b << 2) | ((imm8 >> 4) & 0x3u));
+            const uint16_t frac10 = static_cast<uint16_t>((imm8 & 0xfu) << 6);
+            const uint16_t fp16_bits = static_cast<uint16_t>((sign << 15) | (exp5 << 10) | frac10);
+            out.opcode = Opcode::kVecFmovImm;
+            out.mnemonic = "fmov";
+            out.access_width = 2;
+            out.access_count = q ? 8u : 4u;
+            out.operand_count = 2;
+            set_fp16_vec(out.operands[0], rd, static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H));
+            out.operands[1].kind = OperandKind::kImm;
+            out.operands[1].imm = fp16_bits;
+            return out;
+        }
     }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),

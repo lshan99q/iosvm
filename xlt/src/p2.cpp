@@ -9941,7 +9941,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                              regs->v[op(insn, 1).vec].hi, regs->v[op(insn, 2).vec].lo,
                              regs->v[op(insn, 2).vec].hi, static_cast<uint32_t>(fpcr), &dlo, &dhi);
             regs->v[op(insn, 0).vec].lo = dlo;
-            regs->v[op(insn, 0).vec].hi = dhi;
+            regs->v[op(insn, 0).vec].hi = vec_is_64(op(insn, 0).vas) ? 0ull : dhi;
             return true;
         }
     case Opcode::kFmin:
@@ -10038,37 +10038,49 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         if (insn.vec_lanes) {
             /* Whole-vector SIMD 2-reg misc: fabs/fneg are bit ops on every lane;
              * fsqrt/frint run the scalar helper once per lane. */
-            const bool dbl = op(insn, 0).vec_width == 8;
+            const uint8_t eb = op(insn, 0).vec_width;
+            const bool is64 = vec_is_64(op(insn, 0).vas);
             auto &src = regs->v[op(insn, 1).vec];
             auto &v = regs->v[op(insn, 0).vec];
             if (insn.opcode == Opcode::kFabs || insn.opcode == Opcode::kFneg) {
-                const uint64_t mask = dbl ? 0x8000000000000000ULL : 0x8000000080000000ULL;
-                v.lo = src.lo;
-                v.hi = src.hi;
+                const uint64_t mask = eb == 8   ? 0x8000000000000000ULL
+                                      : eb == 2 ? 0x8000800080008000ULL
+                                                : 0x8000000080000000ULL;
+                const uint64_t slo = src.lo, shi = src.hi;
                 if (insn.opcode == Opcode::kFneg) {
-                    v.lo ^= mask;
-                    v.hi ^= mask;
+                    v.lo = slo ^ mask;
+                    v.hi = is64 ? 0ull : (shi ^ mask);
                 } else {
-                    v.lo &= ~mask;
-                    v.hi &= ~mask;
+                    v.lo = slo & ~mask;
+                    v.hi = is64 ? 0ull : (shi & ~mask);
                 }
             } else {
-                auto lane = [&](uint64_t x, bool wide) -> uint64_t {
+                const uint32_t prec = fp_prec(eb);
+                auto lane = [&](uint64_t x) -> uint64_t {
                     if (is_round)
-                        return xlt_fp_round(rop, x, wide ? 1u : 0u, static_cast<uint32_t>(fpcr));
-                    return xlt_fp_unary(6, x, wide ? 1u : 0u, static_cast<uint32_t>(fpcr));
+                        return xlt_fp_round(rop, x, prec, static_cast<uint32_t>(fpcr));
+                    return xlt_fp_unary(6, x, prec, static_cast<uint32_t>(fpcr));
                 };
-                if (dbl) {
-                    v.lo = lane(src.lo, true);
-                    v.hi = lane(src.hi, true);
+                const uint64_t slo = src.lo, shi = src.hi;
+                if (eb == 8) {
+                    v.lo = lane(slo);
+                    v.hi = is64 ? 0ull : lane(shi);
+                } else if (eb == 2) {
+                    auto four = [&](uint64_t x) -> uint64_t {
+                        uint64_t res = 0;
+                        for (unsigned i = 0; i < 4; ++i)
+                            res |= (lane((x >> (i * 16)) & 0xffffULL) & 0xffffULL) << (i * 16);
+                        return res;
+                    };
+                    v.lo = four(slo);
+                    v.hi = is64 ? 0ull : four(shi);
                 } else {
                     const uint64_t m32 = 0xffffffffULL;
                     auto two = [&](uint64_t x) -> uint64_t {
-                        return (lane(x & m32, false) & m32) |
-                               ((lane((x >> 32) & m32, false) & m32) << 32);
+                        return (lane(x & m32) & m32) | ((lane((x >> 32) & m32) & m32) << 32);
                     };
-                    v.lo = two(src.lo);
-                    v.hi = two(src.hi);
+                    v.lo = two(slo);
+                    v.hi = is64 ? 0ull : two(shi);
                 }
             }
             return true;
@@ -10482,7 +10494,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             (n == 3 && !is_vec(insn, 2)))
             return false;
         const unsigned rd = op(insn, 0).vec, rn = op(insn, 1).vec;
-        const uint32_t mode = n == 3 ? 0u : (insn.access_count == 4 ? 2u : 1u);
+        const uint32_t mode = n == 3 ? 0u : (insn.access_count >= 4 ? 2u : 1u);
         const uint64_t blo = n == 3 ? regs->v[op(insn, 2).vec].lo : 0ull;
         const uint64_t bhi = n == 3 ? regs->v[op(insn, 2).vec].hi : 0ull;
         uint64_t dlo = 0, dhi = 0;
