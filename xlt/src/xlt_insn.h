@@ -309,7 +309,7 @@ enum class Opcode : uint16_t {
     kVecLdStruct,   /* ld1..ld4/ld1r..ld4r; access_width = elem bytes, access_count =
                      * lanes, vec_op = structure count, lane index in the last vector operand */
     kVecStStruct,   /* st1..st4, same encoding of access_width/access_count/vec_op */
-    kVecFpMinMax,   /* fmin/fmax/fminnm/fmaxnm (vector), vec_op 0..3 */
+    kVecFpMinMax,   /* fmin/fmax/fminnm/fmaxnm (vec), fabd (vec/sca), vec_op 0..4 */
     kVecFpMul,      /* fmla/fmls/fmul/fmulx (vec/sca, 3-same or indexed), vec_op 0..3 */
     kVecFpCmp,      /* fcmeq/fcmge/fcmgt/fcmle/fcmlt/facge/facgt (vec/sca), vec_op 0..6 */
     kVecFpPair,     /* faddp/fmaxp/fminp/fmaxnmp/fminnmp & fmaxv/fminv/fmaxnmv/fminnmv */

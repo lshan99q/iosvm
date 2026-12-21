@@ -2559,6 +2559,30 @@ Insn decode(uint64_t pc, uint32_t word)
                 return out;
             }
         }
+        /* 5. FABD (vector & scalar, S/D):
+         *   vector: 0 Q 1 01110 1 sz 1 Rm 11010 1 Rn Rd (mask 0xbfa0fc00 == 0x2ea0d400)
+         *   scalar: 0 1 1 11110 1 sz 1 Rm 11010 1 Rn Rd (mask 0xffa0fc00 == 0x7ea0d400) */
+        const bool fabd_vec = (word & 0xbfa0fc00u) == 0x2ea0d400u;
+        const bool fabd_sca = (word & 0xffa0fc00u) == 0x7ea0d400u;
+        if (fabd_vec || fabd_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            if (!(fabd_vec && sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = fabd_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                out.opcode = Opcode::kVecFpMinMax;
+                out.vec_op = 4u; /* fabd */
+                out.mnemonic = "fabd";
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb);
+                return out;
+            }
+        }
     }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),

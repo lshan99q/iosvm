@@ -194,6 +194,15 @@ uint64_t minmax_bits(uint32_t op, uint64_t a, uint64_t b, bool is_double, uint32
     return (want_max ? x > y : x < y) ? a : b;
 }
 
+uint64_t fabd_bits(uint64_t a, uint64_t b, bool is_double, uint32_t fpcr)
+{
+    const uint64_t diff = xlt_fp_binary(static_cast<uint32_t>(FpBinOp::kSub), a, b,
+                                        is_double ? 1u : 0u, fpcr);
+    if (is_nan_bits(diff, is_double))
+        return diff;
+    return is_double ? (diff & ~(1ull << 63)) : (diff & 0x7fffffffu);
+}
+
 } // namespace
 
 extern "C" uint64_t xlt_fp_minmax(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double,
@@ -213,7 +222,9 @@ extern "C" void xlt_vec_fp_minmax(uint32_t op, uint32_t eb, uint32_t lanes, uint
         const uint32_t off = i * eb; /* byte offset inside the 16-byte vector */
         const uint64_t a = (off < 8) ? ((alo >> (off * 8)) & mask) : ((ahi >> ((off - 8) * 8)) & mask);
         const uint64_t b = (off < 8) ? ((blo >> (off * 8)) & mask) : ((bhi >> ((off - 8) * 8)) & mask);
-        const uint64_t r = minmax_bits(op, a, b, eb == 8, fpcr) & mask;
+        const uint64_t r =
+            (op == 4u ? fabd_bits(a, b, eb == 8, fpcr) : minmax_bits(op, a, b, eb == 8, fpcr)) &
+            mask;
         if (off < 8)
             out_lo |= r << (off * 8);
         else
