@@ -1172,6 +1172,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     }
     if (vc.p2 == nullptr) {
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
+        vc.p2->set_chain_state(impl_->chain_state.get());
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(impl_->logical_vcpu_index(vcpu_index), impl_->logical_vcpu_count());
@@ -1861,6 +1862,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     orphan_evictions = 0;
                 }
             }
+            impl_->p2->sync_remote_invalidations();
             const uint64_t cepoch = impl_->p2->code_epoch();
             if (cepoch > reclaimed_epoch)
                 patch_edge = nullptr;
@@ -1886,10 +1888,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
 
             const uint8_t mode = impl_->p2->mmu_mode();
-            const uint64_t tlb_ep = impl_->soft_tlb->tlb_epoch;
-            const uint64_t code_gen = impl_->soft_tlb->code_gen;
+            const uint64_t tlb_ep =
+                __atomic_load_n(&impl_->soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+            const uint64_t code_gen =
+                __atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE);
             const bool code_gen_changed = code_gen != chain_last_code_gen;
             const uint64_t p2_ep = impl_->p2->epoch();
+            const uint64_t cur_active_ep =
+                __atomic_load_n(&impl_->chain_state->active_epoch_mode, __ATOMIC_ACQUIRE);
             if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed) {
                 /* A TLBI/IC may have changed guest code bytes in place; drop the per-page
                  * SHA-256 digests so the next compile re-hashes and re-keys the persistent
@@ -1898,7 +1904,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
                 tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
-                mode != chain_last_mode) {
+                mode != chain_last_mode || cur_active_ep == 0) {
                 if (had_page_invalidation)
                     impl_->chain_bump_page++;
                 if (cepoch != chain_last_cepoch)
@@ -1910,7 +1916,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 chain_gen++;
                 if (chain_gen == 0)
                     chain_gen = 1;
-                impl_->chain_state->active_epoch_mode = chain_gen;
+                __atomic_store_n(&impl_->chain_state->active_epoch_mode, chain_gen,
+                                 __ATOMIC_RELEASE);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (__atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE) != code_gen) {
+                    __atomic_store_n(&impl_->chain_state->active_epoch_mode, 0ULL,
+                                     __ATOMIC_RELEASE);
+                    continue;
+                }
                 impl_->cache_stats.chain_flushes++;
                 chain_last_cepoch = cepoch;
                 chain_last_tlb_epoch = tlb_ep;

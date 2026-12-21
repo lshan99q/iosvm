@@ -150,7 +150,13 @@ class P2Engine
     uint64_t tlb_selective() const;
     void tlbi_va(uint64_t va, uint64_t asid, bool all_asids);
     void tlbi_asid(uint64_t asid);
+    void tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void tlbi_op(uint32_t raw);
+    void set_chain_state(JitChainState *chain_state);
+    void sync_remote_invalidations();
+    void request_remote_tlbi();
+    void request_remote_ic();
+    bool remote_bloom_test(uint64_t page) const;
 
     /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
     bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);

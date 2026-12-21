@@ -185,9 +185,13 @@ int main()
               "XLT_BAD_FAULT_LOG default off emits nothing");
 
         setenv("XLT_BAD_FAULT_LOG", "1", 1);
+        /* Enable TBI0 (TCR_EL1 bit 37) to verify benign TBI0-tagged L3 demand paging
+         * (e.g. 0x8000000100cf0000) is suppressed while real PAC corruption is logged. */
+        engine.sysreg_write(0xc102u, (1ULL << 37) | 17ULL);
         const std::string on_out = capture_stderr([&]() {
-            /* Normal L3 demand paging (fsc=7) and COW write (fsc=0xf, w=1): suppressed */
+            /* Normal L3 demand paging (fsc=7), TBI0-tagged L3 demand paging, and COW write (fsc=0xf, w=1): suppressed */
             engine.record_sync_fault(0x24u, 0x07u, 0x180001000ULL, 0x16fd00000ULL, true);
+            engine.record_sync_fault(0x24u, 0x47u, 0x180001002ULL, 0x8000000100cf0000ULL, true);
             engine.record_sync_fault(0x24u, 0x4fu, 0x180001004ULL, 0x16fd00000ULL, true);
             /* Alignment fault (fsc=0x21), repeated twice -> logged once */
             engine.record_sync_fault(0x24u, 0x21u, 0x180001010ULL, 0x16fd00003ULL, true);

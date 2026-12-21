@@ -4821,9 +4821,10 @@ void finalizeRegion(Region &r)
     Value *ent = nullptr;
     size_t fn_off = offsetof(JitChainEntry, fn);
     size_t insns_off = offsetof(JitChainEntry, insns);
-    Value *active_ep = r.B.CreateAlignedLoad(
+    auto *active_ep = r.B.CreateAlignedLoad(
         i64T(r), r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, active_epoch_mode))),
         Align(8));
+    active_ep->setOrdering(AtomicOrdering::Acquire);
     if (use_direct_edge) {
         fn_off = offsetof(JitDirectEdge, fn);
         insns_off = offsetof(JitDirectEdge, insns);
@@ -4916,7 +4917,9 @@ void buildEntry(Region &r, uint64_t entry_pc)
                                    kSoftTlbEntries;
         r.tlb_base = tbl_off == 0 ? ts : r.B.CreateGEP(i8T(r), ts, c64(r, tbl_off));
         Value *ep_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_epoch)));
-        r.tlb_epoch = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        auto *ep_ld = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        ep_ld->setOrdering(AtomicOrdering::Acquire);
+        r.tlb_epoch = ep_ld;
         Value *ap_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift)));
         Value *aphi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift_hi)));
         r.asid_lo = r.B.CreateAlignedLoad(i64T(r), ap_ptr, Align(8));
@@ -4927,7 +4930,9 @@ void buildEntry(Region &r, uint64_t entry_pc)
     } else if (r.soft_tlb && r.tlb_table_addr != nullptr && r.tlb_epoch_addr != nullptr) {
         r.tlb_base = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_table_addr), ptrT(r));
         Value *ep_ptr = r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_epoch_addr), ptrT(r));
-        r.tlb_epoch = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        auto *ep_ld = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
+        ep_ld->setOrdering(AtomicOrdering::Acquire);
+        r.tlb_epoch = ep_ld;
         if (r.tlb_hits_addr != nullptr) {
             r.tlb_hits_ptr =
                 r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_hits_addr), ptrT(r));

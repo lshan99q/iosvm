@@ -1386,18 +1386,32 @@ struct P2Engine::Impl {
     IrqRec irq_ring[8] = {};
     unsigned irq_ring_pos = 0;
     mutable uint64_t bad_phys_events = 0;
-    /* Shared with every vCPU: the block cache is process-wide. */
-    uint64_t &code_epoch = g_ic.epoch;
+    /* Shared in cooperative mode (one process-wide JIT cache); per-engine in isolated
+     * multi-threaded mode so concurrent vCPU threads never race on unordered_set/vector
+     * or steal each other's pending invalidations. */
+    P2IcState local_ic;
+    P2IcState &ic_state = g_isolated_engines ? local_ic : g_ic;
+    uint64_t &code_epoch = ic_state.epoch;
 
     /* P3.3 compiled-page presence index for selective per-page IC IVAU invalidation.
      * Avoids flushing the entire keyed code cache and ORC JIT modules when firmware
      * (e.g. EDK2 InvalidateInstructionCacheRange) runs IC IVAU over freshly loaded
      * buffers or single reused pool pages. */
     static constexpr uint64_t kNoInvalidPage = ~0ULL;
-    uint64_t (&compiled_page_bloom)[64] = g_ic.bloom;
-    std::unordered_set<uint64_t> &compiled_va_pages = g_ic.va_pages;
-    std::unordered_set<uint64_t> &compiled_pa_pages = g_ic.pa_pages;
-    std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = g_ic.pending;
+    uint64_t (&compiled_page_bloom)[64] = ic_state.bloom;
+    std::atomic<uint64_t> remote_bloom[64] = {};
+    std::unordered_set<uint64_t> &compiled_va_pages = ic_state.va_pages;
+    std::unordered_set<uint64_t> &compiled_pa_pages = ic_state.pa_pages;
+    std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = ic_state.pending;
+
+    /* Cross-vCPU lock-free coherence mailboxes for isolated multi-threaded engines
+     * (TLBI *IS and IC IALLUIS/IC IVAU). */
+    JitChainState *chain_state = nullptr;
+    std::atomic<uint64_t> remote_tlbi_seq{0};
+    uint64_t applied_tlbi_seq = 0;
+    std::atomic<uint64_t> remote_ic_seq{0};
+    uint64_t applied_ic_seq = 0;
+    std::atomic<unsigned> cpu_index_atomic{0};
 
     /* Cooperative SMP state. */
     unsigned cpu_index = 0;
@@ -1474,6 +1488,8 @@ struct P2Engine::Impl {
         const uint64_t pb = (pa_page >> 12) & 4095ULL;
         compiled_page_bloom[vb >> 6] |= (1ULL << (vb & 63ULL));
         compiled_page_bloom[pb >> 6] |= (1ULL << (pb & 63ULL));
+        remote_bloom[vb >> 6].fetch_or(1ULL << (vb & 63ULL), std::memory_order_release);
+        remote_bloom[pb >> 6].fetch_or(1ULL << (pb & 63ULL), std::memory_order_release);
         compiled_va_pages.insert(va_page);
         compiled_pa_pages.insert(pa_page);
     }
@@ -1481,9 +1497,18 @@ struct P2Engine::Impl {
     void clear_compiled_pages()
     {
         std::memset(compiled_page_bloom, 0, sizeof(compiled_page_bloom));
+        for (auto &w : remote_bloom)
+            w.store(0, std::memory_order_release);
         compiled_va_pages.clear();
         compiled_pa_pages.clear();
         pending_invalid_pages.clear();
+    }
+
+    bool remote_bloom_test(uint64_t page) const
+    {
+        const uint64_t idx = (page >> 12) & 4095ULL;
+        return (remote_bloom[idx >> 6].load(std::memory_order_acquire) &
+                (1ULL << (idx & 63ULL))) != 0;
     }
 
     bool bloom_test(uint64_t page) const
@@ -1524,6 +1549,23 @@ struct P2Engine::Impl {
         pending_invalid_pages.push_back(
             {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
         return true;
+    }
+
+    bool ic_ivau_broadcast(uint64_t va)
+    {
+        const bool hit = ic_ivau(va);
+        if (g_isolated_engines) {
+            const uint64_t va_page = va & ~0xfffULL;
+            uint64_t pa_page = kNoInvalidPage;
+            if ((sctlr & 1ULL) != 0) {
+                uint64_t pa = 0;
+                uint32_t fsc = 0;
+                if (translate(va_page, false, false, &pa, &fsc))
+                    pa_page = pa & ~0xfffULL;
+            }
+            broadcast_remote_ic_va_peers(va_page, pa_page);
+        }
+        return hit;
     }
 
     bool ic_iallu()
@@ -2682,14 +2724,42 @@ struct P2Engine::Impl {
         return (ttbr >> 48) & 0xffffULL;
     }
 
+    static uint64_t advance_soft_tlb_epoch_atomic(JitTlbState *stlb, unsigned cpu_idx)
+    {
+        const uint64_t prefix = static_cast<uint64_t>(cpu_idx & 0xffu) << 40;
+        const uint64_t fresh = prefix | (next_tlb_epoch() & 0xffffffffffULL);
+        uint64_t cur = __atomic_load_n(&stlb->tlb_epoch, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if ((cur & (0xffULL << 40)) == prefix && cur >= fresh)
+                return cur;
+            if (__atomic_compare_exchange_n(&stlb->tlb_epoch, &cur, fresh, false,
+                                            __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+                return fresh;
+        }
+    }
+
     void publish_tlb_epoch()
     {
         if (soft_tlb == nullptr)
             return;
+        const uint64_t prefix = static_cast<uint64_t>(cpu_index & 0xffu) << 40;
         if (tlb_epoch_local == 0)
             tlb_epoch_local = next_tlb_epoch();
-        soft_tlb->tlb_epoch =
-            (static_cast<uint64_t>(cpu_index & 0xffu) << 40) | (tlb_epoch_local & 0xffffffffffULL);
+        const uint64_t desired = prefix | (tlb_epoch_local & 0xffffffffffULL);
+        if (g_isolated_engines) {
+            uint64_t cur = __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+            for (;;) {
+                if ((cur & (0xffULL << 40)) == prefix && cur >= desired) {
+                    tlb_epoch_local = cur & 0xffffffffffULL;
+                    break;
+                }
+                if (__atomic_compare_exchange_n(&soft_tlb->tlb_epoch, &cur, desired, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+                    break;
+            }
+        } else {
+            __atomic_store_n(&soft_tlb->tlb_epoch, desired, __ATOMIC_RELEASE);
+        }
         /* Entries are tagged with their ASID so an address-space switch only has to
          * change this word instead of flushing the whole table. */
         soft_tlb->asid_shift = ((asid_for_va(0) & 0xffffULL) << kSoftTlbAsidShift);
@@ -2702,6 +2772,60 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
+    }
+
+    void request_remote_tlbi()
+    {
+        remote_tlbi_seq.fetch_add(1, std::memory_order_release);
+        epoch.fetch_add(1, std::memory_order_release);
+        if (soft_tlb != nullptr) {
+            const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
+            (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (chain_state != nullptr)
+            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    void request_remote_ic()
+    {
+        remote_ic_seq.fetch_add(1, std::memory_order_release);
+        if (soft_tlb != nullptr)
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (chain_state != nullptr)
+            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    void drain_remote_tlbi()
+    {
+        const uint64_t seq = remote_tlbi_seq.load(std::memory_order_acquire);
+        if (seq == applied_tlbi_seq)
+            return;
+        applied_tlbi_seq = seq;
+        generation++;
+        if (soft_tlb != nullptr) {
+            const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
+            const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+            tlb_epoch_local = ep & 0xffffffffffULL;
+            soft_tlb->tlb_flushes++;
+        }
+    }
+
+    void drain_remote_ic()
+    {
+        const uint64_t seq = remote_ic_seq.load(std::memory_order_acquire);
+        if (seq == applied_ic_seq)
+            return;
+        applied_ic_seq = seq;
+        (void)ic_iallu();
+    }
+
+    void sync_remote_invalidations()
+    {
+        drain_remote_tlbi();
+        drain_remote_ic();
     }
 
     /* Rebuild the full VA a SoftTLB tag stands for: the bits above the 48-bit VA space are
@@ -2880,18 +3004,39 @@ struct P2Engine::Impl {
         }
     }
 
-    /* t105: an isolated engine (the accelerator's per-vCPU mode) is intentionally absent
-     * from g_engines, but an IS/broadcast maintenance operation must still invalidate the
-     * caller's own SoftTLB/code state - the registry only decides whether *peers* are
-     * reached.  Cooperative engines are in the registry, so for_each_engine covers self. */
-    template <typename Fn> void broadcast_engines(Fn fn)
+    /* Cross-vCPU TLBI-IS broadcast: in cooperative mode every vCPU lives in g_engines on
+     * one host thread; in isolated multi-threaded mode (QEMU -smp N) every peer in
+     * g_excl_engines receives a lock-free atomic remote TLBI invalidation so stale SoftTLB,
+     * P2 TLB, and direct-chain entries can never survive a peer's pmap_remove/madvise/CoW. */
+    void broadcast_remote_tlbi_peers()
     {
-        if (g_isolated_engines) {
-            if (owner != nullptr)
-                fn(owner);
-            return;
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer != owner)
+                peer->request_remote_tlbi();
         }
-        for_each_engine(fn);
+    }
+
+    void broadcast_remote_ic_peers()
+    {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer != owner)
+                peer->request_remote_ic();
+        }
+    }
+
+    void broadcast_remote_ic_va_peers(uint64_t va_page, uint64_t pa_page)
+    {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer == owner)
+                continue;
+            if (peer->remote_bloom_test(va_page) ||
+                (pa_page != kNoInvalidPage && peer->remote_bloom_test(pa_page))) {
+                peer->request_remote_ic();
+            }
+        }
     }
 
     /* Decode a TLBI instruction. Only the single-VA/single-ASID/range forms are selective;
@@ -2918,20 +3063,34 @@ struct P2Engine::Impl {
             return;
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
-            broadcast_engines([&](P2Engine *e) { e->tlbi_va(va, asid, false); });
+            if (g_isolated_engines) {
+                invalidate_tlb_va(va, asid, false);
+                broadcast_remote_tlbi_peers();
+            } else {
+                for_each_engine([&](P2Engine *e) { e->tlbi_va(va, asid, false); });
+            }
             return;
         case 0xd5088360: /* tlbi vaae1is */
         case 0xd50883e0: /* tlbi vaale1is */
-            broadcast_engines([&](P2Engine *e) { e->tlbi_va(va, 0, true); });
+            if (g_isolated_engines) {
+                invalidate_tlb_va(va, 0, true);
+                broadcast_remote_tlbi_peers();
+            } else {
+                for_each_engine([&](P2Engine *e) { e->tlbi_va(va, 0, true); });
+            }
             return;
         case 0xd5088340: /* tlbi aside1is */
-            broadcast_engines([&](P2Engine *e) { e->tlbi_asid(asid); });
+            if (g_isolated_engines) {
+                invalidate_tlb_asid(asid);
+                broadcast_remote_tlbi_peers();
+            } else {
+                for_each_engine([&](P2Engine *e) { e->tlbi_asid(asid); });
+            }
             return;
         /* FEAT_TLBIRANGE: range by VA.  The register holds a range descriptor, not
          * an address.  QEMU handles RVAE1/RVAAE1/RVALE1/RVAALE1 identically ("we
          * don't support flush-for-specific-ASID-only or flush-last-level-only"),
-         * so all four use the ASID-agnostic window; the *IS forms broadcast by
-         * replaying the non-shareable encoding (bit 10) on every peer. */
+         * so all four use the ASID-agnostic window. */
         case 0xd5088620: /* tlbi rvae1, Xt */
         case 0xd5088660: /* tlbi rvaae1, Xt */
         case 0xd50886a0: /* tlbi rvale1, Xt */
@@ -2942,19 +3101,32 @@ struct P2Engine::Impl {
         case 0xd5088260: /* tlbi rvaae1is, Xt */
         case 0xd50882a0: /* tlbi rvale1is, Xt */
         case 0xd50882e0: /* tlbi rvaale1is, Xt */
-            /* CRm 2 (inner shareable) -> CRm 6 (not shareable): bit 10.  Replaying the
-             * non-shareable encoding avoids recursing back into this broadcast case. */
-            broadcast_engines([&](P2Engine *e) { e->tlbi_op(raw | 0x400u); });
+            if (g_isolated_engines) {
+                invalidate_tlb_range(operand, 0, true);
+                broadcast_remote_tlbi_peers();
+            } else {
+                for_each_engine([&](P2Engine *e) { e->tlbi_range(operand, 0, true); });
+            }
             return;
         case 0xd5088700: /* tlbi vmalle1 */
             invalidate_tlb();
             return;
         case 0xd5088300: /* tlbi vmalle1is */
-            broadcast_engines([](P2Engine *e) { e->tlbi(); });
+            if (g_isolated_engines) {
+                invalidate_tlb();
+                broadcast_remote_tlbi_peers();
+            } else {
+                for_each_engine([](P2Engine *e) { e->tlbi(); });
+            }
             return;
         default:
             /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
-            broadcast_engines([](P2Engine *e) { e->tlbi(); });
+            if (g_isolated_engines) {
+                invalidate_tlb();
+                broadcast_remote_tlbi_peers();
+            } else {
+                for_each_engine([](P2Engine *e) { e->tlbi(); });
+            }
             return;
         }
     }
@@ -2966,7 +3138,7 @@ struct P2Engine::Impl {
     void bump_code_gen()
     {
         if (soft_tlb != nullptr)
-            soft_tlb->code_gen++;
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
     }
 
     void invalidate_tlb()
@@ -3014,11 +3186,18 @@ struct P2Engine::Impl {
         const uint64_t va_tag = va_page & kSoftTlbVaMask;
         /* M1.17: a read-only window must never publish a writable SoftTLB entry, otherwise
          * the JIT's fast path would store straight into ROM bytes and bypass the device. */
+        /* If a peer sent a remote TLBI while we were translating, drain and skip caching
+         * so a walk that observed a pre-TLBI PTE can never be published into SoftTLB. */
+        if (remote_tlbi_seq.load(std::memory_order_acquire) != applied_tlbi_seq) {
+            drain_remote_tlbi();
+            return;
+        }
+        const uint64_t ep = __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
         const bool writable = can_w && !ram_readonly(pa_page, static_cast<unsigned>(kPageSize));
         e.tag_r = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
         e.tag_w = writable ? (va_tag | asid_bits) : kSoftTlbInvalid;
         e.addend = static_cast<int64_t>(addend);
-        e.gen = soft_tlb->tlb_epoch;
+        e.gen = ep;
         soft_tlb->tlb_fills++;
     }
 
@@ -3176,6 +3355,8 @@ struct P2Engine::Impl {
             *fsc = 0x04; /* translation fault, level 0 */
             return false;
         }
+        drain_remote_tlbi();
+        const uint64_t walk_seq = applied_tlbi_seq;
         if (allow_tlb && tlb_lookup(tva, write, execute, pa, extra))
             return true;
 
@@ -3293,7 +3474,8 @@ struct P2Engine::Impl {
                     valid = false;
                 }
                 if (valid) {
-                    tlb_store(tva, result, af, ap_readonly, ap_user, uxn, pxn, page_shift);
+                    if (remote_tlbi_seq.load(std::memory_order_acquire) == walk_seq)
+                        tlb_store(tva, result, af, ap_readonly, ap_user, uxn, pxn, page_shift);
                     if (extra != nullptr) {
                         const unsigned attrindx = static_cast<unsigned>((desc >> 2) & 7u);
                         extra->attrs = static_cast<uint32_t>((mair >> (8u * attrindx)) & 0xffu);
@@ -6499,19 +6681,21 @@ struct P2Engine::Impl {
             bad = true;
             reason = ec == 0x22u ? "pc_align" : "sp_align";
         } else if (ec == 0x24u || ec == 0x20u) {
+            const uint64_t untagged = untag_va(fault_addr, ec == 0x20u);
+            const bool log_all = env_flag_enabled(std::getenv("XLT_BAD_FAULT_ALL"));
             if (fsc == 0x21u) {
                 bad = true;
                 reason = "data_align";
-            } else if (fault_addr < 0x100000000ULL) {
+            } else if (untagged < 0x100000000ULL) {
                 bad = true;
                 reason = "low_va";
-            } else if ((fault_addr >> 47) != 0) {
+            } else if ((untagged >> 47) != 0) {
                 bad = true;
                 reason = "non_canonical_or_pac";
             } else if (fsc == 0x04u || fsc == 0x05u) {
                 bad = true;
                 reason = "l0_l1_unmapped";
-            } else if (ec == 0x20u && fsc >= 0x0cu && fsc <= 0x0fu) {
+            } else if (log_all && ec == 0x20u && fsc >= 0x0cu && fsc <= 0x0fu) {
                 bad = true;
                 reason = "nx_perm";
             } else if (ec == 0x24u && !is_write && fsc >= 0x0cu && fsc <= 0x0fu) {
@@ -6549,7 +6733,8 @@ struct P2Engine::Impl {
         std::fprintf(stderr,
                      "xlt: BAD-FAULT reason=%s cpu=%u ec=%02x iss=%02x fsc=%02x w=%u "
                      "pc=%016llx far=%016llx insn=%08x lr=%016llx sp=%016llx "
-                     "x0=%016llx x1=%016llx pte_far=%016llx ttbr0=%016llx (#%zu)\n",
+                     "x0=%016llx x1=%016llx x8=%016llx x19=%016llx x20=%016llx "
+                     "pte_far=%016llx ttbr0=%016llx (#%zu)\n",
                      reason, cpu_index, ec, iss, fsc, is_write ? 1u : 0u,
                      static_cast<unsigned long long>(trap_pc),
                      static_cast<unsigned long long>(fault_addr), insn,
@@ -6557,6 +6742,9 @@ struct P2Engine::Impl {
                      static_cast<unsigned long long>(regs != nullptr ? regs->sp : 0ULL),
                      static_cast<unsigned long long>(regs != nullptr ? regs->x[0] : 0ULL),
                      static_cast<unsigned long long>(regs != nullptr ? regs->x[1] : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->x[8] : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->x[19] : 0ULL),
+                     static_cast<unsigned long long>(regs != nullptr ? regs->x[20] : 0ULL),
                      static_cast<unsigned long long>(diag_pte(fault_addr)),
                      static_cast<unsigned long long>(ttbr0), bad_fault_seen.size());
         std::fflush(stderr);
@@ -7556,8 +7744,9 @@ void P2Engine::make_current()
         impl_->host->kernel_entry_pc != 0) {
         impl_->set_kernel_anchor(impl_->host->kernel_entry_pc);
     }
-    /* A slice always starts with its own TLB epoch published, so a block that was linked
-     * against the shared JitTlbState cannot hit an entry filled by another vCPU. */
+    /* A slice always starts with its own TLB epoch published (after draining any pending
+     * remote TLBI/IC), so a block linked against the SoftTLB cannot hit a stale entry. */
+    impl_->sync_remote_invalidations();
     impl_->publish_tlb_epoch();
     /* Trace one line per vCPU switch: enough to prove every vCPU runs its own slice without
      * perturbing the schedule. */
@@ -7647,6 +7836,7 @@ void P2Engine::broadcast_event()
 void P2Engine::set_cpu(unsigned index, unsigned count)
 {
     impl_->cpu_index = index;
+    impl_->cpu_index_atomic.store(index, std::memory_order_release);
     impl_->cpu_count = count == 0 ? 1 : count;
     impl_->publish_tlb_epoch();
     xlt_last_pcs_set_vcpu(index);
@@ -8406,7 +8596,7 @@ void P2Engine::register_compiled_page(uint64_t va_page, uint64_t pa_page)
 
 bool P2Engine::ic_ivau(uint64_t va)
 {
-    return impl_->ic_ivau(va);
+    return impl_->ic_ivau_broadcast(va);
 }
 
 bool P2Engine::ic_iallu()
@@ -8450,9 +8640,39 @@ void P2Engine::tlbi_asid(uint64_t asid)
     impl_->invalidate_tlb_asid(asid);
 }
 
+void P2Engine::tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
+{
+    impl_->invalidate_tlb_range(range_descriptor, asid, all_asids);
+}
+
 void P2Engine::tlbi_op(uint32_t raw)
 {
     impl_->tlbi_op(raw);
+}
+
+void P2Engine::set_chain_state(JitChainState *chain_state)
+{
+    impl_->chain_state = chain_state;
+}
+
+void P2Engine::sync_remote_invalidations()
+{
+    impl_->sync_remote_invalidations();
+}
+
+void P2Engine::request_remote_tlbi()
+{
+    impl_->request_remote_tlbi();
+}
+
+void P2Engine::request_remote_ic()
+{
+    impl_->request_remote_ic();
+}
+
+bool P2Engine::remote_bloom_test(uint64_t page) const
+{
+    return impl_->remote_bloom_test(page);
 }
 
 bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
@@ -9048,11 +9268,16 @@ void p2_tlbi()
 {
     /* TLBI is system-wide.  Each vCPU owns a private SoftTLB epoch namespace
      * (cpu_index << 40 | counter) so a translation cached by one vCPU survives a
-     * flush performed by another; every engine must therefore advance.  An isolated
-     * engine is not in the registry, so it has to flush itself explicitly (t105). */
+     * flush performed by another; every engine must therefore advance. */
     if (g_isolated_engines) {
-        if (g_engine != nullptr)
+        if (g_engine != nullptr) {
             g_engine->tlbi();
+            std::lock_guard<std::mutex> lock(g_engines_mutex);
+            for (P2Engine *peer : g_excl_engines) {
+                if (peer != g_engine)
+                    peer->request_remote_tlbi();
+            }
+        }
         return;
     }
     for_each_engine([](P2Engine *engine) { engine->tlbi(); });
@@ -9060,13 +9285,18 @@ void p2_tlbi()
 
 void p2_ic_invalidate()
 {
-    /* Instruction-cache invalidation is system-wide too: translated blocks are
-     * shared through LibXlt's cache, so every vCPU's compiled-page digest has to
-     * be dropped, not just the caller's.  Isolated engines are outside the
-     * registry, so the caller must at least invalidate its own engine (t105). */
+    /* Instruction-cache invalidation (IC IALLUIS / IALLU) must invalidate every vCPU's
+     * compiled-page cache.  In isolated multi-threaded mode broadcast lock-free via
+     * request_remote_ic() across g_excl_engines. */
     if (g_isolated_engines) {
-        if (g_engine != nullptr)
+        if (g_engine != nullptr) {
             (void)g_engine->ic_iallu();
+            std::lock_guard<std::mutex> lock(g_engines_mutex);
+            for (P2Engine *peer : g_excl_engines) {
+                if (peer != g_engine)
+                    peer->request_remote_ic();
+            }
+        }
         return;
     }
     for_each_engine([](P2Engine *engine) { (void)engine->ic_iallu(); });
@@ -11367,9 +11597,13 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             if ((insn.raw & 0xffffffe0u) == 0xd50b7520u) {
                 const uint32_t rt = insn.raw & 0x1fu;
                 const uint64_t va = rt == 31u ? 0ULL : regs->x[rt];
-                (void)ic_ivau(va);
+                (void)ic_ivau_broadcast(va);
             } else {
                 (void)ic_iallu();
+                if (g_isolated_engines)
+                    broadcast_remote_ic_peers();
+                else
+                    for_each_engine([](P2Engine *e) { (void)e->ic_iallu(); });
             }
         }
         if (insn.opcode == Opcode::kTlbi)
