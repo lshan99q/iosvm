@@ -47,6 +47,8 @@ class Jit
     uint64_t live_modules() const;
     uint64_t reclaimed_modules() const;
     uint64_t reclaimed_epochs() const;
+    uint64_t slab_count() const;
+    uint64_t slab_bytes() const;
 
     /* Persistent on-disk ELF object cache maintenance and counters. */
     void invalidate_page_digests();

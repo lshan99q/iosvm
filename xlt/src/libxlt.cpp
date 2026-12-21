@@ -1865,12 +1865,21 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (cepoch > reclaimed_epoch)
                 patch_edge = nullptr;
             reclaim_stale_epochs(cepoch);
-            if (l2.size() >= (1u << 17)) {
-                /* Safety valve for the extra keys introduced by M1.22b: a guest that rewrites
-                 * executable pages very often would otherwise grow the hash map without bound.
-                 * One epoch bump reclaims every module and forces a clean re-key; the next
-                 * iteration's reclaim_stale_epochs() clears l1/l2/tier0 and the chain is
-                 * flushed because chain_last_cepoch is left stale. */
+            static const uint64_t max_live_modules = []() -> uint64_t {
+                const char *v = std::getenv("XLT_MAX_LIVE_MODULES");
+                if (v != nullptr && v[0] != '\0') {
+                    const unsigned long long n = std::strtoull(v, nullptr, 0);
+                    if (n >= 256ULL)
+                        return static_cast<uint64_t>(n);
+                }
+                return static_cast<uint64_t>(1u << 17);
+            }();
+            if (l2.size() >= max_live_modules || impl_->jit->live_modules() >= max_live_modules) {
+                /* Safety valve for both M1.22b extra keys and orphan-evicted ORC modules:
+                 * bound both l2 entries and live ORC modules so a long userspace run never
+                 * grows host memory or symbol tables without bound. One epoch bump reclaims
+                 * every module and forces a clean re-key; the next iteration's
+                 * reclaim_stale_epochs() clears l1/l2/tier0 and flushes the chain. */
                 impl_->p2->bump_code_epoch();
                 patch_edge = nullptr;
                 continue;

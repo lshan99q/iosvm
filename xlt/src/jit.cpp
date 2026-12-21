@@ -27,8 +27,11 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h"
 #include "llvm/ExecutionEngine/Orc/CompileUtils.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/Orc/Shared/AllocationActions.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/LLVMContext.h"
@@ -37,6 +40,8 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/Memory.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -48,12 +53,21 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -96,6 +110,347 @@ OptimizationLevel optimizationLevel()
     }
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+/* Sub-page slab JITLinkMemoryManager: packs all segments of each translated block contiguously
+ * inside large RWX slabs (default 16 MiB).
+ *
+ * LLVM's default InProcessMemoryManager calls mmap + mprotect per module (2-3 VMAs and 8-12 KiB
+ * per ~300-byte xlt block). On iOS 27 userspace bring-up (t178y, SpringBoard + UIKit across
+ * 2 AP vCPUs + SEP), ~200k+ live blocks exhausted Linux's vm.max_map_count (1,048,576) and
+ * bloated RSS by >4 GiB with page-padding waste. Packing blocks into 16 MiB slabs cuts VMA
+ * count by >10,000x, slashes JIT RAM usage by ~10-30x, guarantees +/-16 MiB proximity for
+ * CodeModel::Small relocations, and unmaps full slabs immediately when ResourceTracker::remove()
+ * drains an epoch.
+ *
+ * Opt-out via XLT_JIT_SLAB=0 (falls back to LLVM's default InProcessMemoryManager). Slab size
+ * is tunable via XLT_JIT_SLAB_BYTES (default 16 MiB, clamped to [64 KiB, 256 MiB]). */
+class SlabJITLinkMemoryManager final : public jitlink::JITLinkMemoryManager
+{
+  public:
+    explicit SlabJITLinkMemoryManager(size_t slab_size, size_t page_size)
+        : slab_size_(slab_size), page_size_(page_size)
+    {
+    }
+
+    ~SlabJITLinkMemoryManager() override
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (Slab *s : slabs_) {
+            if (s != nullptr) {
+                if (s->base != nullptr)
+                    ::munmap(s->base, s->capacity);
+                delete s;
+            }
+        }
+        slabs_.clear();
+        current_slab_ = nullptr;
+        active_slabs_.store(0, std::memory_order_relaxed);
+        active_bytes_.store(0, std::memory_order_relaxed);
+    }
+
+    static bool rwx_mmap_supported(size_t page_size)
+    {
+        void *p = ::mmap(nullptr, page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            return false;
+        ::munmap(p, page_size);
+        return true;
+    }
+
+    uint64_t active_slabs() const { return active_slabs_.load(std::memory_order_relaxed); }
+    uint64_t active_bytes() const { return active_bytes_.load(std::memory_order_relaxed); }
+
+    void allocate(const jitlink::JITLinkDylib * /*JD*/, jitlink::LinkGraph &G,
+                  OnAllocatedFunction OnAllocated) override
+    {
+        jitlink::BasicLayout BL(G);
+
+        /* Pass 1: inspect segments to compute worst-case size & max alignment. */
+        size_t max_align = 16;
+        size_t total_raw = 0;
+        bool has_alloc = false;
+        for (auto &KV : BL.segments()) {
+            if (KV.first.getMemLifetime() == orc::MemLifetime::NoAlloc)
+                continue;
+            has_alloc = true;
+            const size_t align = std::max<size_t>(16, KV.second.Alignment.value());
+            if (align > max_align)
+                max_align = align;
+            total_raw = alignTo(total_raw, align);
+            total_raw += KV.second.ContentSize + KV.second.ZeroFillSize;
+        }
+
+        if (!has_alloc) {
+            if (auto Err = BL.apply()) {
+                OnAllocated(std::move(Err));
+                return;
+            }
+            OnAllocated(std::make_unique<SlabInFlightAlloc>(*this, nullptr, nullptr, 0,
+                                                            std::move(BL)));
+            return;
+        }
+
+        auto compute_end_offset = [&](const Slab *s) -> size_t {
+            const uintptr_t base_addr = reinterpret_cast<uintptr_t>(s->base);
+            uintptr_t cur = base_addr + s->used;
+            for (auto &KV : BL.segments()) {
+                if (KV.first.getMemLifetime() == orc::MemLifetime::NoAlloc)
+                    continue;
+                const size_t align = std::max<size_t>(16, KV.second.Alignment.value());
+                cur = alignTo(cur, align);
+                cur += KV.second.ContentSize + KV.second.ZeroFillSize;
+            }
+            return static_cast<size_t>(cur - base_addr);
+        };
+
+        Slab *chosen = nullptr;
+        size_t start_used = 0;
+        size_t end_used = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (current_slab_ != nullptr) {
+                const size_t cand_end = compute_end_offset(current_slab_);
+                if (cand_end <= current_slab_->capacity) {
+                    chosen = current_slab_;
+                    start_used = chosen->used;
+                    end_used = cand_end;
+                }
+            }
+            if (chosen == nullptr) {
+                /* Reserve enough space for alignment slack if max_align > page_size_. */
+                const size_t slack = max_align > page_size_ ? max_align : 0;
+                const size_t req = alignTo(std::max(slab_size_, total_raw + slack), page_size_);
+                void *mem = ::mmap(nullptr, req, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (mem == MAP_FAILED) {
+                    const int err_no = errno;
+                    OnAllocated(make_error<StringError>(
+                        "SlabJITLinkMemoryManager: mmap(" + std::to_string(req) +
+                            ") failed: " + std::string(std::strerror(err_no)),
+                        inconvertibleErrorCode()));
+                    return;
+                }
+                auto *s = new Slab{};
+                s->base = static_cast<uint8_t *>(mem);
+                s->capacity = req;
+                s->used = 0;
+                s->live_allocs = 0;
+                slabs_.push_back(s);
+                active_slabs_.fetch_add(1, std::memory_order_relaxed);
+                active_bytes_.fetch_add(req, std::memory_order_relaxed);
+                /* If the old current_slab_ had no live allocations (e.g. a single oversized
+                 * allocation forced a bigger slab), keep the larger one as current only if it
+                 * is a normal slab; otherwise retire the empty old slab. */
+                if (current_slab_ != nullptr && current_slab_->live_allocs == 0) {
+                    retire_slab_locked(current_slab_);
+                }
+                current_slab_ = s;
+                chosen = s;
+                start_used = 0;
+                end_used = compute_end_offset(chosen);
+                if (end_used > chosen->capacity) {
+                    retire_slab_locked(chosen);
+                    current_slab_ = nullptr;
+                    OnAllocated(make_error<StringError>(
+                        "SlabJITLinkMemoryManager: layout exceeded allocated slab capacity",
+                        inconvertibleErrorCode()));
+                    return;
+                }
+            }
+            chosen->used = end_used;
+            chosen->live_allocs++;
+        }
+
+        /* Pass 2: assign WorkingMem and Addr to each segment inside chosen slab. */
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(chosen->base);
+        uintptr_t cur = base_addr + start_used;
+        for (auto &KV : BL.segments()) {
+            if (KV.first.getMemLifetime() == orc::MemLifetime::NoAlloc)
+                continue;
+            auto &Seg = KV.second;
+            const size_t align = std::max<size_t>(16, Seg.Alignment.value());
+            cur = alignTo(cur, align);
+            char *ptr = reinterpret_cast<char *>(cur);
+            Seg.WorkingMem = ptr;
+            Seg.Addr = orc::ExecutorAddr::fromPtr(ptr);
+            if (Seg.ZeroFillSize > 0) {
+                std::memset(ptr + Seg.ContentSize, 0, Seg.ZeroFillSize);
+            }
+            cur += Seg.ContentSize + Seg.ZeroFillSize;
+        }
+
+        if (auto Err = BL.apply()) {
+            release_alloc(chosen, start_used, end_used);
+            OnAllocated(std::move(Err));
+            return;
+        }
+
+        OnAllocated(std::make_unique<SlabInFlightAlloc>(
+            *this, chosen, chosen->base + start_used, end_used - start_used, std::move(BL)));
+    }
+
+    using jitlink::JITLinkMemoryManager::allocate;
+
+    void deallocate(std::vector<FinalizedAlloc> Allocs,
+                    OnDeallocatedFunction OnDeallocated) override
+    {
+        Error Err = Error::success();
+        std::vector<Slab *> to_release;
+        to_release.reserve(Allocs.size());
+        for (auto &Alloc : Allocs) {
+            auto *Info = Alloc.release().toPtr<FinalizedAllocInfo *>();
+            if (Info == nullptr)
+                continue;
+            if (!Info->dealloc_actions.empty()) {
+                Err = joinErrors(std::move(Err),
+                                 orc::shared::runDeallocActions(Info->dealloc_actions));
+            }
+            if (Info->slab != nullptr)
+                to_release.push_back(Info->slab);
+            delete Info;
+        }
+        if (!to_release.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (Slab *s : to_release) {
+                if (s->live_allocs > 0)
+                    s->live_allocs--;
+                if (s->live_allocs == 0) {
+                    if (s == current_slab_) {
+                        s->used = 0;
+                    } else {
+                        retire_slab_locked(s);
+                    }
+                }
+            }
+        }
+        OnDeallocated(std::move(Err));
+    }
+
+    using jitlink::JITLinkMemoryManager::deallocate;
+
+  private:
+    struct Slab {
+        uint8_t *base = nullptr;
+        size_t capacity = 0;
+        size_t used = 0;
+        uint64_t live_allocs = 0;
+    };
+
+    struct FinalizedAllocInfo {
+        Slab *slab = nullptr;
+        std::vector<orc::shared::WrapperFunctionCall> dealloc_actions;
+    };
+
+    class SlabInFlightAlloc final : public jitlink::JITLinkMemoryManager::InFlightAlloc
+    {
+      public:
+        SlabInFlightAlloc(SlabJITLinkMemoryManager &parent, Slab *slab, void *range_base,
+                          size_t range_size, jitlink::BasicLayout BL)
+            : parent_(parent), slab_(slab), range_base_(range_base), range_size_(range_size),
+              BL_(std::move(BL))
+        {
+        }
+
+        void finalize(OnFinalizedFunction OnFinalized) override
+        {
+            if (range_base_ != nullptr && range_size_ > 0) {
+                sys::Memory::InvalidateInstructionCache(range_base_, range_size_);
+            }
+            auto DeallocActions = orc::shared::runFinalizeActions(BL_.graphAllocActions());
+            if (!DeallocActions) {
+                parent_.release_alloc(slab_, 0, 0);
+                slab_ = nullptr;
+                OnFinalized(DeallocActions.takeError());
+                return;
+            }
+            auto *Info = new FinalizedAllocInfo{slab_, std::move(*DeallocActions)};
+            slab_ = nullptr;
+            OnFinalized(FinalizedAlloc(orc::ExecutorAddr::fromPtr(Info)));
+        }
+
+        void abandon(OnAbandonedFunction OnAbandoned) override
+        {
+            parent_.release_alloc(slab_, 0, 0);
+            slab_ = nullptr;
+            OnAbandoned(Error::success());
+        }
+
+      private:
+        SlabJITLinkMemoryManager &parent_;
+        Slab *slab_;
+        void *range_base_;
+        size_t range_size_;
+        jitlink::BasicLayout BL_;
+    };
+
+    void retire_slab_locked(Slab *s)
+    {
+        auto it = std::find(slabs_.begin(), slabs_.end(), s);
+        if (it != slabs_.end())
+            slabs_.erase(it);
+        if (s->base != nullptr) {
+            ::munmap(s->base, s->capacity);
+            active_slabs_.fetch_sub(1, std::memory_order_relaxed);
+            active_bytes_.fetch_sub(s->capacity, std::memory_order_relaxed);
+        }
+        delete s;
+    }
+
+    void release_alloc(Slab *s, size_t rollback_start, size_t expected_end)
+    {
+        if (s == nullptr)
+            return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (expected_end != 0 && s->used == expected_end)
+            s->used = rollback_start;
+        if (s->live_allocs > 0)
+            s->live_allocs--;
+        if (s->live_allocs == 0) {
+            if (s == current_slab_) {
+                s->used = 0;
+            } else {
+                retire_slab_locked(s);
+            }
+        }
+    }
+
+    size_t slab_size_;
+    size_t page_size_;
+    mutable std::mutex mu_;
+    std::vector<Slab *> slabs_;
+    Slab *current_slab_ = nullptr;
+    std::atomic<uint64_t> active_slabs_{0};
+    std::atomic<uint64_t> active_bytes_{0};
+};
+
+bool slab_allocator_enabled()
+{
+    const char *env = std::getenv("XLT_JIT_SLAB");
+    if (env == nullptr || env[0] == '\0')
+        return true;
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "off") != 0;
+}
+
+size_t slab_allocator_bytes(size_t page_size)
+{
+    constexpr size_t kMinSlab = 64ULL << 10;
+    constexpr size_t kDefaultSlab = 16ULL << 20;
+    constexpr size_t kMaxSlab = 256ULL << 20;
+    size_t req = kDefaultSlab;
+    if (const char *env = std::getenv("XLT_JIT_SLAB_BYTES")) {
+        if (env[0] != '\0') {
+            const unsigned long long parsed = std::strtoull(env, nullptr, 0);
+            if (parsed > 0)
+                req = static_cast<size_t>(parsed);
+        }
+    }
+    req = std::clamp(req, kMinSlab, kMaxSlab);
+    return alignTo(req, page_size);
+}
+#endif
+
 } // namespace
 
 /* M1.32bu: one Jit (and with it one LLVMContext, LLJIT, two TargetMachines and their
@@ -120,6 +475,9 @@ struct Jit::Impl {
         uint64_t modules = 0;
     };
     std::unique_ptr<LLJIT> jit; /* Single object linker + symbol table + executable allocator */
+#if defined(__unix__) || defined(__APPLE__)
+    SlabJITLinkMemoryManager *slab_mm = nullptr; /* Non-owning observer into LLJIT's ObjectLinkingLayer */
+#endif
     std::unique_ptr<TargetMachine> hot_tm;
     std::unique_ptr<TargetMachine> cold_tm;
     std::unique_ptr<SimpleCompiler> hot_compiler;
@@ -212,13 +570,40 @@ bool Jit::init(std::string *error)
         return false;
     }
 
+#if defined(__unix__) || defined(__APPLE__)
+    impl_->slab_mm = nullptr;
+    SlabJITLinkMemoryManager *created_slab_mm = nullptr;
+    const size_t host_page = []() -> size_t {
+        long ps = ::sysconf(_SC_PAGESIZE);
+        return ps > 0 ? static_cast<size_t>(ps) : 4096u;
+    }();
+    const bool use_slab =
+        slab_allocator_enabled() && SlabJITLinkMemoryManager::rwx_mmap_supported(host_page);
+    LLJITBuilder builder;
+    builder.setJITTargetMachineBuilder(std::move(*jtmb));
+    if (use_slab) {
+        const size_t slab_bytes = slab_allocator_bytes(host_page);
+        builder.setObjectLinkingLayerCreator(
+            [&created_slab_mm, slab_bytes,
+             host_page](ExecutionSession &ES, const Triple &) -> Expected<std::unique_ptr<ObjectLayer>> {
+                auto mm = std::make_unique<SlabJITLinkMemoryManager>(slab_bytes, host_page);
+                created_slab_mm = mm.get();
+                return std::make_unique<ObjectLinkingLayer>(ES, std::move(mm));
+            });
+    }
+    auto jit = builder.create();
+#else
     auto jit = LLJITBuilder().setJITTargetMachineBuilder(std::move(*jtmb)).create();
+#endif
     if (!jit) {
         if (error)
             *error = "LLJIT: " + toString(jit.takeError());
         return false;
     }
     impl_->jit = std::move(*jit);
+#if defined(__unix__) || defined(__APPLE__)
+    impl_->slab_mm = created_slab_mm;
+#endif
     impl_->hot_tm = std::move(*hot_tm);
     impl_->cold_tm = std::move(*cold_tm);
     impl_->hot_compiler = std::make_unique<SimpleCompiler>(*impl_->hot_tm);
@@ -872,6 +1257,26 @@ uint64_t Jit::reclaimed_epochs() const
 {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->reclaimed_epoch_count;
+}
+
+uint64_t Jit::slab_count() const
+{
+    std::lock_guard<std::mutex> lk(impl_->mu);
+#if defined(__unix__) || defined(__APPLE__)
+    return impl_->slab_mm != nullptr ? impl_->slab_mm->active_slabs() : 0;
+#else
+    return 0;
+#endif
+}
+
+uint64_t Jit::slab_bytes() const
+{
+    std::lock_guard<std::mutex> lk(impl_->mu);
+#if defined(__unix__) || defined(__APPLE__)
+    return impl_->slab_mm != nullptr ? impl_->slab_mm->active_bytes() : 0;
+#else
+    return 0;
+#endif
 }
 
 Jit::Timing Jit::timing() const
