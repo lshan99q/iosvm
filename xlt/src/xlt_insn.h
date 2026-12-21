@@ -218,6 +218,7 @@ enum class Opcode : uint16_t {
     kBfxil,
     kExtr,
     kClz,
+    kCls,
     kRbit,
     kRev,
     kRev16,
@@ -309,6 +310,10 @@ enum class Opcode : uint16_t {
                      * lanes, vec_op = structure count, lane index in the last vector operand */
     kVecStStruct,   /* st1..st4, same encoding of access_width/access_count/vec_op */
     kVecFpMinMax,   /* fmin/fmax/fminnm/fmaxnm (vector), vec_op 0..3 */
+    kVecFpMul,      /* fmla/fmls/fmul/fmulx (vec/sca, 3-same or indexed), vec_op 0..3 */
+    kVecFpCmp,      /* fcmeq/fcmge/fcmgt/fcmle/fcmlt/facge/facgt (vec/sca), vec_op 0..6 */
+    kVecFpPair,     /* faddp/fmaxp/fminp/fmaxnmp/fminnmp & fmaxv/fminv/fmaxnmv/fminnmv */
+    kVecFpRecip,    /* frecpe/frsqrte/frecps/frsqrts/frecpx (vec/sca), vec_op 0..4 */
     kVecCnt,        /* cnt: per-byte population count; access_width 1, access_count 8/16 */
     kVecRbit,       /* rbit (vector): per-byte bit reversal; access_width 1 */
     kVecSqUnary,    /* sqabs/sqneg, vec_op 0/1 */
@@ -346,8 +351,11 @@ enum class Opcode : uint16_t {
     kFminnm, /* fminnm (scalar) */
     kFmaxnm, /* fmaxnm (scalar) */
     kFmul,
+    kFnmul,
     kFmadd,
     kFmsub,
+    kFnmadd,
+    kFnmsub,
     kFdiv,
     kFabs,
     kFneg,
@@ -358,8 +366,24 @@ enum class Opcode : uint16_t {
     kFrintm,
     kFrintz,
     kFrintx,
+    kFrinti,
+    kFrint32z,
+    kFrint32x,
+    kFrint64z,
+    kFrint64x,
+    kFjcvtzs,
     kFcmp,
     kFcmpe,
+    kFccmp,
+    kFccmpe,
+    kFcsel,
+    /* FEAT_FlagM / FEAT_FlagM2 */
+    kCfinv,
+    kAxflag,
+    kXaflag,
+    kSetf8,
+    kSetf16,
+    kRmif,
 
     kLdpsw,
     kLdur,

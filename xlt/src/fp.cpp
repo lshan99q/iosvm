@@ -247,6 +247,35 @@ extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, ui
     case 4:
         result = std::trunc(value);
         break;
+    case 6: /* frint32z */
+    case 7: /* frint32x */
+    case 8: /* frint64z */
+    case 9: /* frint64x */ {
+        const bool is64 = (op >= 8);
+        const bool use_fpcr = (op == 7 || op == 9);
+        double r;
+        if (!use_fpcr) {
+            r = std::trunc(value);
+        } else {
+            switch ((fpcr >> 22) & 3u) {
+            case 0: r = std::nearbyint(value); break;
+            case 1: r = std::ceil(value); break;
+            case 2: r = std::floor(value); break;
+            default: r = std::trunc(value); break;
+            }
+        }
+        const double lo = is64 ? -9223372036854775808.0 : -2147483648.0;
+        const double hi = is64 ?  9223372036854775808.0 :  2147483648.0;
+        if (!std::isfinite(r) || r < lo || r >= hi) {
+            g_flags |= 1u; /* IOC */
+            result = lo;
+        } else {
+            if (r != value)
+                g_flags |= 0x10u; /* IXC */
+            result = r;
+        }
+        break;
+    }
     default:
         switch ((fpcr >> 22) & 3u) {
         case 0:
@@ -301,30 +330,43 @@ uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
     return flags;
 }
 
-extern "C" uint64_t xlt_fp_from_int(uint64_t value, uint32_t is_signed, uint32_t width,
-                                    uint32_t to_double)
+extern "C" uint64_t xlt_fp_from_fixed(uint64_t value, uint32_t is_signed, uint32_t width,
+                                      uint32_t to_double, uint32_t fbits)
 {
     const bool dbl = to_double != 0;
+    const int shift = -static_cast<int>(fbits);
     if (is_signed != 0) {
         const int64_t signed_value = width == 32 ? static_cast<int64_t>(static_cast<int32_t>(value))
                                                  : static_cast<int64_t>(value);
-        return generate(static_cast<double>(signed_value), dbl, 0);
+        if (dbl)
+            return generate(std::ldexp(static_cast<double>(signed_value), shift), true, 0);
+        return float_to_bits(std::ldexp(static_cast<float>(signed_value), shift));
     }
     const uint64_t unsigned_value =
         width == 32 ? static_cast<uint64_t>(static_cast<uint32_t>(value)) : value;
-    return generate(static_cast<double>(unsigned_value), dbl, 0);
+    if (dbl)
+        return generate(std::ldexp(static_cast<double>(unsigned_value), shift), true, 0);
+    return float_to_bits(std::ldexp(static_cast<float>(unsigned_value), shift));
 }
 
-extern "C" uint64_t xlt_fp_to_int(uint64_t bits, uint32_t is_double, uint32_t is_signed,
-                                  uint32_t width)
+extern "C" uint64_t xlt_fp_from_int(uint64_t value, uint32_t is_signed, uint32_t width,
+                                    uint32_t to_double)
+{
+    return xlt_fp_from_fixed(value, is_signed, width, to_double, 0);
+}
+
+extern "C" uint64_t xlt_fp_to_fixed(uint64_t bits, uint32_t is_double, uint32_t is_signed,
+                                    uint32_t width, uint32_t fbits)
 {
     const bool dbl = is_double != 0;
-    const double value = load(bits, dbl);
+    double value = load(bits, dbl);
     if (std::isnan(value)) {
         g_flags |= 1u; /* IOC */
         return 0;
     }
-    const bool inexact = std::trunc(value) != value;
+    if (fbits != 0)
+        value = std::ldexp(value, static_cast<int>(fbits));
+    const bool inexact = std::isfinite(value) && std::trunc(value) != value;
     if (inexact)
         g_flags |= 0x10u; /* IXC */
     if (is_signed != 0) {
@@ -344,6 +386,122 @@ extern "C" uint64_t xlt_fp_to_int(uint64_t bits, uint32_t is_double, uint32_t is
         return width == 32 ? 0xffffffffu : 0xffffffffffffffffull;
     const uint64_t converted = static_cast<uint64_t>(std::trunc(value));
     return width == 32 ? static_cast<uint32_t>(converted) : converted;
+}
+
+extern "C" uint64_t xlt_fp_to_int(uint64_t bits, uint32_t is_double, uint32_t is_signed,
+                                  uint32_t width)
+{
+    return xlt_fp_to_fixed(bits, is_double, is_signed, width, 0);
+}
+
+static double round_ties_even(double v)
+{
+    double fl = std::floor(v);
+    double diff = v - fl;
+    if (diff < 0.5)
+        return fl;
+    if (diff > 0.5)
+        return fl + 1.0;
+    /* Exact tie: pick the even integer. */
+    return std::fmod(fl, 2.0) == 0.0 ? fl : fl + 1.0;
+}
+
+extern "C" uint64_t xlt_fp_to_int_rmode(uint64_t bits, uint32_t is_double, uint32_t is_signed,
+                                        uint32_t width, uint32_t rmode)
+{
+    const bool dbl = is_double != 0;
+    const double value = load(bits, dbl);
+    if (std::isnan(value)) {
+        g_flags |= 1u; /* IOC */
+        return 0;
+    }
+    double rounded;
+    switch (rmode) {
+    case 1: /* A: ties away from zero */
+        rounded = std::round(value);
+        break;
+    case 2: /* M: toward -inf */
+        rounded = std::floor(value);
+        break;
+    case 3: /* N: ties to even */
+        rounded = round_ties_even(value);
+        break;
+    case 4: /* P: toward +inf */
+        rounded = std::ceil(value);
+        break;
+    default: /* Z: toward zero */
+        rounded = std::trunc(value);
+        break;
+    }
+    if (std::isfinite(value) && rounded != value)
+        g_flags |= 0x10u; /* IXC */
+    if (is_signed != 0) {
+        const double min_value = width == 32 ? -2147483648.0 : -9223372036854775808.0;
+        const double max_excl  = width == 32 ?  2147483648.0 :  9223372036854775808.0;
+        if (rounded <= min_value) {
+            if (rounded < min_value)
+                g_flags |= 1u;
+            return width == 32 ? 0x80000000u : 0x8000000000000000ull;
+        }
+        if (rounded >= max_excl) {
+            g_flags |= 1u;
+            return width == 32 ? 0x7fffffffu : 0x7fffffffffffffffull;
+        }
+        const int64_t converted = static_cast<int64_t>(rounded);
+        return width == 32 ? static_cast<uint32_t>(converted) : static_cast<uint64_t>(converted);
+    }
+    if (rounded <= 0.0) {
+        if (rounded < 0.0)
+            g_flags |= 1u;
+        return 0;
+    }
+    const double max_excl = width == 32 ? 4294967296.0 : 18446744073709551616.0;
+    if (rounded >= max_excl) {
+        g_flags |= 1u;
+        return width == 32 ? 0xffffffffu : 0xffffffffffffffffull;
+    }
+    const uint64_t converted = static_cast<uint64_t>(rounded);
+    return width == 32 ? static_cast<uint32_t>(converted) : converted;
+}
+
+extern "C" uint64_t xlt_fp_fjcvtzs(uint64_t bits)
+{
+    const bool sign = (bits >> 63) != 0;
+    const uint32_t raw_exp = static_cast<uint32_t>((bits >> 52) & 0x7ffu);
+    const uint64_t frac_bits = bits & ((1ull << 52) - 1ull);
+    if (raw_exp == 0x7ffu) {
+        g_flags |= 1u; /* IOC on NaN/Inf */
+        return 0ull; /* res=0, Z=0 */
+    }
+    if (raw_exp == 0 && frac_bits == 0) {
+        /* +0.0 -> res=0, Z=1; -0.0 -> res=0, Z=0 (inexact for JS ToInt32). */
+        return sign ? 0ull : (1ull << 32);
+    }
+    const int exp = static_cast<int>(raw_exp) - 1023;
+    if (exp < 0) {
+        g_flags |= 0x10u; /* IXC */
+        return 0ull; /* |x| < 1 -> trunc=0, Z=0 */
+    }
+    const uint64_t mant = (1ull << 52) | frac_bits;
+    const int shift = exp - 52;
+    uint32_t mag = 0;
+    bool exact_int = true;
+    if (shift >= 32) {
+        mag = 0;
+    } else if (shift >= 0) {
+        mag = static_cast<uint32_t>(mant << shift);
+    } else {
+        const unsigned rshift = static_cast<unsigned>(-shift);
+        if ((mant & ((1ull << rshift) - 1ull)) != 0) {
+            exact_int = false;
+            g_flags |= 0x10u;
+        }
+        mag = static_cast<uint32_t>(mant >> rshift);
+    }
+    const uint32_t res = sign ? (0u - mag) : mag;
+    const bool in_i32 = (exp < 31) || (sign && exp == 31 && frac_bits == 0);
+    const uint64_t z = (exact_int && in_i32) ? 1ull : 0ull;
+    return (z << 32) | static_cast<uint64_t>(res);
 }
 
 extern "C" uint64_t xlt_fp_convert(uint64_t bits, uint32_t from_double, uint32_t to_double,
@@ -425,6 +583,38 @@ extern "C" void xlt_vec_int_op(uint32_t op, uint32_t eb, uint64_t lo, uint64_t h
     (void)fpcr;
 }
 
+extern "C" void xlt_vec_fixed_conv(uint32_t op, uint32_t eb, uint32_t is_64, uint32_t fbits,
+                                   uint64_t lo, uint64_t hi, uint64_t *dlo, uint64_t *dhi)
+{
+    const unsigned bits = eb * 8;
+    const unsigned lanes = 64 / bits;
+    const uint64_t m = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    auto one = [&](uint64_t x) -> uint64_t {
+        const uint32_t base_op = op & 3u;
+        const uint32_t rmode = op >> 2;
+        if (rmode != 0 && base_op >= 2)
+            return xlt_fp_to_int_rmode(x, bits == 64, base_op == 2 ? 1u : 0u, bits, rmode);
+        switch (base_op) {
+        case 0: /* scvtf */
+            return xlt_fp_from_fixed(x, 1, bits, bits == 64, fbits);
+        case 1: /* ucvtf */
+            return xlt_fp_from_fixed(x, 0, bits, bits == 64, fbits);
+        case 2: /* fcvtzs */
+            return xlt_fp_to_fixed(x, bits == 64, 1, bits, fbits);
+        default: /* fcvtzu */
+            return xlt_fp_to_fixed(x, bits == 64, 0, bits, fbits);
+        }
+    };
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        rl |= (one((lo >> (i * bits)) & m) & m) << (i * bits);
+        if (is_64 == 0)
+            rh |= (one((hi >> (i * bits)) & m) & m) << (i * bits);
+    }
+    *dlo = rl;
+    *dhi = is_64 != 0 ? 0ull : rh;
+}
+
 extern "C" void xlt_vec_fp_binop(uint32_t op, uint32_t eb, uint64_t alo, uint64_t ahi, uint64_t blo,
                                   uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi)
 {
@@ -438,6 +628,261 @@ extern "C" void xlt_vec_fp_binop(uint32_t op, uint32_t eb, uint64_t alo, uint64_
     for (unsigned i = 0; i < lanes; ++i) {
         rl |= one((alo >> (i * bits)) & m, (blo >> (i * bits)) & m) << (i * bits);
         rh |= one((ahi >> (i * bits)) & m, (bhi >> (i * bits)) & m) << (i * bits);
+    }
+    *dlo = rl;
+    *dhi = rh;
+}
+
+namespace
+{
+
+uint64_t get_fp_lane(uint64_t lo, uint64_t hi, unsigned idx, unsigned eb)
+{
+    if (eb == 8)
+        return idx == 0 ? lo : hi;
+    const uint64_t w = idx < 2 ? lo : hi;
+    return (w >> ((idx & 1u) * 32u)) & 0xffffffffull;
+}
+
+void put_fp_lane(uint64_t &lo, uint64_t &hi, unsigned idx, unsigned eb, uint64_t val)
+{
+    if (eb == 8) {
+        if (idx == 0)
+            lo = val;
+        else
+            hi = val;
+        return;
+    }
+    const uint64_t v = val & 0xffffffffull;
+    const unsigned sh = (idx & 1u) * 32u;
+    if (idx < 2)
+        lo = (lo & ~(0xffffffffull << sh)) | (v << sh);
+    else
+        hi = (hi & ~(0xffffffffull << sh)) | (v << sh);
+}
+
+bool is_zero_bits(uint64_t bits, bool dbl)
+{
+    return (bits & (dbl ? 0x7fffffffffffffffull : 0x7fffffffu)) == 0;
+}
+
+bool is_inf_bits(uint64_t bits, bool dbl)
+{
+    return dbl ? ((bits & 0x7fffffffffffffffull) == 0x7ff0000000000000ull)
+               : ((bits & 0x7fffffffu) == 0x7f800000u);
+}
+
+uint64_t fp_muladd_lane(uint64_t acc, uint64_t a, uint64_t b, bool dbl, bool neg_a, uint32_t fpcr)
+{
+    acc = flush_input(acc, dbl, fpcr);
+    a = flush_input(a, dbl, fpcr);
+    b = flush_input(b, dbl, fpcr);
+    if (neg_a)
+        a ^= dbl ? (1ull << 63) : 0x80000000u;
+    if (is_nan_bits(acc, dbl) || is_nan_bits(a, dbl) || is_nan_bits(b, dbl)) {
+        if ((fpcr & (1u << 25)) != 0)
+            return default_nan(dbl);
+        if (is_nan_bits(acc, dbl) && !is_quiet_nan_bits(acc, dbl))
+            return quiet_nan(acc, dbl);
+        if (is_nan_bits(a, dbl) && !is_quiet_nan_bits(a, dbl))
+            return quiet_nan(a, dbl);
+        if (is_nan_bits(b, dbl) && !is_quiet_nan_bits(b, dbl))
+            return quiet_nan(b, dbl);
+        if (is_nan_bits(acc, dbl))
+            return acc;
+        if (is_nan_bits(a, dbl))
+            return a;
+        return b;
+    }
+    if (dbl) {
+        const double r = std::fma(bits_to_double(a), bits_to_double(b), bits_to_double(acc));
+        return generate(r, true, fpcr);
+    }
+    const float r = std::fmaf(bits_to_float(a), bits_to_float(b), bits_to_float(acc));
+    if (std::isnan(r))
+        return default_nan(false);
+    uint64_t bits = float_to_bits(r);
+    if ((fpcr & (1u << 24)) != 0 && is_subnormal_bits(bits, false))
+        bits &= 0x80000000u;
+    return bits;
+}
+
+} // namespace
+
+extern "C" void xlt_vec_fp_mul(uint32_t op, uint32_t eb, uint32_t lanes, int32_t elem,
+                               uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi,
+                               uint64_t oldlo, uint64_t oldhi, uint32_t fpcr,
+                               uint64_t *dlo, uint64_t *dhi)
+{
+    const bool dbl = eb == 8;
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t a = get_fp_lane(alo, ahi, i, eb);
+        const uint64_t b = get_fp_lane(blo, bhi, elem >= 0 ? static_cast<unsigned>(elem) : i, eb);
+        uint64_t r = 0;
+        if (op == 0 || op == 1) {
+            const uint64_t acc = get_fp_lane(oldlo, oldhi, i, eb);
+            r = fp_muladd_lane(acc, a, b, dbl, op == 1, fpcr);
+        } else if (op == 2) {
+            r = xlt_fp_binary(2, a, b, dbl ? 1u : 0u, fpcr);
+        } else { /* FMULX */
+            const uint64_t fa = flush_input(a, dbl, fpcr);
+            const uint64_t fb = flush_input(b, dbl, fpcr);
+            if ((is_zero_bits(fa, dbl) && is_inf_bits(fb, dbl)) ||
+                (is_inf_bits(fa, dbl) && is_zero_bits(fb, dbl))) {
+                const uint64_t sign = (fa ^ fb) & (dbl ? (1ull << 63) : 0x80000000u);
+                r = sign | (dbl ? 0x4000000000000000ull : 0x40000000u); /* +/- 2.0 */
+            } else {
+                r = xlt_fp_binary(2, fa, fb, dbl ? 1u : 0u, fpcr);
+            }
+        }
+        put_fp_lane(rl, rh, i, eb, r);
+    }
+    *dlo = rl;
+    *dhi = rh;
+}
+
+extern "C" void xlt_vec_fp_cmp(uint32_t op, uint32_t eb, uint32_t lanes, uint32_t vs_zero,
+                               uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi,
+                               uint32_t fpcr, uint64_t *dlo, uint64_t *dhi)
+{
+    const bool dbl = eb == 8;
+    const uint64_t all1 = dbl ? ~0ull : 0xffffffffull;
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t a = flush_input(get_fp_lane(alo, ahi, i, eb), dbl, fpcr);
+        const uint64_t b = vs_zero ? 0ull : flush_input(get_fp_lane(blo, bhi, i, eb), dbl, fpcr);
+        const bool an = is_nan_bits(a, dbl), bn = is_nan_bits(b, dbl);
+        bool res = false;
+        if (an || bn) {
+            if (op != 0 || (an && !is_quiet_nan_bits(a, dbl)) ||
+                (bn && !is_quiet_nan_bits(b, dbl)))
+                g_flags |= 1u; /* IOC */
+            res = false;
+        } else {
+            const double x = load(a, dbl);
+            const double y = load(b, dbl);
+            switch (op) {
+            case 0: res = (x == y); break;
+            case 1: res = (x >= y); break;
+            case 2: res = (x > y); break;
+            case 3: res = (x <= 0.0); break;
+            case 4: res = (x < 0.0); break;
+            case 5: res = (std::fabs(x) >= std::fabs(y)); break;
+            case 6: res = (std::fabs(x) > std::fabs(y)); break;
+            default: res = false; break;
+            }
+        }
+        put_fp_lane(rl, rh, i, eb, res ? all1 : 0ull);
+    }
+    *dlo = rl;
+    *dhi = rh;
+}
+
+extern "C" void xlt_vec_fp_pair(uint32_t op, uint32_t eb, uint32_t lanes, uint32_t mode,
+                                uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi,
+                                uint32_t fpcr, uint64_t *dlo, uint64_t *dhi)
+{
+    const bool dbl = eb == 8;
+    auto combine = [&](uint64_t x, uint64_t y) -> uint64_t {
+        if (op == 0)
+            return xlt_fp_binary(0, x, y, dbl ? 1u : 0u, fpcr);
+        /* op 1=fmax 2=fmin 3=fmaxnm 4=fminnm -> minmax_bits 1/0/3/2 */
+        const uint32_t mm = op == 1 ? 1u : op == 2 ? 0u : op == 3 ? 3u : 2u;
+        return minmax_bits(mm, x, y, dbl, fpcr);
+    };
+    uint64_t rl = 0, rh = 0;
+    if (mode == 1) { /* scalar pairwise: op(a[0], a[1]) */
+        const uint64_t r = combine(get_fp_lane(alo, ahi, 0, eb), get_fp_lane(alo, ahi, 1, eb));
+        put_fp_lane(rl, rh, 0, eb, r);
+    } else if (mode == 2) { /* across lanes (.4s): op(op(a[0],a[1]), op(a[2],a[3])) */
+        const uint64_t t0 = combine(get_fp_lane(alo, ahi, 0, eb), get_fp_lane(alo, ahi, 1, eb));
+        const uint64_t t1 = combine(get_fp_lane(alo, ahi, 2, eb), get_fp_lane(alo, ahi, 3, eb));
+        put_fp_lane(rl, rh, 0, eb, combine(t0, t1));
+    } else { /* vector pairwise: concat(a, b) */
+        uint64_t src[8];
+        for (unsigned i = 0; i < lanes; ++i) {
+            src[i] = get_fp_lane(alo, ahi, i, eb);
+            src[lanes + i] = get_fp_lane(blo, bhi, i, eb);
+        }
+        for (unsigned i = 0; i < lanes; ++i)
+            put_fp_lane(rl, rh, i, eb, combine(src[2 * i], src[2 * i + 1]));
+    }
+    *dlo = rl;
+    *dhi = rh;
+}
+
+extern "C" void xlt_vec_fp_recip(uint32_t op, uint32_t eb, uint32_t lanes, uint64_t alo,
+                                 uint64_t ahi, uint64_t blo, uint64_t bhi, uint32_t fpcr,
+                                 uint64_t *dlo, uint64_t *dhi)
+{
+    const bool dbl = eb == 8;
+    uint64_t rl = 0, rh = 0;
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t a = flush_input(get_fp_lane(alo, ahi, i, eb), dbl, fpcr);
+        uint64_t r = 0;
+        if (op == 0) { /* FRECPE */
+            if (is_nan_bits(a, dbl)) {
+                r = (fpcr & (1u << 25)) != 0 ? default_nan(dbl) : quiet_nan(a, dbl);
+            } else if (is_zero_bits(a, dbl)) {
+                g_flags |= 2u; /* DZC */
+                r = (a & (dbl ? (1ull << 63) : 0x80000000u)) |
+                    (dbl ? 0x7ff0000000000000ull : 0x7f800000u);
+            } else if (is_inf_bits(a, dbl)) {
+                r = a & (dbl ? (1ull << 63) : 0x80000000u);
+            } else {
+                r = generate(1.0 / load(a, dbl), dbl, fpcr);
+            }
+        } else if (op == 1) { /* FRSQRTE */
+            const bool neg = (a & (dbl ? (1ull << 63) : 0x80000000u)) != 0;
+            if (is_nan_bits(a, dbl)) {
+                r = (fpcr & (1u << 25)) != 0 ? default_nan(dbl) : quiet_nan(a, dbl);
+            } else if (is_zero_bits(a, dbl)) {
+                g_flags |= 2u; /* DZC */
+                r = (a & (dbl ? (1ull << 63) : 0x80000000u)) |
+                    (dbl ? 0x7ff0000000000000ull : 0x7f800000u);
+            } else if (neg) {
+                g_flags |= 1u; /* IOC */
+                r = default_nan(dbl);
+            } else if (is_inf_bits(a, dbl)) {
+                r = 0ull;
+            } else {
+                r = generate(1.0 / std::sqrt(load(a, dbl)), dbl, fpcr);
+            }
+        } else if (op == 2 || op == 3) { /* FRECPS (2-a*b) / FRSQRTS ((3-a*b)/2) */
+            const uint64_t b = flush_input(get_fp_lane(blo, bhi, i, eb), dbl, fpcr);
+            if ((is_zero_bits(a, dbl) && is_inf_bits(b, dbl)) ||
+                (is_inf_bits(a, dbl) && is_zero_bits(b, dbl))) {
+                r = op == 2 ? (dbl ? 0x4000000000000000ull : 0x40000000u)  /* 2.0 */
+                            : (dbl ? 0x3ff8000000000000ull : 0x3fc00000u); /* 1.5 */
+            } else if (is_nan_bits(a, dbl) || is_nan_bits(b, dbl)) {
+                r = (fpcr & (1u << 25)) != 0 ? default_nan(dbl) : pick_nan_bits(a, b, dbl);
+            } else if (op == 2) {
+                const uint64_t two = dbl ? 0x4000000000000000ull : 0x40000000u;
+                r = fp_muladd_lane(two, a, b, dbl, true, fpcr);
+            } else {
+                const uint64_t three = dbl ? 0x4008000000000000ull : 0x40400000u;
+                const uint64_t diff = fp_muladd_lane(three, a, b, dbl, true, fpcr);
+                const uint64_t half = dbl ? 0x3fe0000000000000ull : 0x3f000000u;
+                r = xlt_fp_binary(2, diff, half, dbl ? 1u : 0u, fpcr);
+            }
+        } else { /* FRECPX (scalar) */
+            if (is_nan_bits(a, dbl)) {
+                r = (fpcr & (1u << 25)) != 0 ? default_nan(dbl) : quiet_nan(a, dbl);
+            } else {
+                const uint64_t sign = a & (dbl ? (1ull << 63) : 0x80000000u);
+                const unsigned fbits = dbl ? 52u : 23u;
+                const uint64_t emask = dbl ? 0x7ffull : 0xffull;
+                const uint64_t exp = (a >> fbits) & emask;
+                if (exp == 0)
+                    r = sign | ((emask - 1ull) << fbits);
+                else if (exp == emask)
+                    r = sign;
+                else
+                    r = sign | ((~exp & emask) << fbits);
+            }
+        }
+        put_fp_lane(rl, rh, i, eb, r);
     }
     *dlo = rl;
     *dhi = rh;

@@ -274,6 +274,10 @@ class P2Engine
 
     /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);
+    void mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
+    uint32_t mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val, bool jit_caller);
+    uint32_t mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1,
+                      bool jit_caller);
     uint64_t ptw_walks() const;
 
     /* M1.5c PSCI 0.2/1.0 conduit: SMC #0 (or HVC #0) with x0 = function id.  The engine
@@ -428,8 +432,11 @@ void p2_ic_invalidate();
 uint32_t p2_ic_ivau(uint64_t va);
 void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page);
 void p2_mmu_excl_reserve(uint64_t va, uint32_t size);
+void p2_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
 uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+uint32_t p2_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val);
+uint32_t p2_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1);
 
 } // namespace xlt
 

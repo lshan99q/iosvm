@@ -255,6 +255,10 @@ struct Region {
     AllocaInst *a_slow_val = nullptr;
     AllocaInst *a_slow_val2 = nullptr;
     AllocaInst *a_loop_budget = nullptr;
+    AllocaInst *a_vec_dlo = nullptr;
+    AllocaInst *a_vec_dhi = nullptr;
+    AllocaInst *a_vec_mbuf = nullptr;
+    AllocaInst *a_vec_rbuf = nullptr;
     BasicBlock *entry_bb = nullptr;
     BasicBlock *exit_bb = nullptr;
     MDNode *likely_md = nullptr;
@@ -424,6 +428,46 @@ AllocaInst *ensureLoopBudget(Region &r)
     r.a_loop_budget = eb.CreateAlloca(i32T(r), nullptr, "aloop");
     eb.CreateAlignedStore(c32(r, 4096u), r.a_loop_budget, Align(4));
     return r.a_loop_budget;
+}
+
+/* Fixed entry-block scratch slots for vector/crypto helper out-params.
+ * Never call r.B.CreateAlloca inside a lifted block: inside a JIT loop,
+ * non-entry allocas lower to dynamic stack growth (sub rsp) on every
+ * iteration and overflow the 8 MiB host thread stack on SHA/AES loops. */
+AllocaInst *ensureVecDlo(Region &r)
+{
+    if (r.a_vec_dlo != nullptr)
+        return r.a_vec_dlo;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_vec_dlo = eb.CreateAlloca(i64T(r), nullptr, "avecdlo");
+    return r.a_vec_dlo;
+}
+
+AllocaInst *ensureVecDhi(Region &r)
+{
+    if (r.a_vec_dhi != nullptr)
+        return r.a_vec_dhi;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_vec_dhi = eb.CreateAlloca(i64T(r), nullptr, "avecdhi");
+    return r.a_vec_dhi;
+}
+
+AllocaInst *ensureVecMbuf(Region &r)
+{
+    if (r.a_vec_mbuf != nullptr)
+        return r.a_vec_mbuf;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_vec_mbuf = eb.CreateAlloca(ArrayType::get(i8T(r), 64), nullptr, "avecmbuf");
+    return r.a_vec_mbuf;
+}
+
+AllocaInst *ensureVecRbuf(Region &r)
+{
+    if (r.a_vec_rbuf != nullptr)
+        return r.a_vec_rbuf;
+    IRBuilder<> eb(r.entry_bb, r.entry_bb->getTerminator()->getIterator());
+    r.a_vec_rbuf = eb.CreateAlloca(ArrayType::get(i8T(r), 64), nullptr, "avecrbuf");
+    return r.a_vec_rbuf;
 }
 
 BranchInst *createWeightedBr(Region &r, Value *cond, BasicBlock *tbb, BasicBlock *fbb,
@@ -1077,17 +1121,26 @@ Value *select_asid_bits(Region &r, Value *addr)
 {
     if (r.asid_lo == nullptr || r.asid_hi == nullptr)
         return c64(r, 0);
-    Value *is_hi = r.B.CreateICmp(llvm::CmpInst::ICMP_UGE, addr,
-                                  c64(r, 0x8000000000000000ULL));
+    Value *is_hi =
+        r.B.CreateICmpNE(r.B.CreateAnd(addr, c64(r, 1ULL << 55)), c64(r, 0));
     return r.B.CreateSelect(is_hi, r.asid_hi, r.asid_lo);
 }
 
 /* Build the SoftTLB tag a probe must compare against: the page-aligned VA limited to the
  * 48-bit VA space (the bits above it are sign extension of the same address) ORed with the
- * ASID of the TTBR half that owns the VA, in bits 63:48. */
+ * ASID of the TTBR half that owns the VA, in bits 63:48.
+ *
+ * Any address whose bits [63:48] are not the sign-extension of bit 47 (e.g. a TBI-tagged
+ * user pointer like 0x8000000b030038c0 or a non-canonical gap address) MUST miss the
+ * SoftTLB fast path because `addr + addend` expects an untagged canonical 48-bit VA;
+ * setting bit 1 in the tag forces a miss against every valid entry (low 12 bits == 0)
+ * and against kSoftTlbInvalid (1ULL). */
 Value *softTlbCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va_page = nullptr)
 {
     Value *tag = r.B.CreateAnd(buildCmpTag(r, addr, span_bytes, out_va_page), c64(r, kSoftTlbVaMask));
+    Value *sext48 = r.B.CreateAShr(r.B.CreateShl(addr, c64(r, 16)), c64(r, 16));
+    Value *non_canon = r.B.CreateZExt(r.B.CreateICmpNE(addr, sext48), i64T(r));
+    tag = r.B.CreateOr(tag, r.B.CreateShl(non_canon, c64(r, 1)));
     if (r.asid_lo != nullptr)
         tag = r.B.CreateOr(tag, select_asid_bits(r, addr));
     return tag;
@@ -1730,7 +1783,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                               ptrT(r), ptrT(r)});
         Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
         Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, op_id), c32(r, insn.access_width), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
                            r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
@@ -1742,24 +1795,39 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     /* Whole-vector integer / conversion ops (mvn, clz, scvtf, ucvtf, fcvtzs,
      * fcvtzu) run through one out-of-line helper that maps every lane. */
     if (insn.vec_lanes &&
-        (insn.opcode == Opcode::kMvn || insn.opcode == Opcode::kClz ||
-         insn.opcode == Opcode::kScvtf || insn.opcode == Opcode::kUcvtf ||
-         insn.opcode == Opcode::kFcvtzs || insn.opcode == Opcode::kFcvtzu)) {
+        (insn.opcode == Opcode::kMvn || insn.opcode == Opcode::kClz)) {
         if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
             return false;
-        const uint32_t op_id = insn.opcode == Opcode::kMvn      ? 0
-                               : insn.opcode == Opcode::kClz    ? 1
-                               : insn.opcode == Opcode::kScvtf  ? 2
-                               : insn.opcode == Opcode::kUcvtf  ? 3
-                               : insn.opcode == Opcode::kFcvtzs ? 4
-                                                                : 5;
+        const uint32_t op_id = insn.opcode == Opcode::kMvn ? 0 : 1;
         Function *f = declFn(r, "xlt_vec_int_op", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i64T(r), i64T(r), i32T(r), ptrT(r), ptrT(r)});
         Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
         Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, op_id), c32(r, insn.access_width), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
+    if (insn.vec_lanes &&
+        (insn.opcode == Opcode::kScvtf || insn.opcode == Opcode::kUcvtf ||
+         insn.opcode == Opcode::kFcvtzs || insn.opcode == Opcode::kFcvtzu)) {
+        if ((n != 2 && n != 3) || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+            return false;
+        const uint32_t op_id = insn.opcode == Opcode::kScvtf    ? 0
+                               : insn.opcode == Opcode::kUcvtf  ? 1
+                               : ((insn.vec_op << 2) |
+                                  (insn.opcode == Opcode::kFcvtzs ? 2u : 3u));
+        const uint32_t fbits =
+            (n == 3 && op(2).kind == OperandKind::kImm) ? static_cast<uint32_t>(op(2).imm) : 0u;
+        Function *f = declFn(r, "xlt_vec_fixed_conv", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r),
+                              ptrT(r)});
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
+        r.B.CreateCall(f, {c32(r, op_id), c32(r, insn.access_width),
+                           c32(r, vec_is_64(op(0).vas) ? 1u : 0u), c32(r, fbits),
+                           getVlo(r, op(1).vec), getVhi(r, op(1).vec), dlo, dhi});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         flushFpFlags(r);
         return false;
@@ -2628,6 +2696,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kClz:
+    case Opcode::kCls:
     case Opcode::kRbit:
     case Opcode::kRev: {
         bool w = op(0).reg.width == 32;
@@ -2639,6 +2708,15 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (insn.opcode == Opcode::kClz) {
             res = b.CreateCall(Intrinsic::getDeclaration(r.M, Intrinsic::ctlz, {ty}),
                                {a, b.getFalse()});
+        } else if (insn.opcode == Opcode::kCls) {
+            Value *shifted = b.CreateAShr(a, ConstantInt::get(ty, 1));
+            Value *xored = b.CreateXor(a, shifted);
+            Value *shifted_up = b.CreateShl(xored, ConstantInt::get(ty, 1));
+            Value *lz = b.CreateCall(Intrinsic::getDeclaration(r.M, Intrinsic::ctlz, {ty}),
+                                     {shifted_up, b.getFalse()});
+            Value *max_cls = ConstantInt::get(ty, w ? 31 : 63);
+            Value *is_zero = b.CreateICmpEQ(shifted_up, ConstantInt::get(ty, 0));
+            res = b.CreateSelect(is_zero, max_cls, lz);
         } else if (insn.opcode == Opcode::kRbit) {
             res = b.CreateCall(Intrinsic::getDeclaration(r.M, Intrinsic::bitreverse, {ty}), {a});
         } else {
@@ -2692,7 +2770,14 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *v = emitLoad(r, addr, size);
         if (size < 8)
             v = b.CreateZExt(v, i64T(r));
-        emitExclusiveReserve(r, addr, size);
+        if (r.mmu_on) {
+            clearStlbCache(r);
+            Function *f = declFn(r, "xlt_mmu_excl_reserve_val", r.B.getVoidTy(),
+                                 {i64T(r), i32T(r), i64T(r), i64T(r)});
+            b.CreateCall(f, {addr, c32(r, size), v, c64(r, 0)});
+        } else {
+            emitExclusiveReserve(r, addr, size);
+        }
         write(0, v);
         return false;
     }
@@ -2711,7 +2796,14 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             v0 = b.CreateZExt(v0, i64T(r));
             v1 = b.CreateZExt(v1, i64T(r));
         }
-        emitExclusiveReserve(r, addr, size * 2);
+        if (r.mmu_on) {
+            clearStlbCache(r);
+            Function *f = declFn(r, "xlt_mmu_excl_reserve_val", r.B.getVoidTy(),
+                                 {i64T(r), i32T(r), i64T(r), i64T(r)});
+            b.CreateCall(f, {addr, c32(r, size * 2), v0, v1});
+        } else {
+            emitExclusiveReserve(r, addr, size * 2);
+        }
         write(0, v0);
         write(1, v1);
         return false;
@@ -2724,6 +2816,21 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             size = is_reg(1) && op(1).reg.width == 32 ? 4 : 8;
         if (!addr || n < 3)
             return false;
+        if (r.mmu_on) {
+            clearStlbCache(r);
+            Function *f = declFn(r, "xlt_mmu_stxr", i32T(r),
+                                 {i64T(r), i64T(r), i32T(r), i64T(r)});
+            Value *res = b.CreateCall(f, {c64(r, pc), addr, c32(r, size), read(1)});
+            Value *faulted = b.CreateICmpEQ(res, c32(r, 2));
+            BasicBlock *faultbb = BasicBlock::Create(r.C, "stxr.fault", r.F);
+            BasicBlock *contbb = BasicBlock::Create(r.C, "stxr.cont", r.F);
+            createWeightedBr(r, faulted, faultbb, contbb, false);
+            b.SetInsertPoint(faultbb);
+            emitExit(r, c64(r, pc));
+            b.SetInsertPoint(contbb);
+            write(0, b.CreateZExt(res, i64T(r)));
+            return false;
+        }
         Value *status = emitExclusiveClaim(r, addr, size, false);
         Value *ok = b.CreateICmpNE(status, c32(r, 0));
         BasicBlock *okbb = BasicBlock::Create(r.C, "x.ok", r.F);
@@ -2762,6 +2869,21 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             size = is_reg(1) && op(1).reg.width == 32 ? 4 : 8;
         if (!addr || n < 4)
             return false;
+        if (r.mmu_on) {
+            clearStlbCache(r);
+            Function *f = declFn(r, "xlt_mmu_stxp", i32T(r),
+                                 {i64T(r), i64T(r), i32T(r), i64T(r), i64T(r)});
+            Value *res = b.CreateCall(f, {c64(r, pc), addr, c32(r, size), read(1), read(2)});
+            Value *faulted = b.CreateICmpEQ(res, c32(r, 2));
+            BasicBlock *faultbb = BasicBlock::Create(r.C, "stxp.fault", r.F);
+            BasicBlock *contbb = BasicBlock::Create(r.C, "stxp.cont", r.F);
+            createWeightedBr(r, faulted, faultbb, contbb, false);
+            b.SetInsertPoint(faultbb);
+            emitExit(r, c64(r, pc));
+            b.SetInsertPoint(contbb);
+            write(0, b.CreateZExt(res, i64T(r)));
+            return false;
+        }
         Value *status = emitExclusiveClaim(r, addr, size, true);
         Value *ok = b.CreateICmpNE(status, c32(r, 0));
         BasicBlock *okbb = BasicBlock::Create(r.C, "x.ok", r.F);
@@ -2960,39 +3082,51 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     }
     case Opcode::kScvtf:
     case Opcode::kUcvtf: {
+        const uint32_t fbits =
+            (n == 3 && op(2).kind == OperandKind::kImm) ? static_cast<uint32_t>(op(2).imm) : 0u;
+        Function *f =
+            declFn(r, "xlt_fp_from_fixed", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
         if (insn.vec_scalar) {
-            Function *f = declFn(r, "xlt_fp_from_int", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
-            Value *v = b.CreateCall(f, {getVlo(r, op(1).vec), c32(r, insn.opcode == Opcode::kScvtf),
-                                        c32(r, 64), c32(r, 1)});
-            setVec(r, op(0).vec, v, getVhi(r, op(0).vec));
+            const uint32_t bits = insn.access_width * 8u;
+            Value *v = b.CreateCall(f, {readFp(r, op(1)), c32(r, insn.opcode == Opcode::kScvtf),
+                                        c32(r, bits), c32(r, insn.access_width == 8),
+                                        c32(r, fbits)});
+            writeFp(r, op(0), v);
             flushFpFlags(r);
             return false;
         }
-        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kReg)
+        if ((n != 2 && n != 3) || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kReg)
             return false;
-        Function *f = declFn(r, "xlt_fp_from_int", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
         Value *v = b.CreateCall(f, {read(1), c32(r, insn.opcode == Opcode::kScvtf),
-                                    c32(r, op(1).reg.width), c32(r, op(0).vec_width == 8)});
+                                    c32(r, op(1).reg.width), c32(r, op(0).vec_width == 8),
+                                    c32(r, fbits)});
         writeFp(r, op(0), v);
         flushFpFlags(r);
         return false;
     }
     case Opcode::kFcvtzs:
     case Opcode::kFcvtzu: {
+        const uint32_t rmode = insn.vec_op;
+        const uint32_t fbits =
+            (n == 3 && op(2).kind == OperandKind::kImm) ? static_cast<uint32_t>(op(2).imm) : 0u;
+        Function *f = declFn(r, rmode != 0 ? "xlt_fp_to_int_rmode" : "xlt_fp_to_fixed", i64T(r),
+                             {i64T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
+        const uint32_t arg4 = rmode != 0 ? rmode : fbits;
         if (insn.vec_scalar) {
-            Function *f = declFn(r, "xlt_fp_to_int", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
-            Value *v = b.CreateCall(f, {getVlo(r, op(1).vec), c32(r, 1),
-                                        c32(r, insn.opcode == Opcode::kFcvtzs), c32(r, 64)});
-            setVec(r, op(0).vec, v, getVhi(r, op(0).vec));
+            const uint32_t bits = insn.access_width * 8u;
+            Value *v = b.CreateCall(f, {readFp(r, op(1)), c32(r, insn.access_width == 8),
+                                        c32(r, insn.opcode == Opcode::kFcvtzs), c32(r, bits),
+                                        c32(r, arg4)});
+            writeFp(r, op(0), v);
             flushFpFlags(r);
             return false;
         }
-        if (n != 2 || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kVec)
+        if ((n != 2 && n != 3) || op(0).kind != OperandKind::kReg || op(1).kind != OperandKind::kVec)
             return false;
-        Function *f = declFn(r, "xlt_fp_to_int", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
         Value *v =
             b.CreateCall(f, {readFp(r, op(1)), c32(r, op(1).vec_width == 8),
-                             c32(r, insn.opcode == Opcode::kFcvtzs), c32(r, op(0).reg.width)});
+                             c32(r, insn.opcode == Opcode::kFcvtzs), c32(r, op(0).reg.width),
+                             c32(r, arg4)});
         writeRegRef(r, op(0).reg, v);
         flushFpFlags(r);
         return false;
@@ -3003,9 +3137,36 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_fp_convert", i64T(r), {i64T(r), i32T(r), i32T(r), i32T(r)});
         Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
         Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Value *fpcr32 = b.CreateTrunc(fpcr, i32T(r));
+        if (insn.vec_lanes) {
+            if (op(0).vec_width == 4 && op(1).vec_width == 8) {
+                Value *slo = getVlo(r, op(1).vec);
+                Value *shi = getVhi(r, op(1).vec);
+                Value *r0 = b.CreateAnd(b.CreateCall(f, {slo, c32(r, 1), c32(r, 0), fpcr32}),
+                                        c64(r, 0xffffffffull));
+                Value *r1 = b.CreateAnd(b.CreateCall(f, {shi, c32(r, 1), c32(r, 0), fpcr32}),
+                                        c64(r, 0xffffffffull));
+                Value *packed = b.CreateOr(r0, b.CreateShl(r1, c64(r, 32)));
+                if (insn.vec_upper) {
+                    setVec(r, op(0).vec, getVlo(r, op(0).vec), packed);
+                } else {
+                    setVec(r, op(0).vec, packed, c64(r, 0));
+                }
+                flushFpFlags(r);
+                return false;
+            }
+            Value *src = insn.vec_upper ? getVhi(r, op(1).vec) : getVlo(r, op(1).vec);
+            Value *d0 = b.CreateCall(f, {b.CreateAnd(src, c64(r, 0xffffffffull)), c32(r, 0),
+                                         c32(r, 1), fpcr32});
+            Value *d1 = b.CreateCall(f, {b.CreateLShr(src, c64(r, 32)), c32(r, 0), c32(r, 1),
+                                         fpcr32});
+            setVec(r, op(0).vec, d0, d1);
+            flushFpFlags(r);
+            return false;
+        }
         writeFp(r, op(0),
                 b.CreateCall(f, {readFp(r, op(1)), c32(r, op(1).vec_width == 8),
-                                 c32(r, op(0).vec_width == 8), b.CreateTrunc(fpcr, i32T(r))}));
+                                 c32(r, op(0).vec_width == 8), fpcr32}));
         flushFpFlags(r);
         return false;
     }
@@ -3025,7 +3186,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kFrintp:
     case Opcode::kFrintm:
     case Opcode::kFrintz:
-    case Opcode::kFrintx: {
+    case Opcode::kFrintx:
+    case Opcode::kFrinti:
+    case Opcode::kFrint32z:
+    case Opcode::kFrint32x:
+    case Opcode::kFrint64z:
+    case Opcode::kFrint64x: {
         const bool binary = insn.opcode == Opcode::kFadd || insn.opcode == Opcode::kFsub ||
                             insn.opcode == Opcode::kFmul || insn.opcode == Opcode::kFdiv ||
                             insn.opcode == Opcode::kFmin || insn.opcode == Opcode::kFmax ||
@@ -3059,13 +3225,18 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                     hi = r.B.CreateAnd(hi, c64(r, ~mask));
                 }
             } else {
-                const bool round = insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrintx;
-                const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
-                                     : insn.opcode == Opcode::kFrintn ? 1
-                                     : insn.opcode == Opcode::kFrintp ? 2
-                                     : insn.opcode == Opcode::kFrintm ? 3
-                                     : insn.opcode == Opcode::kFrintz ? 4
-                                                                      : 5;
+                const bool round =
+                    insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrint64x;
+                const uint32_t rop = insn.opcode == Opcode::kFrinta     ? 0
+                                     : insn.opcode == Opcode::kFrintn   ? 1
+                                     : insn.opcode == Opcode::kFrintp   ? 2
+                                     : insn.opcode == Opcode::kFrintm   ? 3
+                                     : insn.opcode == Opcode::kFrintz   ? 4
+                                     : insn.opcode == Opcode::kFrint32z ? 6
+                                     : insn.opcode == Opcode::kFrint32x ? 7
+                                     : insn.opcode == Opcode::kFrint64z ? 8
+                                     : insn.opcode == Opcode::kFrint64x ? 9
+                                                                        : 5;
                 Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
                 Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
                 Function *f = round ? declFn(r, "xlt_fp_round", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)})
@@ -3094,15 +3265,17 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         }
         Value *v;
-        if (insn.opcode == Opcode::kFrinta || insn.opcode == Opcode::kFrintn ||
-            insn.opcode == Opcode::kFrintp || insn.opcode == Opcode::kFrintm ||
-            insn.opcode == Opcode::kFrintz || insn.opcode == Opcode::kFrintx) {
-            const uint32_t rop = insn.opcode == Opcode::kFrinta   ? 0
-                                 : insn.opcode == Opcode::kFrintn ? 1
-                                 : insn.opcode == Opcode::kFrintp ? 2
-                                 : insn.opcode == Opcode::kFrintm ? 3
-                                 : insn.opcode == Opcode::kFrintz ? 4
-                                                                  : 5;
+        if (insn.opcode >= Opcode::kFrinta && insn.opcode <= Opcode::kFrint64x) {
+            const uint32_t rop = insn.opcode == Opcode::kFrinta     ? 0
+                                 : insn.opcode == Opcode::kFrintn   ? 1
+                                 : insn.opcode == Opcode::kFrintp   ? 2
+                                 : insn.opcode == Opcode::kFrintm   ? 3
+                                 : insn.opcode == Opcode::kFrintz   ? 4
+                                 : insn.opcode == Opcode::kFrint32z ? 6
+                                 : insn.opcode == Opcode::kFrint32x ? 7
+                                 : insn.opcode == Opcode::kFrint64z ? 8
+                                 : insn.opcode == Opcode::kFrint64x ? 9
+                                                                    : 5;
             Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
             Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
             Function *f = declFn(r, "xlt_fp_round", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
@@ -3134,26 +3307,65 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kFmadd:
-    case Opcode::kFmsub: {
+    case Opcode::kFmsub:
+    case Opcode::kFnmadd:
+    case Opcode::kFnmsub: {
         /* FP 4-register form: d = n*m +/- a (single rounding). */
         if (n != 4 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
             op(2).kind != OperandKind::kVec || op(3).kind != OperandKind::kVec)
             return true;
         Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
         Value *fpcr = b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Value *fpcr32 = b.CreateTrunc(fpcr, i32T(r));
+        Value *dbl = c32(r, op(0).vec_width == 8);
         Function *f = declFn(r, "xlt_fp_fma", i64T(r),
                              {i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});
-        Value *v = b.CreateCall(f, {readFp(r, op(1)), readFp(r, op(2)), readFp(r, op(3)),
-                                    c32(r, op(0).vec_width == 8),
-                                    c32(r, insn.opcode == Opcode::kFmsub),
-                                    b.CreateTrunc(fpcr, i32T(r))});
+        const uint32_t sub =
+            (insn.opcode == Opcode::kFmsub || insn.opcode == Opcode::kFnmsub) ? 1u : 0u;
+        Value *v = b.CreateCall(f, {readFp(r, op(1)), readFp(r, op(2)), readFp(r, op(3)), dbl,
+                                    c32(r, sub), fpcr32});
+        if (insn.opcode == Opcode::kFnmadd) {
+            Function *uf = declFn(r, "xlt_fp_unary", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
+            v = b.CreateCall(uf, {c32(r, 5), v, dbl, fpcr32});
+        }
         writeFp(r, op(0), v);
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kFnmul: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
+        Value *fpcr32 = b.CreateTrunc(b.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)}), i32T(r));
+        Value *dbl = c32(r, op(0).vec_width == 8);
+        Function *bf =
+            declFn(r, "xlt_fp_binary", i64T(r), {i32T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
+        Value *prod = b.CreateCall(bf, {c32(r, 2), readFp(r, op(1)), readFp(r, op(2)), dbl, fpcr32});
+        Function *uf = declFn(r, "xlt_fp_unary", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
+        writeFp(r, op(0), b.CreateCall(uf, {c32(r, 5), prod, dbl, fpcr32}));
         flushFpFlags(r);
         return false;
     }
     case Opcode::kFcmp:
     case Opcode::kFcmpe: {
-        if (n != 2 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec)
+        if (n != 2 || op(0).kind != OperandKind::kVec ||
+            (op(1).kind != OperandKind::kVec && op(1).kind != OperandKind::kImm))
+            return false;
+        Function *f = declFn(r, "xlt_fp_compare", i64T(r), {i64T(r), i64T(r), i32T(r)});
+        Value *rhs = op(1).kind == OperandKind::kImm ? c64(r, 0) : readFp(r, op(1));
+        Value *flags =
+            b.CreateCall(f, {readFp(r, op(0)), rhs, c32(r, op(0).vec_width == 8)});
+        auto bit = [&](unsigned shift) {
+            return b.CreateTrunc(b.CreateLShr(flags, c64(r, shift)), b.getInt1Ty());
+        };
+        setFlags(r, bit(3), bit(2), bit(1), bit(0));
+        return false;
+    }
+    case Opcode::kFccmp:
+    case Opcode::kFccmpe: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kImm)
             return false;
         Function *f = declFn(r, "xlt_fp_compare", i64T(r), {i64T(r), i64T(r), i32T(r)});
         Value *flags =
@@ -3161,7 +3373,82 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         auto bit = [&](unsigned shift) {
             return b.CreateTrunc(b.CreateLShr(flags, c64(r, shift)), b.getInt1Ty());
         };
-        setFlags(r, bit(3), bit(2), bit(1), bit(0));
+        uint64_t imm = op(2).imm & 0xf;
+        Value *cond = evalCond(r, insn.cond);
+        setFlags(r, b.CreateSelect(cond, bit(3), b.getInt1((imm >> 3) & 1)),
+                 b.CreateSelect(cond, bit(2), b.getInt1((imm >> 2) & 1)),
+                 b.CreateSelect(cond, bit(1), b.getInt1((imm >> 1) & 1)),
+                 b.CreateSelect(cond, bit(0), b.getInt1(imm & 1)));
+        return false;
+    }
+    case Opcode::kFcsel: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        Value *cond = evalCond(r, insn.cond);
+        writeFp(r, op(0), b.CreateSelect(cond, readFp(r, op(1)), readFp(r, op(2))));
+        return false;
+    }
+    case Opcode::kFjcvtzs: {
+        Function *f = declFn(r, "xlt_fp_fjcvtzs", i64T(r), {i64T(r)});
+        Value *packed = b.CreateCall(f, {readFp(r, op(1))});
+        writeRegRef(r, op(0).reg, b.CreateAnd(packed, c64(r, 0xffffffffull)));
+        Value *z = b.CreateTrunc(b.CreateLShr(packed, c64(r, 32)), b.getInt1Ty());
+        setFlags(r, b.getFalse(), z, b.getFalse(), b.getFalse());
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kCfinv: {
+        ensureFlags(r);
+        setFlags(r, r.fl.n, r.fl.z, b.CreateNot(r.fl.c), r.fl.v);
+        return false;
+    }
+    case Opcode::kAxflag: {
+        ensureFlags(r);
+        Value *nz = b.CreateOr(r.fl.z, r.fl.v);
+        Value *nc = b.CreateAnd(r.fl.c, b.CreateNot(r.fl.v));
+        setFlags(r, b.getFalse(), nz, nc, b.getFalse());
+        return false;
+    }
+    case Opcode::kXaflag: {
+        ensureFlags(r);
+        Value *not_c = b.CreateNot(r.fl.c);
+        Value *not_z = b.CreateNot(r.fl.z);
+        Value *nn = b.CreateAnd(not_c, not_z);
+        Value *nz = b.CreateAnd(r.fl.z, r.fl.c);
+        Value *nc = b.CreateOr(r.fl.c, r.fl.z);
+        Value *nv = b.CreateAnd(not_c, r.fl.z);
+        setFlags(r, nn, nz, nc, nv);
+        return false;
+    }
+    case Opcode::kSetf8:
+    case Opcode::kSetf16: {
+        ensureFlags(r);
+        const unsigned msb = insn.opcode == Opcode::kSetf16 ? 15u : 7u;
+        Value *val = read(0);
+        Value *nbit = b.CreateTrunc(b.CreateLShr(val, c64(r, msb)), b.getInt1Ty());
+        Value *zbit = b.CreateICmpEQ(b.CreateAnd(val, c64(r, (1ull << (msb + 1u)) - 1ull)), c64(r, 0));
+        Value *m1 = b.CreateTrunc(b.CreateLShr(val, c64(r, msb + 1u)), b.getInt1Ty());
+        Value *vbit = b.CreateXor(m1, nbit);
+        setFlags(r, nbit, zbit, r.fl.c, vbit);
+        return false;
+    }
+    case Opcode::kRmif: {
+        ensureFlags(r);
+        const unsigned rot = static_cast<unsigned>(op(1).imm) & 63u;
+        const unsigned mask = static_cast<unsigned>(op(2).imm) & 0xfu;
+        Value *val = read(0);
+        Value *rotv = rot == 0 ? val
+                               : b.CreateOr(b.CreateLShr(val, c64(r, rot)),
+                                            b.CreateShl(val, c64(r, 64u - rot)));
+        auto bit = [&](unsigned idx) {
+            return b.CreateTrunc(b.CreateLShr(rotv, c64(r, idx)), b.getInt1Ty());
+        };
+        Value *nn = (mask & 8u) ? bit(3) : r.fl.n;
+        Value *nz = (mask & 4u) ? bit(2) : r.fl.z;
+        Value *nc = (mask & 2u) ? bit(1) : r.fl.c;
+        Value *nv = (mask & 1u) ? bit(0) : r.fl.v;
+        setFlags(r, nn, nz, nc, nv);
         return false;
     }
     case Opcode::kIns: {
@@ -3220,7 +3507,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             Function *f = declFn(r, "xlt_vec_dup_elem", r.B.getVoidTy(),
                                  {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r),
                                   ptrT(r)});
-            Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+            Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
             r.B.CreateCall(f, {c32(r, insn.access_width), c32(r, insn.access_count),
                                c32(r, static_cast<unsigned>(op(1).vec_index)),
                                getVlo(r, op(1).vec), getVhi(r, op(1).vec), dlo, dhi},
@@ -3264,7 +3551,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_movi_imm", r.B.getVoidTy(),
                               {ptrT(r), ptrT(r), i64T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {dlo, dhi, c64(r, op(1).imm), c32(r, insn.access_width),
                            c32(r, insn.access_count)});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
@@ -3275,7 +3562,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_fmov_imm", r.B.getVoidTy(),
                               {ptrT(r), ptrT(r), i64T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {dlo, dhi, c64(r, op(1).imm), c32(r, insn.access_width),
                            c32(r, insn.access_count)});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
@@ -3287,7 +3574,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_bic_imm", r.B.getVoidTy(),
                               {ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r),
                                i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {dlo, dhi, getVlo(r, op(0).vec), getVhi(r, op(0).vec),
                            c64(r, op(1).imm), c32(r, insn.access_width), c32(r, insn.access_count),
                            c32(r, op(1).shift_amount)});
@@ -3315,7 +3602,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         else if (insn.opcode == Opcode::kVecOrn) opv = 4;
         Function *f = declFn(r, "xlt_vec_logic", r.B.getVoidTy(),
                               {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, opv), dlo, dhi, getVlo(r, op(1).vec), getVhi(r, op(1).vec),
                            getVlo(r, op(2).vec), getVhi(r, op(2).vec)});
         Value *hi = r.B.CreateLoad(i64T(r), dhi);
@@ -3329,7 +3616,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_orr_imm", r.B.getVoidTy(),
                               {ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {dlo, dhi, getVlo(r, op(0).vec), getVhi(r, op(0).vec),
                            c64(r, op(1).imm), c32(r, insn.access_width), c32(r, insn.access_count),
                            c32(r, op(1).shift_amount)});
@@ -3344,7 +3631,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const int elem = (op(2).kind == OperandKind::kVec && op(2).vec_index >= 0) ? op(2).vec_index : -1;
         Function *f = declFn(r, "xlt_vec_mul", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3360,7 +3647,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const int elem = (op(2).kind == OperandKind::kVec && op(2).vec_index >= 0) ? op(2).vec_index : -1;
         Function *f = declFn(r, "xlt_vec_mul_wide", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3375,7 +3662,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
         Function *f = declFn(r, "xlt_vec_wide_addsub", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3389,7 +3676,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
         Function *f = declFn(r, "xlt_vec_widen_shift", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3404,7 +3691,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned lanes = 16 / seb, doff = insn.vec_upper ? (16 / deb) / 2 : 0;
         Function *f = declFn(r, "xlt_vec_narrow", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3420,7 +3707,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned lanes = 16 / seb, doff = insn.vec_upper ? (16 / deb) / 2 : 0;
         Function *f = declFn(r, "xlt_vec_addhn", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3438,7 +3725,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned doff = (narrow && insn.vec_upper) ? (16 / deb) / 2 : 0;
         Function *f = declFn(r, "xlt_vec_shift_imm", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3450,29 +3737,33 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kVecShiftReg: {
-        const unsigned eb = vec_elem_size(op(0).vas), lanes = 16 / eb;
+        const unsigned eb = vec_elem_size(op(0).vas);
+        const unsigned lanes = (vec_is_64(op(0).vas) ? 8u : 16u) / eb;
         Function *f = declFn(r, "xlt_vec_shift_reg", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec), getVhi(r, op(1).vec),
                            getVlo(r, op(2).vec), getVhi(r, op(2).vec), c32(r, eb), c32(r, lanes)});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               vec_is_64(op(0).vas) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
     case Opcode::kVecSat: {
-        const unsigned eb = vec_elem_size(op(0).vas), lanes = 16 / eb;
+        const unsigned eb = vec_elem_size(op(0).vas);
+        const unsigned lanes = (vec_is_64(op(0).vas) ? 8u : 16u) / eb;
         Function *f = declFn(r, "xlt_vec_sat", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec), getVhi(r, op(1).vec),
                            getVlo(r, op(2).vec), getVhi(r, op(2).vec), c32(r, eb), c32(r, lanes)});
-        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
+               vec_is_64(op(0).vas) ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi));
         return false;
     }
     case Opcode::kVecTbl: {
@@ -3494,7 +3785,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               i64T(r), ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, width), c32(r, count),
                            getVlo(r, op(n - 1).vec), getVhi(r, op(n - 1).vec),
                            getVlo(r, op(0).vec), getVhi(r, op(0).vec), tlo[0], thi[0], tlo[1],
@@ -3510,7 +3801,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_zip", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
@@ -3527,10 +3818,91 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                               i32T(r), ptrT(r), ptrT(r)});
         Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
         Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
+                           r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kVecFpMul: {
+        if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
+            op(2).kind != OperandKind::kVec)
+            return false;
+        Function *f = declFn(r, "xlt_vec_fp_mul", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r),
+                              i64T(r), i64T(r), i64T(r), i32T(r), ptrT(r), ptrT(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
+        Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count),
+                           c32(r, static_cast<uint32_t>(static_cast<int32_t>(op(2).vec_index))),
+                           getVlo(r, op(1).vec), getVhi(r, op(1).vec), getVlo(r, op(2).vec),
+                           getVhi(r, op(2).vec), getVlo(r, op(0).vec), getVhi(r, op(0).vec),
+                           r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kVecFpCmp: {
+        if ((n != 2 && n != 3) || op(0).kind != OperandKind::kVec ||
+            op(1).kind != OperandKind::kVec || (n == 3 && op(2).kind != OperandKind::kVec))
+            return false;
+        Function *f = declFn(r, "xlt_vec_fp_cmp", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r),
+                              i64T(r), i32T(r), ptrT(r), ptrT(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
+        Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
+        Value *blo = n == 3 ? getVlo(r, op(2).vec) : c64(r, 0);
+        Value *bhi = n == 3 ? getVhi(r, op(2).vec) : c64(r, 0);
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), c32(r, n == 2 ? 1u : 0u),
+                           getVlo(r, op(1).vec), getVhi(r, op(1).vec), blo, bhi,
+                           r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kVecFpPair: {
+        if ((n != 2 && n != 3) || op(0).kind != OperandKind::kVec ||
+            op(1).kind != OperandKind::kVec || (n == 3 && op(2).kind != OperandKind::kVec))
+            return false;
+        const uint32_t mode = n == 3 ? 0u : (insn.access_count == 4 ? 2u : 1u);
+        Function *f = declFn(r, "xlt_vec_fp_pair", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r),
+                              i64T(r), i32T(r), ptrT(r), ptrT(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
+        Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
+        Value *blo = n == 3 ? getVlo(r, op(2).vec) : c64(r, 0);
+        Value *bhi = n == 3 ? getVhi(r, op(2).vec) : c64(r, 0);
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), c32(r, mode),
+                           getVlo(r, op(1).vec), getVhi(r, op(1).vec), blo, bhi,
+                           r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
+        setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
+        flushFpFlags(r);
+        return false;
+    }
+    case Opcode::kVecFpRecip: {
+        if ((n != 2 && n != 3) || op(0).kind != OperandKind::kVec ||
+            op(1).kind != OperandKind::kVec || (n == 3 && op(2).kind != OperandKind::kVec))
+            return false;
+        Function *f = declFn(r, "xlt_vec_fp_recip", r.B.getVoidTy(),
+                             {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
+                              i32T(r), ptrT(r), ptrT(r)});
+        Function *sf = declFn(r, "xlt_sysreg_read", i64T(r), {i32T(r), i64T(r)});
+        Value *fpcr = r.B.CreateCall(sf, {c32(r, 0xda20), c64(r, r.cur_insn_pc)});
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
+        Value *blo = n == 3 ? getVlo(r, op(2).vec) : c64(r, 0);
+        Value *bhi = n == 3 ? getVhi(r, op(2).vec) : c64(r, 0);
+        r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
+                           c32(r, insn.access_count), getVlo(r, op(1).vec),
+                           getVhi(r, op(1).vec), blo, bhi,
                            r.B.CreateTrunc(fpcr, i32T(r)), dlo, dhi});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
         flushFpFlags(r);
@@ -3542,7 +3914,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned width = insn.access_count * insn.access_width;
         Function *f = declFn(r, "xlt_vec_rev", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width), c32(r, width),
                            getVlo(r, op(1).vec), getVhi(r, op(1).vec), dlo, dhi});
         Value *hi = width == 8 ? c64(r, 0) : r.B.CreateLoad(i64T(r), dhi);
@@ -3554,7 +3926,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_reduce", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), dlo, dhi});
@@ -3567,7 +3939,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_adalp", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(0).vec), getVhi(r, op(0).vec),
@@ -3605,8 +3977,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         const unsigned bytes = (replicate || lane >= 0) ? nvec * eb : nvec * lanes * eb;
         if (eb == 0 || lanes == 0 || bytes == 0 || bytes > 64 || nvec * 16 > 64)
             return false;
-        Value *mbuf = r.B.CreateAlloca(i8T(r), c32(r, 64));
-        Value *rbuf = r.B.CreateAlloca(i8T(r), c32(r, 64));
+        Value *mbuf = ensureVecMbuf(r);
+        Value *rbuf = ensureVecRbuf(r);
         const unsigned chunk_bytes = replicate || lane >= 0 ? nvec * eb : nvec * lanes * eb;
         auto copy_in = [&](Value *dst, Value *src, unsigned nbytes) {
             unsigned off = 0;
@@ -3683,7 +4055,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_arith", r.B.getVoidTy(),
                               {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* AdvSIMD scalar add/sub (vas 0, one element) zero the upper bits of
          * the destination: feed a zeroed upper half and mask A to the element
          * size so the helper's full-vector lane loop leaves the rest zero. */
@@ -3707,7 +4079,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_unary", r.B.getVoidTy(),
                               {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.opcode == Opcode::kVecNeg ? 0 : 1), dlo, dhi,
                            getVlo(r, op(1).vec), getVhi(r, op(1).vec), c32(r, insn.access_width)});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), r.B.CreateLoad(i64T(r), dhi));
@@ -3719,7 +4091,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, insn.opcode == Opcode::kVecCnt ? "xlt_vec_cnt" : "xlt_vec_rbit",
                              r.B.getVoidTy(), {i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), dlo, dhi});
         setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo),
@@ -3731,7 +4103,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_sq_unary", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), dlo, dhi});
@@ -3746,7 +4118,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_abd", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               i64T(r), i64T(r), ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
@@ -3765,7 +4137,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                              r.B.getVoidTy(),
                              {i32T(r), i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               ptrT(r), ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), c32(r, insn.access_width),
                            c32(r, insn.access_count), getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
@@ -3784,7 +4156,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return true;
         Function *f = declFn(r, "xlt_vec_crypto", r.B.getVoidTy(),
                              {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         /* d is in/out: seed the slots with Vd before the helper runs. */
         r.B.CreateStore(getVlo(r, op(0).vec), dlo);
         r.B.CreateStore(getVhi(r, op(0).vec), dhi);
@@ -3802,7 +4174,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_crypto4", r.B.getVoidTy(),
                              {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r),
                               i64T(r), i64T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec),
                            getVhi(r, op(1).vec), getVlo(r, op(2).vec), getVhi(r, op(2).vec),
                            getVlo(r, op(3).vec), getVhi(r, op(3).vec)});
@@ -3827,7 +4199,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
                 return false;
             Function *f = declFn(r, "xlt_vec_addp_scalar", r.B.getVoidTy(),
                                  {i32T(r), i64T(r), i64T(r), ptrT(r), ptrT(r)});
-            Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+            Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
             r.B.CreateCall(f, {c32(r, insn.access_width), getVlo(r, op(1).vec),
                                getVhi(r, op(1).vec), dlo, dhi});
             setVec(r, op(0).vec, r.B.CreateLoad(i64T(r), dlo), c64(r, 0));
@@ -3839,7 +4211,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Function *f = declFn(r, "xlt_vec_addp", r.B.getVoidTy(),
                              {i32T(r), i32T(r), i64T(r), i64T(r), i64T(r), i64T(r), ptrT(r),
                               ptrT(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         r.B.CreateCall(f, {c32(r, insn.access_width), c32(r, insn.access_count),
                            getVlo(r, op(1).vec), getVhi(r, op(1).vec), getVlo(r, op(2).vec),
                            getVhi(r, op(2).vec), dlo, dhi});
@@ -3854,7 +4226,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_cmp", r.B.getVoidTy(),
                               {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         Value *blo = zero ? c64(r, 0) : getVlo(r, op(2).vec);
         Value *bhi = zero ? c64(r, 0) : getVhi(r, op(2).vec);
         r.B.CreateCall(f, {c32(r, insn.vec_op), dlo, dhi, getVlo(r, op(1).vec),
@@ -3871,7 +4243,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_bsl", r.B.getVoidTy(),
                               {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         Value *oldlo = getVlo(r, op(0).vec), *oldhi = getVhi(r, op(0).vec);
         Value *vnlo = getVlo(r, op(1).vec), *vnhi = getVhi(r, op(1).vec);
         Value *vmlo = getVlo(r, op(2).vec), *vmhi = getVhi(r, op(2).vec);
@@ -3892,7 +4264,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             return false;
         Function *f = declFn(r, "xlt_vec_ext", r.B.getVoidTy(),
                               {ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r)});
-        Value *dlo = r.B.CreateAlloca(i64T(r)), *dhi = r.B.CreateAlloca(i64T(r));
+        Value *dlo = ensureVecDlo(r), *dhi = ensureVecDhi(r);
         const unsigned width = insn.access_width == 8 ? 8 : 16;
         r.B.CreateCall(f, {dlo, dhi, getVlo(r, op(1).vec), getVhi(r, op(1).vec),
                            getVlo(r, op(2).vec), getVhi(r, op(2).vec), c32(r, op(3).imm),
@@ -4101,6 +4473,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         } else {
             const Operand &mo = insn.operands[mi];
             base_val = readRegRef(r, mo.base);
+            if (insn.pac_auth)
+                base_val = pac_authed_lower(r, base_val);
             addr = base_val;
             if (mo.index.valid()) {
                 Value *idx = readRegRef(r, mo.index);
@@ -4141,7 +4515,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             } else {
                 emitStore(r, addr, getVlo(r, vd0), 8, true, nullptr);
                 emitStore(r, b.CreateAdd(addr, c64(r, 8)), getVhi(r, vd0), 8, true, nullptr);
-                if (pair && vd1 != vd0) {
+                if (pair) {
                     emitStore(r, b.CreateAdd(addr, c64(r, 16)), getVlo(r, vd1), 8, true, nullptr);
                     emitStore(r, b.CreateAdd(addr, c64(r, 24)), getVhi(r, vd1), 8, true, nullptr);
                 }

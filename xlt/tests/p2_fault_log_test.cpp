@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+/*
+ * p2_fault_log_test — verify SYNC_FAULT and FAULT_DIAG logging are gated by
+ * XLT_FAULT_LOG / XLT_FAULT_DIAG and rate-limited by XLT_FAULT_DIAG_MAX.
+ */
+#include "p2.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+
+namespace
+{
+
+int failures = 0;
+int checks = 0;
+
+void check(bool condition, const char *what)
+{
+    checks++;
+    if (!condition) {
+        std::fprintf(stdout, "FAIL: %s\n", what);
+        failures++;
+    }
+}
+
+size_t count_substr(const std::string &haystack, const char *needle)
+{
+    size_t count = 0;
+    size_t pos = 0;
+    const size_t nlen = std::strlen(needle);
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        count++;
+        pos += nlen;
+    }
+    return count;
+}
+
+template <typename Fn>
+std::string capture_stderr(Fn &&fn)
+{
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0)
+        return {};
+    std::fflush(stderr);
+    const int saved = dup(STDERR_FILENO);
+    dup2(fds[1], STDERR_FILENO);
+    close(fds[1]);
+
+    fn();
+
+    std::fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0)
+        out.append(buf, static_cast<size_t>(n));
+    close(fds[0]);
+    return out;
+}
+
+} // namespace
+
+int main()
+{
+    unsetenv("XLT_FAULT_LOG");
+    unsetenv("XLT_FAULT_DIAG");
+    unsetenv("XLT_FAULT_DIAG_MAX");
+
+    {
+        xlt::HostOps host{};
+        xlt::CpuRegs regs{};
+        xlt::P2Engine engine(&host, &regs);
+        const std::string out = capture_stderr([&]() {
+            engine.record_sync_fault(0x24u, 0x4u, 0x1000, 0x2000, true);
+            engine.record_sync_fault(0x24u, 0x4u, 0x1004, 0x2004, true);
+        });
+        check(out.empty(), "default env emits no SYNC_FAULT or FAULT_DIAG");
+    }
+
+    {
+        setenv("XLT_FAULT_LOG", "0", 1);
+        setenv("XLT_FAULT_DIAG", "0", 1);
+        xlt::HostOps host{};
+        xlt::CpuRegs regs{};
+        xlt::P2Engine engine(&host, &regs);
+        const std::string out = capture_stderr([&]() {
+            engine.record_sync_fault(0x24u, 0x4u, 0x1000, 0x2000, true);
+        });
+        check(out.empty(), "XLT_FAULT_LOG=0 and XLT_FAULT_DIAG=0 emit nothing");
+    }
+
+    {
+        setenv("XLT_FAULT_LOG", "1", 1);
+        unsetenv("XLT_FAULT_DIAG");
+        setenv("XLT_FAULT_DIAG_MAX", "2", 1);
+        xlt::HostOps host{};
+        xlt::CpuRegs regs{};
+        xlt::P2Engine engine(&host, &regs);
+        const std::string out = capture_stderr([&]() {
+            for (int i = 0; i < 4; i++)
+                engine.record_sync_fault(0x24u, 0x4u, 0x1000 + i * 4, 0x2000 + i * 4, true);
+        });
+        check(count_substr(out, "xlt: SYNC_FAULT ") == 4, "XLT_FAULT_LOG=1 emits 4 SYNC_FAULT lines");
+        check(count_substr(out, "xlt: FAULT_DIAG insn=") == 2, "XLT_FAULT_DIAG_MAX=2 caps FAULT_DIAG at 2");
+        check(count_substr(out, "FAULT_DIAG cpu=0 suppressed after 2 entries") == 1,
+              "suppression notice emitted once");
+    }
+
+    {
+        unsetenv("XLT_FAULT_LOG");
+        setenv("XLT_FAULT_DIAG", "1", 1);
+        setenv("XLT_FAULT_DIAG_MAX", "1", 1);
+        xlt::HostOps host{};
+        xlt::CpuRegs regs{};
+        xlt::P2Engine engine(&host, &regs);
+        const std::string out = capture_stderr([&]() {
+            for (int i = 0; i < 3; i++)
+                engine.record_sync_fault(0x24u, 0x4u, 0x3000 + i * 4, 0x4000 + i * 4, true);
+        });
+        check(count_substr(out, "xlt: SYNC_FAULT ") == 0, "XLT_FAULT_DIAG=1 alone emits no SYNC_FAULT");
+        check(count_substr(out, "xlt: FAULT_DIAG insn=") == 1, "XLT_FAULT_DIAG=1 emits 1 FAULT_DIAG");
+        check(count_substr(out, "FAULT_DIAG cpu=0 suppressed after 1 entries") == 1,
+              "suppression notice emitted once for XLT_FAULT_DIAG");
+    }
+
+    unsetenv("XLT_FAULT_LOG");
+    unsetenv("XLT_FAULT_DIAG");
+    unsetenv("XLT_FAULT_DIAG_MAX");
+
+    if (failures != 0) {
+        std::fprintf(stdout, "p2_fault_log_test: %d/%d checks failed\n", failures, checks);
+        return 1;
+    }
+    std::printf("p2_fault_log_test: %d/%d checks passed\n", checks, checks);
+    return 0;
+}

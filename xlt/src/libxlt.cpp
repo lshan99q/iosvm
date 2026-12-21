@@ -554,6 +554,12 @@ extern "C" void xlt_mmu_excl_reserve(uint64_t va, uint32_t size)
     xlt::p2_mmu_excl_reserve(va, size);
 }
 
+extern "C" void xlt_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo,
+                                         uint64_t val_hi)
+{
+    xlt::p2_mmu_excl_reserve_val(va, size, val_lo, val_hi);
+}
+
 extern "C" uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size)
 {
     return xlt::p2_mmu_excl_claim(va, size);
@@ -562,6 +568,16 @@ extern "C" uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size)
 extern "C" uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size)
 {
     return xlt::p2_mmu_excl_claim_pair(va, size);
+}
+
+extern "C" uint32_t xlt_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val)
+{
+    return xlt::p2_mmu_stxr(pc, va, size, val);
+}
+
+extern "C" uint32_t xlt_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1)
+{
+    return xlt::p2_mmu_stxp(pc, va, size, v0, v1);
 }
 
 namespace xlt

@@ -152,6 +152,89 @@ void case_pre_index()
     CHECK(get64(0x8110) == get64(0x8000 + 0x230));
 }
 
+void case_same_reg_stp()
+{
+    /* ldr q0, [x2]; stp q0, q0, [x3]; b . — storing the same Q register twice must write 32 bytes. */
+    static const uint32_t code[] = {0x3dc00040u, 0xad000060u, 0x14000000u};
+    const std::vector<uint8_t> m = pattern();
+    (void)run(code, 3, m);
+    CHECK(get64(0x8100) == get64(0x8000));
+    CHECK(get64(0x8108) == get64(0x8008));
+    CHECK(get64(0x8110) == get64(0x8000));
+    CHECK(get64(0x8118) == get64(0x8008));
+}
+
+void check_store_fault(const char *label, uint32_t store_insn, uint64_t init_x0,
+                       uint64_t expected_far)
+{
+    constexpr uint64_t VEC = KB + 0x4000;
+    g_ram.assign(KS, 0);
+    /* Code at KC:
+     *   msr vbar_el1, x10   (0xd518c00a)
+     *   <store_insn>        (at KC + 4 — must fault and jump to VEC + 0x200)
+     *   mov x14, #1         (0xd280002e — sentinel: must NEVER execute)
+     *   b .                 (0x14000000)
+     */
+    const uint32_t code[] = {0xd518c00au, store_insn, 0xd280002eu, 0x14000000u};
+    std::memcpy(g_ram.data() + (KC - KB), code, sizeof(code));
+    /* Sync EL1h handler at VEC + 0x200:
+     *   mrs x11, elr_el1    (0xd538402b)
+     *   mrs x12, esr_el1    (0xd538520c)
+     *   mrs x13, far_el1    (0xd538600d)
+     *   b .                 (0x14000000)
+     */
+    const uint32_t handler[] = {0xd538402bu, 0xd538520cu, 0xd538600du, 0x14000000u};
+    std::memcpy(g_ram.data() + (VEC + 0x200 - KB), handler, sizeof(handler));
+
+    HostOps ops{};
+    ops.ram = g_ram.data();
+    ops.ram_base = KB;
+    ops.ram_size = KS;
+    ops.read_mem = rd;
+    ops.write_mem = wr;
+    CpuRegs regs{};
+    regs.pc = KC;
+    regs.x[0] = init_x0;
+    regs.x[10] = VEC;
+    regs.x[14] = 0;
+    regs.v[2].lo = 0x1122334455667788ull;
+    regs.v[2].hi = 0x99aabbccddeeff00ull;
+    regs.v[3].lo = 0x0102030405060708ull;
+    regs.v[3].hi = 0x090a0b0c0d0e0f10ull;
+    P2Engine e(&ops, &regs);
+    e.activate();
+    e.set_slice_mode(true);
+    std::string err;
+    uint64_t steps = 0;
+    (void)e.run(12, &steps, &err);
+    if (regs.pc != VEC + 0x200 + 12 || regs.x[14] != 0 || regs.x[11] != KC + 4 ||
+        (regs.x[12] >> 26) != 0x25u || regs.x[13] != expected_far || regs.x[0] != init_x0) {
+        std::fprintf(stderr,
+                     "FAIL %s: pc=%llx elr=%llx ec=%llx far=%llx x0=%llx x14=%llx\n", label,
+                     (unsigned long long)regs.pc, (unsigned long long)regs.x[11],
+                     (unsigned long long)(regs.x[12] >> 26), (unsigned long long)regs.x[13],
+                     (unsigned long long)regs.x[0], (unsigned long long)regs.x[14]);
+        ++g_fail;
+    }
+}
+
+void case_store_fault_redirect()
+{
+    constexpr uint64_t kUnmapped = 0x20000000ull;
+    /* stp q2, q3, [x0] (exact t178h faulting opcode) */
+    check_store_fault("stp_q_unmapped", 0xad000c02u, kUnmapped, kUnmapped);
+    /* stp q2, q3, [x0], #32 (post-index must not write back on fault) */
+    check_store_fault("stp_q_post_unmapped", 0xac810c02u, kUnmapped, kUnmapped);
+    /* stp q2, q3, [x0], #32 faulting on second 16-byte register */
+    check_store_fault("stp_q_second_half", 0xac810c02u, KB + KS - 16, KB + KS);
+    /* str q2, [x0], #16 (single vector store with writeback) */
+    check_store_fault("str_q_post_unmapped", 0x3c810402u, kUnmapped, kUnmapped);
+    /* stp x2, x3, [x0], #16 faulting on second 8-byte scalar register */
+    check_store_fault("stp_x_second_half", 0xa8810c02u, KB + KS - 8, KB + KS);
+    /* dc zva, x0 (kStzero) */
+    check_store_fault("dc_zva_unmapped", 0xd50b7420u, kUnmapped, kUnmapped);
+}
+
 } // namespace
 
 int main()
@@ -160,6 +243,8 @@ int main()
     case_swap();
     case_post_index();
     case_pre_index();
+    case_same_reg_stp();
+    case_store_fault_redirect();
     std::fprintf(stderr, "p2_ldp_q_test: %d failures\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

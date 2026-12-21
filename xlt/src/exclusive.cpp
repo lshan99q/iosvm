@@ -83,8 +83,11 @@ void ExclusiveMonitor::clear_locked()
     if (valid_)
         note_disarmed();
     valid_ = false;
+    has_val_ = false;
     addr_ = 0;
     size_ = 0;
+    val_lo_ = 0;
+    val_hi_ = 0;
 }
 
 void ExclusiveMonitor::reserve_locked(uint64_t addr, uint32_t size)
@@ -94,14 +97,29 @@ void ExclusiveMonitor::reserve_locked(uint64_t addr, uint32_t size)
     if (!valid_)
         note_armed();
     valid_ = true;
+    has_val_ = false;
     addr_ = addr;
     size_ = size;
+    val_lo_ = 0;
+    val_hi_ = 0;
 }
 
 void ExclusiveMonitor::reserve(uint64_t addr, uint32_t size)
 {
     lock();
     reserve_locked(addr, size);
+    unlock();
+}
+
+void ExclusiveMonitor::reserve_val(uint64_t addr, uint32_t size, uint64_t val_lo, uint64_t val_hi)
+{
+    lock();
+    reserve_locked(addr, size);
+    if (size != 0) {
+        has_val_ = true;
+        val_lo_ = val_lo;
+        val_hi_ = val_hi;
+    }
     unlock();
 }
 
@@ -143,6 +161,32 @@ bool ExclusiveMonitor::claim_pair(uint64_t addr, uint32_t size)
         clear_locked();
     }
     unlock();
+    return ok;
+}
+
+bool ExclusiveMonitor::claim_val(uint64_t addr, uint32_t size, bool pair, uint64_t *val_lo_out,
+                                 uint64_t *val_hi_out, bool *has_val_out)
+{
+    lock();
+    bool ok = false;
+    if (pair) {
+        if (size != 0 && size <= (UINT32_MAX / 2))
+            ok = contains_locked(addr, size * 2);
+    } else {
+        ok = contains_locked(addr, size);
+    }
+    const bool has_v = has_val_ && ok && addr == addr_ &&
+                       size_ == (pair ? size * 2 : size);
+    const uint64_t vlo = val_lo_;
+    const uint64_t vhi = val_hi_;
+    clear_locked();
+    unlock();
+    if (val_lo_out != nullptr)
+        *val_lo_out = vlo;
+    if (val_hi_out != nullptr)
+        *val_hi_out = vhi;
+    if (has_val_out != nullptr)
+        *has_val_out = has_v;
     return ok;
 }
 

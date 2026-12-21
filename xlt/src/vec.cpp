@@ -134,12 +134,20 @@ void xlt_vec_ext(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint6
                  uint64_t bhi, unsigned off, unsigned width)
 {
     unsigned char in[32], out[16] = {};
-    std::memcpy(in, &alo, 8);
-    std::memcpy(in + 8, &ahi, 8);
-    std::memcpy(in + 16, &blo, 8);
-    std::memcpy(in + 24, &bhi, 8);
-    for (unsigned i = 0; i < width; ++i)
-        out[i] = in[(off + i) & 31u];
+    if (width == 8) {
+        /* 64-bit EXT vD.8b, vN.8b, vM.8b, #imm concatenates vM.8b:vN.8b (16 bytes). */
+        std::memcpy(in, &alo, 8);
+        std::memcpy(in + 8, &blo, 8);
+        for (unsigned i = 0; i < 8; ++i)
+            out[i] = in[(off + i) & 15u];
+    } else {
+        std::memcpy(in, &alo, 8);
+        std::memcpy(in + 8, &ahi, 8);
+        std::memcpy(in + 16, &blo, 8);
+        std::memcpy(in + 24, &bhi, 8);
+        for (unsigned i = 0; i < width; ++i)
+            out[i] = in[(off + i) & 31u];
+    }
     std::memcpy(dlo, out, 8);
     std::memcpy(dhi, out + 8, 8);
 }
@@ -312,7 +320,9 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
                        uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
                        unsigned lanes, unsigned dst_off, unsigned shift)
 {
-    V a = get(alo, ahi), old = get(oldlo, oldhi), d{};
+    /* Narrowing *2 forms (dst_off != 0: shrn2/rshrn2/sqshrn2/uqshrn2/sqrshrn2/uqrshrn2)
+     * write only the upper 64 bits and MUST preserve the lower 64 bits of Vd. */
+    V a = get(alo, ahi), old = get(oldlo, oldhi), d = dst_off != 0 ? old : V{};
     const unsigned dbits = dst_eb * 8, sbits = src_eb * 8;
     const uint64_t dm = lane_mask(dst_eb);
     for (unsigned i = 0; i < lanes; ++i) {
@@ -324,47 +334,56 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
         if (op == 0)
             v = (x << shift) & dm;
         else if (op == 1)
-            v = (x >> shift) & dm;
+            v = (shift >= 64 ? 0ull : (x >> shift)) & dm;
         else if (op == 2)
-            v = (uint64_t)(sx >> shift) & dm;
+            v = (shift >= 64 ? (sx < 0 ? ~0ull : 0ull) : static_cast<uint64_t>(sx >> shift)) & dm;
         else if (op == 3)
-            v = (x >> shift) & dm;
-        else if (op == 4)
-            v = ((x + (1ull << (shift - 1))) >> shift) & dm;
-        else if (op == 5)
-            v = (uint64_t)((sx + (1ll << (shift - 1))) >> shift) & dm;
-        else if (op == 6)
-            v = ((x + (1ull << (shift - 1))) >> shift) & dm;
-        else if (op == 7)
-            v = lane(old, di, dst_eb) + (uint64_t)((sx + (1ll << (shift - 1))) >> shift);
-        else if (op == 8)
-            v = lane(old, di, dst_eb) + (uint64_t)(sx >> shift);
+            v = (shift >= 64 ? 0ull : (x >> shift)) & dm;
+        else if (op == 4) {
+            const unsigned __int128 ux = static_cast<unsigned __int128>(x) +
+                                         (static_cast<unsigned __int128>(1) << (shift - 1));
+            v = static_cast<uint64_t>(ux >> shift) & dm;
+        } else if (op == 5) {
+            const __int128 rx = static_cast<__int128>(sx) +
+                                (static_cast<__int128>(1) << (shift - 1));
+            v = static_cast<uint64_t>(rx >> shift) & dm;
+        } else if (op == 6) {
+            const unsigned __int128 ux = static_cast<unsigned __int128>(x) +
+                                         (static_cast<unsigned __int128>(1) << (shift - 1));
+            v = static_cast<uint64_t>(ux >> shift) & dm;
+        } else if (op == 7) {
+            const __int128 rx = static_cast<__int128>(sx) +
+                                (static_cast<__int128>(1) << (shift - 1));
+            v = lane(old, di, dst_eb) + static_cast<uint64_t>(rx >> shift);
+        } else if (op == 8)
+            v = lane(old, di, dst_eb) +
+                (shift >= 64 ? (sx < 0 ? ~0ull : 0ull) : static_cast<uint64_t>(sx >> shift));
         else if (op == 9)
-            v = lane(old, di, dst_eb) + ((x >> shift) & dm);
+            v = lane(old, di, dst_eb) + ((shift >= 64 ? 0ull : (x >> shift)) & dm);
         else if (op == 10) /* sli: keep the low shift bits of the destination */
             v = (lane(old, di, dst_eb) & ((1ull << shift) - 1ull)) | ((x << shift) & dm);
         else if (op >= 12 && op <= 15) { /* sqshrn/uqshrn/sqrshrn/uqrshrn */
             const bool unsigned_sat = op == 13 || op == 15;
             const bool rounding = op >= 14;
-            const uint64_t half = shift > 0 ? (1ull << (shift - 1)) : 0ull;
             if (unsigned_sat) {
-                uint64_t y = x;
-                if (rounding)
-                    y += half;
+                unsigned __int128 y = static_cast<unsigned __int128>(x);
+                if (rounding && shift > 0)
+                    y += static_cast<unsigned __int128>(1) << (shift - 1);
                 y >>= shift;
-                v = y > dm ? dm : y;
+                v = y > dm ? dm : static_cast<uint64_t>(y);
             } else {
-                int64_t z = sx;
-                if (rounding)
-                    z += static_cast<int64_t>(half);
+                __int128 z = static_cast<__int128>(sx);
+                if (rounding && shift > 0)
+                    z += static_cast<__int128>(1) << (shift - 1);
                 z >>= shift;
-                const int64_t lo = -(int64_t)(1ull << (dbits - 1));
-                const int64_t hi = (int64_t)((1ull << (dbits - 1)) - 1);
+                const __int128 lo = -(static_cast<__int128>(1) << (dbits - 1));
+                const __int128 hi = (static_cast<__int128>(1) << (dbits - 1)) - 1;
                 v = static_cast<uint64_t>(z < lo ? lo : z > hi ? hi : z) & dm;
             }
         } else { /* sri: keep the top shift bits of the destination, insert src >> shift */
-            const uint64_t low = dbits >= shift ? ((1ull << (dbits - shift)) - 1ull) : 0ull;
-            v = (lane(old, di, dst_eb) & ~low) | ((x >> shift) & low);
+            const uint64_t low = dbits > shift ? ((1ull << (dbits - shift)) - 1ull) : 0ull;
+            const uint64_t shifted = shift >= 64 ? 0ull : (x >> shift);
+            v = (lane(old, di, dst_eb) & ~low) | (shifted & low);
         }
         (void)dbits;
         (void)sbits;
@@ -413,11 +432,12 @@ void xlt_vec_sat(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
     for (unsigned i = 0; i < lanes; ++i) {
         uint64_t v;
         if (sgn) {
-            const int64_t x = sext(lane(a, i, eb), eb), y = sext(lane(b, i, eb), eb);
-            const int64_t lo = -(int64_t)(1ull << (bits - 1));
-            const int64_t hi = (int64_t)((1ull << (bits - 1)) - 1);
-            int64_t z = sub ? x - y : x + y;
-            v = (uint64_t)(z < lo ? lo : z > hi ? hi : z);
+            const __int128 x = static_cast<__int128>(sext(lane(a, i, eb), eb));
+            const __int128 y = static_cast<__int128>(sext(lane(b, i, eb), eb));
+            const __int128 lo = -(static_cast<__int128>(1) << (bits - 1));
+            const __int128 hi = (static_cast<__int128>(1) << (bits - 1)) - 1;
+            const __int128 z = sub ? x - y : x + y;
+            v = static_cast<uint64_t>(z < lo ? lo : z > hi ? hi : z);
         } else {
             const uint64_t x = lane(a, i, eb), y = lane(b, i, eb);
             const uint64_t hi = lane_mask(eb);

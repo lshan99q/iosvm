@@ -860,6 +860,71 @@ void test_jit_crypto()
     g_ram = nullptr;
 }
 
+/* 6. Regression: a hot JIT loop containing 64 crypto instructions must not
+ * grow the host thread stack per iteration (non-entry CreateAlloca in lift.cpp
+ * previously overflowed the 8 MiB pthread stack with SIGSEGV inside xlt_vec_crypto). */
+void test_jit_crypto_loop_no_stack_overflow()
+{
+    uint8_t *ram = static_cast<uint8_t *>(std::calloc(1, kRamSize));
+    if (ram == nullptr)
+        std::abort();
+    const uint64_t kLoopCode = kRamBase + 0x4000;
+    uint32_t *p = reinterpret_cast<uint32_t *>(ram + (kLoopCode - kRamBase));
+    constexpr int kOpsPerIter = 64;
+    for (int i = 0; i < kOpsPerIter; ++i)
+        *p++ = kSha256su0; /* sha256su0 v0.4s, v1.4s */
+    *p++ = 0xf1000400u; /* subs x0, x0, #1 */
+    /* b.ne -(kOpsPerIter + 1) instructions */
+    const uint32_t imm19 = static_cast<uint32_t>(-(kOpsPerIter + 1)) & 0x7ffffu;
+    *p++ = 0x54000001u | (imm19 << 5);
+    *p++ = 0xd45e0000u; /* hlt #0xf000 */
+
+    xlt_host_ops ops{};
+    ops.ram = ram;
+    ops.ram_base = kRamBase;
+    ops.ram_size = kRamSize;
+    ops.read_mem = jread;
+    ops.write_mem = jwrite;
+    ops.fatal = jfatal;
+    ops.semihost = jhalt;
+    ops.install_signal_handlers = 0;
+
+    xlt_engine *engine = xlt_engine_create(&ops);
+    CHECK(engine != nullptr);
+    char buf[256] = {};
+    CHECK(xlt_engine_init(engine, buf, sizeof(buf)) == 0);
+
+    const V4 d0{{0x11111111, 0x22222222, 0x33333333, 0x44444444}};
+    const V4 n0{{0x55555555, 0x66666666, 0x77777777, 0x88888888}};
+    constexpr uint64_t kIters = 5000;
+    xlt_cpu_regs regs{};
+    regs.pc = kLoopCode;
+    regs.x[0] = kIters;
+    regs.v[0].lo = static_cast<uint64_t>(d0.w[0]) | (static_cast<uint64_t>(d0.w[1]) << 32);
+    regs.v[0].hi = static_cast<uint64_t>(d0.w[2]) | (static_cast<uint64_t>(d0.w[3]) << 32);
+    regs.v[1].lo = static_cast<uint64_t>(n0.w[0]) | (static_cast<uint64_t>(n0.w[1]) << 32);
+    regs.v[1].hi = static_cast<uint64_t>(n0.w[2]) | (static_cast<uint64_t>(n0.w[3]) << 32);
+    CHECK(xlt_engine_add_vcpu(engine, &regs) == 0);
+
+    int reason = -1;
+    for (int s = 0; s < 64 && regs.halted == 0; ++s) {
+        CHECK(xlt_engine_run_vcpu(engine, 0, 1000000, &reason, buf, sizeof(buf)) == 0);
+    }
+    CHECK(regs.halted != 0);
+    CHECK(regs.x[0] == 0);
+    V4 want = d0;
+    for (uint64_t i = 0; i < kIters * kOpsPerIter; ++i)
+        want = ref_sha256su0(want, n0);
+    const uint32_t got[4] = {static_cast<uint32_t>(regs.v[0].lo),
+                             static_cast<uint32_t>(regs.v[0].lo >> 32),
+                             static_cast<uint32_t>(regs.v[0].hi),
+                             static_cast<uint32_t>(regs.v[0].hi >> 32)};
+    CHECK(std::memcmp(got, want.w, sizeof(got)) == 0);
+
+    xlt_engine_destroy(engine);
+    std::free(ram);
+}
+
 } // namespace
 
 int main()
@@ -872,6 +937,7 @@ int main()
     test_fips_sha1();
     test_iboot_replay();
     test_jit_crypto();
+    test_jit_crypto_loop_no_stack_overflow();
 
     std::fprintf(stderr, "p2_crypto_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

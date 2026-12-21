@@ -24,8 +24,11 @@ class ExclusiveMonitor
 
     void clear();
     void reserve(uint64_t addr, uint32_t size);
+    void reserve_val(uint64_t addr, uint32_t size, uint64_t val_lo, uint64_t val_hi = 0);
     bool claim(uint64_t addr, uint32_t size);
     bool claim_pair(uint64_t addr, uint32_t size);
+    bool claim_val(uint64_t addr, uint32_t size, bool pair, uint64_t *val_lo_out,
+                   uint64_t *val_hi_out, bool *has_val_out);
     void invalidate(uint64_t addr, uint32_t size);
 
     bool valid() const
@@ -68,8 +71,11 @@ class ExclusiveMonitor
 
     mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
     bool valid_ = false;
+    bool has_val_ = false;
     uint64_t addr_ = 0;
     uint32_t size_ = 0;
+    uint64_t val_lo_ = 0;
+    uint64_t val_hi_ = 0;
 };
 
 /* Monitor of the vCPU whose engine is currently running (P2Engine::make_current); p2.cpp owns

@@ -71,6 +71,21 @@
 > [open items](#open-items-p25p3-final). (`FMINNM`/`FMAXNM` are implemented and oracle-verified
 > in `6ad8c72`; only unreachable FP16/PAN forms remain unimplemented.)
 
+> **Status update (2026-12-11).** P3's 7G benchmark now measures **35.8×** (xlt 22.9 s vs TCG
+> 817.4 s); the 12G first run under `boot.sh` (TCG 819.0 s / xlt 17.9 s) is kept as a historical
+> number and not counted in the 35.8× 7G baseline. The 817.4 s / 22.9 s artifacts still need
+> review before delivery (see §21.1); until confirmed they are not the sole basis for the claim. Cold 7G boot is **121–122 s** with
+> `XLT_LOOP_HOT` defaulting to 0 (the previous default of 2 gave 276 s, of which opt_jit was
+> 163 s and promotes 4,999). The persistent JIT code cache (`XLT_CACHE`) brings 7G from 119.7 s
+> to **42.6 s**, pmap from 39.1 s to **16.5 s** and opt_jit from 52.8 s to **2.5 s** — startup is
+> JIT-compile bound rather than execution bound (at `XLT_LOOP_HOT=2`, opt_jit is 59 % of wall).
+> On 12G `-smp 1`, launchd now `exec`s successfully and runs for about **270 s**, stopping at a
+> SIGSEGV after `shared_region check_np → vm_shared_region_start_address() failed`
+> (`ec=0x24 iss=0x5 pc=0x100cfbeac far=0x8`); serial is 38,323 B including `== END OF LOG ==`.
+> TCG prints the same ENOMEM but recovers, so the earlier "12G never reaches launchd" conclusion
+> is void. The QEMU main loop sleeps to the nearest timer deadline (`XLT_IDLE_US`, default
+> 20 µs, patch 0004) instead of a fixed 200 µs.
+
 XLT — `xlt` on the command line and in the tree — is our own dynamic translator. It executes
 AArch64 guest code on an x86-64 host by translating it a region at a time, then caching the host
 code so repeated execution runs as native code. TCG is QEMU's translator and stays the reference
@@ -266,7 +281,9 @@ xlt/qemu/p2/run.sh --engine xlt --only p2   # P2 parity fixtures (MMU, exception
 `run.sh` takes the QEMU path from `XLT_XLT_QEMU`, whose default points at an older build; export the
 path printed by `build-xlt.sh` before running the P1/P2 matrices. The 7G and 12G payload runs use
 the `boot.sh` recipe recorded in
-[`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md).
+[`reports/xlt-p25-12g-tcg-oracle.md`](../reports/xlt-p25-12g-tcg-oracle.md). The QEMU main loop
+sleeps until the nearest timer deadline instead of polling on a fixed interval: `XLT_IDLE_US`
+defaults to **20 µs** (patch 0004), replacing the fixed 200 µs sleep.
 
 ## Benchmark results
 
@@ -1310,6 +1327,22 @@ invalidates the whole table (P3.4 will add per-VA slots), fetch still uses the 5
 `p2.tlb`, a single-entry loop stays cold until `XLT_HOT_THRESHOLD=64`, and epoch-based ORC
 reclamation is coarse. The run is also recorded in
 [`xlt/qemu/p2/P2.4-STATUS.md`](../xlt/qemu/p2/P2.4-STATUS.md).
+
+### P3.7 Cold-start defaults and the persistent code cache (2026-12-11)
+
+The latest 7G measurements put the benchmark at **35.8×** (xlt 22.9 s vs TCG 817.4 s; the
+817.4 s / 22.9 s artifacts still need review before delivery, see §21.1 — until confirmed they are
+not the sole basis for the claim). Two tuning
+changes explain the current cold start of **121–122 s** (previously 276 s with the old
+`XLT_LOOP_HOT=2` default, whose opt_jit alone was 163 s with promotes 4,999): `XLT_LOOP_HOT` now
+defaults to 0, and the persistent JIT code cache (`XLT_CACHE`) reuses compiled code across runs.
+With the cache, 7G drops from 119.7 s to **42.6 s**, `pmap_startup` from 39.1 s to **16.5 s** and
+opt_jit from 52.8 s to **2.5 s**. Start-up is therefore JIT-compilation bound, not execution
+bound: under `XLT_LOOP_HOT=2`, opt_jit accounts for 59 % of wall time, so the 276 s figure is a
+compiler tax rather than a slow interpreter. The 12G first run under `boot.sh` (TCG 819.0 s / xlt
+17.9 s) is retained as a historical number and is not part of the 35.8× 7G baseline. QEMU's main
+loop follows the nearest timer deadline via `XLT_IDLE_US` (default 20 µs, patch 0004), replacing
+the fixed 200 µs sleep.
 
 ## Limitations
 

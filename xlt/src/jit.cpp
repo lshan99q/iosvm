@@ -275,6 +275,10 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_fp_binop", &xlt_vec_fp_binop);
         add_symbol("xlt_fp_minmax", &xlt_fp_minmax);
         add_symbol("xlt_vec_fp_minmax", &xlt_vec_fp_minmax);
+        add_symbol("xlt_vec_fp_mul", &xlt_vec_fp_mul);
+        add_symbol("xlt_vec_fp_cmp", &xlt_vec_fp_cmp);
+        add_symbol("xlt_vec_fp_pair", &xlt_vec_fp_pair);
+        add_symbol("xlt_vec_fp_recip", &xlt_vec_fp_recip);
         add_symbol("xlt_vec_cnt", &xlt_vec_cnt);
         add_symbol("xlt_vec_rbit", &xlt_vec_rbit);
         add_symbol("xlt_vec_sq_unary", &xlt_vec_sq_unary);
@@ -296,6 +300,9 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_fp_compare", &xlt_fp_compare);
         add_symbol("xlt_fp_from_int", &xlt_fp_from_int);
         add_symbol("xlt_fp_to_int", &xlt_fp_to_int);
+        add_symbol("xlt_fp_from_fixed", &xlt_fp_from_fixed);
+        add_symbol("xlt_fp_to_fixed", &xlt_fp_to_fixed);
+        add_symbol("xlt_vec_fixed_conv", &xlt_vec_fixed_conv);
         add_symbol("xlt_fp_convert", &xlt_fp_convert);
         add_symbol("xlt_vec_logic", &xlt_vec_logic);
         add_symbol("xlt_vec_arith", &xlt_vec_arith);
@@ -329,6 +336,8 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_vec_st_struct", &xlt_vec_st_struct);
         add_symbol("xlt_fp_fmov_imm", &xlt_fp_fmov_imm);
         add_symbol("xlt_fp_fma", &xlt_fp_fma);
+        add_symbol("xlt_fp_to_int_rmode", &xlt_fp_to_int_rmode);
+        add_symbol("xlt_fp_fjcvtzs", &xlt_fp_fjcvtzs);
         add_symbol("xlt_hvc", &xlt_hvc);
         add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
         add_symbol("xlt_lse_align_fault", &xlt_lse_align_fault);
@@ -346,8 +355,11 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_pacga", &xlt_pacga);
         add_symbol("xlt_ic_ivau", &xlt_ic_ivau);
         add_symbol("xlt_mmu_excl_reserve", &xlt_mmu_excl_reserve);
+        add_symbol("xlt_mmu_excl_reserve_val", &xlt_mmu_excl_reserve_val);
         add_symbol("xlt_mmu_excl_claim", &xlt_mmu_excl_claim);
         add_symbol("xlt_mmu_excl_claim_pair", &xlt_mmu_excl_claim_pair);
+        add_symbol("xlt_mmu_stxr", &xlt_mmu_stxr);
+        add_symbol("xlt_mmu_stxp", &xlt_mmu_stxp);
         add_symbol("xlt_excl_reserve", &xlt_excl_reserve);
         add_symbol("xlt_excl_claim", &xlt_excl_claim);
         add_symbol("xlt_excl_claim_pair", &xlt_excl_claim_pair);

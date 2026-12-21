@@ -110,3 +110,28 @@ The task's acceptance is the 26,628 B prefix `cf8a777b…` plus the post-`+0x2DF
 1. Fix F1: add the natural-alignment check to the JIT LSE lowering (`xlt/src/lift.cpp:1488-1528`, mirror `xlt/src/p2.cpp:2500`) and add a JIT-side test so `xlt run unaligned-ldadd` raises `ESR 0x96000021` like TCG/P2; re-verify with the probe in this report.
 2. Before t171's initrd work, consider re-running the 7G ladder with the JIT alignment fix to see whether any boot flakiness is alignment-related (the BDS asserts are more likely pool/heap, but the LSE path is now reachable in the kernel).
 3. Keep the known-good varstore rule: copy `vars-t145-7g.fd` from a stopped QEMU only; never copy a live varstore (t167's torn varstore produced a false DxeCore CRC assert).
+
+## Addendum — attempt 2 re-check of F1 (2026-12-11, code5)
+
+The original verification stands. The one blocker it filed, **F1 (JIT silently executing an
+unaligned LSE atomic)**, has since been fixed in the engine; this addendum records the
+independent re-check of that blocker on the current tree.
+
+- Code: `xlt/src/lift.cpp:1380-1381` documents and implements "LSE atomics and exclusive
+  accesses require natural alignment; under `XLT_JIT_MMU=1` record a pending alignment fault
+  (DFSC 0x21) and exit through `finalizeRegion` so P2 delivers it".
+- Probe: the same `/data2/xlt-work/t170/sem/unaligned.elf` (6,9584 B, pure asm, misaligned
+  `ldadd w8,w8,[x1]` at 0x4008001c).
+- Result on the current build (`make -C xlt -j16`, xlt 16,571,656 B sha256 `d3ae8f85e451df63…`):
+
+| engine | output | rc |
+|---|---|---|
+| `xlt run` (JIT) | `xlt: alignment fault (exclusive or atomic access, ESR 0x96000021) at 0x40080018 addr=0x40080c09 size=4` | 70 |
+| `XLT_P2_AFTER_PC=0x40080000 xlt run` (P2) | `FIRST-EXC cpu=0 ec=25 iss=21 elr=40080018 … far=40080c09` + `unaligned-fault esr far elr:` | 0 |
+
+So the JIT now raises the same architectural fault as TCG/P2 (`EC=0x25`, `DFSC=0x21`,
+FAR 0x40080C09) instead of the previous `unaligned-nofault`; **F1 is resolved**. A JIT-side
+regression for it now exists in `xlt/tests/jit_mmu_test.cpp` (`enc_ldadd64` fault case).
+
+Recommendation 1 of this report is therefore satisfied and can be closed. Recommendations 2–3
+(7G ladder after the fix; never copy a live varstore) remain as process rules.

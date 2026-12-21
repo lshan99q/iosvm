@@ -208,8 +208,11 @@ void xlt_tlbi();
 void xlt_ic_invalidate();
 uint32_t xlt_ic_ivau(uint64_t va);
 void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);
+void xlt_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
 uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val);
+uint32_t xlt_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1);
 }
 
 /* P3.2/P3.3 keyed code-cache, Inline SoftTLB & ORC ResourceTracker telemetry. */
