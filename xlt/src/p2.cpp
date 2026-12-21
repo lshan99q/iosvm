@@ -10400,11 +10400,12 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecSat: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned eb = vec_elem_size(op(insn, 0).vas);
-        const unsigned lanes = (vec_is_64(op(insn, 0).vas) ? 8u : 16u) / eb;
+        const bool scalar = op(insn, 0).vas == 0 && insn.access_count == 1;
+        const unsigned eb = scalar ? insn.access_width : vec_elem_size(op(insn, 0).vas);
+        const unsigned lanes = scalar ? 1u : (vec_is_64(op(insn, 0).vas) ? 8u : 16u) / eb;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], d{};
         xlt_vec_sat(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, eb, lanes);
-        if (vec_is_64(op(insn, 0).vas)) d.hi = 0;
+        if (scalar || vec_is_64(op(insn, 0).vas)) d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
@@ -10650,7 +10651,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         }
         xlt_vec_arith(insn.opcode == Opcode::kVecAdd ? 0 : 1, &d.lo, &d.hi, alo, ahi,
                       blo, bhi, eb);
-        if (scalar)
+        if (scalar || vec_is_64(op(insn, 0).vas))
             d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
@@ -10662,6 +10663,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         VecReg a = regs->v[op(insn, 1).vec], d{};
         xlt_vec_unary(insn.opcode == Opcode::kVecNeg ? 0 : 1, &d.lo, &d.hi, a.lo, a.hi,
                       insn.access_width);
+        if (insn.access_width * insn.access_count <= 8u)
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }
@@ -10790,6 +10793,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
             b = regs->v[op(insn, 2).vec];
         xlt_vec_cmp(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, insn.access_width,
                     zero ? 1 : 0);
+        if (insn.access_width * insn.access_count <= 8u)
+            d.hi = 0;
         regs->v[op(insn, 0).vec] = d;
         return true;
     }

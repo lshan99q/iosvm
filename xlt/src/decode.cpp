@@ -3407,20 +3407,48 @@ Insn decode(uint64_t pc, uint32_t word)
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
             out.opcode == Opcode::kVecShiftReg || out.opcode == Opcode::kVecSat) {
-            /* Scalar (D) forms of the shift-by-immediate family — `shl d6,d5,#0x24`,
-             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra d — share their capstone
-             * ids and the kVecShiftImm opcode with the vector forms but carry
-             * VAS-less operands: a 64-bit scalar is one lane, and the upper 64 bits
-             * of the destination are zeroed by the executor's vec_is_64() rule.
-             * Label the operands 1D so the 64-bit path is taken (deb/seb = 8), and
-             * pin access_width/access_count to the scalar shape below. */
+            /* Scalar (D) forms of shift-by-immediate (`shl d6,d5,#0x24`,
+             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra d) and scalar (D)
+             * shift-by-register (`ushl/sshl dD, dN, dM`) share their capstone
+             * ids with the vector forms but carry VAS-less operands: a 64-bit
+             * scalar is one lane, and the upper 64 bits of the destination are
+             * zeroed by the executor's vec_is_64() rule. Label them 1D so the
+             * 64-bit path is taken (deb/seb = 8), and pin access_width/count
+             * to the scalar shape below. */
             const bool scalar_shift =
                 out.opcode == Opcode::kVecShiftImm && out.operand_count == 3 && v0 && v1 &&
                 out.operands[0].vas == 0 && out.operands[1].vas == 0 &&
                 out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8;
+            const bool scalar_shift_reg =
+                out.opcode == Opcode::kVecShiftReg && out.operand_count == 3 && v0 && v1 && v2 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 && out.operands[2].vas == 0 &&
+                out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8 &&
+                out.operands[2].vec_width == 8;
             if (scalar_shift) {
                 out.operands[0].vas = ARM64_VAS_1D;
                 out.operands[1].vas = ARM64_VAS_1D;
+            } else if (scalar_shift_reg) {
+                out.operands[0].vas = ARM64_VAS_1D;
+                out.operands[1].vas = ARM64_VAS_1D;
+                out.operands[2].vas = ARM64_VAS_1D;
+            }
+            /* Scalar saturating add/sub (SQADD/UQADD/SQSUB/UQSUB b/h/s/d):
+             * one lane of width 1/2/4/8 with all higher bits zeroed. */
+            if (out.opcode == Opcode::kVecSat && out.operand_count == 3 && v0 && v1 && v2 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 && out.operands[2].vas == 0) {
+                const uint8_t sw = out.operands[0].vec_width;
+                if ((sw == 1 || sw == 2 || sw == 4 || sw == 8) &&
+                    out.operands[1].vec_width == sw && out.operands[2].vec_width == sw) {
+                    switch (ci->id) {
+                    case ARM64_INS_SQADD: out.vec_op = 0; break;
+                    case ARM64_INS_UQADD: out.vec_op = 1; break;
+                    case ARM64_INS_SQSUB: out.vec_op = 2; break;
+                    default: out.vec_op = 3; break;
+                    }
+                    out.access_width = sw;
+                    out.access_count = 1;
+                    return out;
+                }
             }
             const unsigned debit = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
             const unsigned src = (out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec)
@@ -3527,7 +3555,7 @@ Insn decode(uint64_t pc, uint32_t word)
             out.vec_upper = upper;
             out.access_width = static_cast<uint8_t>(debit);
             out.access_count = static_cast<uint8_t>(16 / debit);
-            if (scalar_shift) {
+            if (scalar_shift || scalar_shift_reg) {
                 /* One 64-bit lane, not two 1D lanes: keep the shape explicit for
                  * tests and for any consumer that reads the access pattern. */
                 out.access_width = 8;
@@ -3537,7 +3565,8 @@ Insn decode(uint64_t pc, uint32_t word)
                  * keep that single encoding unsupported instead of executing it with
                  * a masked count (same gap as the 2D vector forms, tracked in the
                  * M1.8 report rather than papered over). */
-                if (out.vec_op != 0 && out.vec_op != 10 && out.operands[2].imm >= 64) {
+                if (scalar_shift && out.vec_op != 0 && out.vec_op != 10 &&
+                    out.operands[2].imm >= 64) {
                     out.unsupported = true;
                 }
             }
@@ -3701,6 +3730,40 @@ Insn decode(uint64_t pc, uint32_t word)
                     out.access_width = out.operands[0].vas == ARM64_VAS_8B ? 8 : 16;
                     return out;
                 }
+            }
+        }
+        /* AdvSIMD scalar forms (VAS-less):
+         * - 64-bit D compare (cmeq/cmge/cmgt/cmhi/cmhs/cmtst dD, dN, dM and
+         *   cmeq/cmge/cmgt/cmle/cmlt dD, dN, #0)
+         * - 64-bit D unary integer neg/abs (`neg dD, dN`, `abs dD, dN`)
+         * - B/H/S/D saturating unary (`sqabs`/`sqneg`) */
+        if (v0 && out.operands[0].vas == 0) {
+            const uint8_t sw = out.operands[0].vec_width;
+            if (out.opcode == Opcode::kVecCmp && sw == 8 && out.operand_count == 3 &&
+                v1 && out.operands[1].vas == 0 && out.operands[1].vec_width == 8 &&
+                ((v2 && out.operands[2].vas == 0 && out.operands[2].vec_width == 8) ||
+                 (out.operands[2].kind == OperandKind::kImm && out.operands[2].imm == 0))) {
+                out.access_width = 8;
+                out.access_count = 1;
+                return out;
+            }
+            if ((out.opcode == Opcode::kNeg || out.opcode == Opcode::kVecAbs) && sw == 8 &&
+                out.operand_count == 2 && v1 && out.operands[1].vas == 0 &&
+                out.operands[1].vec_width == 8) {
+                if (out.opcode == Opcode::kNeg) {
+                    out.opcode = Opcode::kVecNeg;
+                    out.mnemonic = opcode_name(out.opcode);
+                }
+                out.access_width = 8;
+                out.access_count = 1;
+                return out;
+            }
+            if (out.opcode == Opcode::kVecSqUnary &&
+                (sw == 1 || sw == 2 || sw == 4 || sw == 8) && out.operand_count == 2 &&
+                v1 && out.operands[1].vas == 0 && out.operands[1].vec_width == sw) {
+                out.access_width = sw;
+                out.access_count = 1;
+                return out;
             }
         }
         if (out.opcode == Opcode::kVecAddp && out.operand_count == 2 && v0 && v1 &&
