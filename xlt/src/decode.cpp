@@ -454,6 +454,11 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SQRSHRN2:
     case ARM64_INS_UQRSHRN:
     case ARM64_INS_UQRSHRN2:
+    case ARM64_INS_SQSHRUN:
+    case ARM64_INS_SQSHRUN2:
+    case ARM64_INS_SQRSHRUN:
+    case ARM64_INS_SQRSHRUN2:
+    case ARM64_INS_SQSHLU:
         return Opcode::kVecShiftImm;
     case ARM64_INS_SHRN:
     case ARM64_INS_SHRN2:
@@ -462,6 +467,7 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SRSHR:
     case ARM64_INS_URSHR:
     case ARM64_INS_SRSRA:
+    case ARM64_INS_URSRA:
     case ARM64_INS_SSRA:
     case ARM64_INS_USRA:
     case ARM64_INS_SLI:
@@ -469,6 +475,12 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kVecShiftImm;
     case ARM64_INS_USHL:
     case ARM64_INS_SSHL:
+    case ARM64_INS_URSHL:
+    case ARM64_INS_SRSHL:
+    case ARM64_INS_UQSHL:
+    case ARM64_INS_SQSHL:
+    case ARM64_INS_UQRSHL:
+    case ARM64_INS_SQRSHL:
         return Opcode::kVecShiftReg;
     case ARM64_INS_SQADD:
     case ARM64_INS_UQADD:
@@ -3430,6 +3442,7 @@ Insn decode(uint64_t pc, uint32_t word)
         case ARM64_INS_SHLL2:
         case ARM64_INS_SQSHRN2: case ARM64_INS_UQSHRN2:
         case ARM64_INS_SQRSHRN2: case ARM64_INS_UQRSHRN2:
+        case ARM64_INS_SQSHRUN2: case ARM64_INS_SQRSHRUN2:
             upper = true;
             break;
         default:
@@ -3671,6 +3684,10 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
 
+        if ((ci->id == ARM64_INS_SQSHL || ci->id == ARM64_INS_UQSHL) &&
+            out.operand_count == 3 && out.operands[2].kind == OperandKind::kImm) {
+            out.opcode = Opcode::kVecShiftImm;
+        }
         if (out.opcode == Opcode::kVecMulWide || out.opcode == Opcode::kVecWideAddSub ||
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
@@ -3791,7 +3808,17 @@ Insn decode(uint64_t pc, uint32_t word)
             } else if (out.opcode == Opcode::kVecAddhn) {
                 out.vec_op = (ci->id == ARM64_INS_ADDHN || ci->id == ARM64_INS_ADDHN2) ? 0 : 1;
             } else if (out.opcode == Opcode::kVecShiftReg) {
-                out.vec_op = (ci->id == ARM64_INS_USHL) ? 0 : 1;
+                switch (ci->id) {
+                case ARM64_INS_USHL: out.vec_op = 0; break;
+                case ARM64_INS_SSHL: out.vec_op = 1; break;
+                case ARM64_INS_URSHL: out.vec_op = 2; break;
+                case ARM64_INS_SRSHL: out.vec_op = 3; break;
+                case ARM64_INS_UQSHL: out.vec_op = 4; break;
+                case ARM64_INS_SQSHL: out.vec_op = 5; break;
+                case ARM64_INS_UQRSHL: out.vec_op = 6; break;
+                case ARM64_INS_SQRSHL: out.vec_op = 7; break;
+                default: out.unsupported = true; return out;
+                }
             } else if (out.opcode == Opcode::kVecSat) {
                 switch (ci->id) {
                 case ARM64_INS_SQADD: out.vec_op = 0; break;
@@ -3812,11 +3839,17 @@ Insn decode(uint64_t pc, uint32_t word)
                 case ARM64_INS_SSRA: out.vec_op = 8; break;
                 case ARM64_INS_USRA: out.vec_op = 9; break;
                 case ARM64_INS_SLI: out.vec_op = 10; break;
+                case ARM64_INS_SRI: out.vec_op = 11; break;
                 case ARM64_INS_SQSHRN: case ARM64_INS_SQSHRN2: out.vec_op = 12; break;
                 case ARM64_INS_UQSHRN: case ARM64_INS_UQSHRN2: out.vec_op = 13; break;
                 case ARM64_INS_SQRSHRN: case ARM64_INS_SQRSHRN2: out.vec_op = 14; break;
                 case ARM64_INS_UQRSHRN: case ARM64_INS_UQRSHRN2: out.vec_op = 15; break;
-                case ARM64_INS_SRI: out.vec_op = 11; break;
+                case ARM64_INS_URSRA: out.vec_op = 16; break;
+                case ARM64_INS_SQSHRUN: case ARM64_INS_SQSHRUN2: out.vec_op = 17; break;
+                case ARM64_INS_SQRSHRUN: case ARM64_INS_SQRSHRUN2: out.vec_op = 18; break;
+                case ARM64_INS_SQSHL: out.vec_op = 19; break;
+                case ARM64_INS_UQSHL: out.vec_op = 20; break;
+                case ARM64_INS_SQSHLU: out.vec_op = 21; break;
                 default: out.unsupported = true; return out;
                 }
             }
@@ -3834,6 +3867,7 @@ Insn decode(uint64_t pc, uint32_t word)
                  * a masked count (same gap as the 2D vector forms, tracked in the
                  * M1.8 report rather than papered over). */
                 if (scalar_shift && out.vec_op != 0 && out.vec_op != 10 &&
+                    out.vec_op != 19 && out.vec_op != 20 && out.vec_op != 21 &&
                     out.operands[2].imm >= 64) {
                     out.unsupported = true;
                 }

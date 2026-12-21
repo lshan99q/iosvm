@@ -380,6 +380,32 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
                 const __int128 hi = (static_cast<__int128>(1) << (dbits - 1)) - 1;
                 v = static_cast<uint64_t>(z < lo ? lo : z > hi ? hi : z) & dm;
             }
+        } else if (op == 16) { /* ursra: unsigned rounding shift right & accumulate */
+            const unsigned __int128 ux =
+                static_cast<unsigned __int128>(x) +
+                (shift > 0 ? (static_cast<unsigned __int128>(1) << (shift - 1)) : 0);
+            v = (lane(old, di, dst_eb) + static_cast<uint64_t>(ux >> shift)) & dm;
+        } else if (op == 17 || op == 18) { /* sqshrun / sqrshrun: signed -> unsigned sat narrow */
+            __int128 z = static_cast<__int128>(sx);
+            if (op == 18 && shift > 0)
+                z += static_cast<__int128>(1) << (shift - 1);
+            z >>= shift;
+            v = z < 0 ? 0 : (static_cast<unsigned __int128>(z) > dm ? dm : static_cast<uint64_t>(z));
+        } else if (op == 19) { /* sqshl (imm): signed saturating left shift */
+            const __int128 z = static_cast<__int128>(sx) << shift;
+            const __int128 lo = -(static_cast<__int128>(1) << (dbits - 1));
+            const __int128 hi = (static_cast<__int128>(1) << (dbits - 1)) - 1;
+            v = static_cast<uint64_t>(z < lo ? lo : z > hi ? hi : z) & dm;
+        } else if (op == 20) { /* uqshl (imm): unsigned saturating left shift */
+            const unsigned __int128 z = static_cast<unsigned __int128>(x) << shift;
+            v = z > dm ? dm : static_cast<uint64_t>(z);
+        } else if (op == 21) { /* sqshlu (imm): signed -> unsigned saturating left shift */
+            if (sx < 0) {
+                v = 0;
+            } else {
+                const unsigned __int128 z = static_cast<unsigned __int128>(sx) << shift;
+                v = z > dm ? dm : static_cast<uint64_t>(z);
+            }
         } else { /* sri: keep the top shift bits of the destination, insert src >> shift */
             const uint64_t low = dbits > shift ? ((1ull << (dbits - shift)) - 1ull) : 0ull;
             const uint64_t shifted = shift >= 64 ? 0ull : (x >> shift);
@@ -398,23 +424,73 @@ void xlt_vec_shift_reg(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
 {
     V a = get(alo, ahi), b = get(blo, bhi), d{};
     const unsigned bits = eb * 8;
+    const uint64_t dm = lane_mask(eb);
+    const bool sgn = (op & 1) != 0; /* 1=sshl, 3=srshl, 5=sqshl, 7=sqrshl */
+    const bool rnd = op == 2 || op == 3 || op == 6 || op == 7;
+    const bool sat = op >= 4;
+    const __int128 slo = -(static_cast<__int128>(1) << (bits - 1));
+    const __int128 shi = (static_cast<__int128>(1) << (bits - 1)) - 1;
     for (unsigned i = 0; i < lanes; ++i) {
         /* The shift amount is the signed low byte of each element. */
         const int s = static_cast<int>(static_cast<int8_t>(lane(b, i, eb) & 0xffu));
         const uint64_t x = lane(a, i, eb);
         const int64_t sx = sext(x, eb);
-        uint64_t v;
+        uint64_t v = 0;
         if (s >= 0) {
-            v = static_cast<unsigned>(s) >= bits ? 0 : (x << s) & lane_mask(eb);
-        } else if (op == 1) { /* sshl: arithmetic right shift, sign-fill on saturation */
+            const unsigned sh = static_cast<unsigned>(s);
+            if (!sat) {
+                v = sh >= bits ? 0 : (x << sh) & dm;
+            } else if (sgn) {
+                if (sx == 0) {
+                    v = 0;
+                } else if (sh >= bits) {
+                    v = static_cast<uint64_t>(sx < 0 ? slo : shi) & dm;
+                } else {
+                    const __int128 z = static_cast<__int128>(sx) << sh;
+                    v = static_cast<uint64_t>(z < slo ? slo : z > shi ? shi : z) & dm;
+                }
+            } else {
+                if (x == 0) {
+                    v = 0;
+                } else if (sh >= bits) {
+                    v = dm;
+                } else {
+                    const unsigned __int128 z = static_cast<unsigned __int128>(x) << sh;
+                    v = z > dm ? dm : static_cast<uint64_t>(z);
+                }
+            }
+        } else {
             const unsigned n = static_cast<unsigned>(-s);
-            if (n >= bits)
-                v = (sx < 0) ? lane_mask(eb) : 0;
-            else
-                v = static_cast<uint64_t>(sx >> n) & lane_mask(eb);
-        } else { /* ushl: logical right shift, zero on saturation */
-            const unsigned n = static_cast<unsigned>(-s);
-            v = n >= bits ? 0 : (x >> n) & lane_mask(eb);
+            if (sgn) {
+                if (rnd) {
+                    if (n >= bits) {
+                        v = 0;
+                    } else {
+                        const __int128 z =
+                            (static_cast<__int128>(sx) + (static_cast<__int128>(1) << (n - 1))) >>
+                            n;
+                        v = static_cast<uint64_t>(z) & dm;
+                    }
+                } else {
+                    v = (n >= bits ? (sx < 0 ? dm : 0) : static_cast<uint64_t>(sx >> n)) & dm;
+                }
+            } else {
+                if (rnd) {
+                    if (n > bits) {
+                        v = 0;
+                    } else if (n == bits) {
+                        v = (x >> (bits - 1)) & 1ull;
+                    } else {
+                        const unsigned __int128 z =
+                            (static_cast<unsigned __int128>(x) +
+                             (static_cast<unsigned __int128>(1) << (n - 1))) >>
+                            n;
+                        v = static_cast<uint64_t>(z) & dm;
+                    }
+                } else {
+                    v = n >= bits ? 0 : (x >> n) & dm;
+                }
+            }
         }
         put_lane(d, i, eb, v);
     }
