@@ -11024,19 +11024,23 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kFmsub:
     case Opcode::kFnmadd:
     case Opcode::kFnmsub: {
-        /* FP 4-register form: d = n*m +/- a (single rounding). */
+        /* ARM64 FP 4-register form (single rounding):
+         *   FMADD  d,n,m,a:  +a + (+n)*m   (op 0)
+         *   FMSUB  d,n,m,a:  +a + (-n)*m   (op 1)
+         *   FNMADD d,n,m,a:  -a + (-n)*m   (op 2)
+         *   FNMSUB d,n,m,a:  -a + (+n)*m   (op 3) */
         if (n != 4 || op(insn, 0).kind != OperandKind::kVec ||
             op(insn, 1).kind != OperandKind::kVec || op(insn, 2).kind != OperandKind::kVec ||
             op(insn, 3).kind != OperandKind::kVec)
             return false;
         const uint32_t prec = fp_prec(op(insn, 0).vec_width);
-        const uint32_t sub =
-            (insn.opcode == Opcode::kFmsub || insn.opcode == Opcode::kFnmsub) ? 1u : 0u;
+        const uint32_t fma_op = insn.opcode == Opcode::kFmadd   ? 0u
+                                : insn.opcode == Opcode::kFmsub ? 1u
+                                : insn.opcode == Opcode::kFnmadd ? 2u
+                                                                 : 3u;
         const uint32_t f = static_cast<uint32_t>(fpcr);
-        uint64_t res =
-            xlt_fp_fma(read_fp(op(insn, 1)), read_fp(op(insn, 2)), read_fp(op(insn, 3)), prec, sub, f);
-        if (insn.opcode == Opcode::kFnmadd)
-            res = xlt_fp_unary(5, res, prec, f);
+        const uint64_t res = xlt_fp_fma(read_fp(op(insn, 1)), read_fp(op(insn, 2)),
+                                        read_fp(op(insn, 3)), prec, fma_op, f);
         write_fp(op(insn, 0), res);
         return true;
     }

@@ -29,8 +29,12 @@ void xlt_vec_fp_minmax(uint32_t op, uint32_t eb, uint32_t lanes, uint64_t alo, u
                        uint64_t blo, uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi);
 uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr);
 uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double);
-/* Fused multiply-add/subtract: d = a*b +/- c with a single rounding. */
-uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t sub, uint32_t fpcr);
+/* Fused multiply-add/subtract with a single rounding:
+ *   op 0 (FMADD):  +c + (+a)*b
+ *   op 1 (FMSUB):  +c + (-a)*b  (= c - a*b)
+ *   op 2 (FNMADD): -c + (-a)*b  (= -c - a*b)
+ *   op 3 (FNMSUB): -c + (+a)*b  (= a*b - c) */
+uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t op, uint32_t fpcr);
 uint64_t xlt_fp_from_int(uint64_t value, uint32_t is_signed, uint32_t width, uint32_t to_double);
 uint64_t xlt_fp_to_int(uint64_t bits, uint32_t is_double, uint32_t is_signed, uint32_t width);
 uint64_t xlt_fp_from_fixed(uint64_t value, uint32_t is_signed, uint32_t width, uint32_t to_double,

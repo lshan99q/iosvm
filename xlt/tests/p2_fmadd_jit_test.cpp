@@ -143,14 +143,20 @@ void test_jit_fmadd_fmsub()
 
     run_jit_case("fmadd s", 0x1f020c20u, fbits(1.5f), fbits(2.0f), fbits(0.25f), false,
                  fbits(3.25f));
+    /* ARM64 FMSUB d,n,m,a computes a - n*m (NOT n*m - a!). */
     run_jit_case("fmsub s", 0x1f028c20u, fbits(1.5f), fbits(2.0f), fbits(0.25f), false,
-                 fbits(2.75f));
+                 fbits(-2.75f));
     run_jit_case("fmadd d", 0x1f420c20u, dbits(1.5), dbits(2.0), dbits(0.25), true, dbits(3.25));
-    run_jit_case("fmsub d", 0x1f428c20u, dbits(1.5), dbits(2.0), dbits(0.25), true, dbits(2.75));
+    run_jit_case("fmsub d", 0x1f428c20u, dbits(1.5), dbits(2.0), dbits(0.25), true, dbits(-2.75));
+    run_jit_case("fmsub d dtoa", 0x1f428c20u, dbits(4.0), dbits(100.0), dbits(430.0), true,
+                 dbits(30.0));
+    run_jit_case("fnmadd d", 0x1f620c20u, dbits(1.5), dbits(2.0), dbits(0.25), true, dbits(-3.25));
+    run_jit_case("fnmsub d", 0x1f628c20u, dbits(1.5), dbits(2.0), dbits(0.25), true, dbits(2.75));
 
-    /* Fused rounding: fma(1+2^-52, 1, -1) = 2^-52.  A non-fused mul+add gives 0. */
-    run_jit_case("fmadd d fused", 0x1f420c20u, 0x3ff0000000000001ull, dbits(1.0), dbits(-1.0),
-                 true, 0x3cb0000000000000ull);
+    /* True 106-bit fused rounding: fma(1+2^-52, 1+2^-52, -(1+2^-51)) = 2^-104.
+     * Both non-fused double and 80-bit long-double intermediate fail and yield 0. */
+    run_jit_case("fmadd d fused 106b", 0x1f420c20u, 0x3ff0000000000001ull, 0x3ff0000000000001ull,
+                 0xbff0000000000002ull, true, 0x3970000000000000ull);
 
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_CACHE");

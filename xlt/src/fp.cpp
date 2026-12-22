@@ -494,37 +494,23 @@ extern "C" uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, ui
     return generate_prec(result, prec, fpcr);
 }
 
-extern "C" uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t sub,
-                     uint32_t fpcr)
+namespace
 {
-    if (is_double == 2u) {
-        a = flush_input_prec(a, 2, fpcr);
-        b = flush_input_prec(b, 2, fpcr);
-        c = flush_input_prec(c, 2, fpcr);
-        if (is_nan_prec(a, 2) || is_nan_prec(b, 2) || is_nan_prec(c, 2)) {
-            if ((fpcr & (1u << 25)) != 0)
-                return default_nan_prec(2);
-            if (is_nan_prec(c, 2))
-                return quiet_nan_prec(c, 2);
-            return quiet_nan_prec(is_nan_prec(a, 2) ? a : b, 2);
-        }
-        const double da = half_to_double(static_cast<uint16_t>(a));
-        const double db = half_to_double(static_cast<uint16_t>(b));
-        const double dc = half_to_double(static_cast<uint16_t>(c));
-        const double r = std::fma(da, db, sub ? -dc : dc);
-        return generate_prec(r, 2, fpcr);
-    }
-    (void)fpcr;
-    if (is_double == 1u) {
-        const double da = bits_to_double(a), db = bits_to_double(b), dc = bits_to_double(c);
-        const long double p = (long double)da * (long double)db;
-        const long double r = sub ? p - (long double)dc : p + (long double)dc;
-        return double_to_bits((double)r);
-    }
-    const float fa = bits_to_float(a), fb = bits_to_float(b), fc = bits_to_float(c);
-    const long double p = (long double)fa * (long double)fb;
-    const long double r = sub ? p - (long double)fc : p + (long double)fc;
-    return float_to_bits((float)r);
+uint64_t fp_muladd_lane_prec(uint64_t acc, uint64_t a, uint64_t b, uint32_t prec, bool neg_a,
+                             bool neg_acc, uint32_t fpcr);
+} // namespace
+
+extern "C" uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t op,
+                               uint32_t fpcr)
+{
+    /* ARM64 3-source FMA (d = op3 + op1 * op2, single rounding):
+     *   0 (FMADD):  +c + (+a) * b
+     *   1 (FMSUB):  +c + (-a) * b
+     *   2 (FNMADD): -c + (-a) * b
+     *   3 (FNMSUB): -c + (+a) * b */
+    const bool neg_a = (op == 1u || op == 2u);
+    const bool neg_acc = (op == 2u || op == 3u);
+    return fp_muladd_lane_prec(c, a, b, is_double, neg_a, neg_acc, fpcr);
 }
 
 uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double)
@@ -950,13 +936,15 @@ uint64_t sign_bit_prec(uint32_t prec)
 }
 
 uint64_t fp_muladd_lane_prec(uint64_t acc, uint64_t a, uint64_t b, uint32_t prec, bool neg_a,
-                             uint32_t fpcr)
+                             bool neg_acc, uint32_t fpcr)
 {
     acc = flush_input_prec(acc, prec, fpcr);
     a = flush_input_prec(a, prec, fpcr);
     b = flush_input_prec(b, prec, fpcr);
     if (neg_a)
         a ^= sign_bit_prec(prec);
+    if (neg_acc)
+        acc ^= sign_bit_prec(prec);
     if (is_nan_prec(acc, prec) || is_nan_prec(a, prec) || is_nan_prec(b, prec)) {
         if ((fpcr & (1u << 25)) != 0)
             return default_nan_prec(prec);
@@ -1006,7 +994,7 @@ extern "C" void xlt_vec_fp_mul(uint32_t op, uint32_t eb, uint32_t lanes, int32_t
         uint64_t r = 0;
         if (op == 0 || op == 1) {
             const uint64_t acc = get_fp_lane(oldlo, oldhi, i, eb);
-            r = fp_muladd_lane_prec(acc, a, b, prec, op == 1, fpcr);
+            r = fp_muladd_lane_prec(acc, a, b, prec, op == 1, false, fpcr);
         } else if (op == 2) {
             r = xlt_fp_binary(2, a, b, prec, fpcr);
         } else { /* FMULX */
@@ -1158,9 +1146,9 @@ extern "C" void xlt_vec_fp_recip(uint32_t op, uint32_t eb, uint32_t lanes, uint6
             } else if (is_nan_prec(a, prec) || is_nan_prec(b, prec)) {
                 r = (fpcr & (1u << 25)) != 0 ? default_nan_prec(prec) : pick_nan_prec(a, b, prec);
             } else if (op == 2) {
-                r = fp_muladd_lane_prec(two, a, b, prec, true, fpcr);
+                r = fp_muladd_lane_prec(two, a, b, prec, true, false, fpcr);
             } else {
-                const uint64_t diff = fp_muladd_lane_prec(three, a, b, prec, true, fpcr);
+                const uint64_t diff = fp_muladd_lane_prec(three, a, b, prec, true, false, fpcr);
                 r = xlt_fp_binary(2, diff, half, prec, fpcr);
             }
         } else { /* FRECPX (scalar) */

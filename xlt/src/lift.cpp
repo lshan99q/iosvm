@@ -3443,7 +3443,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kFmsub:
     case Opcode::kFnmadd:
     case Opcode::kFnmsub: {
-        /* FP 4-register form: d = n*m +/- a (single rounding). */
+        /* ARM64 FP 4-register form (single rounding):
+         *   FMADD:  +a + (+n)*m (0), FMSUB:  +a + (-n)*m (1),
+         *   FNMADD: -a + (-n)*m (2), FNMSUB: -a + (+n)*m (3). */
         if (n != 4 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
             op(2).kind != OperandKind::kVec || op(3).kind != OperandKind::kVec)
             return true;
@@ -3453,14 +3455,12 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         Value *dbl = c32(r, fpPrec(op(0).vec_width));
         Function *f = declFn(r, "xlt_fp_fma", i64T(r),
                              {i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});
-        const uint32_t sub =
-            (insn.opcode == Opcode::kFmsub || insn.opcode == Opcode::kFnmsub) ? 1u : 0u;
+        const uint32_t fma_op = insn.opcode == Opcode::kFmadd    ? 0u
+                                : insn.opcode == Opcode::kFmsub  ? 1u
+                                : insn.opcode == Opcode::kFnmadd ? 2u
+                                                                 : 3u;
         Value *v = b.CreateCall(f, {readFp(r, op(1)), readFp(r, op(2)), readFp(r, op(3)), dbl,
-                                    c32(r, sub), fpcr32});
-        if (insn.opcode == Opcode::kFnmadd) {
-            Function *uf = declFn(r, "xlt_fp_unary", i64T(r), {i32T(r), i64T(r), i32T(r), i32T(r)});
-            v = b.CreateCall(uf, {c32(r, 5), v, dbl, fpcr32});
-        }
+                                    c32(r, fma_op), fpcr32});
         writeFp(r, op(0), v);
         flushFpFlags(r);
         return false;
