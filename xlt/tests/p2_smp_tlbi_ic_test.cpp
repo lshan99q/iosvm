@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * p2_smp_tlbi_ic_test.cpp — verify cross-vCPU TLBI *IS and IC IALLUIS/IC IVAU
+ * p2_smp_tlbi_ic_test.cpp — verify selective cross-vCPU TLBI *IS and IC IALLUIS/IC IVAU
  * coherence in isolated multi-threaded engine mode (QEMU -accel xlt -smp N).
  */
 #include "p2.h"
@@ -40,13 +40,16 @@ constexpr uint64_t kRamSize = 2ULL << 20; /* 2 MiB */
  *   L3: kRamBase + 0x012000
  *   Data page A: kRamBase + 0x020000
  *   Data page B: kRamBase + 0x021000
+ *   Other page:  kRamBase + 0x022000 (unrelated VA kOtherVa must survive selective TLBI)
  */
 constexpr uint64_t kL1Pa = kRamBase + 0x010000ULL;
 constexpr uint64_t kL2Pa = kRamBase + 0x011000ULL;
 constexpr uint64_t kL3Pa = kRamBase + 0x012000ULL;
 constexpr uint64_t kPageAPa = kRamBase + 0x020000ULL;
 constexpr uint64_t kPageBPa = kRamBase + 0x021000ULL;
-constexpr uint64_t kTestVa = 0x0000000000010000ULL; /* L3 index 16 */
+constexpr uint64_t kOtherPa = kRamBase + 0x022000ULL;
+constexpr uint64_t kTestVa = 0x0000000000010000ULL;  /* L3 index 16 */
+constexpr uint64_t kOtherVa = 0x0000000000014000ULL; /* L3 index 20 */
 
 constexpr uint32_t kSctlrEl1 = 0xc080;
 constexpr uint32_t kTtbr0El1 = 0xc100;
@@ -91,13 +94,15 @@ struct SharedGuest {
         ops.write_mem = dummy_write;
         ops.fatal = dummy_fatal;
 
-        /* Set up L1[0] -> L2, L2[0] -> L3, L3[16] -> kPageAPa. */
+        /* Set up L1[0] -> L2, L2[0] -> L3, L3[16] -> kPageAPa, L3[20] -> kOtherPa. */
         write_u64(ram.data(), kL1Pa + 0, kL2Pa | 3ULL);
         write_u64(ram.data(), kL2Pa + 0, kL3Pa | 3ULL);
         write_u64(ram.data(), kL3Pa + (kTestVa >> 12) * 8, make_pte(kPageAPa));
+        write_u64(ram.data(), kL3Pa + (kOtherVa >> 12) * 8, make_pte(kOtherPa));
 
         write_u64(ram.data(), kPageAPa, 0xdeadbeef11111111ULL);
         write_u64(ram.data(), kPageBPa, 0xcafebabe22222222ULL);
+        write_u64(ram.data(), kOtherPa, 0x0123456789abcdefULL);
     }
 
     void map_va(uint64_t pa)
@@ -125,64 +130,114 @@ struct Vcpu {
     }
 };
 
-void test_isolated_tlbi_is_broadcast()
+void test_isolated_tlbi_is_selective_and_full()
 {
     p2_set_isolated_engines(true);
     SharedGuest g;
     Vcpu c0(g, 0, 2);
     Vcpu c1(g, 1, 2);
 
-    /* Warm vCPU 1's P2 TLB and SoftTLB with VA -> kPageAPa. */
+    /* Warm vCPU 1's P2 TLB and SoftTLB with both kTestVa -> kPageAPa and kOtherVa -> kOtherPa. */
     uint64_t val = 0;
     CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
     CHECK(val == 0xdeadbeef11111111ULL);
+    CHECK(c1.p2->mmu_slow_read(kOtherVa, 8, 0x1000, &val));
+    CHECK(val == 0x0123456789abcdefULL);
+
+    const uint64_t test_slot = (kTestVa >> 12) & kSoftTlbMask;
+    const uint64_t other_slot = (kOtherVa >> 12) & kSoftTlbMask;
+    const unsigned m1 = c1.p2->mmu_mode() - 1u;
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][test_slot].tag_r, __ATOMIC_ACQUIRE) !=
+          kSoftTlbInvalid);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][other_slot].tag_r, __ATOMIC_ACQUIRE) !=
+          kSoftTlbInvalid);
+
     const uint64_t ep_before = __atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE);
     const uint64_t cg_before = __atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
     __atomic_store_n(&c1.chain_state.active_epoch_mode, 42ULL, __ATOMIC_RELEASE);
 
-    /* Non-IS local TLBI VAE1 on vCPU 0 must NOT flush vCPU 1. */
+    /* 1. Non-IS local TLBI VAE1 on vCPU 0 must NOT touch vCPU 1 at all. */
     c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
     c0.p2->tlbi_op(0xd5088720u); /* tlbi vae1, x0 */
     CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][test_slot].tag_r, __ATOMIC_ACQUIRE) !=
+          kSoftTlbInvalid);
     CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
 
-    /* Remap VA -> kPageBPa and issue each IS TLBI form from vCPU 0. */
-    const uint32_t is_ops[] = {
-        0xd5088320u, /* tlbi vae1is, x0 */
+    /* 2. Data-page TLBI VAE1IS on vCPU 0: invalidates ONLY kTestVa slot on vCPU 1,
+     * preserves kOtherVa SoftTLB entry, tlb_epoch, code_gen, and active_epoch_mode! */
+    g.map_va(kPageBPa);
+    c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
+    c0.p2->tlbi_op(0xd5088320u); /* tlbi vae1is, x0 */
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][test_slot].tag_r, __ATOMIC_ACQUIRE) ==
+          kSoftTlbInvalid);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][other_slot].tag_r, __ATOMIC_ACQUIRE) !=
+          kSoftTlbInvalid);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
+    CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg_before);
+    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
+    CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
+    CHECK(val == 0xcafebabe22222222ULL);
+
+    /* 3. Small data-page TLBI RVAE1IS (<=256K) on vCPU 0: also selective! */
+    g.map_va(kPageAPa);
+    c0.regs.x[0] = (1ULL << 46) | (kTestVa >> 12); /* TG=1 (4K), NUM=0, SCALE=0 -> 8 KiB */
+    c0.p2->tlbi_op(0xd5088220u);                   /* tlbi rvae1is, x0 */
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][test_slot].tag_r, __ATOMIC_ACQUIRE) ==
+          kSoftTlbInvalid);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][other_slot].tag_r, __ATOMIC_ACQUIRE) !=
+          kSoftTlbInvalid);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
+    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
+    CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
+    CHECK(val == 0xdeadbeef11111111ULL);
+
+    /* 4. Code-page TLBI VAE1IS: once vCPU 1 compiled code on kTestVa, vCPU 0's VAE1IS
+     * MUST break vCPU 1's chain and advance code_gen (while still keeping tlb_epoch!). */
+    c1.p2->register_compiled_page(kTestVa, kPageAPa);
+    g.map_va(kPageBPa);
+    c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
+    c0.p2->tlbi_op(0xd5088320u); /* tlbi vae1is, x0 */
+    CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > cg_before);
+    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
+    CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
+    CHECK(val == 0xcafebabe22222222ULL);
+
+    /* 5. TLBI ASIDE1IS and TLBI VMALLE1IS bump tlb_epoch, code_gen, and clear chain. */
+    const uint32_t full_ops[] = {
         0xd5088340u, /* tlbi aside1is, x0 */
-        0xd5088220u, /* tlbi rvae1is, x0 */
         0xd5088300u, /* tlbi vmalle1is */
     };
-    for (unsigned round = 0; round < 4; ++round) {
-        const bool to_b = (round % 2 == 0);
-        const uint64_t target_pa = to_b ? kPageBPa : kPageAPa;
-        const uint64_t expect_val = to_b ? 0xcafebabe22222222ULL : 0xdeadbeef11111111ULL;
-
+    for (unsigned round = 0; round < 2; ++round) {
+        const bool to_a = (round == 0);
+        const uint64_t target_pa = to_a ? kPageAPa : kPageBPa;
+        const uint64_t expect_val = to_a ? 0xdeadbeef11111111ULL : 0xcafebabe22222222ULL;
         const uint64_t prev_ep = __atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE);
         const uint64_t prev_cg = __atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
         __atomic_store_n(&c1.chain_state.active_epoch_mode, 100ULL + round, __ATOMIC_RELEASE);
 
         g.map_va(target_pa);
-        /* For RVAE1IS, TG=1 (4K) in bits 47:46, NUM=0, SCALE=0, base = kTestVa >> 12. */
-        c0.regs.x[0] = (is_ops[round] == 0xd5088220u)
-                           ? ((1ULL << 46) | (kTestVa >> 12))
-                           : ((7ULL << 48) | (kTestVa >> 12));
-        c0.p2->tlbi_op(is_ops[round]);
+        c0.regs.x[0] = (7ULL << 48);
+        c0.p2->tlbi_op(full_ops[round]);
 
         CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) > prev_ep);
         CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > prev_cg);
         CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
-
-        /* vCPU 1 must immediately see the remapped physical page (not stale P2 TLB). */
-        uint64_t got = 0;
-        CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &got));
-        CHECK(got == expect_val);
-        /* SoftTLB entry gen must match the bumped epoch (not rolled back). */
-        const uint64_t post_ep = __atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE);
-        CHECK(post_ep > prev_ep);
-        CHECK((post_ep >> 40) == 1ULL);
+        CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
+        CHECK(val == expect_val);
+        CHECK((__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) >> 40) == 1ULL);
     }
-    (void)cg_before;
+
+    /* 6. Queue overflow (>64 selective TLBIs before peer drains) collapses safely. */
+    g.map_va(kPageAPa);
+    for (unsigned i = 0; i < 80; ++i) {
+        c0.regs.x[0] = (7ULL << 48) | ((kTestVa + static_cast<uint64_t>(i) * 0x1000ULL) >> 12);
+        c0.p2->tlbi_op(0xd5088320u);
+    }
+    CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
+    CHECK(val == 0xdeadbeef11111111ULL);
+
     p2_set_isolated_engines(false);
 }
 
@@ -291,7 +346,7 @@ void test_multithreaded_tlbi_ic_stress()
 
 int main()
 {
-    test_isolated_tlbi_is_broadcast();
+    test_isolated_tlbi_is_selective_and_full();
     test_isolated_ic_broadcast();
     test_multithreaded_tlbi_ic_stress();
 

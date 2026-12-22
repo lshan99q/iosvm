@@ -1406,7 +1406,20 @@ struct P2Engine::Impl {
 
     /* Cross-vCPU lock-free coherence mailboxes for isolated multi-threaded engines
      * (TLBI *IS and IC IALLUIS/IC IVAU). */
+    enum class RemoteTlbiKind : uint8_t { kFull = 0, kVa = 1, kAsid = 2, kRange = 3 };
+    struct RemoteTlbiOp {
+        RemoteTlbiKind kind = RemoteTlbiKind::kFull;
+        bool all_asids = true;
+        uint8_t page_shift = 12;
+        uint64_t a = 0; /* va_base or range_descriptor */
+        uint64_t b = 0; /* asid */
+    };
+    static constexpr unsigned kRemoteTlbiQueueCap = 64u;
     JitChainState *chain_state = nullptr;
+    std::mutex remote_tlbi_mu;
+    RemoteTlbiOp remote_tlbi_q[kRemoteTlbiQueueCap] = {};
+    unsigned remote_tlbi_count = 0;
+    bool remote_tlbi_overflow = false;
     std::atomic<uint64_t> remote_tlbi_seq{0};
     uint64_t applied_tlbi_seq = 0;
     std::atomic<uint64_t> remote_ic_seq{0};
@@ -2774,18 +2787,141 @@ struct P2Engine::Impl {
             soft_tlb->tlb_flushes++;
     }
 
-    void request_remote_tlbi()
+    void enqueue_remote_tlbi_op(const RemoteTlbiOp &op)
     {
-        remote_tlbi_seq.fetch_add(1, std::memory_order_release);
-        epoch.fetch_add(1, std::memory_order_release);
-        if (soft_tlb != nullptr) {
-            const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
-            (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
-            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+        std::lock_guard<std::mutex> lock(remote_tlbi_mu);
+        if (op.kind == RemoteTlbiKind::kFull || remote_tlbi_overflow ||
+            remote_tlbi_count >= kRemoteTlbiQueueCap) {
+            remote_tlbi_overflow = true;
+            remote_tlbi_count = 0;
+        } else {
+            remote_tlbi_q[remote_tlbi_count++] = op;
         }
+        remote_tlbi_seq.fetch_add(1, std::memory_order_release);
+    }
+
+    void invalidate_remote_code_chain()
+    {
+        epoch.fetch_add(1, std::memory_order_release);
+        if (soft_tlb != nullptr)
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
             __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    void request_remote_tlbi()
+    {
+        RemoteTlbiOp op{};
+        op.kind = RemoteTlbiKind::kFull;
+        enqueue_remote_tlbi_op(op);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (soft_tlb != nullptr) {
+            const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
+            (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+        }
+        invalidate_remote_code_chain();
+    }
+
+    void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift)
+    {
+        if (page_shift < 12u || page_shift > 16u)
+            page_shift = 12u;
+        const uint64_t va_base = va & ~mask_width(page_shift);
+        RemoteTlbiOp op{};
+        op.kind = RemoteTlbiKind::kVa;
+        op.all_asids = all_asids;
+        op.page_shift = static_cast<uint8_t>(page_shift);
+        op.a = va_base;
+        op.b = asid;
+        enqueue_remote_tlbi_op(op);
+        /* Dekker pair with soft_tlb_fill(): publish remote_tlbi_seq before clearing slots. */
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        const unsigned subpages = 1u << (page_shift - 12u);
+        bool code_hit = false;
+        for (unsigned sub = 0; sub < subpages; ++sub) {
+            const uint64_t sub_va = va_base + (static_cast<uint64_t>(sub) << 12);
+            if (remote_bloom_test(sub_va))
+                code_hit = true;
+            if (soft_tlb != nullptr) {
+                const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
+                for (unsigned m = 0; m < 3; ++m) {
+                    JitTlbEntry &e = soft_tlb->tables[m][slot];
+                    __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                    __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        if (code_hit)
+            invalidate_remote_code_chain();
+    }
+
+    void request_remote_tlbi_asid(uint64_t asid)
+    {
+        RemoteTlbiOp op{};
+        op.kind = RemoteTlbiKind::kAsid;
+        op.all_asids = false;
+        op.b = asid;
+        enqueue_remote_tlbi_op(op);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (soft_tlb != nullptr) {
+            const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
+            (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+        }
+        invalidate_remote_code_chain();
+    }
+
+    void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
+    {
+        const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
+        const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
+        if (shift == 0u) {
+            request_remote_tlbi();
+            return;
+        }
+        const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
+        const unsigned num = static_cast<unsigned>((range_descriptor >> 39) & 0x1fu);
+        const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
+        uint64_t base = range_descriptor & 0x1fffffffffULL;
+        if (high_half)
+            base = static_cast<uint64_t>(static_cast<int64_t>(base << 27) >> 27);
+        base <<= shift;
+        const uint64_t length = static_cast<uint64_t>(num + 1u) << (5u * scale + 1u + shift);
+        const uint64_t end = length > ~base ? ~0ULL : base + length;
+
+        /* Ranges up to 256 KiB (64 4K subpages) invalidate selectively in place so peer
+         * data SoftTLB entries and non-code JIT chains stay hot; larger ranges fall back
+         * to an O(1) SoftTLB epoch bump. */
+        if (length <= (64ULL << 12) && end > base) {
+            RemoteTlbiOp op{};
+            op.kind = RemoteTlbiKind::kRange;
+            op.all_asids = all_asids;
+            op.a = range_descriptor;
+            op.b = asid;
+            enqueue_remote_tlbi_op(op);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+
+            bool code_hit = false;
+            for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
+                if (remote_bloom_test(sub_va))
+                    code_hit = true;
+                if (soft_tlb != nullptr) {
+                    const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
+                    for (unsigned m = 0; m < 3; ++m) {
+                        JitTlbEntry &e = soft_tlb->tables[m][slot];
+                        __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                        __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                    }
+                }
+                if (end - sub_va <= 4096ULL)
+                    break;
+            }
+            if (code_hit)
+                invalidate_remote_code_chain();
+            return;
+        }
+        request_remote_tlbi();
     }
 
     void request_remote_ic()
@@ -2798,18 +2934,115 @@ struct P2Engine::Impl {
             __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
     }
 
+    void drop_p2_tlb_va(uint64_t va_base, uint64_t asid, bool all_asids, unsigned page_shift)
+    {
+        for (auto &entry : tlb) {
+            if (!entry.valid)
+                continue;
+            if (!all_asids && entry.asid != static_cast<uint16_t>(asid))
+                continue;
+            const unsigned match_shift =
+                entry.page_shift > page_shift ? entry.page_shift : page_shift;
+            const uint64_t align_mask = ~mask_width(match_shift);
+            if ((entry.va_page & align_mask) == (va_base & align_mask))
+                entry.valid = false;
+        }
+    }
+
+    void drop_p2_tlb_asid(uint64_t asid)
+    {
+        for (auto &entry : tlb) {
+            if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
+                entry.valid = false;
+        }
+    }
+
+    void drop_p2_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
+    {
+        const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
+        const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
+        if (shift == 0u) {
+            generation++;
+            return;
+        }
+        const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
+        const unsigned num = static_cast<unsigned>((range_descriptor >> 39) & 0x1fu);
+        const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
+        uint64_t base = range_descriptor & 0x1fffffffffULL;
+        if (high_half)
+            base = static_cast<uint64_t>(static_cast<int64_t>(base << 27) >> 27);
+        base <<= shift;
+        const uint64_t length = static_cast<uint64_t>(num + 1u) << (5u * scale + 1u + shift);
+        const uint64_t end = length > ~base ? ~0ULL : base + length;
+        for (auto &entry : tlb) {
+            if (!entry.valid)
+                continue;
+            if (!all_asids && entry.asid != static_cast<uint16_t>(asid))
+                continue;
+            const uint64_t page = 1ULL << entry.page_shift;
+            if (entry.va_page < end && base < entry.va_page + page)
+                entry.valid = false;
+        }
+    }
+
     void drain_remote_tlbi()
     {
-        const uint64_t seq = remote_tlbi_seq.load(std::memory_order_acquire);
-        if (seq == applied_tlbi_seq)
+        if (remote_tlbi_seq.load(std::memory_order_acquire) == applied_tlbi_seq)
             return;
-        applied_tlbi_seq = seq;
-        generation++;
-        if (soft_tlb != nullptr) {
-            const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
-            const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
-            tlb_epoch_local = ep & 0xffffffffffULL;
-            soft_tlb->tlb_flushes++;
+        RemoteTlbiOp ops[kRemoteTlbiQueueCap];
+        unsigned count = 0;
+        bool overflow = false;
+        uint64_t new_seq = applied_tlbi_seq;
+        {
+            std::lock_guard<std::mutex> lock(remote_tlbi_mu);
+            count = remote_tlbi_count;
+            overflow = remote_tlbi_overflow;
+            for (unsigned i = 0; i < count; ++i)
+                ops[i] = remote_tlbi_q[i];
+            remote_tlbi_count = 0;
+            remote_tlbi_overflow = false;
+            new_seq = remote_tlbi_seq.load(std::memory_order_acquire);
+        }
+        applied_tlbi_seq = new_seq;
+        if (overflow) {
+            generation++;
+            if (soft_tlb != nullptr) {
+                const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
+                const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+                tlb_epoch_local = ep & 0xffffffffffULL;
+                soft_tlb->tlb_flushes++;
+            }
+            return;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            const RemoteTlbiOp &op = ops[i];
+            switch (op.kind) {
+            case RemoteTlbiKind::kVa:
+                drop_p2_tlb_va(op.a, op.b, op.all_asids, op.page_shift);
+                if (soft_tlb != nullptr)
+                    soft_tlb->tlb_selective++;
+                break;
+            case RemoteTlbiKind::kAsid:
+                drop_p2_tlb_asid(op.b);
+                if (soft_tlb != nullptr)
+                    soft_tlb->tlb_selective++;
+                break;
+            case RemoteTlbiKind::kRange:
+                drop_p2_tlb_range(op.a, op.b, op.all_asids);
+                if (soft_tlb != nullptr)
+                    soft_tlb->tlb_selective++;
+                break;
+            case RemoteTlbiKind::kFull:
+            default:
+                generation++;
+                if (soft_tlb != nullptr) {
+                    const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
+                    const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+                    tlb_epoch_local = ep & 0xffffffffffULL;
+                    soft_tlb->tlb_flushes++;
+                }
+                break;
+            }
         }
     }
 
@@ -2852,14 +3085,15 @@ struct P2Engine::Impl {
         for (unsigned m = 0; m < 3; m++) {
             for (auto &e : soft_tlb->tables[m]) {
                 auto drop = [&](uint64_t &tag) {
-                    if (tag == kSoftTlbInvalid)
+                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+                    if (cur == kSoftTlbInvalid)
                         return;
-                    const uint64_t va_page = soft_tlb_tag_va(tag);
+                    const uint64_t va_page = soft_tlb_tag_va(cur);
                     if (((va_page >> 63) != 0) != high_half)
                         return;
-                    if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
-                    tag = kSoftTlbInvalid;
+                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
                 };
                 drop(e.tag_r);
@@ -2910,13 +3144,14 @@ struct P2Engine::Impl {
             for (unsigned m = 0; m < 3; m++) {
                 JitTlbEntry &e = soft_tlb->tables[m][slot];
                 auto drop = [&](uint64_t &tag) {
-                    if (tag == kSoftTlbInvalid)
+                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+                    if (cur == kSoftTlbInvalid)
                         return;
-                    if ((tag & kSoftTlbVaMask) != expect_va)
+                    if ((cur & kSoftTlbVaMask) != expect_va)
                         return;
-                    if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
-                    tag = kSoftTlbInvalid;
+                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
                 };
                 drop(e.tag_r);
@@ -2938,9 +3173,10 @@ struct P2Engine::Impl {
         for (unsigned m = 0; m < 3; m++) {
             for (auto &e : soft_tlb->tables[m]) {
                 auto drop = [&](uint64_t &tag) {
-                    if (tag == kSoftTlbInvalid || (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+                    if (cur == kSoftTlbInvalid || (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
-                    tag = kSoftTlbInvalid;
+                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
                 };
                 drop(e.tag_r);
@@ -2988,14 +3224,15 @@ struct P2Engine::Impl {
         for (unsigned m = 0; m < 3; m++) {
             for (auto &e : soft_tlb->tables[m]) {
                 auto drop = [&](uint64_t &tag) {
-                    if (tag == kSoftTlbInvalid)
+                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+                    if (cur == kSoftTlbInvalid)
                         return;
-                    const uint64_t va_page = soft_tlb_tag_va(tag);
+                    const uint64_t va_page = soft_tlb_tag_va(cur);
                     if (va_page < base || va_page >= end)
                         return;
-                    if (!all_asids && (tag >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
-                    tag = kSoftTlbInvalid;
+                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
                 };
                 drop(e.tag_r);
@@ -3014,6 +3251,35 @@ struct P2Engine::Impl {
         for (P2Engine *peer : g_excl_engines) {
             if (peer != owner)
                 peer->request_remote_tlbi();
+        }
+    }
+
+    void broadcast_remote_tlbi_va_peers(uint64_t va, uint64_t asid, bool all_asids,
+                                        unsigned page_shift)
+    {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer != owner)
+                peer->request_remote_tlbi_va(va, asid, all_asids, page_shift);
+        }
+    }
+
+    void broadcast_remote_tlbi_asid_peers(uint64_t asid)
+    {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer != owner)
+                peer->request_remote_tlbi_asid(asid);
+        }
+    }
+
+    void broadcast_remote_tlbi_range_peers(uint64_t range_descriptor, uint64_t asid,
+                                           bool all_asids)
+    {
+        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer != owner)
+                peer->request_remote_tlbi_range(range_descriptor, asid, all_asids);
         }
     }
 
@@ -3064,8 +3330,9 @@ struct P2Engine::Impl {
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
             if (g_isolated_engines) {
+                const unsigned ps = granule_shift_for(((va >> 55) & 1ULL) != 0);
                 invalidate_tlb_va(va, asid, false);
-                broadcast_remote_tlbi_peers();
+                broadcast_remote_tlbi_va_peers(va, asid, false, ps);
             } else {
                 for_each_engine([&](P2Engine *e) { e->tlbi_va(va, asid, false); });
             }
@@ -3073,8 +3340,9 @@ struct P2Engine::Impl {
         case 0xd5088360: /* tlbi vaae1is */
         case 0xd50883e0: /* tlbi vaale1is */
             if (g_isolated_engines) {
+                const unsigned ps = granule_shift_for(((va >> 55) & 1ULL) != 0);
                 invalidate_tlb_va(va, 0, true);
-                broadcast_remote_tlbi_peers();
+                broadcast_remote_tlbi_va_peers(va, 0, true, ps);
             } else {
                 for_each_engine([&](P2Engine *e) { e->tlbi_va(va, 0, true); });
             }
@@ -3082,7 +3350,7 @@ struct P2Engine::Impl {
         case 0xd5088340: /* tlbi aside1is */
             if (g_isolated_engines) {
                 invalidate_tlb_asid(asid);
-                broadcast_remote_tlbi_peers();
+                broadcast_remote_tlbi_asid_peers(asid);
             } else {
                 for_each_engine([&](P2Engine *e) { e->tlbi_asid(asid); });
             }
@@ -3103,7 +3371,7 @@ struct P2Engine::Impl {
         case 0xd50882e0: /* tlbi rvaale1is, Xt */
             if (g_isolated_engines) {
                 invalidate_tlb_range(operand, 0, true);
-                broadcast_remote_tlbi_peers();
+                broadcast_remote_tlbi_range_peers(operand, 0, true);
             } else {
                 for_each_engine([&](P2Engine *e) { e->tlbi_range(operand, 0, true); });
             }
@@ -3188,16 +3456,30 @@ struct P2Engine::Impl {
          * the JIT's fast path would store straight into ROM bytes and bypass the device. */
         /* If a peer sent a remote TLBI while we were translating, drain and skip caching
          * so a walk that observed a pre-TLBI PTE can never be published into SoftTLB. */
-        if (remote_tlbi_seq.load(std::memory_order_acquire) != applied_tlbi_seq) {
+        const uint64_t fill_seq = applied_tlbi_seq;
+        if (remote_tlbi_seq.load(std::memory_order_acquire) != fill_seq) {
             drain_remote_tlbi();
             return;
         }
         const uint64_t ep = __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
         const bool writable = can_w && !ram_readonly(pa_page, static_cast<unsigned>(kPageSize));
-        e.tag_r = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
-        e.tag_w = writable ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
+        __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
         e.addend = static_cast<int64_t>(addend);
         e.gen = ep;
+        const uint64_t tr = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        const uint64_t tw = writable ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        __atomic_store_n(&e.tag_r, tr, __ATOMIC_RELEASE);
+        __atomic_store_n(&e.tag_w, tw, __ATOMIC_RELEASE);
+        /* Dekker pair with request_remote_tlbi_*: if a peer broadcast arrived after
+         * fill_seq and before our tag store, drop the entry immediately. */
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (remote_tlbi_seq.load(std::memory_order_acquire) != fill_seq) {
+            __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
+            __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
+            drain_remote_tlbi();
+            return;
+        }
         soft_tlb->tlb_fills++;
     }
 
@@ -8663,6 +8945,22 @@ void P2Engine::sync_remote_invalidations()
 void P2Engine::request_remote_tlbi()
 {
     impl_->request_remote_tlbi();
+}
+
+void P2Engine::request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids,
+                                      unsigned page_shift)
+{
+    impl_->request_remote_tlbi_va(va, asid, all_asids, page_shift);
+}
+
+void P2Engine::request_remote_tlbi_asid(uint64_t asid)
+{
+    impl_->request_remote_tlbi_asid(asid);
+}
+
+void P2Engine::request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
+{
+    impl_->request_remote_tlbi_range(range_descriptor, asid, all_asids);
 }
 
 void P2Engine::request_remote_ic()

@@ -1165,7 +1165,8 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
     Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
     Value *tag_p = is_write ? r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, tag_w))) : ent;
-    Value *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
+    auto *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
+    tag->setOrdering(AtomicOrdering::Acquire);
     Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
     Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
     Value *va_page = nullptr;

@@ -155,6 +155,9 @@ class P2Engine
     void set_chain_state(JitChainState *chain_state);
     void sync_remote_invalidations();
     void request_remote_tlbi();
+    void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift);
+    void request_remote_tlbi_asid(uint64_t asid);
+    void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void request_remote_ic();
     bool remote_bloom_test(uint64_t page) const;
 
