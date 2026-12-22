@@ -11376,9 +11376,12 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecMulWide: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned deb = vec_elem_size(op(insn, 0).vas), seb = vec_elem_size(op(insn, 1).vas);
-        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
-        const int elem = (op(insn, 2).vec_index >= 0 && op(insn, 2).vas == 0) ? op(insn, 2).vec_index : -1;
+        const bool scalar = op(insn, 0).vas == 0;
+        const unsigned deb = scalar ? op(insn, 0).vec_width : vec_elem_size(op(insn, 0).vas);
+        const unsigned seb = scalar ? op(insn, 1).vec_width : vec_elem_size(op(insn, 1).vas);
+        const unsigned lanes = scalar ? 1u : (16u / deb);
+        const unsigned so = (!scalar && insn.vec_upper) ? (16u / seb) / 2u : 0u;
+        const int elem = op(insn, 2).vec_index >= 0 ? op(insn, 2).vec_index : -1;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
         xlt_vec_mul_wide(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi,
                          deb, seb, lanes, 0, so, elem);

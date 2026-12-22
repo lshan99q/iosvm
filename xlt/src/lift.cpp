@@ -3776,8 +3776,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         return false;
     }
     case Opcode::kVecMulWide: {
-        const unsigned deb = vec_elem_size(op(0).vas), seb = vec_elem_size(op(1).vas);
-        const unsigned lanes = 16 / deb, so = insn.vec_upper ? (16 / seb) / 2 : 0;
+        const bool scalar = op(0).vas == 0;
+        const unsigned deb = scalar ? op(0).vec_width : vec_elem_size(op(0).vas);
+        const unsigned seb = scalar ? op(1).vec_width : vec_elem_size(op(1).vas);
+        const unsigned lanes = scalar ? 1u : (16u / deb);
+        const unsigned so = (!scalar && insn.vec_upper) ? (16u / seb) / 2u : 0u;
         const int elem = (op(2).kind == OperandKind::kVec && op(2).vec_index >= 0) ? op(2).vec_index : -1;
         Function *f = declFn(r, "xlt_vec_mul_wide", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r), i32T(r)});
