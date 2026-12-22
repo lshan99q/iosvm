@@ -3760,7 +3760,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (n != 3 || op(0).kind != OperandKind::kVec || op(1).kind != OperandKind::kVec ||
             op(2).kind != OperandKind::kVec)
             return false;
-        const unsigned eb = vec_elem_size(op(0).vas), lanes = insn.access_count;
+        const unsigned eb = op(0).vas != 0 ? vec_elem_size(op(0).vas) : insn.access_width;
+        const unsigned lanes = insn.access_count;
         const int elem = (op(2).kind == OperandKind::kVec && op(2).vec_index >= 0) ? op(2).vec_index : -1;
         Function *f = declFn(r, "xlt_vec_mul", r.B.getVoidTy(),
             {i32T(r), ptrT(r), ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r), i32T(r), i32T(r), i32T(r)});

@@ -11361,7 +11361,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kVecMul: {
         if (n != 3 || !is_vec(insn, 0) || !is_vec(insn, 1) || !is_vec(insn, 2))
             return false;
-        const unsigned eb = vec_elem_size(op(insn, 0).vas), lanes = insn.access_count;
+        const unsigned eb = op(insn, 0).vas != 0 ? vec_elem_size(op(insn, 0).vas) : insn.access_width;
+        const unsigned lanes = insn.access_count;
         const int elem = (op(insn, 2).vec_index >= 0 && op(insn, 2).vas == 0) ? op(insn, 2).vec_index : -1;
         VecReg a = regs->v[op(insn, 1).vec], b = regs->v[op(insn, 2).vec], old = regs->v[op(insn, 0).vec], d{};
         xlt_vec_mul(insn.vec_op, &d.lo, &d.hi, a.lo, a.hi, b.lo, b.hi, old.lo, old.hi, eb, lanes, elem);

@@ -2946,6 +2946,124 @@ Insn decode(uint64_t pc, uint32_t word)
                 return out;
             }
         }
+        /* 7b2. SQDMULH / SQRDMULH / SQRDMLAH / SQRDMLSH (3-same & indexed, vector & scalar,
+         * H/S) and SDOT / UDOT (3-same & indexed, vector 2S/4S).
+         * Handled pre-Capstone because Capstone 4.0.2 lacks ARMv8.1 RDMA / ARMv8.2 DotProd
+         * and xlt decodes SQDMULH/SQRDMULH directly into Opcode::kVecMul. */
+        {
+            auto set_int_vec = [](Operand &o, unsigned reg, uint8_t width, uint8_t vas,
+                                  int elem = -1) {
+                o.kind = OperandKind::kVec;
+                o.vec = static_cast<uint8_t>(reg);
+                o.vec_width = width;
+                o.vas = vas;
+                o.vec_index = static_cast<int8_t>(elem);
+            };
+            /* 3-same vector (0 Q U 01110 sz b21 Rm opc5 1 Rn Rd) and scalar (0 1 U 11110 ...) */
+            const bool sq_3s_vec = (word & 0x9f000400u) == 0x0e000400u;
+            const bool sq_3s_sca = (word & 0xdf000400u) == 0x5e000400u;
+            if (sq_3s_vec || sq_3s_sca) {
+                const unsigned q = (word >> 30) & 1u;
+                const unsigned u = (word >> 29) & 1u;
+                const unsigned sz = (word >> 22) & 3u;
+                const unsigned b21 = (word >> 21) & 1u;
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned opc5 = (word >> 11) & 0x1fu;
+                int vop = -1;
+                const char *mn = nullptr;
+                if ((sz == 1u || sz == 2u) && b21 == 1u && opc5 == 0x16u) {
+                    vop = u ? 4 : 3;
+                    mn = u ? "sqrdmulh" : "sqdmulh";
+                } else if ((sz == 1u || sz == 2u) && u == 1u && b21 == 0u &&
+                           (opc5 == 0x10u || opc5 == 0x11u)) {
+                    vop = (opc5 == 0x10u) ? 5 : 6;
+                    mn = (opc5 == 0x10u) ? "sqrdmlah" : "sqrdmlsh";
+                } else if (sq_3s_vec && sz == 2u && b21 == 0u && opc5 == 0x12u) {
+                    vop = u ? 8 : 7;
+                    mn = u ? "udot" : "sdot";
+                }
+                if (vop >= 0) {
+                    const uint8_t eb = (sz == 1u) ? 2u : 4u;
+                    const uint8_t lanes =
+                        sq_3s_sca ? 1u : static_cast<uint8_t>((q ? 16u : 8u) / eb);
+                    const uint8_t vas =
+                        sq_3s_sca
+                            ? 0u
+                            : static_cast<uint8_t>(
+                                  sz == 1u ? (q ? ARM64_VAS_8H : ARM64_VAS_4H)
+                                           : (q ? ARM64_VAS_4S : ARM64_VAS_2S));
+                    const uint8_t src_vas =
+                        (vop == 7 || vop == 8)
+                            ? static_cast<uint8_t>(q ? ARM64_VAS_16B : ARM64_VAS_8B)
+                            : vas;
+                    const uint8_t src_w = (vop == 7 || vop == 8) ? 1u : eb;
+                    out.opcode = Opcode::kVecMul;
+                    out.mnemonic = mn;
+                    out.vec_op = static_cast<uint8_t>(vop);
+                    out.access_width = eb;
+                    out.access_count = lanes;
+                    out.operand_count = 3;
+                    set_int_vec(out.operands[0], rd, eb, vas);
+                    set_int_vec(out.operands[1], rn, src_w, src_vas);
+                    set_int_vec(out.operands[2], rm, src_w, src_vas);
+                    return out;
+                }
+            }
+            /* Indexed element vector (0 Q U 01111 sz L M Rm[3:0] opc4 H 0 Rn Rd) and scalar */
+            const bool sq_idx_vec = (word & 0x9f000400u) == 0x0f000000u;
+            const bool sq_idx_sca = (word & 0xdf000400u) == 0x5f000000u;
+            if (sq_idx_vec || sq_idx_sca) {
+                const unsigned q = (word >> 30) & 1u;
+                const unsigned u = (word >> 29) & 1u;
+                const unsigned sz = (word >> 22) & 3u;
+                const unsigned l = (word >> 21) & 1u;
+                const unsigned m = (word >> 20) & 1u;
+                const unsigned rm4 = (word >> 16) & 0xfu;
+                const unsigned opc4 = (word >> 12) & 0xfu;
+                const unsigned h = (word >> 11) & 1u;
+                int vop = -1;
+                const char *mn = nullptr;
+                if ((sz == 1u || sz == 2u) && u == 0u && (opc4 == 0xcu || opc4 == 0xdu)) {
+                    vop = (opc4 == 0xcu) ? 3 : 4;
+                    mn = (opc4 == 0xcu) ? "sqdmulh" : "sqrdmulh";
+                } else if ((sz == 1u || sz == 2u) && u == 1u && (opc4 == 0xdu || opc4 == 0xfu)) {
+                    vop = (opc4 == 0xdu) ? 5 : 6;
+                    mn = (opc4 == 0xdu) ? "sqrdmlah" : "sqrdmlsh";
+                } else if (sq_idx_vec && sz == 2u && opc4 == 0xeu) {
+                    vop = u ? 8 : 7;
+                    mn = u ? "udot" : "sdot";
+                }
+                if (vop >= 0) {
+                    const uint8_t eb = (sz == 1u) ? 2u : 4u;
+                    const uint8_t lanes =
+                        sq_idx_sca ? 1u : static_cast<uint8_t>((q ? 16u : 8u) / eb);
+                    const uint8_t vas =
+                        sq_idx_sca
+                            ? 0u
+                            : static_cast<uint8_t>(
+                                  sz == 1u ? (q ? ARM64_VAS_8H : ARM64_VAS_4H)
+                                           : (q ? ARM64_VAS_4S : ARM64_VAS_2S));
+                    const uint8_t src_vas =
+                        (vop == 7 || vop == 8)
+                            ? static_cast<uint8_t>(q ? ARM64_VAS_16B : ARM64_VAS_8B)
+                            : vas;
+                    const uint8_t src_w = (vop == 7 || vop == 8) ? 1u : eb;
+                    const unsigned rm = (sz == 1u) ? rm4 : ((m << 4) | rm4);
+                    const int elem = static_cast<int>(
+                        (sz == 1u) ? ((h << 2) | (l << 1) | m) : ((h << 1) | l));
+                    out.opcode = Opcode::kVecMul;
+                    out.mnemonic = mn;
+                    out.vec_op = static_cast<uint8_t>(vop);
+                    out.access_width = eb;
+                    out.access_count = lanes;
+                    out.operand_count = 3;
+                    set_int_vec(out.operands[0], rd, eb, vas);
+                    set_int_vec(out.operands[1], rn, src_w, src_vas);
+                    set_int_vec(out.operands[2], rm, eb, 0u, elem);
+                    return out;
+                }
+            }
+        }
         /* 7c. Two-reg misc FP16 (vector 4H/8H & scalar H):
          *   vec: 0 Q U 01110 a 111100 opc5 10 Rn Rd (mask 0x9f7e0c00 == 0x0e780800)
          *   sca: 0 1 U 11110 a 111100 opc5 10 Rn Rd (mask 0xdf7e0c00 == 0x5e780800) */

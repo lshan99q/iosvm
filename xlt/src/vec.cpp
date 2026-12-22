@@ -187,6 +187,70 @@ void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
                  unsigned lanes, int elem)
 {
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
+    if (op == 7 || op == 8) {
+        /* SDOT (7) / UDOT (8): 32-bit accumulator lanes, 4 x 8-bit products per lane. */
+        const bool is_signed = (op == 7);
+        for (unsigned i = 0; i < lanes; ++i) {
+            const unsigned b_grp = elem >= 0 ? static_cast<unsigned>(elem) : i;
+            uint32_t acc = static_cast<uint32_t>(lane(old, i, 4));
+            for (unsigned k = 0; k < 4; ++k) {
+                const uint64_t av = lane(a, i * 4u + k, 1);
+                const uint64_t bv = lane(b, b_grp * 4u + k, 1);
+                if (is_signed) {
+                    const int32_t prod =
+                        static_cast<int32_t>(static_cast<int8_t>(av)) *
+                        static_cast<int32_t>(static_cast<int8_t>(bv));
+                    acc = static_cast<uint32_t>(acc + static_cast<uint32_t>(prod));
+                } else {
+                    const uint32_t prod =
+                        static_cast<uint32_t>(static_cast<uint8_t>(av)) *
+                        static_cast<uint32_t>(static_cast<uint8_t>(bv));
+                    acc += prod;
+                }
+            }
+            put_lane(d, i, 4, acc);
+        }
+        *dlo = d.lo;
+        *dhi = d.hi;
+        return;
+    }
+    if (op >= 3 && op <= 6) {
+        /* SQDMULH (3), SQRDMULH (4), SQRDMLAH (5), SQRDMLSH (6). */
+        const unsigned esize = eb * 8u;
+        const __int128 hi_lim = (static_cast<__int128>(1) << (esize - 1u)) - 1;
+        const __int128 lo_lim = -(static_cast<__int128>(1) << (esize - 1u));
+        const __int128 round_bias = static_cast<__int128>(1) << (esize - 1u);
+        auto floor_shr = [](__int128 v, unsigned sh) -> __int128 {
+            if (v >= 0)
+                return v >> sh;
+            const __int128 m = (static_cast<__int128>(1) << sh) - 1;
+            return -(((-v) + m) >> sh);
+        };
+        for (unsigned i = 0; i < lanes; ++i) {
+            const __int128 x = sext(lane(a, i, eb), eb);
+            const __int128 y =
+                sext(elem >= 0 ? lane(b, static_cast<unsigned>(elem), eb) : lane(b, i, eb), eb);
+            __int128 val = x * y * 2;
+            if (op == 4) {
+                val += round_bias;
+            } else if (op == 5) {
+                const __int128 acc = sext(lane(old, i, eb), eb);
+                val = (acc << esize) + val + round_bias;
+            } else if (op == 6) {
+                const __int128 acc = sext(lane(old, i, eb), eb);
+                val = (acc << esize) - val + round_bias;
+            }
+            __int128 res = floor_shr(val, esize);
+            if (res > hi_lim)
+                res = hi_lim;
+            else if (res < lo_lim)
+                res = lo_lim;
+            put_lane(d, i, eb, static_cast<uint64_t>(static_cast<int64_t>(res)));
+        }
+        *dlo = d.lo;
+        *dhi = d.hi;
+        return;
+    }
     for (unsigned i = 0; i < lanes; ++i) {
         const uint64_t x = lane(a, i, eb);
         const uint64_t y = elem >= 0 ? lane(b, (unsigned)elem, eb) : lane(b, i, eb);
