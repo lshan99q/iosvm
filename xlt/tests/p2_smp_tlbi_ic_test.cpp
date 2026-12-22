@@ -406,6 +406,103 @@ void test_atomic_ldxp_128_no_tear()
     p2_set_isolated_engines(false);
 }
 
+void test_bloom_non_saturation_and_self_tlbi_chain_preservation()
+{
+    p2_set_isolated_engines(true);
+    SharedGuest g;
+    Vcpu c0(g, 0, 2);
+    Vcpu c1(g, 1, 2);
+
+    /* 1. Register 12,000 16 KiB-aligned code pages (48,000 4K pages = 192 MiB) on vCPU 1
+     * simulating iOS dyld shared cache.  Old 4096-bit bloom saturated to ~100% all-ones;
+     * new 262,144-bit 2-hash VA/PA bloom must stay well below 15% false-positive rate. */
+    for (uint64_t i = 0; i < 12000; ++i) {
+        const uint64_t va_16k = 0x180000000ULL + (i << 14);
+        const uint64_t pa_16k = 0x800000000ULL + (i << 14);
+        c1.p2->register_compiled_page(va_16k, pa_16k);
+        if ((i & 1023u) == 0u)
+            CHECK(c1.p2->remote_bloom_test(va_16k));
+    }
+    unsigned fp_count = 0;
+    for (uint64_t i = 0; i < 1000; ++i) {
+        const uint64_t data_va = 0x16b000000ULL + (i << 14);
+        if (c1.p2->remote_bloom_test(data_va))
+            fp_count++;
+    }
+    CHECK(fp_count < 150u); /* expected ~10/1000 (~1%) */
+
+    /* 2. Self data-page TLBI VAE1 and small RVAE1 must NOT advance code_gen or chain_epoch,
+     * while code-page TLBI VAE1 / RVAE1 MUST advance both. */
+    const uint64_t cg0 = __atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
+    const uint64_t cep0 = c0.p2->chain_epoch();
+    const uint64_t ep0 = c0.p2->epoch();
+    c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
+    c0.p2->tlbi_op(0xd5088720u); /* tlbi vae1, x0 (data page) */
+    CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0);
+    CHECK(c0.p2->chain_epoch() == cep0);
+    CHECK(c0.p2->epoch() > ep0);
+
+    c0.regs.x[0] = (1ULL << 46) | (kTestVa >> 12); /* TG=4K, 8 KiB data range */
+    c0.p2->tlbi_op(0xd5088620u);                   /* tlbi rvae1, x0 */
+    CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0);
+    CHECK(c0.p2->chain_epoch() == cep0);
+
+    /* Register kTestVa as compiled on vCPU 0: now VAE1 and RVAE1 MUST advance both! */
+    c0.p2->register_compiled_page(kTestVa, kPageAPa);
+    c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
+    c0.p2->tlbi_op(0xd5088720u); /* tlbi vae1, x0 (code page) */
+    CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0 + 1);
+    CHECK(c0.p2->chain_epoch() == cep0 + 1);
+
+    c0.regs.x[0] = (1ULL << 46) | (kTestVa >> 12); /* TG=4K, 8 KiB range covering code page */
+    c0.p2->tlbi_op(0xd5088620u);                   /* tlbi rvae1, x0 */
+    CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0 + 2);
+    CHECK(c0.p2->chain_epoch() == cep0 + 2);
+
+    /* 3. ASID-preserving TTBR0 switch: switching (ASID 7, root_a) -> (ASID 8, root_b) ->
+     * (ASID 7, root_a) keeps ASID 7's P2 TLB & SoftTLB entries hot (0 re-walks), while
+     * reusing ASID 7 with root_b without TLBI ASIDE1 safely drops ASID 7. */
+    const uint64_t l1_b = kRamBase + 0x50000;
+    const uint64_t l2_b = kRamBase + 0x51000;
+    const uint64_t l3_b = kRamBase + 0x52000;
+    write_u64(g.ram.data(), l1_b + ((kTestVa >> 30) & 0x1ff) * 8, l2_b | 3ULL);
+    write_u64(g.ram.data(), l2_b + ((kTestVa >> 21) & 0x1ff) * 8, l3_b | 3ULL);
+    write_u64(g.ram.data(), l3_b + ((kTestVa >> 12) & 0x1ff) * 8, make_pte(kPageBPa));
+    g.map_va(kPageAPa);
+
+    uint64_t v = 0;
+    CHECK(c0.p2->mmu_slow_read(kTestVa, 8, 0x1000, &v));
+    CHECK(v == 0xdeadbeef11111111ULL);
+    const uint64_t slot = (kTestVa >> 12) & kSoftTlbMask;
+    const unsigned m0 = c0.p2->mmu_mode() - 1u;
+    CHECK(__atomic_load_n(&c0.soft_tlb.tables[m0][slot].tag_r, __ATOMIC_ACQUIRE) != kSoftTlbInvalid);
+
+    CHECK(c0.p2->sysreg_write(0xc100, l1_b | (8ULL << 48)));
+    CHECK(c0.p2->mmu_slow_read(kTestVa, 8, 0x1000, &v));
+    CHECK(v == 0xcafebabe22222222ULL);
+
+    CHECK(c0.p2->sysreg_write(0xc100, kL1Pa | (7ULL << 48)));
+    CHECK(c0.p2->mmu_slow_read(kOtherVa, 8, 0x1000, &v));
+    CHECK(v == 0x0123456789abcdefULL);
+    CHECK(c0.p2->sysreg_write(0xc100, l1_b | (8ULL << 48)));
+    CHECK(c0.p2->mmu_slow_read(kTestVa, 8, 0x1000, &v));
+    CHECK(v == 0xcafebabe22222222ULL);
+    const uint64_t walks_before_ret = c0.p2->ptw_walks();
+    CHECK(c0.p2->sysreg_write(0xc100, kL1Pa | (7ULL << 48)));
+    CHECK(c0.p2->mmu_slow_read(kOtherVa, 8, 0x1000, &v));
+    CHECK(v == 0x0123456789abcdefULL);
+    CHECK(c0.p2->ptw_walks() == walks_before_ret); /* 0 PTW walks: ASID 7 survived! */
+
+    /* Now reuse ASID 7 with root_b WITHOUT TLBI ASIDE1: must safely drop ASID 7 and see kPageBPa! */
+    CHECK(c0.p2->mmu_slow_read(kTestVa, 8, 0x1000, &v));
+    CHECK(v == 0xdeadbeef11111111ULL);
+    CHECK(c0.p2->sysreg_write(0xc100, l1_b | (7ULL << 48)));
+    CHECK(c0.p2->mmu_slow_read(kTestVa, 8, 0x1000, &v));
+    CHECK(v == 0xcafebabe22222222ULL);
+
+    p2_set_isolated_engines(false);
+}
+
 } // namespace
 
 int main()
@@ -414,6 +511,7 @@ int main()
     test_isolated_ic_broadcast();
     test_multithreaded_tlbi_ic_stress();
     test_atomic_ldxp_128_no_tear();
+    test_bloom_non_saturation_and_self_tlbi_chain_preservation();
 
     std::printf("p2_smp_tlbi_ic_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -260,10 +260,16 @@ uint64_t next_tlb_epoch()
 
 /* Cooperative SMP: IC invalidation and the compiled-page index are process-wide because the
  * translated block cache is shared by every vCPU.  Any CPU's IC IVAU/IALLU must therefore
- * invalidate blocks that any other CPU may execute. */
+ * invalidate blocks that any other CPU may execute.  Use separate 262,144-bit (32 KiB)
+ * 2-hash VA/PA bloom filters so tens of thousands of 16 KiB shared-cache code pages never
+ * saturate the filter and cause false-positive chain flushes on data-page TLBIs. */
+static constexpr size_t kCompiledBloomWords = 4096u;
+static constexpr uint64_t kCompiledBloomMask = (kCompiledBloomWords * 64ULL) - 1ULL;
+
 struct P2IcState {
     uint64_t epoch = 1;
-    uint64_t bloom[64] = {};
+    uint64_t va_bloom[kCompiledBloomWords] = {};
+    uint64_t pa_bloom[kCompiledBloomWords] = {};
     std::unordered_set<uint64_t> va_pages;
     std::unordered_set<uint64_t> pa_pages;
     std::vector<std::pair<uint64_t, uint64_t>> pending;
@@ -1323,6 +1329,7 @@ struct P2Engine::Impl {
      * trace reports the block PC instead (stage-1 bring-up diffing only needs the address). */
     uint64_t block_pc_hint = 0;
     std::atomic<uint64_t> epoch{0};
+    std::atomic<uint64_t> chain_ep{0};
     unsigned exc_prints = 0;
     std::unordered_set<uint64_t> undef_diag_seen;
     bool undef_diag_suppressed = false;
@@ -1398,11 +1405,43 @@ struct P2Engine::Impl {
      * (e.g. EDK2 InvalidateInstructionCacheRange) runs IC IVAU over freshly loaded
      * buffers or single reused pool pages. */
     static constexpr uint64_t kNoInvalidPage = ~0ULL;
-    uint64_t (&compiled_page_bloom)[64] = ic_state.bloom;
-    std::atomic<uint64_t> remote_bloom[64] = {};
+    uint64_t (&compiled_va_bloom)[kCompiledBloomWords] = ic_state.va_bloom;
+    uint64_t (&compiled_pa_bloom)[kCompiledBloomWords] = ic_state.pa_bloom;
+    std::atomic<uint64_t> remote_va_bloom[kCompiledBloomWords] = {};
+    std::atomic<uint64_t> remote_pa_bloom[kCompiledBloomWords] = {};
     std::unordered_set<uint64_t> &compiled_va_pages = ic_state.va_pages;
     std::unordered_set<uint64_t> &compiled_pa_pages = ic_state.pa_pages;
     std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = ic_state.pending;
+
+    /* Per-ASID last-seen TTBR0 page-table root cache so switching TTBR0 between distinct
+     * user ASIDs preserves hot ASID-tagged SoftTLB/P2-TLB entries without scanning 12K slots,
+     * while reusing an ASID with a new BADDR without TLBI ASIDE1 still safely drops that ASID. */
+    struct AsidBaseSlot {
+        uint64_t base = 0;
+        uint16_t asid = 0;
+        bool valid = false;
+    };
+    static constexpr size_t kAsidBaseSize = 1024u;
+    static constexpr uint64_t kAsidBaseMask = kAsidBaseSize - 1u;
+    AsidBaseSlot ttbr0_asid_base[kAsidBaseSize] = {};
+
+    void clear_ttbr0_asid_base()
+    {
+        std::memset(ttbr0_asid_base, 0, sizeof(ttbr0_asid_base));
+    }
+
+    void drop_ttbr0_asid_base(uint64_t asid)
+    {
+        AsidBaseSlot &slot = ttbr0_asid_base[asid & kAsidBaseMask];
+        if (slot.valid && slot.asid == static_cast<uint16_t>(asid))
+            slot.valid = false;
+    }
+
+    void bump_chain_epoch()
+    {
+        epoch.fetch_add(1, std::memory_order_release);
+        chain_ep.fetch_add(1, std::memory_order_release);
+    }
 
     /* Cross-vCPU lock-free coherence mailboxes for isolated multi-threaded engines
      * (TLBI *IS and IC IALLUIS/IC IVAU). */
@@ -1493,24 +1532,45 @@ struct P2Engine::Impl {
     bool gxf_eret(uint32_t imm, bool require_el0);
     void report_hypercall(uint32_t imm, const char *what);
 
+    static uint64_t bloom_h1(uint64_t page)
+    {
+        const uint64_t x = page >> 12;
+        return (x ^ (x >> 18) ^ (x >> 36)) & kCompiledBloomMask;
+    }
+
+    static uint64_t bloom_h2(uint64_t page)
+    {
+        const uint64_t x = (page >> 12) * 0x9e3779b97f4a7c15ULL;
+        return (x >> 46) & kCompiledBloomMask;
+    }
+
     void register_compiled_page(uint64_t va_page, uint64_t pa_page)
     {
         va_page &= ~0xfffULL;
         pa_page &= ~0xfffULL;
-        const uint64_t vb = (va_page >> 12) & 4095ULL;
-        const uint64_t pb = (pa_page >> 12) & 4095ULL;
-        compiled_page_bloom[vb >> 6] |= (1ULL << (vb & 63ULL));
-        compiled_page_bloom[pb >> 6] |= (1ULL << (pb & 63ULL));
-        remote_bloom[vb >> 6].fetch_or(1ULL << (vb & 63ULL), std::memory_order_release);
-        remote_bloom[pb >> 6].fetch_or(1ULL << (pb & 63ULL), std::memory_order_release);
+        const uint64_t vh1 = bloom_h1(va_page);
+        const uint64_t vh2 = bloom_h2(va_page);
+        const uint64_t ph1 = bloom_h1(pa_page);
+        const uint64_t ph2 = bloom_h2(pa_page);
+        compiled_va_bloom[vh1 >> 6] |= (1ULL << (vh1 & 63ULL));
+        compiled_va_bloom[vh2 >> 6] |= (1ULL << (vh2 & 63ULL));
+        compiled_pa_bloom[ph1 >> 6] |= (1ULL << (ph1 & 63ULL));
+        compiled_pa_bloom[ph2 >> 6] |= (1ULL << (ph2 & 63ULL));
+        remote_va_bloom[vh1 >> 6].fetch_or(1ULL << (vh1 & 63ULL), std::memory_order_release);
+        remote_va_bloom[vh2 >> 6].fetch_or(1ULL << (vh2 & 63ULL), std::memory_order_release);
+        remote_pa_bloom[ph1 >> 6].fetch_or(1ULL << (ph1 & 63ULL), std::memory_order_release);
+        remote_pa_bloom[ph2 >> 6].fetch_or(1ULL << (ph2 & 63ULL), std::memory_order_release);
         compiled_va_pages.insert(va_page);
         compiled_pa_pages.insert(pa_page);
     }
 
     void clear_compiled_pages()
     {
-        std::memset(compiled_page_bloom, 0, sizeof(compiled_page_bloom));
-        for (auto &w : remote_bloom)
+        std::memset(compiled_va_bloom, 0, sizeof(compiled_va_bloom));
+        std::memset(compiled_pa_bloom, 0, sizeof(compiled_pa_bloom));
+        for (auto &w : remote_va_bloom)
+            w.store(0, std::memory_order_release);
+        for (auto &w : remote_pa_bloom)
             w.store(0, std::memory_order_release);
         compiled_va_pages.clear();
         compiled_pa_pages.clear();
@@ -1519,15 +1579,51 @@ struct P2Engine::Impl {
 
     bool remote_bloom_test(uint64_t page) const
     {
-        const uint64_t idx = (page >> 12) & 4095ULL;
-        return (remote_bloom[idx >> 6].load(std::memory_order_acquire) &
-                (1ULL << (idx & 63ULL))) != 0;
+        const uint64_t h1 = bloom_h1(page);
+        if ((remote_va_bloom[h1 >> 6].load(std::memory_order_acquire) &
+             (1ULL << (h1 & 63ULL))) == 0)
+            return false;
+        const uint64_t h2 = bloom_h2(page);
+        return (remote_va_bloom[h2 >> 6].load(std::memory_order_acquire) &
+                (1ULL << (h2 & 63ULL))) != 0;
     }
 
-    bool bloom_test(uint64_t page) const
+    bool remote_pa_bloom_test(uint64_t page) const
     {
-        const uint64_t idx = (page >> 12) & 4095ULL;
-        return (compiled_page_bloom[idx >> 6] & (1ULL << (idx & 63ULL))) != 0;
+        const uint64_t h1 = bloom_h1(page);
+        if ((remote_pa_bloom[h1 >> 6].load(std::memory_order_acquire) &
+             (1ULL << (h1 & 63ULL))) == 0)
+            return false;
+        const uint64_t h2 = bloom_h2(page);
+        return (remote_pa_bloom[h2 >> 6].load(std::memory_order_acquire) &
+                (1ULL << (h2 & 63ULL))) != 0;
+    }
+
+    bool va_bloom_test(uint64_t page) const
+    {
+        const uint64_t h1 = bloom_h1(page);
+        if ((compiled_va_bloom[h1 >> 6] & (1ULL << (h1 & 63ULL))) == 0)
+            return false;
+        const uint64_t h2 = bloom_h2(page);
+        return (compiled_va_bloom[h2 >> 6] & (1ULL << (h2 & 63ULL))) != 0;
+    }
+
+    bool pa_bloom_test(uint64_t page) const
+    {
+        const uint64_t h1 = bloom_h1(page);
+        if ((compiled_pa_bloom[h1 >> 6] & (1ULL << (h1 & 63ULL))) == 0)
+            return false;
+        const uint64_t h2 = bloom_h2(page);
+        return (compiled_pa_bloom[h2 >> 6] & (1ULL << (h2 & 63ULL))) != 0;
+    }
+
+    bool is_compiled_va_page(uint64_t va_page) const
+    {
+        if (compiled_va_pages.empty())
+            return false;
+        va_page &= ~0xfffULL;
+        return va_bloom_test(va_page) &&
+               compiled_va_pages.find(va_page) != compiled_va_pages.end();
     }
 
     bool ic_ivau(uint64_t va)
@@ -1536,7 +1632,7 @@ struct P2Engine::Impl {
             return false;
         const uint64_t va_page = va & ~0xfffULL;
         bool va_hit =
-            bloom_test(va_page) && compiled_va_pages.find(va_page) != compiled_va_pages.end();
+            va_bloom_test(va_page) && compiled_va_pages.find(va_page) != compiled_va_pages.end();
         uint64_t pa_page = kNoInvalidPage;
         bool pa_hit = false;
         if ((sctlr & 1ULL) != 0) {
@@ -1545,7 +1641,7 @@ struct P2Engine::Impl {
                 uint32_t fsc = 0;
                 if (translate(va_page, false, false, &pa, &fsc)) {
                     pa_page = pa & ~0xfffULL;
-                    pa_hit = bloom_test(pa_page) &&
+                    pa_hit = pa_bloom_test(pa_page) &&
                              compiled_pa_pages.find(pa_page) != compiled_pa_pages.end();
                 }
             }
@@ -2820,7 +2916,7 @@ struct P2Engine::Impl {
 
     void invalidate_remote_code_chain()
     {
-        epoch.fetch_add(1, std::memory_order_release);
+        bump_chain_epoch();
         if (soft_tlb != nullptr)
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -2965,10 +3061,21 @@ struct P2Engine::Impl {
             if ((entry.va_page & align_mask) == (va_base & align_mask))
                 entry.valid = false;
         }
+        /* Close any sub-microsecond compile-time race where this vCPU compiled a block
+         * right as the peer's TLBI VAE1IS arrived before remote_va_bloom was set. */
+        const unsigned subpages = 1u << ((page_shift >= 12u && page_shift <= 16u) ? (page_shift - 12u) : 0u);
+        for (unsigned sub = 0; sub < subpages; ++sub) {
+            if (is_compiled_va_page(va_base + (static_cast<uint64_t>(sub) << 12))) {
+                bump_code_gen();
+                bump_chain_epoch();
+                break;
+            }
+        }
     }
 
     void drop_p2_tlb_asid(uint64_t asid)
     {
+        drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
@@ -2981,6 +3088,7 @@ struct P2Engine::Impl {
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
             generation++;
+            clear_ttbr0_asid_base();
             return;
         }
         const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
@@ -3000,6 +3108,17 @@ struct P2Engine::Impl {
             const uint64_t page = 1ULL << entry.page_shift;
             if (entry.va_page < end && base < entry.va_page + page)
                 entry.valid = false;
+        }
+        if (length <= (64ULL << 12) && end > base) {
+            for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
+                if (is_compiled_va_page(sub_va)) {
+                    bump_code_gen();
+                    bump_chain_epoch();
+                    break;
+                }
+                if (end - sub_va <= 4096ULL)
+                    break;
+            }
         }
     }
 
@@ -3024,6 +3143,7 @@ struct P2Engine::Impl {
         applied_tlbi_seq = new_seq;
         if (overflow) {
             generation++;
+            clear_ttbr0_asid_base();
             if (soft_tlb != nullptr) {
                 const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
                 const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
@@ -3053,6 +3173,7 @@ struct P2Engine::Impl {
             case RemoteTlbiKind::kFull:
             default:
                 generation++;
+                clear_ttbr0_asid_base();
                 if (soft_tlb != nullptr) {
                     const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
                     const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
@@ -3091,7 +3212,13 @@ struct P2Engine::Impl {
      * changes: the other half's translations (kernel text/data) stay cached. */
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
     {
-        epoch.fetch_add(1, std::memory_order_release);
+        bump_chain_epoch();
+        if (!high_half) {
+            if (all_asids)
+                clear_ttbr0_asid_base();
+            else
+                drop_ttbr0_asid_base(asid);
+        }
         for (auto &entry : tlb) {
             if (!entry.valid || ((entry.va_page >> 63) != 0) != high_half)
                 continue;
@@ -3129,11 +3256,10 @@ struct P2Engine::Impl {
     }
 
     /* Stage 2A-1: drop only the slots whose (VA granule, ASID) matches. The SoftTLB epoch
-     * is left alone so unrelated data entries survive, while P2Engine::epoch advances so
-     * JitDirectEdge / JitChainEntry cannot keep chaining to a remapped PA. */
+     * is left alone so unrelated data entries survive, while chain_ep and code_gen only
+     * advance when an affected VA subpage actually holds compiled code (exact set check). */
     void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
     {
-        bump_code_gen();
         epoch.fetch_add(1, std::memory_order_release);
         const bool use_ttbr1 = ((va >> 55) & 1ULL) != 0;
         const unsigned page_shift = granule_shift_for(use_ttbr1);
@@ -3151,12 +3277,15 @@ struct P2Engine::Impl {
                 entry.valid = false;
         }
         /* Clear every 4 KiB SoftTLB sub-slot covered by the granule (4 slots for 16 KiB,
-         * 16 slots for 64 KiB, 1 slot for 4 KiB). */
-        if (soft_tlb == nullptr)
-            return;
+         * 16 slots for 64 KiB, 1 slot for 4 KiB) and detect if any subpage holds compiled code. */
         const unsigned subpages = 1u << (page_shift - 12u);
+        bool code_hit = false;
         for (unsigned sub = 0; sub < subpages; sub++) {
             const uint64_t sub_va = va_base + (static_cast<uint64_t>(sub) << 12);
+            if (is_compiled_va_page(sub_va))
+                code_hit = true;
+            if (soft_tlb == nullptr)
+                continue;
             const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
             const uint64_t expect_va = sub_va & kSoftTlbVaMask;
             for (unsigned m = 0; m < 3; m++) {
@@ -3176,12 +3305,17 @@ struct P2Engine::Impl {
                 drop(e.tag_w);
             }
         }
+        if (code_hit) {
+            bump_code_gen();
+            chain_ep.fetch_add(1, std::memory_order_release);
+        }
     }
 
     void invalidate_tlb_asid(uint64_t asid)
     {
         bump_code_gen();
-        epoch.fetch_add(1, std::memory_order_release);
+        bump_chain_epoch();
+        drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
@@ -3211,7 +3345,6 @@ struct P2Engine::Impl {
      * (a safe upper bound, like the other unrecognised TLBI forms). */
     void invalidate_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
-        bump_code_gen();
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -3237,6 +3370,45 @@ struct P2Engine::Impl {
             if (entry.va_page < end && base < entry.va_page + page)
                 entry.valid = false;
         }
+        /* Ranges up to 256 KiB (64 4K subpages) drop SoftTLB slots by direct index in O(pages)
+         * and gate code_gen/chain_ep on compiled_va_pages so data-page RVAE1 never flushes
+         * JIT chains or SHA-256 page digests. */
+        if (length <= (64ULL << 12) && end > base) {
+            bool code_hit = false;
+            for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
+                if (is_compiled_va_page(sub_va))
+                    code_hit = true;
+                if (soft_tlb != nullptr) {
+                    const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
+                    const uint64_t expect_va = sub_va & kSoftTlbVaMask;
+                    for (unsigned m = 0; m < 3; m++) {
+                        JitTlbEntry &e = soft_tlb->tables[m][slot];
+                        auto drop = [&](uint64_t &tag) {
+                            const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
+                            if (cur == kSoftTlbInvalid)
+                                return;
+                            if ((cur & kSoftTlbVaMask) != expect_va)
+                                return;
+                            if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                                return;
+                            __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                            soft_tlb->tlb_selective++;
+                        };
+                        drop(e.tag_r);
+                        drop(e.tag_w);
+                    }
+                }
+                if (end - sub_va <= 4096ULL)
+                    break;
+            }
+            if (code_hit) {
+                bump_code_gen();
+                chain_ep.fetch_add(1, std::memory_order_release);
+            }
+            return;
+        }
+        bump_code_gen();
+        chain_ep.fetch_add(1, std::memory_order_release);
         if (soft_tlb == nullptr)
             return;
         for (unsigned m = 0; m < 3; m++) {
@@ -3317,7 +3489,7 @@ struct P2Engine::Impl {
             if (peer == owner)
                 continue;
             if (peer->remote_bloom_test(va_page) ||
-                (pa_page != kNoInvalidPage && peer->remote_bloom_test(pa_page))) {
+                (pa_page != kNoInvalidPage && peer->remote_pa_bloom_test(pa_page))) {
                 peer->request_remote_ic();
             }
         }
@@ -3431,7 +3603,8 @@ struct P2Engine::Impl {
     {
         bump_code_gen();
         generation++;
-        epoch.fetch_add(1, std::memory_order_release);
+        bump_chain_epoch();
+        clear_ttbr0_asid_base();
         for (auto &entry : tlb)
             entry.valid = false;
         if (soft_tlb != nullptr) {
@@ -6391,19 +6564,45 @@ struct P2Engine::Impl {
             invalidate_tlb();
             return true;
         case 0xc100: {
-            /* A TTBR write that only changes the ASID leaves every entry valid: the new
-             * ASID cannot match the old tags, so skip the full flush (Stage 2A-1). */
-            /* Compare with the granule's output-address mask: bits below it are not
-             * part of the table base (16 KiB tables are 16 KiB aligned). */
+            /* Entries in SoftTLB and P2 TLB are tagged with their 16-bit ASID, so switching
+             * TTBR0 between distinct user ASIDs preserves hot translations without scanning
+             * SoftTLB.  Track each ASID's last BADDR so reusing an ASID with a new root
+             * without an intervening TLBI ASIDE1 still drops that ASID safely. */
+            if (remote_tlbi_seq.load(std::memory_order_acquire) != applied_tlbi_seq)
+                drain_remote_tlbi();
             const uint64_t base_mask = 0x0000ffffffffffffULL & ~mask_width(granule_shift_for(false));
+            const uint64_t new_base = value & base_mask;
             const bool base_changed = ((ttbr0 ^ value) & base_mask) != 0;
             const bool changed = ttbr0 != value;
             ttbr0 = value;
-            /* Only the low half can change with TTBR0; kernel (high-half) entries stay. */
-            if (base_changed)
+            if (!guarded && (tcr & (1ULL << 22)) == 0) {
+                const uint16_t new_asid = static_cast<uint16_t>((value >> 48) & 0xffffULL);
+                AsidBaseSlot &slot = ttbr0_asid_base[new_asid & kAsidBaseMask];
+                if (slot.valid && slot.asid == new_asid && slot.base == new_base) {
+                    if (changed)
+                        bump_chain_epoch();
+                } else if (!slot.valid) {
+                    slot.base = new_base;
+                    slot.asid = new_asid;
+                    slot.valid = true;
+                    if (changed)
+                        bump_chain_epoch();
+                } else if (slot.asid == new_asid) {
+                    invalidate_tlb_half(false, false, new_asid);
+                    slot.base = new_base;
+                    slot.valid = true;
+                } else {
+                    invalidate_tlb_half(false, false, slot.asid);
+                    invalidate_tlb_half(false, false, new_asid);
+                    slot.base = new_base;
+                    slot.asid = new_asid;
+                    slot.valid = true;
+                }
+            } else if (base_changed) {
                 invalidate_tlb_half(false, true, 0);
-            else if (changed)
-                epoch.fetch_add(1, std::memory_order_release);
+            } else if (changed) {
+                bump_chain_epoch();
+            }
             publish_tlb_epoch();
             return true;
         }
@@ -6415,7 +6614,7 @@ struct P2Engine::Impl {
             if (base_changed)
                 invalidate_tlb_half(true, true, 0);
             else if (changed)
-                epoch.fetch_add(1, std::memory_order_release);
+                bump_chain_epoch();
             publish_tlb_epoch();
             return true;
         }
@@ -8834,7 +9033,7 @@ void P2Engine::reset_for_cpu_on()
     std::memset(s.active, 0, sizeof(s.active));
     std::memset(s.active_priority, 0, sizeof(s.active_priority));
     s.off_requested = false;
-    s.epoch.fetch_add(1, std::memory_order_release);
+    s.bump_chain_epoch();
     s.invalidate_tlb();
     s.pending_invalid_pages.clear();
     s.exit_reason = JitExitReason::kNormal;
@@ -8941,6 +9140,11 @@ bool P2Engine::mmu_fetch(uint64_t pc, uint32_t *word)
 uint64_t P2Engine::epoch() const
 {
     return impl_->epoch.load(std::memory_order_acquire);
+}
+
+uint64_t P2Engine::chain_epoch() const
+{
+    return impl_->chain_ep.load(std::memory_order_acquire);
 }
 
 bool P2Engine::jit_mmu_enabled() const
@@ -9064,6 +9268,11 @@ void P2Engine::request_remote_ic()
 bool P2Engine::remote_bloom_test(uint64_t page) const
 {
     return impl_->remote_bloom_test(page);
+}
+
+bool P2Engine::remote_pa_bloom_test(uint64_t page) const
+{
+    return impl_->remote_pa_bloom_test(page);
 }
 
 bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)

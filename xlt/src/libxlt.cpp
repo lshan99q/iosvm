@@ -1536,7 +1536,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
-            mc.chain_last_p2_epoch = impl_->p2->epoch();
+            mc.chain_last_p2_epoch = impl_->p2->chain_epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
@@ -1552,7 +1552,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
-            mc.chain_last_p2_epoch = impl_->p2->epoch();
+            mc.chain_last_p2_epoch = impl_->p2->chain_epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
             mc.fault_streak = 0;
         }
@@ -1899,7 +1899,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t code_gen =
                 __atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE);
             const bool code_gen_changed = code_gen != chain_last_code_gen;
-            const uint64_t p2_ep = impl_->p2->epoch();
+            const uint64_t p2_ep = impl_->p2->chain_epoch();
             const uint64_t cur_active_ep =
                 __atomic_load_n(&impl_->chain_state->active_epoch_mode, __ATOMIC_ACQUIRE);
             if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed) {

@@ -160,12 +160,14 @@ class P2Engine
     void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void request_remote_ic();
     bool remote_bloom_test(uint64_t page) const;
+    bool remote_pa_bloom_test(uint64_t page) const;
 
     /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
     bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
     bool mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
     bool mmu_fetch(uint64_t pc, uint32_t *word);
     uint64_t epoch() const;
+    uint64_t chain_epoch() const;
 
     /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */
