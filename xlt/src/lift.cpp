@@ -1155,6 +1155,24 @@ Value *softTlbCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va
     return tag;
 }
 
+/* Check whether a store to [addr, addr + span_bytes) touches any 128-byte granule offset
+ * currently watched by an armed ExclusiveMonitor across any vCPU.  Returns i64 0 (fast path)
+ * or 1 (force slow-path invalidation). */
+Value *emitExclLineHit(Region &r, Value *addr, unsigned span_bytes)
+{
+    GlobalVariable *mask_gv = externSym(r, "xlt_excl_line_mask", i64T(r));
+    auto *mask = r.B.CreateAlignedLoad(i64T(r), mask_gv, Align(8));
+    mask->setOrdering(AtomicOrdering::Acquire);
+    Value *g0 = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 7)), c64(r, 31));
+    Value *hit = r.B.CreateLShr(mask, g0);
+    if (span_bytes > 1u) {
+        Value *end = r.B.CreateAdd(addr, c64(r, span_bytes - 1u));
+        Value *g1 = r.B.CreateAnd(r.B.CreateLShr(end, c64(r, 7)), c64(r, 31));
+        hit = r.B.CreateOr(hit, r.B.CreateLShr(mask, g1));
+    }
+    return r.B.CreateAnd(hit, c64(r, 1));
+}
+
 /* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
  * Returns (hit_i1, entry_ptr, va_page). */
 std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, unsigned span_bytes,
@@ -1174,11 +1192,8 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     if (out_tag != nullptr)
         *out_tag = cmp_tag;
     Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
-    if (is_write && notify_exclusive) {
-        GlobalVariable *active = externSym(r, "xlt_excl_active", i32T(r));
-        Value *armed = r.B.CreateZExt(r.B.CreateAlignedLoad(i32T(r), active, Align(4)), i64T(r));
-        diff = r.B.CreateOr(diff, armed);
-    }
+    if (is_write && notify_exclusive)
+        diff = r.B.CreateOr(diff, emitExclLineHit(r, addr, span_bytes));
     return {r.B.CreateICmpEQ(diff, c64(r, 0)), ent, va_page};
 }
 
@@ -1314,7 +1329,10 @@ void emitStore(Region &r, Value *addr, Value *val, unsigned size, bool notify_ex
             Value *cmp_tag = nullptr;
             if (cached != nullptr) {
                 cmp_tag = softTlbCmpTag(r, addr, size);
-                hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+                Value *diff = r.B.CreateXor(cmp_tag, cached->va_page);
+                if (notify_exclusive)
+                    diff = r.B.CreateOr(diff, emitExclLineHit(r, addr, size));
+                hit = r.B.CreateICmpEQ(diff, c64(r, 0));
             } else {
                 std::tie(hit, ent, va_page) =
                     emitSoftTlbProbe(r, addr, size, true, notify_exclusive, &cmp_tag);

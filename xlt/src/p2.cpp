@@ -4959,40 +4959,43 @@ struct P2Engine::Impl {
              * own ERET is expected there.  Record every delivery and only park the
              * vCPU once the cascade exceeds kNestedExceptionLimit. */
             ++nested_exceptions;
-            std::fprintf(stderr,
-                         "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
-                         "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u count=%u\n",
-                         cpu_index, ec, iss, (unsigned long long)trap_pc,
-                         (unsigned long long)fault_addr, (unsigned long long)vbar,
-                         (unsigned long long)sctlr, (unsigned long long)elr,
-                         (unsigned long long)regs->sp, in_exc_kind, nested_exceptions);
-            std::fprintf(stderr,
-                         "xlt:   banks el=%u guarded=%d spsel=%d sp_el0=%016llx sp_el1=%016llx "
-                         "sp_gl1=%016llx gxf_status=%016llx ttbr0=%016llx ttbr1=%016llx "
-                         "tcr=%016llx pstate=%08x\n",
-                         current_el(), guarded ? 1 : 0, uses_sp_elx() ? 1 : 0,
-                         (unsigned long long)sp_el0, (unsigned long long)sp_el1,
-                         (unsigned long long)gxf_regs[kVregSpGl11],
-                         (unsigned long long)gxf_regs[kVregGxfStatus],
-                         (unsigned long long)ttbr0, (unsigned long long)ttbr1,
-                         (unsigned long long)tcr, pstate);
-            for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
-                const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
+            static const bool nested_log = std::getenv("XLT_NESTED_LOG") != nullptr;
+            if (nested_log || nested_exceptions >= 4u) {
                 std::fprintf(stderr,
-                             "xlt:   irq[-%u] intid=%u el=%u elr=%llx spsr=%llx\n", i, r.intid,
-                             r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
-            }
-            dump_fault_walk(fault_addr);
-            {
-                uint64_t ipa = 0;
-                uint32_t ifsc = 0;
-                if (translate(trap_pc, false, false, &ipa, &ifsc) && host->read_mem) {
-                    const uint64_t w0 = host->read_mem(host->opaque, ipa, 4);
-                    const uint64_t w1 = host->read_mem(host->opaque, ipa + 4, 4);
+                             "xlt: nested exception cpu=%u ec=%x iss=%x pc=%llx far=%llx "
+                             "vbar=%llx sctlr=%llx elr=%llx sp=%llx kind=%u count=%u\n",
+                             cpu_index, ec, iss, (unsigned long long)trap_pc,
+                             (unsigned long long)fault_addr, (unsigned long long)vbar,
+                             (unsigned long long)sctlr, (unsigned long long)elr,
+                             (unsigned long long)regs->sp, in_exc_kind, nested_exceptions);
+                std::fprintf(stderr,
+                             "xlt:   banks el=%u guarded=%d spsel=%d sp_el0=%016llx sp_el1=%016llx "
+                             "sp_gl1=%016llx gxf_status=%016llx ttbr0=%016llx ttbr1=%016llx "
+                             "tcr=%016llx pstate=%08x\n",
+                             current_el(), guarded ? 1 : 0, uses_sp_elx() ? 1 : 0,
+                             (unsigned long long)sp_el0, (unsigned long long)sp_el1,
+                             (unsigned long long)gxf_regs[kVregSpGl11],
+                             (unsigned long long)gxf_regs[kVregGxfStatus],
+                             (unsigned long long)ttbr0, (unsigned long long)ttbr1,
+                             (unsigned long long)tcr, pstate);
+                for (unsigned i = 0; i < 8 && i < irq_ring_pos; i++) {
+                    const IrqRec &r = irq_ring[(irq_ring_pos - 1 - i) % 8];
                     std::fprintf(stderr,
-                                 "xlt:   nested insn pc=%016llx pa=%016llx w0=%08llx w1=%08llx\n",
-                                 (unsigned long long)trap_pc, (unsigned long long)ipa,
-                                 (unsigned long long)w0, (unsigned long long)w1);
+                                 "xlt:   irq[-%u] intid=%u el=%u elr=%llx spsr=%llx\n", i, r.intid,
+                                 r.el, (unsigned long long)r.elr, (unsigned long long)r.spsr);
+                }
+                dump_fault_walk(fault_addr);
+                {
+                    uint64_t ipa = 0;
+                    uint32_t ifsc = 0;
+                    if (translate(trap_pc, false, false, &ipa, &ifsc) && host->read_mem) {
+                        const uint64_t w0 = host->read_mem(host->opaque, ipa, 4);
+                        const uint64_t w1 = host->read_mem(host->opaque, ipa + 4, 4);
+                        std::fprintf(stderr,
+                                     "xlt:   nested insn pc=%016llx pa=%016llx w0=%08llx w1=%08llx\n",
+                                     (unsigned long long)trap_pc, (unsigned long long)ipa,
+                                     (unsigned long long)w0, (unsigned long long)w1);
+                    }
                 }
             }
             if (nested_exceptions >= kNestedExceptionLimit) {
@@ -7423,8 +7426,25 @@ struct P2Engine::Impl {
                 record_sync_fault(ec, 0x06, pc, address, true);
                 return false;
             }
-            soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
-            if (xlt_excl_active)
+            /* Skip soft_tlb_fill() (and its seq_cst fence) when a store only entered the slow
+             * path for xlt_excl_line_mask invalidation on an already-valid SoftTLB write slot. */
+            bool stlb_valid = false;
+            if (soft_tlb != nullptr) {
+                const uint8_t m = mmu_mode();
+                if (m >= 1 && m <= 3) {
+                    const uint64_t cva = untag_va(address, false);
+                    const uint64_t vp = cva & ~0xfffULL;
+                    const uint64_t want =
+                        (vp & kSoftTlbVaMask) | ((asid_for_va(vp) & 0xffffULL) << kSoftTlbAsidShift);
+                    const JitTlbEntry &e = soft_tlb->tables[m - 1][(vp >> 12) & kSoftTlbMask];
+                    stlb_valid =
+                        __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == want &&
+                        e.gen == __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+                }
+            }
+            if (!stlb_valid)
+                soft_tlb_fill(address, pa, extra.read_ok, extra.write_ok);
+            if (__atomic_load_n(&xlt_excl_active, __ATOMIC_ACQUIRE) != 0u)
                 xlt_excl_invalidate(pa, size);
             write_phys(pa, size, value);
             return true;
@@ -8780,10 +8800,11 @@ bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
     gxf_regs[kVregSpsrGl11] = pack_spsr();    /* keeps NZCV for the matching GEXIT */
     gxf_regs[kVregEsrGl11] = 0xfe010000ull | tag;
     gxf_regs[kVregGxfStatus] |= 1ull;
-    /* EL1h, DAIF masked; PAN/SSBS/NZCV as for any exception (genter) entry. */
+    /* EL1h, DAIF masked; PAN/SSBS/NZCV as for any exception (genter) entry.
+     * In-band GENTER does not swap SCTLR/TCR/TTBR and tlb_lookup() evaluates SPRR
+     * permissions dynamically from live `guarded`, so P2 TLB stays valid. */
     enter_exception_pstate(0x3c5u, sctlr);
     guarded = true;
-    generation++;
     load_active_sp();                   /* GL1 runs on SP_GL1 (zero until the guest sets it) */
     regs->pc = gxf_regs[kVregGxfEnter]; /* TCG does not check for zero: PC becomes 0 */
     return true;
@@ -8803,7 +8824,6 @@ bool P2Engine::Impl::gxf_gexit_inband()
     guarded = (gxf_regs[kVregGxfStatus] & 1ull) != 0;
     in_exception = gxf_inband_saved_in_exception;
     nested_exceptions = 0;
-    generation++;
     load_active_sp();                    /* back on SP_EL1/SP_EL0 */
     return true;
 }

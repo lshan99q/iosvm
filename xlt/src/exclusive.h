@@ -22,6 +22,11 @@ class ExclusiveMonitor
   public:
     static constexpr uint64_t kGranule = 128;
 
+    ExclusiveMonitor() = default;
+    ~ExclusiveMonitor() { clear(); }
+    ExclusiveMonitor(const ExclusiveMonitor &) = delete;
+    ExclusiveMonitor &operator=(const ExclusiveMonitor &) = delete;
+
     void clear();
     void reserve(uint64_t addr, uint32_t size);
     void reserve_val(uint64_t addr, uint32_t size, uint64_t val_lo, uint64_t val_hi = 0);
@@ -76,6 +81,9 @@ class ExclusiveMonitor
     uint32_t size_ = 0;
     uint64_t val_lo_ = 0;
     uint64_t val_hi_ = 0;
+    uint8_t armed_g0_ = 0;
+    uint8_t armed_g1_ = 0;
+    int8_t watch_slot_ = -1;
 };
 
 /* Monitor of the vCPU whose engine is currently running (P2Engine::make_current); p2.cpp owns
@@ -91,6 +99,10 @@ extern "C" {
 /* One word of JIT-visible state: non-zero while any vCPU has a reservation armed, so a normal
  * store can skip the per-CPU invalidation helper call in the common case. */
 extern uint32_t xlt_excl_active;
+/* 32-bit bitmask of 128-byte granule offsets ((pa >> 7) & 31) currently watched by any armed
+ * ExclusiveMonitor.  Because VA[11:7] == PA[11:7] on every ARMv8 page size, the JIT store fast
+ * path only exits to slow-path invalidation for the 1/32 granules that match an armed monitor. */
+extern uint64_t xlt_excl_line_mask;
 void xlt_excl_reserve(uint64_t addr, uint32_t size);
 uint32_t xlt_excl_claim(uint64_t addr, uint32_t size);
 uint32_t xlt_excl_claim_pair(uint64_t addr, uint32_t size);

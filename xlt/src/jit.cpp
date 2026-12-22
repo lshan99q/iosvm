@@ -486,7 +486,9 @@ struct Jit::Impl {
     std::unordered_map<uint64_t, EpochTracker> epoch_trackers;
     std::unordered_map<std::string, uint64_t> loaded_syms;
     std::unordered_map<uint64_t, Sha256Digest> page_digests;
-    DiskCodeCache disk_cache;
+    std::shared_ptr<DiskCodeCache> disk_cache;
+    uint64_t local_disk_hits = 0;
+    uint64_t local_disk_writes = 0;
     void *const *ram_region_table = nullptr;
     size_t ram_region_count = 0;
     void *sym_ram = nullptr;
@@ -612,9 +614,11 @@ bool Jit::init(std::string *error)
     impl_->epoch_trackers.clear();
     impl_->loaded_syms.clear();
     impl_->page_digests.clear();
-    impl_->disk_cache.close();
+    impl_->disk_cache.reset();
+    impl_->local_disk_hits = 0;
+    impl_->local_disk_writes = 0;
     if (code_cache_enabled_by_env()) {
-        impl_->disk_cache.open();
+        impl_->disk_cache = DiskCodeCache::shared_open();
     }
     impl_->sym_ram = nullptr;
     impl_->sym_tlb_state = nullptr;
@@ -753,6 +757,8 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_excl_clrex", &xlt_excl_clrex);
         symbols[target.mangleAndIntern("xlt_excl_active")] =
             ExecutorSymbolDef(ExecutorAddr::fromPtr(&xlt_excl_active), JITSymbolFlags::Exported);
+        symbols[target.mangleAndIntern("xlt_excl_line_mask")] =
+            ExecutorSymbolDef(ExecutorAddr::fromPtr(&xlt_excl_line_mask), JITSymbolFlags::Exported);
         if (auto err = target.getMainJITDylib().define(absoluteSymbols(std::move(symbols)))) {
             if (err_out)
                 *err_out = "define host symbols: " + toString(std::move(err));
@@ -950,7 +956,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     };
 
     const bool cache_active =
-        impl_->disk_cache.is_open() && std::getenv("XLT_DUMP_IR") == nullptr &&
+        impl_->disk_cache != nullptr && impl_->disk_cache->is_open() &&
+        std::getenv("XLT_DUMP_IR") == nullptr &&
         std::getenv("XLT_VERIFY_IR") == nullptr &&
         opts.stop_split_pc == ~static_cast<uint64_t>(0) &&
         opts.regs_split_lo == ~static_cast<uint64_t>(0) &&
@@ -979,15 +986,17 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         bool disk_hit = false;
         if (req_tier == 0 && opt_env == nullptr) {
             Sha256Digest hot_key = make_cache_key(page_digest, 2u);
-            if (impl_->disk_cache.lookup(hot_key, &hit_res)) {
+            if (impl_->disk_cache->lookup(hot_key, &hit_res)) {
                 hit_key = hot_key;
                 disk_hit = true;
             }
         }
-        if (!disk_hit && impl_->disk_cache.lookup(req_key, &hit_res)) {
+        if (!disk_hit && impl_->disk_cache->lookup(req_key, &hit_res)) {
             hit_key = req_key;
             disk_hit = true;
         }
+        if (disk_hit)
+            impl_->local_disk_hits++;
         if (disk_hit && hit_res.extra_page_count > 0) {
             Sha256Digest cur_extra{};
             if (!hash_extra_pages(hit_res.extra_pages, hit_res.extra_page_count, &cur_extra) ||
@@ -1163,10 +1172,11 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         Sha256Digest extra_digest{};
         if (hash_extra_pages(extra_pages.data(), extra_pages.size(), &extra_digest)) {
             const uint64_t icount = instruction_count != nullptr ? *instruction_count : 0ULL;
-            impl_->disk_cache.put(
+            impl_->disk_cache->put(
                 req_key, icount, static_cast<uint32_t>(region_splits), req_tier, extra_pages,
                 extra_digest, reinterpret_cast<const uint8_t *>((*obj)->getBufferStart()),
                 (*obj)->getBufferSize());
+            impl_->local_disk_writes++;
         }
     }
 
@@ -1227,19 +1237,20 @@ void Jit::invalidate_page_digests()
 void Jit::flush_disk_cache()
 {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->disk_cache.flush();
+    if (impl_->disk_cache != nullptr)
+        impl_->disk_cache->flush();
 }
 
 uint64_t Jit::disk_cache_hits() const
 {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    return impl_->disk_cache.hits();
+    return impl_->local_disk_hits;
 }
 
 uint64_t Jit::disk_cache_writes() const
 {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    return impl_->disk_cache.writes();
+    return impl_->local_disk_writes;
 }
 
 uint64_t Jit::live_modules() const

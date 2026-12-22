@@ -500,6 +500,23 @@ void test_bloom_non_saturation_and_self_tlbi_chain_preservation()
     CHECK(c0.p2->mmu_slow_read(kTestVa, 8, 0x1000, &v));
     CHECK(v == 0xcafebabe22222222ULL);
 
+    /* 4. Exclusive monitor 128-byte granule bitmask (xlt_excl_line_mask): arming a monitor
+     * on granule g sets ONLY bit g; unrelated granules stay 0, and disarming clears it back. */
+    CHECK(__atomic_load_n(&xlt_excl_line_mask, __ATOMIC_ACQUIRE) == 0ULL);
+    c0.p2->excl().reserve(kPageAPa + 0x180ULL, 8); /* (0x180 >> 7) & 31 == 3 */
+    const uint64_t mask1 = __atomic_load_n(&xlt_excl_line_mask, __ATOMIC_ACQUIRE);
+    CHECK(mask1 == (1ULL << 3));
+    /* Non-matching granule store must NOT clear c0's monitor. */
+    xlt_excl_invalidate(kPageAPa + 0x200ULL, 8);
+    CHECK(c0.p2->excl().valid());
+    /* Same granule offset (0x180) on a DIFFERENT PA must ALSO not clear c0's monitor. */
+    xlt_excl_invalidate(kPageBPa + 0x180ULL, 8);
+    CHECK(c0.p2->excl().valid());
+    /* Exact matching physical granule MUST clear c0's monitor and reset mask to 0. */
+    xlt_excl_invalidate(kPageAPa + 0x188ULL, 8);
+    CHECK(!c0.p2->excl().valid());
+    CHECK(__atomic_load_n(&xlt_excl_line_mask, __ATOMIC_ACQUIRE) == 0ULL);
+
     p2_set_isolated_engines(false);
 }
 
