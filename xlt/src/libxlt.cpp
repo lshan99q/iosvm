@@ -1529,15 +1529,26 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->mmu_cache = std::make_unique<MmuCache>();
         }
         MmuCache &mc = *impl_->mmu_cache;
+        auto encode_chain_epoch = [](uint64_t gen, uint8_t m) -> uint64_t {
+            const uint64_t v = (gen << 3) | (static_cast<uint64_t>(m) & 7ULL);
+            return v == 0 ? 1ULL : v;
+        };
         if (!mc.started) {
             mc.started = true;
             mc.reclaimed_epoch = impl_->p2->code_epoch();
-            mc.chain_gen = impl_->chain_state->active_epoch_mode;
+            mc.chain_gen++;
+            if (mc.chain_gen == 0)
+                mc.chain_gen = 1;
+            for (auto &g : mc.chain_gen_by_mode)
+                g = mc.chain_gen;
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
             mc.chain_last_p2_epoch = impl_->p2->chain_epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
+            const uint64_t init_ep = encode_chain_epoch(
+                mc.chain_gen_by_mode[mc.chain_last_mode & 7u], mc.chain_last_mode);
+            __atomic_store_n(&impl_->chain_state->active_epoch_mode, init_ep, __ATOMIC_RELEASE);
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
             mc.tier0_hits.clear();
@@ -1549,11 +1560,19 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 slot.key = BlockKey{};
             }
             mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.chain_gen++;
+            if (mc.chain_gen == 0)
+                mc.chain_gen = 1;
+            for (auto &g : mc.chain_gen_by_mode)
+                g = mc.chain_gen;
             mc.chain_last_cepoch = mc.reclaimed_epoch;
             mc.chain_last_tlb_epoch = impl_->soft_tlb->tlb_epoch;
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
             mc.chain_last_p2_epoch = impl_->p2->chain_epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
+            const uint64_t init_ep = encode_chain_epoch(
+                mc.chain_gen_by_mode[mc.chain_last_mode & 7u], mc.chain_last_mode);
+            __atomic_store_n(&impl_->chain_state->active_epoch_mode, init_ep, __ATOMIC_RELEASE);
             mc.fault_streak = 0;
         }
         auto &l1 = mc.l1;
@@ -1908,21 +1927,28 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                  * cache instead of loading an object built from the old contents. */
                 impl_->jit->invalidate_page_digests();
             }
-            if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
+            const bool real_chain_inval =
+                had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
                 tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
-                mode != chain_last_mode || cur_active_ep == 0) {
+                cur_active_ep == 0;
+            const bool mode_changed = mode != chain_last_mode;
+            uint64_t active_chain_ep = cur_active_ep;
+            if (real_chain_inval) {
                 if (had_page_invalidation)
                     impl_->chain_bump_page++;
                 if (cepoch != chain_last_cepoch)
                     impl_->chain_bump_cep++;
                 if (tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch)
                     impl_->chain_bump_tlbep++;
-                if (mode != chain_last_mode)
+                if (mode_changed)
                     impl_->chain_bump_mode++;
                 chain_gen++;
                 if (chain_gen == 0)
                     chain_gen = 1;
-                __atomic_store_n(&impl_->chain_state->active_epoch_mode, chain_gen,
+                for (auto &g : mc.chain_gen_by_mode)
+                    g = chain_gen;
+                active_chain_ep = encode_chain_epoch(mc.chain_gen_by_mode[mode & 7u], mode);
+                __atomic_store_n(&impl_->chain_state->active_epoch_mode, active_chain_ep,
                                  __ATOMIC_RELEASE);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (__atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE) != code_gen) {
@@ -1935,6 +1961,21 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 chain_last_tlb_epoch = tlb_ep;
                 chain_last_code_gen = code_gen;
                 chain_last_p2_epoch = p2_ep;
+                chain_last_mode = mode;
+                patch_edge = nullptr;
+            } else if (mode_changed) {
+                /* Switching EL0/EL1/GL1 only selects that mode's epoch tag without bumping
+                 * chain_gen, keeping every mode's JitDirectEdge hot across syscalls/IRQs. */
+                impl_->chain_bump_mode++;
+                active_chain_ep = encode_chain_epoch(mc.chain_gen_by_mode[mode & 7u], mode);
+                __atomic_store_n(&impl_->chain_state->active_epoch_mode, active_chain_ep,
+                                 __ATOMIC_RELEASE);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (__atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE) != code_gen) {
+                    __atomic_store_n(&impl_->chain_state->active_epoch_mode, 0ULL,
+                                     __ATOMIC_RELEASE);
+                    continue;
+                }
                 chain_last_mode = mode;
                 patch_edge = nullptr;
             }
@@ -1986,10 +2027,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         impl_->cache_stats.tier_promotions++;
                         impl_->cache_stats.live_modules = impl_->jit->live_modules();
                         if (chain_enabled) {
-                            if (++mc.chain_gen_by_mode[mode] == 0)
-                                mc.chain_gen_by_mode[mode] = 1;
-                            chain_gen = mc.chain_gen_by_mode[mode];
-                            impl_->chain_state->active_epoch_mode = chain_gen;
+                            if (++chain_gen == 0)
+                                chain_gen = 1;
+                            mc.chain_gen_by_mode[mode & 7u] = chain_gen;
+                            active_chain_ep = encode_chain_epoch(chain_gen, mode);
+                            __atomic_store_n(&impl_->chain_state->active_epoch_mode,
+                                             active_chain_ep, __ATOMIC_RELEASE);
                         }
                     }
                 }
@@ -2020,10 +2063,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             impl_->cache_stats.tier_promotions++;
                             impl_->cache_stats.live_modules = impl_->jit->live_modules();
                             if (chain_enabled) {
-                                if (++mc.chain_gen_by_mode[mode] == 0)
-                                    mc.chain_gen_by_mode[mode] = 1;
-                                chain_gen = mc.chain_gen_by_mode[mode];
-                                impl_->chain_state->active_epoch_mode = chain_gen;
+                                if (++chain_gen == 0)
+                                    chain_gen = 1;
+                                mc.chain_gen_by_mode[mode & 7u] = chain_gen;
+                                active_chain_ep = encode_chain_epoch(chain_gen, mode);
+                                __atomic_store_n(&impl_->chain_state->active_epoch_mode,
+                                                 active_chain_ep, __ATOMIC_RELEASE);
                             }
                         }
                     }
@@ -2142,9 +2187,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             if (chain_enabled) {
                 JitChainEntry &ce = impl_->chain_state->slots[slot_idx];
-                if (ce.key_va != pc || ce.key_epoch != chain_gen || ce.fn != fn) {
+                if (ce.key_va != pc || ce.key_epoch != active_chain_ep || ce.fn != fn) {
                     ce.key_va = pc;
-                    ce.key_epoch = chain_gen;
+                    ce.key_epoch = active_chain_ep;
                     ce.fn = fn;
                     ce.insns = insns;
                 }
@@ -2152,7 +2197,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     if (patch_edge->expected_va == pc) {
                         patch_edge->fn = fn;
                         patch_edge->insns = insns;
-                        patch_edge->key_epoch = chain_gen;
+                        patch_edge->key_epoch = active_chain_ep;
                     }
                     patch_edge = nullptr;
                 }
