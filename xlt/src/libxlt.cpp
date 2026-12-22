@@ -654,11 +654,49 @@ uint64_t code_page_fingerprint(const P2Engine *p2, uint64_t pa)
     }
     return h == 0 ? 1 : h;
 }
+
+/* Full 4 KiB code-page content hash used for lazy IC IALLU verification: allows unchanged
+ * ORC JIT blocks to stay resident across IC IALLU/IC IALLUIS instead of reclaiming and
+ * re-loading 500 MB of slabs from DiskCodeCache. Returns 0 when the page is not host-backed
+ * RAM (non-RAM pages are conservatively evicted on IC IALLU). */
+uint64_t code_full_page_hash(const P2Engine *p2, uint64_t pa_page)
+{
+    if (p2 == nullptr)
+        return 0;
+    const uint8_t *code = nullptr;
+    if (!p2->ram_window_ptr(pa_page & ~0xfffULL, 4096u, &code) || code == nullptr)
+        return 0;
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h2 = 0x94d049bb133111ebULL;
+    uint64_t h3 = 0x2545f4914f6cdd1dULL;
+    for (unsigned i = 0; i < 4096u; i += 32u) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, code + i + 0, 8);
+        std::memcpy(&w1, code + i + 8, 8);
+        std::memcpy(&w2, code + i + 16, 8);
+        std::memcpy(&w3, code + i + 24, 8);
+        h0 = (h0 ^ w0) * 0x100000001b3ULL;
+        h1 = (h1 ^ w1) * 0x100000001b3ULL;
+        h2 = (h2 ^ w2) * 0x100000001b3ULL;
+        h3 = (h3 ^ w3) * 0x100000001b3ULL;
+    }
+    uint64_t h = h0 ^ (h1 * 0x9e3779b97f4a7c15ULL) ^ (h2 >> 17) ^ (h3 << 13);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    return h == 0 ? 1ULL : h;
+}
 struct CachedBlock {
     BlockFn fn = nullptr;
     uint64_t insns = 0;
     uint32_t exec_count = 0;
     uint8_t tier = 0;
+    uint8_t extra_pa_count = 0;
+    uint64_t verified_ic_gen = 0;
+    uint64_t pa_page_hash = 0;
+    uint64_t extra_pa[4] = {};
+    uint64_t extra_hash[4] = {};
 };
 struct L1Slot {
     BlockKey key{};
@@ -671,11 +709,15 @@ struct L1Slot {
 struct MmuCache {
     std::vector<L1Slot> l1;
     std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
+    std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_va_page;
+    std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_pa_page;
+    std::unordered_map<uint64_t, uint64_t> verified_page_hashes;
     std::unordered_map<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
     std::unordered_set<uint64_t> seen_vas;
     std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
     uint64_t orphan_evictions = 0;
     uint64_t reclaimed_epoch = 0;
+    uint64_t last_ic_verify_gen = 0;
     uint64_t chain_gen = 1;
     /* One chain epoch per MMU mode: a mode switch (EL0/EL1 translation on/off) only selects a
      * different set of blocks, it does not invalidate the edges compiled for the other mode.
@@ -1536,6 +1578,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         if (!mc.started) {
             mc.started = true;
             mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.last_ic_verify_gen = impl_->p2->ic_verify_gen();
             mc.chain_gen++;
             if (mc.chain_gen == 0)
                 mc.chain_gen = 1;
@@ -1555,11 +1598,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.seen_vas.clear();
             mc.invalid_pages.clear();
             mc.l2.clear();
+            mc.l2_by_va_page.clear();
+            mc.l2_by_pa_page.clear();
+            mc.verified_page_hashes.clear();
             for (auto &slot : mc.l1) {
                 slot.fn = nullptr;
                 slot.key = BlockKey{};
             }
             mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.last_ic_verify_gen = impl_->p2->ic_verify_gen();
             mc.chain_gen++;
             if (mc.chain_gen == 0)
                 mc.chain_gen = 1;
@@ -1577,11 +1624,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }
         auto &l1 = mc.l1;
         auto &l2 = mc.l2;
+        auto &l2_by_va_page = mc.l2_by_va_page;
+        auto &l2_by_pa_page = mc.l2_by_pa_page;
+        auto &verified_page_hashes = mc.verified_page_hashes;
         auto &tier0_hits = mc.tier0_hits;
         auto &seen_vas = mc.seen_vas;
         auto &invalid_pages = mc.invalid_pages;
         auto &orphan_evictions = mc.orphan_evictions;
         auto &reclaimed_epoch = mc.reclaimed_epoch;
+        auto &last_ic_verify_gen = mc.last_ic_verify_gen;
         auto &chain_gen = mc.chain_gen;
         auto &chain_last_cepoch = mc.chain_last_cepoch;
         auto &chain_last_tlb_epoch = mc.chain_last_tlb_epoch;
@@ -1636,17 +1687,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         auto reclaim_stale_epochs = [&](uint64_t cur_epoch) {
             if (cur_epoch <= reclaimed_epoch)
                 return;
-            for (auto it = l2.begin(); it != l2.end();) {
-                if (it->first.code_epoch < cur_epoch) {
-                    it = l2.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            l2.clear();
+            l2_by_va_page.clear();
+            l2_by_pa_page.clear();
+            verified_page_hashes.clear();
             for (auto &slot : l1) {
-                if (slot.fn != nullptr && slot.key.code_epoch < cur_epoch) {
-                    slot.fn = nullptr;
-                }
+                slot.fn = nullptr;
             }
             tier0_hits.clear();
             impl_->jit->reclaim_before(cur_epoch);
@@ -1655,6 +1701,62 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->cache_stats.live_modules = impl_->jit->live_modules();
             reclaimed_epoch = cur_epoch;
         };
+
+        auto full_page_hash_cached = [&](uint64_t pa_pg) -> uint64_t {
+            pa_pg &= ~0xfffULL;
+            auto it = verified_page_hashes.find(pa_pg);
+            if (it != verified_page_hashes.end())
+                return it->second;
+            const uint64_t h = code_full_page_hash(impl_->p2, pa_pg);
+            verified_page_hashes.emplace(pa_pg, h);
+            return h;
+        };
+
+        auto verify_cached_block = [&](const CachedBlock &cb, uint64_t pa_pg) -> bool {
+            if (cb.extra_pa_count == 0xffu || cb.pa_page_hash == 0)
+                return false;
+            if (full_page_hash_cached(pa_pg) != cb.pa_page_hash)
+                return false;
+            for (uint8_t i = 0; i < cb.extra_pa_count; ++i) {
+                if (cb.extra_hash[i] == 0 ||
+                    full_page_hash_cached(cb.extra_pa[i]) != cb.extra_hash[i])
+                    return false;
+            }
+            return true;
+        };
+
+        auto index_l2_entry = [&](const BlockKey &k, const CachedBlock &cb) {
+            l2_by_va_page[k.va & ~0xfffULL].push_back(k);
+            l2_by_pa_page[k.pa & ~0xfffULL].push_back(k);
+            if (cb.extra_pa_count <= 4u) {
+                for (uint8_t i = 0; i < cb.extra_pa_count; ++i)
+                    l2_by_pa_page[cb.extra_pa[i] & ~0xfffULL].push_back(k);
+            }
+        };
+
+        auto evict_l2_keys = [&](std::vector<BlockKey> &keys) {
+            for (const BlockKey &k : keys) {
+                auto it = l2.find(k);
+                if (it != l2.end()) {
+                    l2.erase(it);
+                    orphan_evictions++;
+                }
+                const uint32_t sidx =
+                    static_cast<uint32_t>(((k.va >> 2) ^ (k.va >> 16)) & 0x3fffu);
+                if (l1[sidx].fn != nullptr && l1[sidx].key == k)
+                    l1[sidx].fn = nullptr;
+            }
+        };
+
+        const uint64_t orphan_reclaim_limit = []() -> uint64_t {
+            const char *v = std::getenv("XLT_ORPHAN_RECLAIM_LIMIT");
+            if (v != nullptr && v[0] != '\0') {
+                const unsigned long long n = std::strtoull(v, nullptr, 0);
+                if (n >= 1ULL)
+                    return static_cast<uint64_t>(n);
+            }
+            return 65536ULL;
+        }();
 
         bool diag_halted = false;
         /* WFE back-off: consecutive yields before a short sleep (env override for tuning). */
@@ -1852,6 +1954,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             cur_code_fp = code_page_fingerprint(impl_->p2, pa);
 
             bool had_page_invalidation = false;
+            impl_->p2->sync_remote_invalidations();
             if (impl_->p2->has_pending_invalid_pages()) {
                 had_page_invalidation = true;
                 invalid_pages.clear();
@@ -1860,34 +1963,37 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 for (const auto &pg : invalid_pages) {
                     const uint64_t inv_va = pg.first;
                     const uint64_t inv_pa = pg.second;
-                    for (auto it = l2.begin(); it != l2.end();) {
-                        const bool match =
-                            (inv_va != kNoInvalidPage && (it->first.va & ~0xfffULL) == inv_va) ||
-                            (inv_pa != kNoInvalidPage && (it->first.pa & ~0xfffULL) == inv_pa);
-                        if (match) {
-                            it = l2.erase(it);
-                            orphan_evictions++;
-                        } else {
-                            ++it;
+                    if (inv_va != kNoInvalidPage) {
+                        auto vit = l2_by_va_page.find(inv_va);
+                        if (vit != l2_by_va_page.end()) {
+                            evict_l2_keys(vit->second);
+                            l2_by_va_page.erase(vit);
                         }
                     }
-                    for (auto &slot : l1) {
-                        if (slot.fn != nullptr) {
-                            const bool match =
-                                (inv_va != kNoInvalidPage && (slot.key.va & ~0xfffULL) == inv_va) ||
-                                (inv_pa != kNoInvalidPage && (slot.key.pa & ~0xfffULL) == inv_pa);
-                            if (match) {
-                                slot.fn = nullptr;
-                            }
+                    if (inv_pa != kNoInvalidPage) {
+                        verified_page_hashes.erase(inv_pa);
+                        auto pit = l2_by_pa_page.find(inv_pa);
+                        if (pit != l2_by_pa_page.end()) {
+                            evict_l2_keys(pit->second);
+                            l2_by_pa_page.erase(pit);
                         }
                     }
                 }
-                if (orphan_evictions >= 4096) {
+                if (orphan_evictions >= orphan_reclaim_limit) {
                     impl_->p2->bump_code_epoch();
                     orphan_evictions = 0;
                 }
             }
-            impl_->p2->sync_remote_invalidations();
+            const uint64_t cur_ic_gen = impl_->p2->ic_verify_gen();
+            bool had_ic_verify_bump = false;
+            if (cur_ic_gen != last_ic_verify_gen) {
+                had_ic_verify_bump = true;
+                last_ic_verify_gen = cur_ic_gen;
+                verified_page_hashes.clear();
+                for (auto &slot : l1)
+                    slot.fn = nullptr;
+                patch_edge = nullptr;
+            }
             const uint64_t cepoch = impl_->p2->code_epoch();
             if (cepoch > reclaimed_epoch)
                 patch_edge = nullptr;
@@ -1921,15 +2027,16 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const uint64_t p2_ep = impl_->p2->chain_epoch();
             const uint64_t cur_active_ep =
                 __atomic_load_n(&impl_->chain_state->active_epoch_mode, __ATOMIC_ACQUIRE);
-            if (had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed) {
+            if (had_page_invalidation || had_ic_verify_bump || cepoch != chain_last_cepoch ||
+                code_gen_changed) {
                 /* A TLBI/IC may have changed guest code bytes in place; drop the per-page
                  * SHA-256 digests so the next compile re-hashes and re-keys the persistent
                  * cache instead of loading an object built from the old contents. */
                 impl_->jit->invalidate_page_digests();
             }
             const bool real_chain_inval =
-                had_page_invalidation || cepoch != chain_last_cepoch || code_gen_changed ||
-                tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
+                had_page_invalidation || had_ic_verify_bump || cepoch != chain_last_cepoch ||
+                code_gen_changed || tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
                 cur_active_ep == 0;
             const bool mode_changed = mode != chain_last_mode;
             uint64_t active_chain_ep = cur_active_ep;
@@ -2040,6 +2147,21 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 insns = slot.insns;
             } else {
                 auto it = l2.find(key);
+                if (it != l2.end() && it->second.verified_ic_gen != cur_ic_gen) {
+                    if (verify_cached_block(it->second, pa & ~0xfffULL)) {
+                        it->second.verified_ic_gen = cur_ic_gen;
+                    } else {
+                        l2.erase(it);
+                        orphan_evictions++;
+                        it = l2.end();
+                        if (orphan_evictions >= orphan_reclaim_limit) {
+                            impl_->p2->bump_code_epoch();
+                            orphan_evictions = 0;
+                            patch_edge = nullptr;
+                            continue;
+                        }
+                    }
+                }
                 if (it != l2.end()) {
                     dbg_level = "l2hit";
                     impl_->cache_stats.l2_hits++;
@@ -2146,9 +2268,48 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     const uint8_t init_tier = tiered ? 0 : 2;
                     uint8_t actual_tier = init_tier;
+                    uint64_t extra_pa_pages[4] = {};
+                    uint8_t extra_pa_count = 0;
+                    const uint64_t pa_pg = pa & ~0xfffULL;
+                    /* Sweep any stale-content entries on this same PA page (e.g. prologue SMC
+                     * where cur_code_fp changed so l2.find(key) missed the old entry). */
+                    auto pit = l2_by_pa_page.find(pa_pg);
+                    if (pit != l2_by_pa_page.end()) {
+                        const uint64_t cur_pg_hash = full_page_hash_cached(pa_pg);
+                        auto &vec = pit->second;
+                        size_t write_idx = 0;
+                        for (size_t i = 0; i < vec.size(); ++i) {
+                            auto lit = l2.find(vec[i]);
+                            if (lit == l2.end())
+                                continue;
+                            if (lit->second.verified_ic_gen != cur_ic_gen &&
+                                !verify_cached_block(lit->second, lit->first.pa & ~0xfffULL)) {
+                                l2.erase(lit);
+                                orphan_evictions++;
+                                continue;
+                            }
+                            if (cur_pg_hash != 0 && (lit->first.pa & ~0xfffULL) == pa_pg &&
+                                lit->second.pa_page_hash != 0 &&
+                                lit->second.pa_page_hash != cur_pg_hash) {
+                                l2.erase(lit);
+                                orphan_evictions++;
+                                continue;
+                            }
+                            vec[write_idx++] = vec[i];
+                        }
+                        vec.resize(write_idx);
+                        if (orphan_evictions >= orphan_reclaim_limit) {
+                            impl_->p2->bump_code_epoch();
+                            orphan_evictions = 0;
+                            patch_edge = nullptr;
+                            continue;
+                        }
+                    }
                     const Impl::RamMap map = impl_->ram_map_for(pc);
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;
+                    opts.out_extra_pages = extra_pa_pages;
+                    opts.out_extra_page_count = &extra_pa_count;
                     fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
                                          map.index);
                     impl_->translate_ns_value += impl_->jit->timing().translate_ns;
@@ -2174,7 +2335,22 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         close_stats();
                         return -1;
                     }
-                    l2.emplace(key, CachedBlock{fn, insns, 1u, actual_tier});
+                    CachedBlock cb{};
+                    cb.fn = fn;
+                    cb.insns = insns;
+                    cb.exec_count = 1u;
+                    cb.tier = actual_tier;
+                    cb.extra_pa_count = extra_pa_count;
+                    cb.verified_ic_gen = cur_ic_gen;
+                    cb.pa_page_hash = full_page_hash_cached(pa_pg);
+                    if (extra_pa_count <= 4u) {
+                        for (uint8_t i = 0; i < extra_pa_count; ++i) {
+                            cb.extra_pa[i] = extra_pa_pages[i] & ~0xfffULL;
+                            cb.extra_hash[i] = full_page_hash_cached(cb.extra_pa[i]);
+                        }
+                    }
+                    l2.emplace(key, cb);
+                    index_l2_entry(key, cb);
                     slot.key = key;
                     slot.fn = fn;
                     slot.insns = insns;

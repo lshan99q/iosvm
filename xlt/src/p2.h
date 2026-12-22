@@ -138,6 +138,7 @@ class P2Engine
     bool jit_mmu_enabled() const;
     uint8_t mmu_mode() const;
     uint64_t code_epoch() const;
+    uint64_t ic_verify_gen() const;
     void bump_code_epoch();
     void register_compiled_page(uint64_t va_page, uint64_t pa_page);
     bool ic_ivau(uint64_t va);
@@ -159,6 +160,7 @@ class P2Engine
     void request_remote_tlbi_asid(uint64_t asid);
     void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void request_remote_ic();
+    void request_remote_ic_va(uint64_t va_page, uint64_t pa_page);
     bool remote_bloom_test(uint64_t page) const;
     bool remote_pa_bloom_test(uint64_t page) const;
 

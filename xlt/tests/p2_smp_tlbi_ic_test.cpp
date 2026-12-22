@@ -251,6 +251,7 @@ void test_isolated_ic_broadcast()
     /* Register a compiled page on vCPU 1 (private local_ic, NOT shared with vCPU 0!). */
     c1.p2->register_compiled_page(kTestVa, kPageAPa);
     const uint64_t c1_ce_before = c1.p2->code_epoch();
+    const uint64_t c1_ig_before = c1.p2->ic_verify_gen();
     const uint64_t c1_cg_before = __atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
     __atomic_store_n(&c1.chain_state.active_epoch_mode, 55ULL, __ATOMIC_RELEASE);
 
@@ -260,25 +261,34 @@ void test_isolated_ic_broadcast()
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == c1_cg_before);
     CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 55ULL);
 
-    /* IC IVAU on kTestVa from vCPU 0 MUST invalidate vCPU 1. */
+    /* IC IVAU on kTestVa from vCPU 0 MUST deliver a per-page invalidation to vCPU 1
+     * without bumping code_epoch or ic_verify_gen (no full ORC JIT reclaim). */
     (void)p2_ic_ivau(kTestVa);
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > c1_cg_before);
     CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
     c0.p2->clear_current();
 
     c1.p2->sync_remote_invalidations();
-    CHECK(c1.p2->code_epoch() == c1_ce_before + 1);
+    CHECK(c1.p2->code_epoch() == c1_ce_before);
+    CHECK(c1.p2->ic_verify_gen() == c1_ig_before);
+    CHECK(c1.p2->has_pending_invalid_pages());
+    std::vector<std::pair<uint64_t, uint64_t>> inv;
+    c1.p2->take_pending_invalid_pages(&inv);
+    CHECK(inv.size() == 1 && inv[0].first == (kTestVa & ~0xfffULL));
 
-    /* IC IALLUIS from vCPU 0 MUST invalidate vCPU 1 even after re-registering another page. */
+    /* IC IALLUIS from vCPU 0 MUST bump ic_verify_gen on vCPU 1 (for lazy full-page
+     * verification) without bumping code_epoch (preserving unchanged ORC JIT blocks). */
     c1.p2->register_compiled_page(kTestVa + 0x4000, kPageBPa);
     const uint64_t c1_ce2 = c1.p2->code_epoch();
+    const uint64_t c1_ig2 = c1.p2->ic_verify_gen();
     __atomic_store_n(&c1.chain_state.active_epoch_mode, 77ULL, __ATOMIC_RELEASE);
     c0.p2->make_current();
     p2_ic_invalidate();
     c0.p2->clear_current();
     CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
     c1.p2->sync_remote_invalidations();
-    CHECK(c1.p2->code_epoch() == c1_ce2 + 1);
+    CHECK(c1.p2->ic_verify_gen() == c1_ig2 + 1);
+    CHECK(c1.p2->code_epoch() == c1_ce2);
 
     p2_set_isolated_engines(false);
 }

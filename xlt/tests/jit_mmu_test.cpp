@@ -757,6 +757,7 @@ void test_epoch_and_resource_tracker_reclaim()
 {
     setenv("XLT_JIT_MMU", "1", 1);
     setenv("XLT_JIT_THRESHOLD", "1", 1);
+    setenv("XLT_ORPHAN_RECLAIM_LIMIT", "1", 1);
     unsetenv("XLT_P2_FORCE");
 
     GuestFixture f;
@@ -780,7 +781,7 @@ void test_epoch_and_resource_tracker_reclaim()
     c.push_back(0xaa0f01afu);                         /* orr x15, x13, x15 */
     c.push_back(enc_str_uoff32_reg(15, 10, 0));       /* str w15, [x10] */
     c.push_back(kInsnDsbSy);
-    c.push_back(kInsnIcIallu);                        /* code_epoch++ + ResourceTracker reclaim */
+    c.push_back(kInsnIcIallu);                        /* ic_verify_gen++ + orphan reclaim */
     c.push_back(kInsnDsbSy);
     c.push_back(kInsnIsb);
     c.push_back(enc_blr(10));                         /* call patched smc_va -> x0 = round */
@@ -798,14 +799,87 @@ void test_epoch_and_resource_tracker_reclaim()
     CodeCacheStats cs{};
     std::string err;
     const int rc = f.run(&regs, &stats, &err, &cs);
+    unsetenv("XLT_ORPHAN_RECLAIM_LIMIT");
     CHECK(rc == 0);
     if (rc != 0)
         std::fprintf(stderr, "test_smc_reclaim err: %s\n", err.c_str());
     CHECK(regs.x[12] == 78ULL);                       /* 1+2+...+12 */
-    CHECK(cs.epoch_flushes >= 12);
-    CHECK(cs.modules_reclaimed >= 12);
+    CHECK(cs.epoch_flushes >= 11);
+    CHECK(cs.modules_reclaimed >= 11);
     CHECK(cs.live_modules <= 16);
     CHECK(cs.recompiles >= 11);
+}
+
+void test_ic_iallu_preserves_unchanged_and_catches_midpage_smc()
+{
+    setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+    unsetenv("XLT_ORPHAN_RECLAIM_LIMIT");
+    unsetenv("XLT_P2_FORCE");
+
+    GuestFixture f;
+    /* Unchanged callee at 0x40061000: returns 7. Must survive 16 IC IALLUs with 0 epoch flushes. */
+    const uint64_t stable_va = GuestFixture::kBase + 0x61000ULL;
+    f.write_code(stable_va, {enc_movz(0, 7, 0), kInsnRet});
+
+    /* Mid-page SMC callee at 0x40062000:
+     *   0x000..0x1fc: 128 NOPs (unchanged 128-byte prologue so code_fp does NOT change!)
+     *   0x200: movz x0, #imm  (patched each round beyond the 128-byte code_fp window!)
+     *   0x204: ret
+     * Proves lazy full-4 KiB page hash detects mid-page SMC even when BlockKey.code_fp matches. */
+    const uint64_t mid_smc_va = GuestFixture::kBase + 0x62000ULL;
+    std::vector<uint32_t> smc_body(128, 0xd503201fu); /* 128 * NOP = 512 bytes (0x200) */
+    smc_body.push_back(enc_movz(0, 0, 0));
+    smc_body.push_back(kInsnRet);
+    f.write_code(mid_smc_va, smc_body);
+
+    std::vector<uint32_t> c;
+    f.emit_enable_mmu(c);
+    emit_mov64(c, 9, stable_va);
+    emit_mov64(c, 10, mid_smc_va);
+    emit_mov64(c, 16, mid_smc_va + 0x200ULL);
+    c.push_back(enc_movz(11, 1, 0));                  /* round = 1 */
+    c.push_back(enc_movz(12, 0, 0));                  /* smc_sum = 0 */
+    c.push_back(enc_movz(17, 0, 0));                  /* stable_sum = 0 */
+    emit_mov64(c, 13, 0xd2800000ULL);                 /* base movz x0, #0 */
+    c.push_back(enc_movz(14, 16, 0));                 /* limit = 16 */
+
+    const size_t loop_idx = c.size();
+    c.push_back(0xd37be96fu);                         /* lsl x15, x11, #5 */
+    c.push_back(0xaa0f01afu);                         /* orr x15, x13, x15 */
+    c.push_back(enc_str_uoff32_reg(15, 16, 0));       /* str w15, [mid_smc_va + 0x200] */
+    c.push_back(kInsnDsbSy);
+    c.push_back(kInsnIcIallu);
+    c.push_back(kInsnDsbSy);
+    c.push_back(kInsnIsb);
+    c.push_back(enc_blr(9));                          /* call stable_va -> 7 */
+    c.push_back(enc_add_reg64(17, 17, 0));            /* stable_sum += 7 */
+    c.push_back(enc_blr(10));                         /* call mid_smc_va -> round */
+    c.push_back(enc_add_reg64(12, 12, 0));            /* smc_sum += round */
+    c.push_back(enc_add_imm(11, 11, 1));              /* round++ */
+    c.push_back(enc_sub_imm_s(14, 14, 1));            /* limit-- */
+    c.push_back(enc_cbnz64(14, static_cast<int32_t>(loop_idx) - static_cast<int32_t>(c.size())));
+
+    c.push_back(enc_movz(0, 0, 0));
+    c.push_back(kInsnHltSemi);
+    f.write_code(GuestFixture::kCodeAddr, c);
+
+    CpuRegs regs{};
+    Stats stats{};
+    CodeCacheStats cs{};
+    std::string err;
+    const int rc = f.run(&regs, &stats, &err, &cs);
+    CHECK(rc == 0);
+    if (rc != 0)
+        std::fprintf(stderr, "test_ic_iallu_preserves err: %s\n", err.c_str());
+    CHECK(regs.x[17] == 16ULL * 7ULL);                /* stable_va returned 7 every round */
+    CHECK(regs.x[12] == 136ULL);                      /* 1+2+...+16 (mid-page SMC caught!) */
+    CHECK(cs.epoch_flushes == 0);                     /* unchanged ORC JIT blocks preserved! */
+    CHECK(cs.modules_reclaimed == 0);
+    /* Only mid_smc_va (+ its tail block past 0x200) recompiled across 16 rounds; stable_va
+     * and the main loop stayed resident in L2 (recompiles <= 32, far below 3*16=48). */
+    CHECK(cs.recompiles >= 15);
+    CHECK(cs.recompiles <= 32);
 }
 
 void test_page_attribute_changes()
@@ -2508,6 +2582,7 @@ int main()
     test_default_on_and_opt_out();
     test_cross_page_splitting();
     test_epoch_and_resource_tracker_reclaim();
+    test_ic_iallu_preserves_unchanged_and_catches_midpage_smc();
     test_page_attribute_changes();
     test_code_cache_microbench();
     test_softtlb_invalidation_and_mmu_off();

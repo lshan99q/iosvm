@@ -268,6 +268,7 @@ static constexpr uint64_t kCompiledBloomMask = (kCompiledBloomWords * 64ULL) - 1
 
 struct P2IcState {
     uint64_t epoch = 1;
+    uint64_t verify_gen = 0;
     uint64_t va_bloom[kCompiledBloomWords] = {};
     uint64_t pa_bloom[kCompiledBloomWords] = {};
     std::unordered_set<uint64_t> va_pages;
@@ -1399,6 +1400,7 @@ struct P2Engine::Impl {
     P2IcState local_ic;
     P2IcState &ic_state = g_isolated_engines ? local_ic : g_ic;
     uint64_t &code_epoch = ic_state.epoch;
+    uint64_t &ic_verify_gen = ic_state.verify_gen;
 
     /* P3.3 compiled-page presence index for selective per-page IC IVAU invalidation.
      * Avoids flushing the entire keyed code cache and ORC JIT modules when firmware
@@ -1463,6 +1465,17 @@ struct P2Engine::Impl {
     uint64_t applied_tlbi_seq = 0;
     std::atomic<uint64_t> remote_ic_seq{0};
     uint64_t applied_ic_seq = 0;
+    struct RemoteIcVaOp {
+        uint64_t va_page = kNoInvalidPage;
+        uint64_t pa_page = kNoInvalidPage;
+    };
+    static constexpr unsigned kRemoteIcVaQueueCap = 64u;
+    std::mutex remote_ic_va_mu;
+    RemoteIcVaOp remote_ic_va_q[kRemoteIcVaQueueCap] = {};
+    unsigned remote_ic_va_count = 0;
+    bool remote_ic_va_overflow = false;
+    std::atomic<uint64_t> remote_ic_va_seq{0};
+    uint64_t applied_ic_va_seq = 0;
     std::atomic<unsigned> cpu_index_atomic{0};
 
     /* Cooperative SMP state. */
@@ -1677,12 +1690,33 @@ struct P2Engine::Impl {
         return hit;
     }
 
+    bool ic_ivau_pages(uint64_t va_page, uint64_t pa_page)
+    {
+        if (compiled_va_pages.empty() && compiled_pa_pages.empty())
+            return false;
+        const bool va_hit = va_page != kNoInvalidPage && va_bloom_test(va_page) &&
+                            compiled_va_pages.find(va_page) != compiled_va_pages.end();
+        const bool pa_hit = pa_page != kNoInvalidPage && pa_bloom_test(pa_page) &&
+                            compiled_pa_pages.find(pa_page) != compiled_pa_pages.end();
+        if (!va_hit && !pa_hit)
+            return false;
+        if (va_hit)
+            compiled_va_pages.erase(va_page);
+        if (pa_hit)
+            compiled_pa_pages.erase(pa_page);
+        pending_invalid_pages.push_back(
+            {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
+        return true;
+    }
+
     bool ic_iallu()
     {
         if (compiled_va_pages.empty() && compiled_pa_pages.empty())
             return false;
-        code_epoch++;
-        clear_compiled_pages();
+        /* Lazy full-page content verification: bump ic_verify_gen (breaks direct chains
+         * and triggers per-page content verification on next L2 hit) without destroying
+         * unchanged ORC JIT modules across all vCPUs. */
+        ic_verify_gen++;
         return true;
     }
 
@@ -3048,6 +3082,26 @@ struct P2Engine::Impl {
             __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
     }
 
+    void request_remote_ic_va(uint64_t va_page, uint64_t pa_page)
+    {
+        {
+            std::lock_guard<std::mutex> lock(remote_ic_va_mu);
+            if (!remote_ic_va_overflow) {
+                if (remote_ic_va_count < kRemoteIcVaQueueCap) {
+                    remote_ic_va_q[remote_ic_va_count++] = RemoteIcVaOp{va_page, pa_page};
+                } else {
+                    remote_ic_va_overflow = true;
+                }
+            }
+        }
+        remote_ic_va_seq.fetch_add(1, std::memory_order_release);
+        if (soft_tlb != nullptr)
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (chain_state != nullptr)
+            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+    }
+
     void drop_p2_tlb_va(uint64_t va_base, uint64_t asid, bool all_asids, unsigned page_shift)
     {
         for (auto &entry : tlb) {
@@ -3187,6 +3241,29 @@ struct P2Engine::Impl {
 
     void drain_remote_ic()
     {
+        if (remote_ic_va_seq.load(std::memory_order_acquire) != applied_ic_va_seq) {
+            RemoteIcVaOp ops[kRemoteIcVaQueueCap];
+            unsigned count = 0;
+            bool overflow = false;
+            uint64_t new_va_seq = applied_ic_va_seq;
+            {
+                std::lock_guard<std::mutex> lock(remote_ic_va_mu);
+                count = remote_ic_va_count;
+                overflow = remote_ic_va_overflow;
+                for (unsigned i = 0; i < count; ++i)
+                    ops[i] = remote_ic_va_q[i];
+                remote_ic_va_count = 0;
+                remote_ic_va_overflow = false;
+                new_va_seq = remote_ic_va_seq.load(std::memory_order_acquire);
+            }
+            applied_ic_va_seq = new_va_seq;
+            if (overflow) {
+                (void)ic_iallu();
+            } else {
+                for (unsigned i = 0; i < count; ++i)
+                    (void)ic_ivau_pages(ops[i].va_page, ops[i].pa_page);
+            }
+        }
         const uint64_t seq = remote_ic_seq.load(std::memory_order_acquire);
         if (seq == applied_ic_seq)
             return;
@@ -3490,7 +3567,7 @@ struct P2Engine::Impl {
                 continue;
             if (peer->remote_bloom_test(va_page) ||
                 (pa_page != kNoInvalidPage && peer->remote_pa_bloom_test(pa_page))) {
-                peer->request_remote_ic();
+                peer->request_remote_ic_va(va_page, pa_page);
             }
         }
     }
@@ -8049,6 +8126,7 @@ struct P2Engine::Impl {
         uint64_t steps = 0;
         const uint64_t start_page = regs->pc & ~0xfffULL;
         const uint64_t start_cepoch = code_epoch;
+        const uint64_t start_ic_gen = ic_verify_gen;
         const uint8_t start_mode = mmu_mode();
         while (regs->halted == 0 && steps < max_steps) {
             const uint64_t pc_before = regs->pc;
@@ -8064,7 +8142,8 @@ struct P2Engine::Impl {
                 break;
             if ((regs->pc & ~0xfffULL) != start_page)
                 break;
-            if (code_epoch != start_cepoch || mmu_mode() != start_mode)
+            if (code_epoch != start_cepoch || ic_verify_gen != start_ic_gen ||
+                mmu_mode() != start_mode)
                 break;
             /* M1.27: the XNU panic path parks the CPU on a two-instruction loop
              * (wfe; udf), so a plain "same PC twice" test never fires.  Count period-2
@@ -9182,6 +9261,11 @@ uint64_t P2Engine::code_epoch() const
     return impl_->code_epoch;
 }
 
+uint64_t P2Engine::ic_verify_gen() const
+{
+    return impl_->ic_verify_gen;
+}
+
 void P2Engine::bump_code_epoch()
 {
     impl_->code_epoch++;
@@ -9283,6 +9367,11 @@ void P2Engine::request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asi
 void P2Engine::request_remote_ic()
 {
     impl_->request_remote_ic();
+}
+
+void P2Engine::request_remote_ic_va(uint64_t va_page, uint64_t pa_page)
+{
+    impl_->request_remote_ic_va(va_page, pa_page);
 }
 
 bool P2Engine::remote_bloom_test(uint64_t page) const

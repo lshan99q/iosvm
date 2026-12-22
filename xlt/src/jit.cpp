@@ -1037,6 +1037,14 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                     *opts.page_splits += hit_res.page_splits;
                 if (opts.out_tier != nullptr)
                     *opts.out_tier = hit_res.opt_tier;
+                if (opts.out_extra_page_count != nullptr) {
+                    const uint8_t n = hit_res.extra_page_count <= 4u ? hit_res.extra_page_count : 0xffu;
+                    *opts.out_extra_page_count = n;
+                    if (opts.out_extra_pages != nullptr && n <= 4u) {
+                        for (uint8_t i = 0; i < n; i++)
+                            opts.out_extra_pages[i] = hit_res.extra_pages[i];
+                    }
+                }
                 uint64_t t2 = nowNs();
                 impl_->timing.translate_ns = 0;
                 impl_->timing.opt_jit_ns = t2 - t0;
@@ -1051,9 +1059,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     if (can_cache) {
         local_opts.sym_name = "xlt_b_" + req_key.hex(12);
         local_opts.page_splits = &region_splits;
-        if (!mmu_on)
-            local_opts.touched_pages = &extra_pages;
     }
+    if (!mmu_on && (can_cache || opts.out_extra_page_count != nullptr))
+        local_opts.touched_pages = &extra_pages;
 
     auto module = translate_region(*impl_->ctx, pc, ram, ram_base, ram_size, instruction_count,
                                    error, local_opts);
@@ -1191,6 +1199,17 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         return nullptr;
     if (opts.out_tier != nullptr)
         *opts.out_tier = req_tier;
+    if (opts.out_extra_page_count != nullptr) {
+        if (extra_pages.size() <= 4u) {
+            *opts.out_extra_page_count = static_cast<uint8_t>(extra_pages.size());
+            if (opts.out_extra_pages != nullptr) {
+                for (size_t i = 0; i < extra_pages.size(); i++)
+                    opts.out_extra_pages[i] = extra_pages[i];
+            }
+        } else {
+            *opts.out_extra_page_count = 0xffu;
+        }
+    }
 
     uint64_t t2 = nowNs();
     impl_->timing.translate_ns = t1 - t0;
