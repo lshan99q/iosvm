@@ -197,7 +197,11 @@ void test_stxr_notifies_peers()
         return;
     }
 
+    /* Arm a peer vCPU's monitor on the same granule so xlt_excl_active > 0 and
+     * the lock-free granule filter must forward STXR/STXP invalidations to peers. */
+    ExclusiveMonitor peer;
     exclusive_monitor().clear();
+    peer.reserve(xlt::kRamBase + 0x200, 8);
     xlt_excl_set_peer_invalidator(count_peer_invalidation);
     g_peer_calls = 0;
 
@@ -206,10 +210,11 @@ void test_stxr_notifies_peers()
     regs.x[3] = 0x3333;
     fn(&regs, regs.sp, regs.x[0], regs.x[1], regs.x[2], regs.x[3]);
     CHECK(regs.x[2] == 0);        // STXR succeeded
-    CHECK(g_peer_calls >= 1);     // and told the other vCPUs
+    CHECK(g_peer_calls >= 1);     // and told the armed peer vCPU
     CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x3333);
 
     exclusive_monitor().clear();
+    peer.reserve(xlt::kRamBase + 0x200, 16);
     g_peer_calls = 0;
     CpuRegs regs2 = {};
     regs2.x[0] = xlt::kRamBase + 0x200;
@@ -217,8 +222,21 @@ void test_stxr_notifies_peers()
     regs2.x[17] = 0x5555;
     fn_pair(&regs2, regs2.sp, regs2.x[0], regs2.x[1], regs2.x[2], regs2.x[3]);
     CHECK(regs2.x[15] == 0);      // STXP succeeded
-    CHECK(g_peer_calls >= 1);     // and notified again
+    CHECK(g_peer_calls >= 1);     // and notified the armed peer again
     CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x4444);
+
+    /* With no peer monitor armed, xlt_excl_active drops to 0 after claim and the
+     * lock-free fast-path skips peer broadcast without breaking STXR. */
+    peer.clear();
+    exclusive_monitor().clear();
+    g_peer_calls = 0;
+    CpuRegs regs3 = {};
+    regs3.x[0] = xlt::kRamBase + 0x200;
+    regs3.x[3] = 0x6666;
+    fn(&regs3, regs3.sp, regs3.x[0], regs3.x[1], regs3.x[2], regs3.x[3]);
+    CHECK(regs3.x[2] == 0);
+    CHECK(g_peer_calls == 0);
+    CHECK(*reinterpret_cast<uint64_t *>(ram + 0x200) == 0x6666);
 
     xlt_excl_set_peer_invalidator(nullptr);
     exclusive_monitor().clear();
