@@ -1850,9 +1850,20 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
     case Opcode::kSev:
     case Opcode::kSevl:
     case Opcode::kYield:
-    case Opcode::kDsb:
-    case Opcode::kDmb:
         return false;
+    case Opcode::kDsb:
+    case Opcode::kDmb: {
+        /* Preserve architectural memory ordering against both LLVM -O2 intra-block
+         * load/store motion and x86-64 StoreLoad reordering.  CRm[1:0]: 1=LD (Acquire,
+         * compiler barrier on x86-64 TSO), 2=ST (Release, compiler barrier), 3/0=full
+         * (SequentiallyConsistent -> mfence / lock or). */
+        const unsigned crm_kind = (insn.raw >> 8) & 0x3u;
+        const AtomicOrdering ord = crm_kind == 1u   ? AtomicOrdering::Acquire
+                                   : crm_kind == 2u ? AtomicOrdering::Release
+                                                    : AtomicOrdering::SequentiallyConsistent;
+        b.CreateFence(ord);
+        return false;
+    }
     case Opcode::kWfe:
     case Opcode::kWfi:
         if (r.jit_mmu) {
@@ -2789,6 +2800,8 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         } else {
             emitExclusiveReserve(r, addr, size);
         }
+        if (insn.opcode == Opcode::kLdaxr)
+            b.CreateFence(AtomicOrdering::Acquire);
         write(0, v);
         return false;
     }
@@ -2800,6 +2813,29 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
         if (!addr || n < 3)
             return false;
+        if (r.mmu_on) {
+            /* Single-copy atomic 64/128-bit pair load + exclusive reservation so concurrent
+             * STLXP/CASP on a peer vCPU can never produce a torn (v0, v1) pair. */
+            clearStlbCache(r);
+            AllocaInst *s0 = ensureSlowVal(r);
+            AllocaInst *s1 = ensureSlowVal2(r);
+            Function *f = declFn(r, "xlt_mmu_ldxp", i32T(r),
+                                 {i64T(r), i64T(r), i32T(r), ptrT(r), ptrT(r)});
+            Value *faulted = b.CreateCall(f, {c64(r, pc), addr, c32(r, size), s0, s1});
+            BasicBlock *faultbb = BasicBlock::Create(r.C, "ldxp.fault", r.F);
+            BasicBlock *okbb = BasicBlock::Create(r.C, "ldxp.ok", r.F);
+            createWeightedBr(r, b.CreateICmpNE(faulted, c32(r, 0)), faultbb, okbb, false);
+            b.SetInsertPoint(faultbb);
+            emitExit(r, c64(r, pc));
+            b.SetInsertPoint(okbb);
+            Value *v0 = b.CreateAlignedLoad(i64T(r), s0, Align(8));
+            Value *v1 = b.CreateAlignedLoad(i64T(r), s1, Align(8));
+            if (insn.opcode == Opcode::kLdaxp)
+                b.CreateFence(AtomicOrdering::Acquire);
+            write(0, v0);
+            write(1, v1);
+            return false;
+        }
         emitAlignFaultCheck(r, addr, size * 2, pc);
         Value *v0 = emitLoad(r, addr, size);
         Value *v1 = emitLoad(r, b.CreateAdd(addr, c64(r, size)), size);
@@ -2807,14 +2843,9 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             v0 = b.CreateZExt(v0, i64T(r));
             v1 = b.CreateZExt(v1, i64T(r));
         }
-        if (r.mmu_on) {
-            clearStlbCache(r);
-            Function *f = declFn(r, "xlt_mmu_excl_reserve_val", r.B.getVoidTy(),
-                                 {i64T(r), i32T(r), i64T(r), i64T(r)});
-            b.CreateCall(f, {addr, c32(r, size * 2), v0, v1});
-        } else {
-            emitExclusiveReserve(r, addr, size * 2);
-        }
+        emitExclusiveReserve(r, addr, size * 2);
+        if (insn.opcode == Opcode::kLdaxp)
+            b.CreateFence(AtomicOrdering::Acquire);
         write(0, v0);
         write(1, v1);
         return false;
@@ -2930,6 +2961,7 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
         if (!addr)
             return false;
         Value *v = emitLoad(r, addr, size);
+        b.CreateFence(AtomicOrdering::Acquire);
         if (size < 8)
             v = b.CreateZExt(v, i64T(r));
         write(0, v);
@@ -2942,7 +2974,11 @@ bool lift(Region &r, const Insn &insn, uint64_t pc)
             size = is_reg(0) && op(0).reg.width == 32 ? 4 : 8;
         if (!addr)
             return false;
+        b.CreateFence(AtomicOrdering::Release);
         emitStore(r, addr, read(0), size);
+        /* ARMv8 STLR followed by LDAR is sequentially consistent; x86-64 TSO needs a
+         * full fence after STLR to prevent StoreLoad reordering with a subsequent LDAR. */
+        b.CreateFence(AtomicOrdering::SequentiallyConsistent);
         return false;
     }
     case Opcode::kClrex:

@@ -284,6 +284,8 @@ class P2Engine
     /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);
     void mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
+    uint32_t mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out,
+                      bool jit_caller);
     uint32_t mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val, bool jit_caller);
     uint32_t mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1,
                       bool jit_caller);
@@ -444,6 +446,7 @@ void p2_mmu_excl_reserve(uint64_t va, uint32_t size);
 void p2_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
 uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+uint32_t p2_mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out);
 uint32_t p2_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val);
 uint32_t p2_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1);
 

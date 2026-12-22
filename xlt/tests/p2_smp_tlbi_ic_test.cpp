@@ -342,6 +342,70 @@ void test_multithreaded_tlbi_ic_stress()
     p2_set_isolated_engines(false);
 }
 
+/* Single-copy atomic 128-bit mmu_ldxp vs concurrent mmu_stxp: every observed (v0, v1)
+ * pair must satisfy v1 == ~v0 (zero torn 128-bit reads under -smp 2). */
+void test_atomic_ldxp_128_no_tear()
+{
+    p2_set_isolated_engines(true);
+    SharedGuest g;
+    Vcpu c0(g, 0, 2);
+    Vcpu c1(g, 1, 2);
+
+    /* Initialize kPageAPa with a coherent 128-bit pair (k, ~k) at 16-byte alignment. */
+    write_u64(g.ram.data(), kPageAPa, 0x1111222233334444ULL);
+    write_u64(g.ram.data(), kPageAPa + 8, ~0x1111222233334444ULL);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> torn{0};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> writes{0};
+
+    std::thread reader([&]() {
+        c1.p2->make_current();
+        while (!stop.load(std::memory_order_acquire)) {
+            uint64_t v0 = 0, v1 = 0;
+            if (c1.p2->mmu_ldxp(0x1000, kTestVa, 8, &v0, &v1, true) != 0u) {
+                torn.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (v1 != ~v0) {
+                torn.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+        c1.p2->clear_current();
+    });
+
+    c0.p2->make_current();
+    for (uint64_t i = 1; i <= 50000; ++i) {
+        const uint64_t next = i * 0x9e3779b97f4a7c15ULL;
+        for (int retry = 0; retry < 16; ++retry) {
+            uint64_t cur0 = 0, cur1 = 0;
+            if (c0.p2->mmu_ldxp(0x2000, kTestVa, 8, &cur0, &cur1, true) != 0u)
+                break;
+            if (cur1 != ~cur0) {
+                torn.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (c0.p2->mmu_stxp(0x2004, kTestVa, 8, next, ~next, true) == 0u) {
+                writes.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    c0.p2->clear_current();
+
+    stop.store(true, std::memory_order_release);
+    reader.join();
+
+    CHECK(torn.load() == 0);
+    CHECK(reads.load() > 0);
+    CHECK(writes.load() > 0);
+
+    p2_set_isolated_engines(false);
+}
+
 } // namespace
 
 int main()
@@ -349,6 +413,7 @@ int main()
     test_isolated_tlbi_is_selective_and_full();
     test_isolated_ic_broadcast();
     test_multithreaded_tlbi_ic_stress();
+    test_atomic_ldxp_128_no_tear();
 
     std::printf("p2_smp_tlbi_ic_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

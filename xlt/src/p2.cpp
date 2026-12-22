@@ -2342,6 +2342,24 @@ struct P2Engine::Impl {
                      (unsigned long long)ttbr1, (unsigned long long)bad_phys_events);
     }
 
+    bool read_phys_u64_atomic(uint64_t addr, uint64_t *out) const
+    {
+        uint8_t *host_bytes = nullptr;
+        if ((addr & 7ULL) == 0 && ram_lookup(addr, 8, &host_bytes)) {
+            *out = __atomic_load_n(reinterpret_cast<const uint64_t *>(host_bytes),
+                                   __ATOMIC_ACQUIRE);
+            return true;
+        }
+        uint8_t raw[8];
+        if (read_phys(addr, 8, raw) != 8)
+            return false;
+        uint64_t v = 0;
+        for (unsigned i = 0; i < 8; i++)
+            v |= static_cast<uint64_t>(raw[i]) << (8 * i);
+        *out = v;
+        return true;
+    }
+
     uint64_t read_phys(uint64_t addr, unsigned size, uint8_t *out) const
     {
         uint64_t gic_value = 0;
@@ -3688,14 +3706,11 @@ struct P2Engine::Impl {
             if (level == first && va_bits < shift + index_bits)
                 walk_index_bits = va_bits > shift ? va_bits - shift : 0;
             const uint64_t index = (tva >> shift) & mask_width(walk_index_bits);
-            uint8_t raw[8];
-            if (read_phys(table + index * 8, 8, raw) != 8) {
+            uint64_t desc = 0;
+            if (!read_phys_u64_atomic(table + index * 8, &desc)) {
                 fault = 0x04 + static_cast<uint32_t>(level);
                 break;
             }
-            uint64_t desc = 0;
-            for (unsigned i = 0; i < 8; i++)
-                desc |= static_cast<uint64_t>(raw[i]) << (8 * i);
 
             if ((desc & 1) == 0) {
                 fault = 0x04 + static_cast<uint32_t>(level);
@@ -7269,6 +7284,84 @@ struct P2Engine::Impl {
         excl.reserve_val(pa, size, val_lo, val_hi);
     }
 
+    /* Single-copy atomic LDXP/LDAXP (returns 0=success, 1=guest fault). */
+    uint32_t mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out,
+                      bool jit_caller)
+    {
+        if (size != 4 && size != 8)
+            return 1u;
+        const uint64_t prev_pc = cur_pc;
+        const bool prev_jit = lse_jit_caller;
+        cur_pc = pc;
+        lse_jit_caller = jit_caller;
+        auto restore = [&]() {
+            cur_pc = prev_pc;
+            lse_jit_caller = prev_jit;
+        };
+
+        const uint32_t total = size * 2;
+        if ((va & (total - 1)) != 0) {
+            if (jit_caller)
+                record_align_fault(pc, va, false);
+            else
+                (void)alignment_fault(va, total, false);
+            restore();
+            return 1u;
+        }
+        uint64_t pa = va;
+        WalkExtra extra;
+        bool has_ram = false;
+        uint8_t *host_bytes = nullptr;
+        bool writable = false;
+        if (access_span_ok(va, total)) {
+            uint32_t fsc = 0;
+            if (!translate(va, false, false, &pa, &fsc, -1, &extra)) {
+                lse_access_fault(va, false, fsc);
+                restore();
+                return 1u;
+            }
+            soft_tlb_fill(va, pa, extra.read_ok, extra.write_ok);
+            if (!phys_ok(pa, total)) {
+                lse_access_fault(va, false, 0x06);
+                restore();
+                return 1u;
+            }
+            if (ram_lookup(pa, total, &host_bytes)) {
+                has_ram = true;
+                writable = extra.write_ok && !ram_readonly(pa, total);
+            }
+        }
+        uint64_t v0 = 0;
+        uint64_t v1 = 0;
+        if (has_ram) {
+            if (size == 4) {
+                const uint64_t v64 = __atomic_load_n(
+                    reinterpret_cast<const uint64_t *>(host_bytes), __ATOMIC_ACQUIRE);
+                v0 = v64 & 0xffffffffull;
+                v1 = v64 >> 32;
+            } else if (writable && (reinterpret_cast<uintptr_t>(host_bytes) & 15u) == 0) {
+                (void)lse_host_cas16(reinterpret_cast<uint64_t *>(host_bytes), &v0, &v1, 0, 0,
+                                     __ATOMIC_SEQ_CST);
+            } else {
+                v0 = __atomic_load_n(reinterpret_cast<const uint64_t *>(host_bytes),
+                                     __ATOMIC_ACQUIRE);
+                v1 = __atomic_load_n(reinterpret_cast<const uint64_t *>(host_bytes + 8),
+                                     __ATOMIC_ACQUIRE);
+            }
+            excl.reserve_val(pa, total, v0, v1);
+        } else {
+            if (!lse_fallback_read(va, size, &v0) || !lse_fallback_read(va + size, size, &v1)) {
+                restore();
+                return 1u;
+            }
+            excl.reserve_val(excl_key(va), total, v0, v1);
+        }
+        *v0_out = v0;
+        *v1_out = v1;
+        restore();
+        return 0u;
+    }
+
     /* Atomic STXR/STLXR (returns 0=success, 1=fail, 2=guest fault).
      * Combines PA-keyed monitor claim with a host atomic CAS against the value read by LDXR,
      * closing both the VA/PA invalidation gap and the claim->store TOCTOU window against
@@ -9205,6 +9298,12 @@ void P2Engine::mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo,
     impl_->mmu_excl_reserve_val(va, size, val_lo, val_hi);
 }
 
+uint32_t P2Engine::mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out,
+                            uint64_t *v1_out, bool jit_caller)
+{
+    return impl_->mmu_ldxp(pc, va, size, v0_out, v1_out, jit_caller);
+}
+
 uint32_t P2Engine::mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val, bool jit_caller)
 {
     return impl_->mmu_stxr(pc, va, size, val, jit_caller);
@@ -9644,6 +9743,13 @@ uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size)
     return xlt_excl_claim_pair(pa, size);
 }
 
+uint32_t p2_mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out)
+{
+    if (g_engine == nullptr)
+        return 1u;
+    return g_engine->mmu_ldxp(pc, va, size, v0_out, v1_out, true);
+}
+
 uint32_t p2_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val)
 {
     if (g_engine == nullptr)
@@ -9697,8 +9803,10 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     case Opcode::kYield:
     case Opcode::kIsb:
+        return true;
     case Opcode::kDsb:
     case Opcode::kDmb:
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         return true;
 
     case Opcode::kB:
@@ -10184,6 +10292,17 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                           insn.opcode == Opcode::kStxp || insn.opcode == Opcode::kStlxp;
         const unsigned align = pair ? size * 2 : size;
         if (load) {
+            if (pair) {
+                uint64_t v0 = 0;
+                uint64_t v1 = 0;
+                if (mmu_ldxp(cur_pc, addr, size, &v0, &v1, false) != 0u) {
+                    *pc_written = true;
+                    return true;
+                }
+                write_reg(op(insn, 0).reg, v0);
+                write_reg(op(insn, 1).reg, v1);
+                return true;
+            }
             if (alignment_fault(addr, align, false)) {
                 *pc_written = true;
                 return true;
@@ -10194,17 +10313,7 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
                 return true;
             }
             write_reg(op(insn, 0).reg, v0);
-            if (pair) {
-                uint64_t v1 = 0;
-                if (!read_data(addr + size, size, &v1)) {
-                    *pc_written = true;
-                    return true;
-                }
-                write_reg(op(insn, 1).reg, v1);
-                excl.reserve_val(excl_key(addr), size * 2, v0, v1);
-            } else {
-                excl.reserve_val(excl_key(addr), size, v0, 0);
-            }
+            excl.reserve_val(excl_key(addr), size, v0, 0);
             return true;
         }
         const uint32_t st = pair ? mmu_stxp(cur_pc, addr, size, read(1), read(2), false)

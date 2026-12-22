@@ -570,6 +570,12 @@ extern "C" uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size)
     return xlt::p2_mmu_excl_claim_pair(va, size);
 }
 
+extern "C" uint32_t xlt_mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out,
+                                 uint64_t *v1_out)
+{
+    return xlt::p2_mmu_ldxp(pc, va, size, v0_out, v1_out);
+}
+
 extern "C" uint32_t xlt_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val)
 {
     return xlt::p2_mmu_stxr(pc, va, size, val);

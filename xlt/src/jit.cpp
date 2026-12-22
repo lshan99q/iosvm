@@ -743,6 +743,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_mmu_excl_reserve_val", &xlt_mmu_excl_reserve_val);
         add_symbol("xlt_mmu_excl_claim", &xlt_mmu_excl_claim);
         add_symbol("xlt_mmu_excl_claim_pair", &xlt_mmu_excl_claim_pair);
+        add_symbol("xlt_mmu_ldxp", &xlt_mmu_ldxp);
         add_symbol("xlt_mmu_stxr", &xlt_mmu_stxr);
         add_symbol("xlt_mmu_stxp", &xlt_mmu_stxp);
         add_symbol("xlt_excl_reserve", &xlt_excl_reserve);
