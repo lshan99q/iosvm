@@ -4992,17 +4992,33 @@ void finalizeRegion(Region &r)
             Align(8));
         createWeightedBr(r, r.B.CreateICmpEQ(key_ep, active_ep), hit_bb, miss_bb, true);
     } else {
+        BasicBlock *probe1_bb = BasicBlock::Create(r.C, "chain.probe1", r.F);
         Value *idx = r.B.CreateAnd(
             r.B.CreateXor(r.B.CreateLShr(phi, c64(r, 2)), r.B.CreateLShr(phi, c64(r, 16))),
-            c64(r, kChainMask));
+            c64(r, kChainBucketMask));
         Value *slots_base = r.B.CreateGEP(i8T(r), cs, c64(r, offsetof(JitChainState, slots)));
-        ent = r.B.CreateGEP(i8T(r), slots_base, r.B.CreateShl(idx, c64(r, 5)));
-        Value *key_va = r.B.CreateAlignedLoad(i64T(r), ent, Align(8));
+        Value *bucket = r.B.CreateGEP(i8T(r), slots_base, r.B.CreateShl(idx, c64(r, 6)));
+        Value *ent0 = bucket;
+        Value *key_va = r.B.CreateAlignedLoad(i64T(r), ent0, Align(8));
         Value *key_ep = r.B.CreateAlignedLoad(
-            i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitChainEntry, key_epoch))),
+            i64T(r), r.B.CreateGEP(i8T(r), ent0, c64(r, offsetof(JitChainEntry, key_epoch))),
             Align(8));
         Value *mismatch = r.B.CreateOr(r.B.CreateXor(key_va, phi), r.B.CreateXor(key_ep, active_ep));
-        createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, miss_bb, true);
+        createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, probe1_bb, true);
+        r.B.SetInsertPoint(probe1_bb);
+        Value *ent1 = r.B.CreateGEP(i8T(r), bucket, c64(r, 32));
+        Value *key_va1 = r.B.CreateAlignedLoad(i64T(r), ent1, Align(8));
+        Value *key_ep1 = r.B.CreateAlignedLoad(
+            i64T(r), r.B.CreateGEP(i8T(r), ent1, c64(r, offsetof(JitChainEntry, key_epoch))),
+            Align(8));
+        Value *mismatch1 =
+            r.B.CreateOr(r.B.CreateXor(key_va1, phi), r.B.CreateXor(key_ep1, active_ep));
+        createWeightedBr(r, r.B.CreateICmpEQ(mismatch1, c64(r, 0)), hit_bb, miss_bb, true);
+        r.B.SetInsertPoint(hit_bb);
+        PHINode *ent_phi = r.B.CreatePHI(ptrT(r), 2, "chain.ent");
+        ent_phi->addIncoming(ent0, probe_bb);
+        ent_phi->addIncoming(ent1, probe1_bb);
+        ent = ent_phi;
     }
 
     r.B.SetInsertPoint(hit_bb);

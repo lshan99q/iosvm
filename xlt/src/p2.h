@@ -73,14 +73,17 @@ struct JitTlbState {
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 
-/* P3.4 direct block-chaining tail-call table.
- * Hot translated blocks probe slots[((next_pc >> 2) ^ (next_pc >> 16)) & kChainMask] and
- * match (key_va == next_pc && key_epoch == active_epoch_mode) before executing a `musttail`
- * indirect jump directly into the target block without returning to the C++ dispatcher.
+/* P3.4 direct block-chaining tail-call table (2-way set associative, same 512 KiB total).
+ * Hot translated blocks probe bucket slots[2*(((next_pc >> 2) ^ (next_pc >> 16)) &
+ * kChainBucketMask)] and match (key_va == next_pc && key_epoch == active_epoch_mode) in either
+ * way before executing a `musttail` indirect jump directly into the target block without
+ * returning to the C++ dispatcher.  Two ways keep both the kernel and user mappings of a hot
+ * PC in the same bucket instead of evicting each other on every mode switch.
  * Any epoch, TLB, IC, or privilege/mode change increments active_epoch_mode for O(1) flush. */
-constexpr uint32_t kChainBits = 14;
-constexpr uint32_t kChainEntries = 1u << kChainBits;
-constexpr uint64_t kChainMask = kChainEntries - 1;
+constexpr uint32_t kChainBucketBits = 13;
+constexpr uint32_t kChainBuckets = 1u << kChainBucketBits;
+constexpr uint64_t kChainBucketMask = kChainBuckets - 1;
+constexpr uint32_t kChainEntries = kChainBuckets * 2u;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
 
 struct alignas(32) JitChainEntry {

@@ -2789,8 +2789,20 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             if (chain_enabled) {
                 const uint32_t chain_idx =
-                    static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & kChainMask);
-                JitChainEntry &ce = impl_->chain_state->slots[chain_idx];
+                    static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & kChainBucketMask);
+                JitChainEntry *ways = &impl_->chain_state->slots[chain_idx * 2u];
+                JitChainEntry *ce_p = nullptr;
+                if (ways[0].key_va == pc && ways[0].key_epoch == active_chain_ep)
+                    ce_p = &ways[0];
+                else if (ways[1].key_va == pc && ways[1].key_epoch == active_chain_ep)
+                    ce_p = &ways[1];
+                else if (ways[0].key_epoch != active_chain_ep)
+                    ce_p = &ways[0];
+                else if (ways[1].key_epoch != active_chain_ep)
+                    ce_p = &ways[1];
+                else
+                    ce_p = &ways[0];
+                JitChainEntry &ce = *ce_p;
                 if (ce.key_va != pc || ce.key_epoch != active_chain_ep || ce.fn != fn) {
                     ce.key_va = pc;
                     ce.key_epoch = active_chain_ep;
