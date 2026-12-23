@@ -78,7 +78,7 @@ static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets
  * match (key_va == next_pc && key_epoch == active_epoch_mode) before executing a `musttail`
  * indirect jump directly into the target block without returning to the C++ dispatcher.
  * Any epoch, TLB, IC, or privilege/mode change increments active_epoch_mode for O(1) flush. */
-constexpr uint32_t kChainBits = 17;
+constexpr uint32_t kChainBits = 14;
 constexpr uint32_t kChainEntries = 1u << kChainBits;
 constexpr uint64_t kChainMask = kChainEntries - 1;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
@@ -170,6 +170,8 @@ class P2Engine
     bool mmu_fetch(uint64_t pc, uint32_t *word);
     uint64_t epoch() const;
     uint64_t chain_epoch() const;
+    /* Address-space generation token (TTBR0/TTBR1 ASID + per-space invalidation gen). */
+    uint64_t chain_space_token(uint64_t va) const;
 
     /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */

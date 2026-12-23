@@ -1471,6 +1471,48 @@ struct P2Engine::Impl {
         chain_ep.fetch_add(1, std::memory_order_release);
     }
 
+    /* Per-ASID and per-half address-space generations folded into the JIT chain epoch
+     * tags by the dispatcher.  TTBR0 context switches, TLBI ASIDE1 and TTBR base changes
+     * only advance the affected generation, so chain entries of untouched spaces (notably
+     * the TTBR1 kernel space) stay valid instead of forcing a global chain flush. */
+    std::unique_ptr<uint16_t[]> asid_space_gen{new uint16_t[65536]()};
+    uint32_t space_low_gen = 1;
+    uint32_t space_high_gen = 1;
+
+    uint64_t chain_space_token(uint64_t va) const
+    {
+        const bool high = ((va >> 55) & 1ULL) != 0;
+        const uint64_t asid = asid_for_va(va) & 0xffffULL;
+        const uint64_t g = static_cast<uint64_t>(high ? space_high_gen : space_low_gen);
+        return (g << 33) | (static_cast<uint64_t>(high) << 32) | (asid << 16) |
+               asid_space_gen[asid];
+    }
+
+    void bump_half_space(bool high_half)
+    {
+        uint32_t &g = high_half ? space_high_gen : space_low_gen;
+        if (++g == 0) {
+            g = 1;
+            bump_chain_epoch();
+        }
+    }
+
+    void bump_asid_space(uint64_t asid)
+    {
+        uint16_t &g = asid_space_gen[asid & 0xffffULL];
+        if (++g == 0) {
+            g = 1;
+            bump_half_space(false);
+            bump_half_space(true);
+        }
+    }
+
+    void bump_all_space()
+    {
+        bump_half_space(false);
+        bump_half_space(true);
+    }
+
     /* Cross-vCPU lock-free coherence mailboxes for isolated multi-threaded engines
      * (TLBI *IS and IC IALLUIS/IC IVAU). */
     enum class RemoteTlbiKind : uint8_t { kFull = 0, kVa = 1, kAsid = 2, kRange = 3 };
@@ -3156,6 +3198,7 @@ struct P2Engine::Impl {
 
     void drop_p2_tlb_asid(uint64_t asid)
     {
+        bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
@@ -3224,6 +3267,7 @@ struct P2Engine::Impl {
         applied_tlbi_seq = new_seq;
         if (overflow) {
             generation++;
+            bump_all_space();
             clear_ttbr0_asid_base();
             if (soft_tlb != nullptr) {
                 const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
@@ -3254,6 +3298,7 @@ struct P2Engine::Impl {
             case RemoteTlbiKind::kFull:
             default:
                 generation++;
+                bump_all_space();
                 clear_ttbr0_asid_base();
                 if (soft_tlb != nullptr) {
                     const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
@@ -3316,7 +3361,10 @@ struct P2Engine::Impl {
      * changes: the other half's translations (kernel text/data) stay cached. */
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
     {
-        bump_chain_epoch();
+        if (all_asids)
+            bump_half_space(high_half);
+        else
+            bump_asid_space(asid);
         if (!high_half) {
             if (all_asids)
                 clear_ttbr0_asid_base();
@@ -3411,14 +3459,13 @@ struct P2Engine::Impl {
         }
         if (code_hit) {
             bump_code_gen();
-            chain_ep.fetch_add(1, std::memory_order_release);
+            bump_chain_epoch();
         }
     }
 
     void invalidate_tlb_asid(uint64_t asid)
     {
-        bump_code_gen();
-        bump_chain_epoch();
+        bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
@@ -3507,12 +3554,12 @@ struct P2Engine::Impl {
             }
             if (code_hit) {
                 bump_code_gen();
-                chain_ep.fetch_add(1, std::memory_order_release);
+                bump_chain_epoch();
             }
             return;
         }
         bump_code_gen();
-        chain_ep.fetch_add(1, std::memory_order_release);
+        bump_chain_epoch();
         if (soft_tlb == nullptr)
             return;
         for (unsigned m = 0; m < 3; m++) {
@@ -6669,14 +6716,13 @@ struct P2Engine::Impl {
                 const uint16_t new_asid = static_cast<uint16_t>((value >> 48) & 0xffffULL);
                 AsidBaseSlot &slot = ttbr0_asid_base[new_asid & kAsidBaseMask];
                 if (slot.valid && slot.asid == new_asid && slot.base == new_base) {
-                    if (changed)
-                        bump_chain_epoch();
+                    /* Same address space: nothing about the translations or code changed. */
                 } else if (!slot.valid) {
                     slot.base = new_base;
                     slot.asid = new_asid;
                     slot.valid = true;
                     if (changed)
-                        bump_chain_epoch();
+                        bump_asid_space(new_asid);
                 } else if (slot.asid == new_asid) {
                     invalidate_tlb_half(false, false, new_asid);
                     slot.base = new_base;
@@ -6691,7 +6737,7 @@ struct P2Engine::Impl {
             } else if (base_changed) {
                 invalidate_tlb_half(false, true, 0);
             } else if (changed) {
-                bump_chain_epoch();
+                bump_half_space(false);
             }
             publish_tlb_epoch();
             return true;
@@ -6703,8 +6749,7 @@ struct P2Engine::Impl {
             ttbr1 = value;
             if (base_changed)
                 invalidate_tlb_half(true, true, 0);
-            else if (changed)
-                bump_chain_epoch();
+            /* An ASID-only change is reflected by chain_space_token() itself. */
             publish_tlb_epoch();
             return true;
         }
@@ -9255,6 +9300,11 @@ uint64_t P2Engine::epoch() const
 uint64_t P2Engine::chain_epoch() const
 {
     return impl_->chain_ep.load(std::memory_order_acquire);
+}
+
+uint64_t P2Engine::chain_space_token(uint64_t va) const
+{
+    return impl_->chain_space_token(va);
 }
 
 bool P2Engine::jit_mmu_enabled() const

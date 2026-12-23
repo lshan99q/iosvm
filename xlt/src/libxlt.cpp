@@ -739,6 +739,8 @@ struct MmuCache {
     uint64_t chain_last_code_gen = 0;
     uint64_t chain_last_p2_epoch = 0;
     uint8_t chain_last_mode = 0;
+    /* Last P2Engine::chain_space_token() published; 0 = republish on next dispatch. */
+    uint64_t chain_last_space = 0;
     unsigned fault_streak = 0;
     bool started = false;
 
@@ -1723,8 +1725,18 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->mmu_cache = std::make_unique<MmuCache>();
         }
         MmuCache &mc = *impl_->mmu_cache;
-        auto encode_chain_epoch = [](uint64_t gen, uint8_t m) -> uint64_t {
-            const uint64_t v = (gen << 3) | (static_cast<uint64_t>(m) & 7ULL);
+        auto encode_chain_epoch = [](uint64_t gen, uint8_t m, uint64_t space) -> uint64_t {
+            /* The space token (per-ASID / TTBR1 generation, see
+             * P2Engine::chain_space_token) is mixed into the tag so a context switch, TLBI
+             * ASIDE1 or TTBR0 base change only invalidates the chains of that address space
+             * while the kernel's TTBR1 chain entries stay valid. */
+            uint64_t v = space ^ (gen * 0x9E3779B97F4A7C15ULL) ^
+                         (static_cast<uint64_t>(m & 7u) * 0xD6E8FEB86659FD93ULL);
+            v ^= v >> 30;
+            v *= 0xBF58476D1CE4E5B9ULL;
+            v ^= v >> 27;
+            v *= 0x94D049BB133111EBULL;
+            v ^= v >> 31;
             return v == 0 ? 1ULL : v;
         };
         if (!mc.started) {
@@ -1741,8 +1753,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
             mc.chain_last_p2_epoch = impl_->p2->chain_epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
+            mc.chain_last_space = 0;
             const uint64_t init_ep = encode_chain_epoch(
-                mc.chain_gen_by_mode[mc.chain_last_mode & 7u], mc.chain_last_mode);
+                mc.chain_gen_by_mode[mc.chain_last_mode & 7u], mc.chain_last_mode, 0);
             __atomic_store_n(&impl_->chain_state->active_epoch_mode, init_ep, __ATOMIC_RELEASE);
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
@@ -1787,8 +1800,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.chain_last_code_gen = impl_->soft_tlb->code_gen;
             mc.chain_last_p2_epoch = impl_->p2->chain_epoch();
             mc.chain_last_mode = impl_->p2->mmu_mode();
+            mc.chain_last_space = 0;
             const uint64_t init_ep = encode_chain_epoch(
-                mc.chain_gen_by_mode[mc.chain_last_mode & 7u], mc.chain_last_mode);
+                mc.chain_gen_by_mode[mc.chain_last_mode & 7u], mc.chain_last_mode, 0);
             __atomic_store_n(&impl_->chain_state->active_epoch_mode, init_ep, __ATOMIC_RELEASE);
             mc.fault_streak = 0;
         }
@@ -1809,6 +1823,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         auto &chain_last_code_gen = mc.chain_last_code_gen;
         auto &chain_last_p2_epoch = mc.chain_last_p2_epoch;
         auto &chain_last_mode = mc.chain_last_mode;
+        auto &chain_last_space = mc.chain_last_space;
         auto &fault_streak = mc.fault_streak;
 
         /* M1.22b: fingerprint of the block's first guest bytes, recomputed per dispatch and
@@ -2087,7 +2102,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 if (++chain_gen == 0)
                     chain_gen = 1;
                 mc.chain_gen_by_mode[key.mmu_mode & 7u] = chain_gen;
-                active_chain_ep = encode_chain_epoch(chain_gen, key.mmu_mode);
+                active_chain_ep = encode_chain_epoch(
+                    chain_gen, key.mmu_mode, impl_->p2->chain_space_token(key.va));
                 __atomic_store_n(&impl_->chain_state->active_epoch_mode, active_chain_ep,
                                  __ATOMIC_RELEASE);
             }
@@ -2413,6 +2429,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
 
             const uint8_t mode = impl_->p2->mmu_mode();
+            const uint64_t space_tok = impl_->p2->chain_space_token(pc);
             const uint64_t tlb_ep =
                 __atomic_load_n(&impl_->soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
             const uint64_t code_gen =
@@ -2428,11 +2445,20 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                  * cache instead of loading an object built from the old contents. */
                 impl_->jit->invalidate_page_digests();
             }
+            if (code_gen_changed) {
+                /* code_gen advances on TLBI/IC that hit compiled code pages; those also
+                 * advance the affected space token (or a global epoch), so the chain tag
+                 * above already retires only the stale entries.  Remember the generation
+                 * we consumed so the digest invalidation is not repeated every dispatch. */
+                chain_last_code_gen = code_gen;
+                patch_edge = nullptr;
+            }
             const bool real_chain_inval =
                 had_page_invalidation || had_ic_verify_bump || cepoch != chain_last_cepoch ||
-                code_gen_changed || tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
+                tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
                 cur_active_ep == 0;
             const bool mode_changed = mode != chain_last_mode;
+            const bool space_changed = space_tok != chain_last_space;
             uint64_t active_chain_ep = cur_active_ep;
             if (real_chain_inval) {
                 if (had_page_invalidation)
@@ -2448,7 +2474,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     chain_gen = 1;
                 for (auto &g : mc.chain_gen_by_mode)
                     g = chain_gen;
-                active_chain_ep = encode_chain_epoch(mc.chain_gen_by_mode[mode & 7u], mode);
+                active_chain_ep =
+                    encode_chain_epoch(mc.chain_gen_by_mode[mode & 7u], mode, space_tok);
                 __atomic_store_n(&impl_->chain_state->active_epoch_mode, active_chain_ep,
                                  __ATOMIC_RELEASE);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -2463,12 +2490,16 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 chain_last_code_gen = code_gen;
                 chain_last_p2_epoch = p2_ep;
                 chain_last_mode = mode;
+                chain_last_space = space_tok;
                 patch_edge = nullptr;
-            } else if (mode_changed) {
-                /* Switching EL0/EL1/GL1 only selects that mode's epoch tag without bumping
-                 * chain_gen, keeping every mode's JitDirectEdge hot across syscalls/IRQs. */
-                impl_->chain_bump_mode++;
-                active_chain_ep = encode_chain_epoch(mc.chain_gen_by_mode[mode & 7u], mode);
+            } else if (mode_changed || space_changed) {
+                /* Switching EL0/EL1/GL1 or address space (TTBR0 ASID switch) only selects a
+                 * different epoch tag without bumping chain_gen, keeping the other modes' and
+                 * the kernel space's JitDirectEdge hot across syscalls/IRQs/context switches. */
+                if (mode_changed)
+                    impl_->chain_bump_mode++;
+                active_chain_ep =
+                    encode_chain_epoch(mc.chain_gen_by_mode[mode & 7u], mode, space_tok);
                 __atomic_store_n(&impl_->chain_state->active_epoch_mode, active_chain_ep,
                                  __ATOMIC_RELEASE);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -2478,6 +2509,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     continue;
                 }
                 chain_last_mode = mode;
+                chain_last_space = space_tok;
                 patch_edge = nullptr;
             }
             const BlockKey key{pc, pa, cepoch, cur_code_fp, mode,
@@ -2547,7 +2579,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             if (++chain_gen == 0)
                                 chain_gen = 1;
                             mc.chain_gen_by_mode[mode & 7u] = chain_gen;
-                            active_chain_ep = encode_chain_epoch(chain_gen, mode);
+                            active_chain_ep = encode_chain_epoch(chain_gen, mode, space_tok);
                             __atomic_store_n(&impl_->chain_state->active_epoch_mode,
                                              active_chain_ep, __ATOMIC_RELEASE);
                         }
@@ -2607,7 +2639,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 if (++chain_gen == 0)
                                     chain_gen = 1;
                                 mc.chain_gen_by_mode[mode & 7u] = chain_gen;
-                                active_chain_ep = encode_chain_epoch(chain_gen, mode);
+                                active_chain_ep = encode_chain_epoch(chain_gen, mode, space_tok);
                                 __atomic_store_n(&impl_->chain_state->active_epoch_mode,
                                                  active_chain_ep, __ATOMIC_RELEASE);
                             }
