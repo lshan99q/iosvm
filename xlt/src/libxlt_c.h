@@ -222,6 +222,12 @@ uint64_t xlt_engine_translate_ns(const xlt_engine *engine);
 uint64_t xlt_engine_opt_jit_ns(const xlt_engine *engine);
 uint64_t xlt_engine_wall_ns(const xlt_engine *engine);
 
+/* M1.32bs: default-off host crash self-diagnosis (XLT_CRASH_DIAG=1).  A host may also label
+ * its threads (e.g. "qemu-vcpu" / "qemu-main") so a crash report attributes the right role;
+ * the engine itself labels a thread "xlt-vcpu" when it first runs a slice. */
+void xlt_crash_diag_install(void);
+void xlt_crash_diag_set_thread_role(const char *role);
+
 #ifdef __cplusplus
 }
 #endif

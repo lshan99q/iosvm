@@ -606,6 +606,52 @@ void test_bitfield_aliases()
     i = at(0xd3432800u);
     CHECK(i.opcode == Opcode::kUbfx || i.opcode == Opcode::kUbfm);
     CHECK(!i.bitfield_insert);
+
+    /* UXTB/UXTH are UBFM with immr==0; must emit all 4 operands (Rd,Rn,0,8/16),
+     * not Capstone's 2-operand alias (which leaves width=0 and evaluates to 0). */
+    i = at(0x53001c84u); // uxtb w4, w4
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kUbfm);
+    CHECK(i.bitfield_insert);
+    CHECK(i.operand_count == 4);
+    reg(i.operands[0], Gpr::k4, 32);
+    reg(i.operands[1], Gpr::k4, 32);
+    imm(i.operands[2], 0);
+    imm(i.operands[3], 8);
+
+    i = at(0x53003c84u); // uxth w4, w4
+    CHECK(!i.unsupported);
+    CHECK(i.opcode == Opcode::kUbfm);
+    CHECK(i.bitfield_insert);
+    CHECK(i.operand_count == 4);
+    reg(i.operands[0], Gpr::k4, 32);
+    reg(i.operands[1], Gpr::k4, 32);
+    imm(i.operands[2], 0);
+    imm(i.operands[3], 16);
+
+    /* Register 31 in bitfield aliases is WZR/XZR (kZr), never SP (kSp). */
+    i = at(0x53001fe0u); // uxtb w0, wzr
+    CHECK(!i.unsupported && i.opcode == Opcode::kUbfm && i.operand_count == 4);
+    reg(i.operands[0], Gpr::k0, 32);
+    reg(i.operands[1], Gpr::kZr, 32);
+    imm(i.operands[2], 0);
+    imm(i.operands[3], 8);
+
+    i = at(0x93401fe0u); // sxtb x0, wzr
+    CHECK(!i.unsupported && i.opcode == Opcode::kSbfm && i.operand_count == 4);
+    reg(i.operands[0], Gpr::k0, 64);
+    reg(i.operands[1], Gpr::kZr, 64);
+    imm(i.operands[2], 0);
+    imm(i.operands[3], 8);
+
+    i = at(0x13001c3fu); // sxtb wzr, w1
+    CHECK(!i.unsupported && i.opcode == Opcode::kSbfm && i.operand_count == 4);
+    reg(i.operands[0], Gpr::kZr, 32);
+    reg(i.operands[1], Gpr::k1, 32);
+
+    /* Unallocated bitfield encoding with sf != N must stay unsupported. */
+    i = at(0x53401c84u);
+    CHECK(i.unsupported);
 }
 
 void test_vector_memory()

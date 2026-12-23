@@ -12,10 +12,9 @@
  *   - a masked line wakes the WFI but must not be delivered as an exception;
  *   - the logical identity (index 2 for routing, MPIDR affinity 0) stays what the SEP sees.
  *
- * The wake resumes at the WFI itself (M1.15: TCG re-executes only the wait), so an interrupt
- * taken on the wake slice records ELR_EL1 = WFI address.  TCG (trans_WFI advances env->pc by
- * 4 before helper) records WFI + 4; the impact is a re-executed WFI in the idle loop and no
- * missed wake, which the tests below pin rather than silently assume.
+ * M1.32bv: a woken WFI is complete (ARM/KVM, TCG trans_WFI advances PC before parking), so
+ * the parked slice resumes at WFI + 4 and an interrupt taken on the wake slice records
+ * ELR_EL1 = WFI + 4; the handler's ERET continues after the wait instead of re-entering WFI.
  */
 #include "libxlt_c.h"
 
@@ -205,7 +204,7 @@ void test_vcpu2_irq_vector()
 }
 
 /* WFI parks the SEP (reason 2, not halted); raising the IRQ line wakes it and the exception
- * is taken on the wake slice.  ELR_EL1 is the WFI address (engine re-executes the wait). */
+ * is taken on the wake slice with ELR_EL1 = WFI + 4 (the wait is complete). */
 void test_vcpu2_wfi_irq_wake()
 {
     SepEngine e;
@@ -216,12 +215,12 @@ void test_vcpu2_wfi_irq_wake()
     CHECK(e.run(32, &reason) == 0);
     CHECK(reason == 2);        /* kSliceWfi */
     CHECK(e.regs.halted == 0); /* parked, not dead */
-    CHECK(e.regs.pc == kWfiAddr);  /* parked on the wait */
+    CHECK(e.regs.pc == kWfiAddr + 4); /* parked slice resumes after the completed wait */
 
     xlt_engine_set_irq_level(e.engine, 0, 1);
     CHECK(e.run(32, &reason) == 0);
     CHECK(reason == 0);    /* handler halted */
-    CHECK(e.regs.x[1] == kWfiAddr); /* ELR_EL1 = WFI (see header note: TCG records WFI+4) */
+    CHECK(e.regs.x[1] == kWfiAddr + 4); /* ELR_EL1 = WFI + 4 */
     CHECK((e.regs.x[2] & 0xfu) == 0x5u); /* SPSR_EL1 mode EL1h */
     CHECK((e.regs.x[2] & 0x3c0u) == 0);  /* pre-exception DAIF clear */
     CHECK((e.regs.x[2] & 0xf0000000u) == 0x60000000u);
@@ -238,12 +237,12 @@ void test_vcpu2_wfi_fiq_wake()
     int reason = -1;
     CHECK(e.run(32, &reason) == 0);
     CHECK(reason == 2);
-    CHECK(e.regs.pc == kWfiAddr);
+    CHECK(e.regs.pc == kWfiAddr + 4);
 
     xlt_engine_set_irq_level(e.engine, 1, 1); /* FIQ */
     CHECK(e.run(32, &reason) == 0);
     CHECK(reason == 0);
-    CHECK(e.regs.x[1] == kWfiAddr);
+    CHECK(e.regs.x[1] == kWfiAddr + 4);
     CHECK((e.regs.x[2] & 0xfu) == 0x5u);
     CHECK((e.regs.x[2] & 0x3c0u) == 0);
     xlt_engine_set_irq_level(e.engine, 1, 0);
@@ -264,7 +263,7 @@ void test_vcpu2_wfi_masked_wake()
     int reason = -1;
     CHECK(e.run(32, &reason) == 0);
     CHECK(reason == 2); /* parked at the WFI (masked line not yet high) */
-    CHECK(e.regs.pc == kWfiAddr);
+    CHECK(e.regs.pc == kWfiAddr + 4);
 
     xlt_engine_set_irq_level(e.engine, 0, 1);
     CHECK(e.run(32, &reason) == 0);

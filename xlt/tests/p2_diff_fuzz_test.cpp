@@ -547,6 +547,114 @@ uint32_t g_vpair(GenCtx &c)
     return base | ((imm7 & 0x7fu) << 15) | (rt2 << 10) | (rn << 5) | rt;
 }
 
+
+/* LSE atomics (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP) and
+ * CAS/CASP: kernel locks and refcounts use them heavily (vm_map/kext save). */
+uint32_t g_lse_at(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t rs = reg(r);
+    uint32_t rn = reg_not(r, rs);
+    uint32_t rt = reg(r);
+    uint32_t size = 2u + static_cast<uint32_t>(r.next() & 1); /* 4 or 8 bytes */
+    uint32_t opc = static_cast<uint32_t>(r.range(9));          /* 0..8 */
+    uint32_t acq = static_cast<uint32_t>(r.next() & 1) << 23;
+    uint32_t rel = static_cast<uint32_t>(r.next() & 1) << 22;
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    return (size << 30) | 0x38200000u | acq | rel | (rs << 16) | (opc << 12) | (rn << 5) | rt;
+}
+uint32_t g_lse_cas(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t rs = reg(r);
+    uint32_t rn = reg_not(r, rs);
+    uint32_t rt = reg(r);
+    uint32_t size = 2u + static_cast<uint32_t>(r.next() & 1);
+    uint32_t acq = static_cast<uint32_t>(r.next() & 1) << 22;
+    uint32_t rel = static_cast<uint32_t>(r.next() & 1) << 15;
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    return (size << 30) | 0x08a07c00u | acq | rel | (rs << 16) | (rn << 5) | rt;
+}
+uint32_t g_lse_casp(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t rs = 2u * static_cast<uint32_t>(r.range(15));
+    uint32_t rt = 2u * static_cast<uint32_t>(r.range(15));
+    uint32_t rn = reg(r);
+    while (rn == rs || rn == rs + 1 || rn == rt || rn == rt + 1)
+        rn = (rn + 1) % 31;
+    uint32_t sixty4 = static_cast<uint32_t>(r.next() & 1); /* bit30: 0=w pair,1=x pair */
+    uint32_t acq = static_cast<uint32_t>(r.next() & 1) << 22;
+    uint32_t rel = static_cast<uint32_t>(r.next() & 1) << 15;
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    return (sixty4 << 30) | 0x08207c00u | acq | rel | (rs << 16) | (rn << 5) | rt;
+}
+
+
+/* Exclusive / acquire-release forms: kernel spinlocks, refcounts, pmap and
+ * vm_map use LDXR/STXR, LDAXR/STLXR and LDAR/STLR. */
+uint32_t g_excl_ld(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t size = static_cast<uint32_t>(r.range(4));
+    uint32_t acq = static_cast<uint32_t>(r.next() & 1) << 15;
+    uint32_t pair = static_cast<uint32_t>(r.next() & 1);
+    uint32_t rt = reg(r);
+    uint32_t rn = reg_not(r, rt);
+    if (pair) {
+        if (size < 2)
+            size = 2 + static_cast<uint32_t>(r.next() & 1);
+        rt = 2u * static_cast<uint32_t>(r.range(15));
+        rn = reg(r);
+        while (rn == rt || rn == rt + 1)
+            rn = (rn + 1) % 31;
+        c.base_reg = static_cast<int>(rn);
+        c.base_value = data_base(r);
+        return (size << 30) | 0x087f0000u | acq | ((rt + 1) << 10) | (rn << 5) | rt;
+    }
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    return (size << 30) | 0x085f7c00u | acq | (rn << 5) | rt;
+}
+uint32_t g_excl_st(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t size = static_cast<uint32_t>(r.range(4));
+    uint32_t acq = static_cast<uint32_t>(r.next() & 1) << 15;
+    uint32_t pair = static_cast<uint32_t>(r.next() & 1);
+    uint32_t rs = reg(r);
+    uint32_t rn = reg_not(r, rs);
+    uint32_t rt = reg(r);
+    if (pair) {
+        if (size < 2)
+            size = 2 + static_cast<uint32_t>(r.next() & 1);
+        rt = 2u * static_cast<uint32_t>(r.range(15));
+        rn = reg(r);
+        while (rn == rt || rn == rt + 1 || rn == rs)
+            rn = (rn + 1) % 31;
+        c.base_reg = static_cast<int>(rn);
+        c.base_value = data_base(r);
+        return (size << 30) | 0x08200000u | acq | (rs << 16) | ((rt + 1) << 10) | (rn << 5) | rt;
+    }
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    return (size << 30) | 0x08007c00u | acq | (rs << 16) | (rn << 5) | rt;
+}
+uint32_t g_ldar_stlr(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t size = static_cast<uint32_t>(r.range(4));
+    uint32_t store = static_cast<uint32_t>(r.next() & 1);
+    uint32_t rt = reg(r);
+    uint32_t rn = reg_not(r, rt);
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    return (size << 30) | (store ? 0x089ffc00u : 0x08dffc00u) | (rn << 5) | rt;
+}
+
 struct Tmpl {
     const char *name;
     uint32_t (*gen)(GenCtx &);
@@ -566,6 +674,8 @@ const Tmpl kTemplates[] = {
     {"ldr_post", g_ldr_post},  {"ldp", g_ldp},            {"vldr_imm", g_vldr_imm},
     {"vldr_unscaled", g_vldr_unscaled}, {"vldr_pre", g_vldr_pre},
     {"vldr_post", g_vldr_post}, {"vpair", g_vpair},
+    {"lse_at", g_lse_at}, {"lse_cas", g_lse_cas}, {"lse_casp", g_lse_casp},
+    {"excl_ld", g_excl_ld}, {"excl_st", g_excl_st}, {"ldar_stlr", g_ldar_stlr},
 };
 
 /* 100 instruction words sampled from kernelcache functions on the -6067 KAT

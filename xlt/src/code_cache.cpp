@@ -7,6 +7,8 @@
 #include "llvm/Config/llvm-config.h"
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
 #include <elf.h>
 #include <cerrno>
 #include <cstdio>
@@ -17,7 +19,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace xlt
 {
@@ -131,18 +136,49 @@ bool write_all(int fd, const void *buf, size_t len)
     return true;
 }
 
-/* Global registry of live DiskCodeCache instances so QEMU's direct exit() still flushes. */
+/* Global registry of live DiskCodeCache instances so QEMU's direct exit() still flushes.
+ *
+ * M1.32bu: a QEMU process runs one xlt engine per vCPU, each with its own Jit and therefore
+ * its own DiskCodeCache.  The engines are created and destroyed on different host threads
+ * concurrently (PSCI CPU_ON, machine teardown), so the registry itself is shared mutable
+ * state: push_back/erase without a lock corrupted the vector (and g_atexit_hooked raced).
+ * Guard the registry with its own small mutex; it is leaf-most and never nests with the
+ * Jit mutex (a Jit's DiskCodeCache is constructed before the Jit takes any lock and
+ * destroyed after). */
+std::mutex &live_caches_mu()
+{
+    static std::mutex m;
+    return m;
+}
+
 std::vector<DiskCodeCache *> &live_caches()
 {
     static std::vector<DiskCodeCache *> v;
     return v;
 }
 
+std::mutex &shared_caches_mu()
+{
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::shared_ptr<DiskCodeCache>> &shared_caches()
+{
+    static std::unordered_map<std::string, std::shared_ptr<DiskCodeCache>> m;
+    return m;
+}
+
 bool g_atexit_hooked = false;
 
 void flush_all_live_caches()
 {
-    for (DiskCodeCache *c : live_caches()) {
+    std::vector<DiskCodeCache *> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(live_caches_mu());
+        snapshot = live_caches();
+    }
+    for (DiskCodeCache *c : snapshot) {
         if (c != nullptr)
             c->flush();
     }
@@ -469,6 +505,10 @@ bool code_cache_clear(const std::string &dir_override, DiskCacheInfo *before_out
         ok = false;
     if (::unlink(lock_path.c_str()) != 0 && errno != ENOENT)
         ok = false;
+    {
+        std::lock_guard<std::mutex> lk(shared_caches_mu());
+        shared_caches().erase(before.dir);
+    }
     return ok;
 }
 
@@ -489,6 +529,7 @@ struct DiskCodeCache::Impl {
         std::vector<uint8_t> obj;
     };
 
+    mutable std::shared_mutex mu;
     std::string dir;
     std::string pack_path;
     std::string lock_path;
@@ -496,31 +537,59 @@ struct DiskCodeCache::Impl {
     void *mmap_base = nullptr;
     size_t mmap_size = 0;
     std::unordered_map<Sha256Digest, EntryRef, Sha256DigestHash> index;
-    std::vector<PendingRecord> pending;
+    /* deque guarantees push_back never invalidates pointers to previously staged obj buffers
+     * while another vCPU thread concurrently loads a hit from lookup(). */
+    std::deque<PendingRecord> pending;
     size_t pending_flushed = 0;
-    uint64_t hit_count = 0;
-    uint64_t write_count = 0;
+    mutable std::atomic<uint64_t> hit_count{0};
+    std::atomic<uint64_t> write_count{0};
 };
 
 DiskCodeCache::DiskCodeCache() : impl_(new Impl())
 {
-    live_caches().push_back(this);
-    if (!g_atexit_hooked) {
-        g_atexit_hooked = true;
-        std::atexit(flush_all_live_caches);
+    bool hook = false;
+    {
+        std::lock_guard<std::mutex> lk(live_caches_mu());
+        live_caches().push_back(this);
+        hook = !g_atexit_hooked;
+        if (hook)
+            g_atexit_hooked = true;
     }
+    if (hook)
+        std::atexit(flush_all_live_caches);
 }
 
 DiskCodeCache::~DiskCodeCache()
 {
     close();
-    auto &v = live_caches();
-    v.erase(std::remove(v.begin(), v.end(), this), v.end());
+    {
+        std::lock_guard<std::mutex> lk(live_caches_mu());
+        auto &v = live_caches();
+        v.erase(std::remove(v.begin(), v.end(), this), v.end());
+    }
     delete impl_;
+}
+
+std::shared_ptr<DiskCodeCache> DiskCodeCache::shared_open(const std::string &dir_override)
+{
+    const std::string resolved = dir_override.empty() ? code_cache_resolve_dir() : dir_override;
+    if (resolved.empty())
+        return nullptr;
+    std::lock_guard<std::mutex> lk(shared_caches_mu());
+    auto &map = shared_caches();
+    auto it = map.find(resolved);
+    if (it != map.end())
+        return it->second;
+    auto cache = std::make_shared<DiskCodeCache>();
+    if (!cache->open(resolved))
+        return nullptr;
+    map.emplace(resolved, cache);
+    return cache;
 }
 
 bool DiskCodeCache::open(const std::string &dir_override)
 {
+    std::unique_lock<std::shared_mutex> lk(impl_->mu);
     if (impl_->open_ok)
         return true;
     impl_->dir = dir_override.empty() ? code_cache_resolve_dir() : dir_override;
@@ -583,9 +652,10 @@ bool DiskCodeCache::open(const std::string &dir_override)
 
 void DiskCodeCache::close()
 {
+    flush();
+    std::unique_lock<std::shared_mutex> lk(impl_->mu);
     if (!impl_->open_ok)
         return;
-    flush();
     if (impl_->mmap_base != nullptr) {
         ::munmap(impl_->mmap_base, impl_->mmap_size);
         impl_->mmap_base = nullptr;
@@ -599,6 +669,7 @@ void DiskCodeCache::close()
 
 bool DiskCodeCache::is_open() const
 {
+    std::shared_lock<std::shared_mutex> lk(impl_->mu);
     return impl_->open_ok;
 }
 
@@ -609,6 +680,7 @@ const std::string &DiskCodeCache::dir() const
 
 bool DiskCodeCache::lookup(const Sha256Digest &key, DiskCacheLookupResult *out) const
 {
+    std::shared_lock<std::shared_mutex> lk(impl_->mu);
     if (!impl_->open_ok)
         return false;
     auto it = impl_->index.find(key);
@@ -636,7 +708,7 @@ bool DiskCodeCache::lookup(const Sha256Digest &key, DiskCacheLookupResult *out) 
             out->extra_pages[i] = ref.extra_pages[i];
         out->extra_digest = ref.extra_digest;
     }
-    impl_->hit_count++;
+    impl_->hit_count.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -644,50 +716,56 @@ void DiskCodeCache::put(const Sha256Digest &key, uint64_t insns, uint32_t page_s
                         uint8_t opt_tier, const std::vector<uint64_t> &extra_pages,
                         const Sha256Digest &extra_digest, const uint8_t *obj_data, size_t obj_size)
 {
-    if (!impl_->open_ok || obj_data == nullptr || obj_size == 0 || extra_pages.size() > 4)
-        return;
-    if (impl_->index.count(key) != 0)
-        return;
+    bool need_flush = false;
+    {
+        std::unique_lock<std::shared_mutex> lk(impl_->mu);
+        if (!impl_->open_ok || obj_data == nullptr || obj_size == 0 || extra_pages.size() > 4)
+            return;
+        if (impl_->index.count(key) != 0)
+            return;
 
-    Impl::PendingRecord rec;
-    rec.hdr.magic = kRecordMagic;
-    rec.hdr.version = kRecordVersion;
-    std::memcpy(rec.hdr.key, key.bytes.data(), 32);
-    rec.hdr.insns = insns;
-    rec.hdr.page_splits = page_splits;
-    rec.hdr.obj_size = static_cast<uint32_t>(obj_size);
-    rec.hdr.obj_crc32 = crc32_bytes(obj_data, obj_size);
-    rec.hdr.opt_tier = opt_tier;
-    rec.hdr.extra_page_count = static_cast<uint8_t>(extra_pages.size());
-    rec.hdr.reserved = 0;
-    for (size_t i = 0; i < 4; i++)
-        rec.hdr.extra_pages[i] = i < extra_pages.size() ? extra_pages[i] : 0ULL;
-    std::memcpy(rec.hdr.extra_digest, extra_digest.bytes.data(), 32);
-    rec.obj.assign(obj_data, obj_data + obj_size);
+        Impl::PendingRecord rec;
+        rec.hdr.magic = kRecordMagic;
+        rec.hdr.version = kRecordVersion;
+        std::memcpy(rec.hdr.key, key.bytes.data(), 32);
+        rec.hdr.insns = insns;
+        rec.hdr.page_splits = page_splits;
+        rec.hdr.obj_size = static_cast<uint32_t>(obj_size);
+        rec.hdr.obj_crc32 = crc32_bytes(obj_data, obj_size);
+        rec.hdr.opt_tier = opt_tier;
+        rec.hdr.extra_page_count = static_cast<uint8_t>(extra_pages.size());
+        rec.hdr.reserved = 0;
+        for (size_t i = 0; i < 4; i++)
+            rec.hdr.extra_pages[i] = i < extra_pages.size() ? extra_pages[i] : 0ULL;
+        std::memcpy(rec.hdr.extra_digest, extra_digest.bytes.data(), 32);
+        rec.obj.assign(obj_data, obj_data + obj_size);
 
-    const size_t idx = impl_->pending.size();
-    impl_->pending.push_back(std::move(rec));
+        const size_t idx = impl_->pending.size();
+        impl_->pending.push_back(std::move(rec));
 
-    Impl::EntryRef ref;
-    ref.in_pending = true;
-    ref.offset = idx;
-    ref.obj_size = static_cast<uint32_t>(obj_size);
-    ref.insns = insns;
-    ref.page_splits = page_splits;
-    ref.opt_tier = opt_tier;
-    ref.extra_page_count = static_cast<uint8_t>(extra_pages.size());
-    for (size_t i = 0; i < 4; i++)
-        ref.extra_pages[i] = i < extra_pages.size() ? extra_pages[i] : 0ULL;
-    ref.extra_digest = extra_digest;
-    impl_->index.emplace(key, ref);
-    impl_->write_count++;
+        Impl::EntryRef ref;
+        ref.in_pending = true;
+        ref.offset = idx;
+        ref.obj_size = static_cast<uint32_t>(obj_size);
+        ref.insns = insns;
+        ref.page_splits = page_splits;
+        ref.opt_tier = opt_tier;
+        ref.extra_page_count = static_cast<uint8_t>(extra_pages.size());
+        for (size_t i = 0; i < 4; i++)
+            ref.extra_pages[i] = i < extra_pages.size() ? extra_pages[i] : 0ULL;
+        ref.extra_digest = extra_digest;
+        impl_->index.emplace(key, ref);
+        impl_->write_count.fetch_add(1, std::memory_order_relaxed);
 
-    if (impl_->pending.size() - impl_->pending_flushed >= kFlushBatchSize)
+        need_flush = (impl_->pending.size() - impl_->pending_flushed >= kFlushBatchSize);
+    }
+    if (need_flush)
         flush();
 }
 
 void DiskCodeCache::flush()
 {
+    std::unique_lock<std::shared_mutex> lk(impl_->mu);
     if (!impl_->open_ok || impl_->pending_flushed >= impl_->pending.size())
         return;
 
@@ -730,16 +808,17 @@ void DiskCodeCache::flush()
 
 uint64_t DiskCodeCache::hits() const
 {
-    return impl_->hit_count;
+    return impl_->hit_count.load(std::memory_order_relaxed);
 }
 
 uint64_t DiskCodeCache::writes() const
 {
-    return impl_->write_count;
+    return impl_->write_count.load(std::memory_order_relaxed);
 }
 
 uint64_t DiskCodeCache::indexed_entries() const
 {
+    std::shared_lock<std::shared_mutex> lk(impl_->mu);
     return static_cast<uint64_t>(impl_->index.size());
 }
 

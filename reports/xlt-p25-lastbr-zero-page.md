@@ -8,9 +8,13 @@
 
 1. **零页不是 SoftTLB stale addend/ASID 复用**：在每一个零页致命点上，TLB 命中的 PA 与强制 4 级 walk
    的 PA 完全一致（run1 `0x1918a9000`、run3 `0x1918a173c`、run4 `0x1918b4f94`），fsc=0。
-2. **页表本身 present、可执行、指向全零物理页**：run4 的 L3 raw = `0x200001918b4ec3`
-   （valid table、AF=1、AP=1、UXN=0），PA=0x1918b4000；用 RAM 基址 0x180000000 回读 12G 镜像，
-   `0x1918b4000..0x1918b7000` 连续 20 KB 全 0。不是“单页未映射”。
+2. **页表本身 present、可执行**：run4 的 L3 raw = `0x200001918b4ec3`
+   （valid table、AF=1、AP=1、UXN=0），PA=0x1918b4000。不是“单页未映射”。
+   （**更正 2026-12-11（t385）**：当时“用 RAM 基址 0x180000000 回读 20 KB 全 0”的偏移算错了。
+   此机器的 RAM 基址是 `0x40000000`（`XLT_RAM_BASE`，见 `hw/arm/xltm.c` 与 `p2.cpp kRamBase`），
+   正确偏移是 `0x1518b4000`，不是 `0x118b4000`。因此 t381 的“指向全零物理页 / 页入丢失”结论
+   不成立；t385 追写后已证该 PA 的页在 RAM 镜像里是**非零 launchd 代码**，真正的问题是引擎读到 0，
+   见 `reports/xlt-p26-zero-page-trace.md`。）
 3. **进程身份确定**：run4 串口 `hakios: exec pid=1 path=/sbin/launchd` → `coredump (launchd, pid 1)`
    → `Panicked task ... pid 1: launchd`；致命 VA 0x100c7cf94 落在 launchd 的 `__TEXT`
    （PIE slide 后，各 run 不同：run1 0x10091d000、run3 0x10173973c、run4 0x100c7cf94）。
@@ -46,7 +50,7 @@ env XLT_EXC_DUMP=1 XLT_MMU_AUDIT=1 XLT_LASTBR=1 \
   --out $L --ram $L/ram12gN.img --qemu /home/lshan/xlt/qemu-8.2.2-xlt-build/qemu-system-aarch64
 ```
 
-（镜像偏移 = guest PA − 0x180000000；QEMU 12G 后端 `/data3/xlt-work/...` 与本轮各 run 独立镜像。）
+（镜像偏移 = guest PA − 0x40000000（`XLT_RAM_BASE`）；QEMU 12G 后端 `/data3/xlt-work/...` 与本轮各 run 独立镜像。早期版本误写为 0x180000000，已更正。）
 
 ## 4. 逐 run 结果
 
@@ -54,7 +58,7 @@ env XLT_EXC_DUMP=1 XLT_MMU_AUDIT=1 XLT_LASTBR=1 \
 |---|---|---|---|
 | 1 | 13,232 B | A 零页 | pc=0x10091d000（页对齐），tlb=fresh=0x1918a9000，物理 16B 全 0，前 32 条取指严格连续 |
 | 3 | — | A 零页 | pc=0x10173973c（**非页对齐**），tlb=fresh=0x1918a173c |
-| 4 | 13,232 B | A 零页 | 8 次 EL0 demand fault（0x100c83c00…0x100cbf554）后 pc=0x100c7cf94；L3 raw 有效；PA 0x1918b4000；该 PA 起 20KB 全 0 |
+| 4 | 13,232 B | A 零页 | 8 次 EL0 demand fault（0x100c83c00…0x100cbf554）后 pc=0x100c7cf94；L3 raw 有效；PA 0x1918b4000（早期按错误基址判“20KB 全 0”，已作废，见更正） |
 | 5 | 12,610 B | 早死 | `unexpected SIGKILL of init`，未到零页 |
 | 6 | 13,342 B | B ENOMEM | `ec=0x24 pc=0x100127eac far=0x8 x0=0xc` |
 | 7 | 13,342 B | B ENOMEM | `ec=0x24 pc=0x10055beac far=0x8 x0=0xc` |

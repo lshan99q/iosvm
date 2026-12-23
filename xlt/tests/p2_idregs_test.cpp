@@ -84,6 +84,25 @@ int main()
     check(read_reg(engine, 0xde83) == 0x000000007040fda0ull, "TPIDRRO_EL0 round-trip");
     check(read_reg(engine, 0xc663) == 7, "ICC_BPR1 reset");
 
+    /* ISR_EL1 must reflect pending physical IRQ (bit 7 = 0x80) and FIQ (bit 6 = 0x40)
+     * in external-GIC mode, even when interrupts are masked (XNU's WFE idle/wait loops
+     * poll MRS ISR_EL1 with DAIF masked to detect wake-up interrupts). */
+    {
+        xlt::HostOps ext_host{};
+        ext_host.external_gic = 1;
+        xlt::CpuRegs ext_regs{};
+        xlt::P2Engine ext_engine(&ext_host, &ext_regs);
+        check(read_reg(ext_engine, 0xc608) == 0, "ISR_EL1 ext initial 0");
+        ext_engine.set_irq_level(false, true);
+        check(read_reg(ext_engine, 0xc608) == 0x80ull, "ISR_EL1 ext IRQ pending");
+        ext_engine.set_irq_level(true, true);
+        check(read_reg(ext_engine, 0xc608) == 0xc0ull, "ISR_EL1 ext IRQ+FIQ pending");
+        ext_engine.set_irq_level(false, false);
+        check(read_reg(ext_engine, 0xc608) == 0x40ull, "ISR_EL1 ext FIQ pending");
+        ext_engine.set_irq_level(true, false);
+        check(read_reg(ext_engine, 0xc608) == 0, "ISR_EL1 ext cleared");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "p2_idregs_test: %d failure(s)\n", failures);
         return 1;

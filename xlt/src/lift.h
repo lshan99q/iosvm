@@ -51,6 +51,8 @@ struct TranslateOptions {
     void *chain_state = nullptr;       /* optional JitChainState* (symbolized as xlt_sym_chain_state) */
     std::string sym_name;              /* optional deterministic symbol name for persistent cache */
     uint8_t *out_tier = nullptr;       /* optional actual tier loaded (e.g. 2 on hot disk-cache hit) */
+    uint64_t *out_extra_pages = nullptr;     /* optional caller array[4] of extra 4 KiB PA pages */
+    uint8_t *out_extra_page_count = nullptr; /* optional count (0..4, or 0xff if >4 extra pages) */
     std::vector<uint64_t> *touched_pages = nullptr; /* optional extra 4 KiB VA pages read (!mmu_on) */
     /* M1.4a: non-null when `ram` is one entry of the host's RAM region table. The host pointer
      * is then baked into the block as an immediate (a JIT can bind xlt_sym_ram only once), so
@@ -116,8 +118,12 @@ void xlt_tlbi_op(uint32_t raw);
 void xlt_ic_invalidate();
 uint32_t xlt_ic_ivau(uint64_t va);
 void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);
+void xlt_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
 uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out);
+uint32_t xlt_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val);
+uint32_t xlt_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1);
 }
 
 } // namespace xlt

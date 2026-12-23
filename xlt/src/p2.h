@@ -138,6 +138,7 @@ class P2Engine
     bool jit_mmu_enabled() const;
     uint8_t mmu_mode() const;
     uint64_t code_epoch() const;
+    uint64_t ic_verify_gen() const;
     void bump_code_epoch();
     void register_compiled_page(uint64_t va_page, uint64_t pa_page);
     bool ic_ivau(uint64_t va);
@@ -150,18 +151,38 @@ class P2Engine
     uint64_t tlb_selective() const;
     void tlbi_va(uint64_t va, uint64_t asid, bool all_asids);
     void tlbi_asid(uint64_t asid);
+    void tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void tlbi_op(uint32_t raw);
+    void set_chain_state(JitChainState *chain_state);
+    void sync_remote_invalidations();
+    void request_remote_tlbi();
+    void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift);
+    void request_remote_tlbi_asid(uint64_t asid);
+    void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
+    void request_remote_ic();
+    void request_remote_ic_va(uint64_t va_page, uint64_t pa_page);
+    bool remote_bloom_test(uint64_t page) const;
+    bool remote_pa_bloom_test(uint64_t page) const;
 
     /* MMU-aware helpers used by the JIT path while SCTLR_EL1.M=1. */
     bool mmu_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
     bool mmu_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
     bool mmu_fetch(uint64_t pc, uint32_t *word);
     uint64_t epoch() const;
+    uint64_t chain_epoch() const;
 
     /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */
     bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value);
     bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value);
+    /* M1.32cg (t171): cross-vCPU atomic LSE helpers (JIT slow path, g_engine-bound). */
+    bool lse_atomic_rmw(uint64_t address, unsigned size, unsigned op, unsigned order,
+                        uint64_t src, uint64_t pc, uint64_t *old_out);
+    bool lse_atomic_cas(uint64_t address, unsigned size, unsigned order, uint64_t cmp,
+                        uint64_t newv, uint64_t pc, uint64_t *old_out, uint32_t *wrote_out);
+    bool lse_atomic_casp(uint64_t address, unsigned size, unsigned order, uint64_t cmp_lo,
+                         uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                         uint64_t *old_lo_out, uint64_t *old_hi_out, uint32_t *wrote_out);
     bool mmu_translate_fetch(uint64_t pc, uint64_t *pa, uint32_t *fsc);
     bool read_phys_u32(uint64_t pa, uint32_t *word) const;
     /* M1.4a region-aware RAM access (any region, no GIC/device side effects). */
@@ -238,8 +259,10 @@ class P2Engine
     /* Slice mode: WFI/WFE with no pending IRQ ends the slice instead of sleeping. */
     void set_slice_mode(bool enabled);
     bool take_wfi_yield();
-    /* Guest PC of the WFI that parked the vCPU (0 when none): the dispatcher resumes at that
-     * instruction so a parked vCPU re-executes only its wait, not the whole dispatch block. */
+    /* Guest PC of the WFI that parked the vCPU (0 when none).  The dispatcher resumes at
+     * wait_pc + 4: a woken WFI is complete (ARM/KVM semantics), so the PC advances past the
+     * wait, an interrupt at the wake boundary gets ELR = WFI + 4, and the instructions before
+     * the WFI in its block are not replayed. */
     uint64_t wfi_resume_pc() const;
     /* WFE is a pure yield (TCG: HELPER(yield) -> EXCP_YIELD): it must not rewind the PC and
      * must not park the vCPU the way WFI does.  Reported separately so the dispatcher can
@@ -264,6 +287,12 @@ class P2Engine
 
     /* P3.3 PA-based exclusive monitor helpers under MMU=1. */
     bool mmu_excl_pa(uint64_t va, uint64_t *pa);
+    void mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
+    uint32_t mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out,
+                      bool jit_caller);
+    uint32_t mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val, bool jit_caller);
+    uint32_t mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1,
+                      bool jit_caller);
     uint64_t ptw_walks() const;
 
     /* M1.5c PSCI 0.2/1.0 conduit: SMC #0 (or HVC #0) with x0 = function id.  The engine
@@ -397,6 +426,13 @@ bool p2_set_irq(unsigned intid, bool level);
 bool p2_set_irq_level(bool fiq, bool level);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
+bool p2_lse_atomic_rmw(uint64_t addr, unsigned size, unsigned op, unsigned order, uint64_t src,
+                       uint64_t pc, uint64_t *old_out);
+bool p2_lse_atomic_cas(uint64_t addr, unsigned size, unsigned order, uint64_t cmp, uint64_t newv,
+                       uint64_t pc, uint64_t *old_out, uint32_t *wrote_out);
+bool p2_lse_atomic_casp(uint64_t addr, unsigned size, unsigned order, uint64_t cmp_lo,
+                        uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                        uint64_t *old_lo_out, uint64_t *old_hi_out, uint32_t *wrote_out);
 bool p2_read_phys_u32(uint64_t pa, uint32_t *word);
 /* M1.4a: resolve a guest physical range against the engine's RAM region table. */
 bool p2_ram_read(uint64_t addr, unsigned size, uint64_t *value);
@@ -411,8 +447,12 @@ void p2_ic_invalidate();
 uint32_t p2_ic_ivau(uint64_t va);
 void p2_register_compiled_page(uint64_t va_page, uint64_t pa_page);
 void p2_mmu_excl_reserve(uint64_t va, uint32_t size);
+void p2_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
 uint32_t p2_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t p2_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+uint32_t p2_mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out);
+uint32_t p2_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val);
+uint32_t p2_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1);
 
 } // namespace xlt
 

@@ -235,6 +235,91 @@ void case_vec_misc()
                   const V128 e = concat_ext(kA, kB, 15);
                   CHECK(m.regs.v[0].lo == e.lo && m.regs.v[0].hi == e.hi);
               }});
+    /* 64-bit ext v0.8b, v1.8b, v2.8b, #3: must pull from v2.lo (not v1.hi) and zero v0.hi */
+    run_case({"ext v0.8b,#3", 0x2e021820u,
+              [](Machine &m) {
+                  m.vset(0, 0ULL, 0xffffffffffffffffULL);
+                  m.vset(1, 0x0706050403020100ULL, 0xdeadbeefcafebabeULL);
+                  m.vset(2, 0x1716151413121110ULL, 0x9999999999999999ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x1211100706050403ULL);
+                  CHECK(m.regs.v[0].hi == 0ULL);
+              }});
+    /* Narrowing *2 shift-imm must preserve Vd.lo (previously wiped to 0 in xlt_vec_shift_imm). */
+    run_case({"shrn2 v0.16b,v1.8h,#4", 0x4f0c8420u,
+              [](Machine &m) {
+                  m.vset(0, 0x1122334455667788ULL, 0xffffffffffffffffULL);
+                  m.vset(1, 0x0340023001200010ULL, 0x0780067005600450ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x1122334455667788ULL);
+                  CHECK(m.regs.v[0].hi == 0x7867564534231201ULL);
+              }});
+    run_case({"rshrn2 v0.8h,v1.4s,#12", 0x4f148c20u,
+              [](Machine &m) {
+                  m.vset(0, 0xdeadbeefcafebabeULL, 0ULL);
+                  m.vset(1, 0x00012800000017ffULL, 0x00034fff00023800ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0xdeadbeefcafebabeULL);
+                  CHECK(m.regs.v[0].hi == 0x0035002400130001ULL);
+              }});
+    run_case({"sqshrn2 v0.8h,v1.4s,#8", 0x4f189420u,
+              [](Machine &m) {
+                  m.vset(0, 0x0123456789abcdefULL, 0ULL);
+                  m.vset(1, 0x7fffffff00012300ULL, 0xffffff0080000000ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x0123456789abcdefULL);
+                  CHECK(m.regs.v[0].hi == 0xffff80007fff0123ULL);
+              }});
+    run_case({"uqrshrn2 v0.4s,v1.2d,#1", 0x6f3f9c20u,
+              [](Machine &m) {
+                  m.vset(0, 0xaabbccddeeff0011ULL, 0ULL);
+                  m.vset(1, 0xffffffffffffffffULL, 0x0000000000000003ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0xaabbccddeeff0011ULL);
+                  CHECK(m.regs.v[0].hi == 0x00000002ffffffffULL);
+              }});
+    run_case({"urshr v0.2d,v1.2d,#1", 0x6f7f2420u,
+              [](Machine &m) {
+                  m.vset(1, 0xffffffffffffffffULL, 0x0000000000000003ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x8000000000000000ULL);
+                  CHECK(m.regs.v[0].hi == 2ULL);
+              }});
+    run_case({"sqadd v0.4h,v1.4h,v2.4h", 0x0e620c20u,
+              [](Machine &m) {
+                  m.vset(0, 0ULL, 0xffffffffffffffffULL);
+                  m.vset(1, 0x80007fff00010002ULL, 0x1111111111111111ULL);
+                  m.vset(2, 0xffff000100030004ULL, 0x2222222222222222ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x80007fff00040006ULL);
+                  CHECK(m.regs.v[0].hi == 0ULL);
+              }});
+    run_case({"sqadd v0.2d,v1.2d,v2.2d", 0x4ee20c20u,
+              [](Machine &m) {
+                  m.vset(1, 0x7fffffffffffffffULL, 0x8000000000000000ULL);
+                  m.vset(2, 1ULL, 0xffffffffffffffffULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x7fffffffffffffffULL);
+                  CHECK(m.regs.v[0].hi == 0x8000000000000000ULL);
+              }});
+    run_case({"ushl v0.4h,v1.4h,v2.4h", 0x2e624420u,
+              [](Machine &m) {
+                  m.vset(0, 0ULL, 0xffffffffffffffffULL);
+                  m.vset(1, 0x0080004000200010ULL, 0xaaaaaaaaaaaaaaaaULL);
+                  m.vset(2, 0x00fe00ff00010002ULL, 0x0001000100010001ULL);
+              },
+              [](Machine &m, bool) {
+                  CHECK(m.regs.v[0].lo == 0x0020002000400040ULL);
+                  CHECK(m.regs.v[0].hi == 0ULL);
+              }});
     /* uzp1 v26.4s, v26.4s, v27.4s: lanes a0,a2,b0,b2 */
     run_case({"uzp1 v26.4s", 0x4e9b1b5au,
               [](Machine &m) {
@@ -637,6 +722,22 @@ void test_decode_words()
     }
 }
 
+void case_bitfield_zero_sign_ext()
+{
+    run_case({"uxtb w4,w4", 0x53001c84u,
+              [](Machine &m) { m.regs.x[4] = 0xdeadbeef6d783f70ULL; },
+              [](Machine &m, bool) { CHECK(m.regs.x[4] == 0x70ULL); }});
+    run_case({"uxth w4,w4", 0x53003c84u,
+              [](Machine &m) { m.regs.x[4] = 0xdeadbeef6d783f70ULL; },
+              [](Machine &m, bool) { CHECK(m.regs.x[4] == 0x3f70ULL); }});
+    run_case({"uxtb w0,wzr", 0x53001fe0u,
+              [](Machine &m) { m.regs.x[0] = 0x1234ULL; m.regs.sp = 0xdeadbeef000000ffULL; },
+              [](Machine &m, bool) { CHECK(m.regs.x[0] == 0ULL); }});
+    run_case({"sxtb x0,wzr", 0x93401fe0u,
+              [](Machine &m) { m.regs.x[0] = 0x1234ULL; m.regs.sp = 0xdeadbeef000000ffULL; },
+              [](Machine &m, bool) { CHECK(m.regs.x[0] == 0ULL); }});
+}
+
 } // namespace
 
 int main()
@@ -645,6 +746,7 @@ int main()
     unsetenv("XLT_JIT_MMU");
     unsetenv("XLT_P2_FORCE");
     test_decode_words();
+    case_bitfield_zero_sign_ext();
     case_vec_misc();
     case_scalar_misc();
     case_memory();

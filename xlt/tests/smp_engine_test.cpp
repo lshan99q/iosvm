@@ -53,6 +53,12 @@ constexpr uint32_t kClaimOnly[] = {0xc8027c01, 0xd45e0000};
 constexpr uint32_t kPlainStore[] = {0xf9400001, 0xf9000001, 0xd45e0000};
 /* WFE then HLT: in slice mode WFE must end the slice without spinning. */
 constexpr uint32_t kWfe[] = {0xd503205f, 0x91000463, 0xd45e0000};
+/* Arm a reservation, then return through ERET: an exception return clears the monitor. */
+constexpr uint32_t kEretArm[] = {0xc85f7c01,       /* ldxr x1, [x0] */
+                                 0xd5184022,       /* msr elr_el1, x2 */
+                                 0xd5184003,       /* msr spsr_el1, x3 */
+                                 0xd69f03e0};      /* eret */
+constexpr uint32_t kHlt[] = {0xd45e0000};
 
 uint64_t read_mem(void *, uint64_t, unsigned)
 {
@@ -233,6 +239,57 @@ void test_wfe_sev()
     }
 }
 
+/* M1.32bz: accel runs with isolated engines (g_engines empty), but a plain store from one
+ * vCPU must still drop the other vCPU's reservation -- the ticket-lock corruption was a
+ * missing invalidation, not a guest bug. */
+void test_isolated_mode_peer_invalidation()
+{
+    p2_set_isolated_engines(true);
+    {
+        Machine m;
+        m.load(kCodeA, kTouch, sizeof(kTouch) / sizeof(kTouch[0]));
+        m.load(kCodeB, kPlainStore, sizeof(kPlainStore) / sizeof(kPlainStore[0]));
+        m.reset_cpu(m.a, &m.regs_a, kCodeA);
+        m.reset_cpu(m.b, &m.regs_b, kCodeB);
+
+        std::string error;
+        CHECK(step(m.a, &error) == 0); /* CPU0 arms its reservation */
+        CHECK(m.a->excl().valid());
+        while (!m.regs_b.halted) {
+            CHECK(step(m.b, &error) == 0);
+        }
+        /* CPU0's STXR must fail: CPU1 wrote the monitored block even in isolated mode. */
+        CHECK(step(m.a, &error) == 0); /* add */
+        CHECK(step(m.a, &error) == 0); /* stxr */
+        CHECK(m.regs_a.x[2] == 1);
+        CHECK(!m.a->excl().valid());
+    }
+    p2_set_isolated_engines(false);
+    CHECK(!p2_isolated_engines());
+}
+
+/* QEMU's helper_exception_return calls arm_clear_exclusive: an ERET opens the local monitor. */
+void test_eret_clears_monitor()
+{
+    Machine m;
+    m.load(kCodeA, kEretArm, sizeof(kEretArm) / sizeof(kEretArm[0]));
+    m.load(kCodeB, kHlt, sizeof(kHlt) / sizeof(kHlt[0]));
+    m.reset_cpu(m.a, &m.regs_a, kCodeA);
+    m.regs_a.x[2] = kCodeB;
+    m.regs_a.x[3] = 0x5; /* EL1h */
+
+    std::string error;
+    CHECK(step(m.a, &error) == 0); /* ldxr */
+    CHECK(m.a->excl().valid());
+    CHECK(step(m.a, &error) == 0); /* msr elr_el1 */
+    CHECK(step(m.a, &error) == 0); /* msr spsr_el1 */
+    CHECK(step(m.a, &error) == 0); /* eret */
+    CHECK(m.regs_a.pc == kCodeB);
+    CHECK(!m.a->excl().valid());
+    CHECK(step(m.a, &error) == 0); /* hlt in the target */
+    CHECK(m.regs_a.halted);
+}
+
 void test_state_is_per_vcpu()
 {
     Machine m;
@@ -260,6 +317,8 @@ int main()
     test_reservation_does_not_leak();
     test_other_cpu_store_invalidates();
     test_wfe_sev();
+    test_isolated_mode_peer_invalidation();
+    test_eret_clears_monitor();
     test_state_is_per_vcpu();
 
     if (g_failures == 0) {

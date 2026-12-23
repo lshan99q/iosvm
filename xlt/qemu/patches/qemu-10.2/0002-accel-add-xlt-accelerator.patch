@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..5f6ec0a
+index 0000000..10428f0
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2666 @@
+@@ -0,0 +1,2683 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1894,6 +1894,29 @@ index 0000000..5f6ec0a
 +/* vCPU execution                                                                        */
 +/* ------------------------------------------------------------------------------------ */
 +
++/*
++ * M1.32bo (t149): park a vCPU without dropping a line that is already asserted.
++ * CPU_INTERRUPT_HARD/FIQ mirrors the GIC line level (see xlt_irq_sink_handler).  An
++ * unconditional reset after a WFI/OFF/halt slice races with a sink that has already
++ * latched level=1 and set HARD: cs->halted=1 with no interrupt_request makes
++ * cpu_thread_is_idle() true, and a level-triggered line has no new edge to wake the
++ * thread, so the vCPU sleeps forever (the SEP WFI at 0xffffffff0000be20 never woke).
++ * Clear a bit only when its line is low; a high line keeps cpu_has_work() true so the
++ * thread re-enters xlt_cpu_exec(), where the engine takes the pending interrupt at the
++ * WFI/block boundary.  The sink handler runs under the BQL, as does this path, so the
++ * level and the pending bit cannot change between the test and the reset.
++ */
++static void xlt_vcpu_park(XltVcpuState *vc, CPUState *cs)
++{
++    cs->halted = 1;
++    if (!vc->irq_level) {
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++    }
++    if (!vc->fiq_level) {
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_FIQ);
++    }
++}
++
 +static void xlt_cpu_exec(XltVcpuState *vc)
 +{
 +    XltAccelState *s = xlt_state();
@@ -2135,14 +2158,8 @@ index 0000000..5f6ec0a
 +            break;
 +        }
 +        if (cs->halted == 1) {
-+            /*
-+             * The engine halted without consuming an interrupt request (WFI,
-+             * off, nested-exception limit).  Drop stale HARD/FIQ bits so
-+             * cpu_thread_is_idle() lets this vCPU thread sleep instead of
-+             * re-entering xlt_cpu_exec() in a zero-instruction spin loop.
-+             * A fresh line edge (sink handler) or a CPU_ON kick wakes it again.
-+             */
-+            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ);
++            /* M1.32bo: park without dropping a line that the sink already raised. */
++            xlt_vcpu_park(vc, cs);
 +            break;
 +        }
 +        /*

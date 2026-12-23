@@ -193,6 +193,14 @@ void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_lse_align_fault(uint64_t pc, uint64_t addr, uint32_t size);
 uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, uint64_t *out_val);
 uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc);
+/* M1.32cg (t171): host-atomic guest LSE read-modify-write; returns 1 on a guest fault. */
+uint32_t xlt_lse_atomic_rmw(uint64_t addr, uint32_t size, uint32_t op, uint32_t order,
+                            uint64_t src, uint64_t pc, uint64_t *out_old);
+uint32_t xlt_lse_atomic_cas(uint64_t addr, uint32_t size, uint32_t order, uint64_t cmp,
+                            uint64_t newv, uint64_t pc, uint64_t *out_old);
+uint32_t xlt_lse_atomic_casp(uint64_t addr, uint32_t size, uint32_t order, uint64_t cmp_lo,
+                             uint64_t cmp_hi, uint64_t new_lo, uint64_t new_hi, uint64_t pc,
+                             uint64_t *out_lo, uint64_t *out_hi);
 void xlt_record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, uint32_t set_far);
 void xlt_record_align_fault(uint64_t pc, uint64_t addr, uint32_t is_write);
 void xlt_request_p2_step();
@@ -200,8 +208,12 @@ void xlt_tlbi();
 void xlt_ic_invalidate();
 uint32_t xlt_ic_ivau(uint64_t va);
 void xlt_mmu_excl_reserve(uint64_t va, uint32_t size);
+void xlt_mmu_excl_reserve_val(uint64_t va, uint32_t size, uint64_t val_lo, uint64_t val_hi);
 uint32_t xlt_mmu_excl_claim(uint64_t va, uint32_t size);
 uint32_t xlt_mmu_excl_claim_pair(uint64_t va, uint32_t size);
+uint32_t xlt_mmu_ldxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t *v0_out, uint64_t *v1_out);
+uint32_t xlt_mmu_stxr(uint64_t pc, uint64_t va, uint32_t size, uint64_t val);
+uint32_t xlt_mmu_stxp(uint64_t pc, uint64_t va, uint32_t size, uint64_t v0, uint64_t v1);
 }
 
 /* P3.2/P3.3 keyed code-cache, Inline SoftTLB & ORC ResourceTracker telemetry. */

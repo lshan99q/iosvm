@@ -192,10 +192,11 @@ void test_kick_is_not_a_halt()
     CHECK(e.run_slice(64, &reason) == 0);
     CHECK(reason == 2); /* kSliceWfi */
     CHECK(e.regs.halted == 0);
-    /* M1.15: the parked slice resumes at the WFI itself (TCG re-executes only the wait),
-     * so a kick re-runs the WFI rather than the instructions before it. */
+    /* M1.32bv: a woken WFI is complete (ARM/KVM semantics, TCG trans_WFI advances PC before
+     * parking), so the parked slice resumes at WFI+4, not at the wait itself.  A kick re-enters
+     * the block after the wait; the branch takes it back to the WFI, which parks again. */
     const uint64_t pc_at_wfi = e.regs.pc;
-    CHECK(pc_at_wfi == kWait);
+    CHECK(pc_at_wfi == kWait + 4);
 
     xlt_engine_kick(e.engine, 0);
     CHECK(xlt_engine_halt_requested(e.engine) == 0);

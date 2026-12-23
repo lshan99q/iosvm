@@ -35,13 +35,19 @@ void xlt_vec_movi(uint64_t *dlo, uint64_t *dhi, uint64_t imm, unsigned eb, unsig
                   unsigned shift, int not_imm);
 void xlt_vec_orr_imm(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t imm,
                      unsigned eb, unsigned lanes, unsigned shift);
-/* Integer multiply, same element width: 0=mul,1=mla,2=mls. */
+/* Integer multiply, same element width:
+ *   0=mul, 1=mla, 2=mls,
+ *   3=sqdmulh, 4=sqrdmulh, 5=sqrdmlah, 6=sqrdmlsh (eb=2 or 4, scalar/vector/indexed),
+ *   7=sdot, 8=udot (eb=4, 2S/4S vector or 4B indexed). */
 void xlt_vec_mul(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned eb,
                  unsigned lanes, int elem);
 
-/* Widening multiply: op 0=smull,1=umull,2=smlal,3=umlal,4=smlsl,5=umlsl.
- * dst_off/src_off select the half for *2 forms. */
+/* Widening multiply / abs-diff:
+ *   0=smull, 1=umull, 2=smlal, 3=umlal, 4=smlsl, 5=umlsl,
+ *   6=sqdmull, 7=sqdmlal, 8=sqdmlsl,
+ *   9=sabdl, 10=uabdl, 11=sabal, 12=uabal.
+ * dst_off/src_off select the half for *2 forms; elem >= 0 for indexed. */
 void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                       uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi,
                       unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
@@ -62,7 +68,7 @@ void xlt_vec_narrow(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t
                     uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
                     unsigned lanes, unsigned dst_off);
 
-/* ADDHN/RADDHN: op 0=addhn,1=raddhn. */
+/* ADDHN/RADDHN/SUBHN/RSUBHN: op 0=addhn, 1=raddhn, 2=subhn, 3=rsubhn. */
 void xlt_vec_addhn(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                    uint64_t blo, uint64_t bhi, uint64_t oldlo, uint64_t oldhi, unsigned dst_eb,
                    unsigned src_eb, unsigned lanes, unsigned dst_off);

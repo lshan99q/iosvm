@@ -47,6 +47,8 @@ class Jit
     uint64_t live_modules() const;
     uint64_t reclaimed_modules() const;
     uint64_t reclaimed_epochs() const;
+    uint64_t slab_count() const;
+    uint64_t slab_bytes() const;
 
     /* Persistent on-disk ELF object cache maintenance and counters. */
     void invalidate_page_digests();
@@ -64,7 +66,8 @@ class Jit
         uint64_t diskput_ns = 0;     /* disk cache key/store */
         uint64_t opt_jit_ns = 0;   /* pass_ns + codegen_ns (kept as one total) */
     };
-    const Timing &timing() const;
+    /* Thread-safe snapshot (M1.32bu: guarded by the per-Jit mutex). */
+    Timing timing() const;
 
   private:
     struct Impl;

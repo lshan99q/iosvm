@@ -402,6 +402,20 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_UMLAL2:
     case ARM64_INS_SMLSL2:
     case ARM64_INS_UMLSL2:
+    case ARM64_INS_SQDMULL:
+    case ARM64_INS_SQDMULL2:
+    case ARM64_INS_SQDMLAL:
+    case ARM64_INS_SQDMLAL2:
+    case ARM64_INS_SQDMLSL:
+    case ARM64_INS_SQDMLSL2:
+    case ARM64_INS_SABDL:
+    case ARM64_INS_SABDL2:
+    case ARM64_INS_UABDL:
+    case ARM64_INS_UABDL2:
+    case ARM64_INS_SABAL:
+    case ARM64_INS_SABAL2:
+    case ARM64_INS_UABAL:
+    case ARM64_INS_UABAL2:
         return Opcode::kVecMulWide;
     case ARM64_INS_SADDL:
     case ARM64_INS_UADDL:
@@ -438,6 +452,10 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_ADDHN2:
     case ARM64_INS_RADDHN:
     case ARM64_INS_RADDHN2:
+    case ARM64_INS_SUBHN:
+    case ARM64_INS_SUBHN2:
+    case ARM64_INS_RSUBHN:
+    case ARM64_INS_RSUBHN2:
         return Opcode::kVecAddhn;
     case ARM64_INS_SHLL:
     case ARM64_INS_SHLL2:
@@ -454,6 +472,11 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SQRSHRN2:
     case ARM64_INS_UQRSHRN:
     case ARM64_INS_UQRSHRN2:
+    case ARM64_INS_SQSHRUN:
+    case ARM64_INS_SQSHRUN2:
+    case ARM64_INS_SQRSHRUN:
+    case ARM64_INS_SQRSHRUN2:
+    case ARM64_INS_SQSHLU:
         return Opcode::kVecShiftImm;
     case ARM64_INS_SHRN:
     case ARM64_INS_SHRN2:
@@ -462,6 +485,7 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_SRSHR:
     case ARM64_INS_URSHR:
     case ARM64_INS_SRSRA:
+    case ARM64_INS_URSRA:
     case ARM64_INS_SSRA:
     case ARM64_INS_USRA:
     case ARM64_INS_SLI:
@@ -469,11 +493,23 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kVecShiftImm;
     case ARM64_INS_USHL:
     case ARM64_INS_SSHL:
+    case ARM64_INS_URSHL:
+    case ARM64_INS_SRSHL:
+    case ARM64_INS_UQSHL:
+    case ARM64_INS_SQSHL:
+    case ARM64_INS_UQRSHL:
+    case ARM64_INS_SQRSHL:
         return Opcode::kVecShiftReg;
     case ARM64_INS_SQADD:
     case ARM64_INS_UQADD:
     case ARM64_INS_SQSUB:
     case ARM64_INS_UQSUB:
+    case ARM64_INS_SHADD:
+    case ARM64_INS_UHADD:
+    case ARM64_INS_SRHADD:
+    case ARM64_INS_URHADD:
+    case ARM64_INS_SHSUB:
+    case ARM64_INS_UHSUB:
         return Opcode::kVecSat;
     case ARM64_INS_TBL:
     case ARM64_INS_TBX:
@@ -648,6 +684,8 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kExtr;
     case ARM64_INS_CLZ:
         return Opcode::kClz;
+    case ARM64_INS_CLS:
+        return Opcode::kCls;
     case ARM64_INS_RBIT:
         return Opcode::kRbit;
     case ARM64_INS_REV:
@@ -703,10 +741,22 @@ Opcode map_opcode(unsigned int id)
     case ARM64_INS_UCVTF:
         return Opcode::kUcvtf;
     case ARM64_INS_FCVTZS:
+    case ARM64_INS_FCVTAS:
+    case ARM64_INS_FCVTMS:
+    case ARM64_INS_FCVTNS:
+    case ARM64_INS_FCVTPS:
         return Opcode::kFcvtzs;
     case ARM64_INS_FCVTZU:
+    case ARM64_INS_FCVTAU:
+    case ARM64_INS_FCVTMU:
+    case ARM64_INS_FCVTNU:
+    case ARM64_INS_FCVTPU:
         return Opcode::kFcvtzu;
     case ARM64_INS_FCVT:
+    case ARM64_INS_FCVTN:
+    case ARM64_INS_FCVTN2:
+    case ARM64_INS_FCVTL:
+    case ARM64_INS_FCVTL2:
         return Opcode::kFcvt;
     case ARM64_INS_FADD:
         return Opcode::kFadd;
@@ -722,10 +772,16 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFmaxnm;
     case ARM64_INS_FMUL:
         return Opcode::kFmul;
+    case ARM64_INS_FNMUL:
+        return Opcode::kFnmul;
     case ARM64_INS_FMADD:
         return Opcode::kFmadd;
     case ARM64_INS_FMSUB:
         return Opcode::kFmsub;
+    case ARM64_INS_FNMADD:
+        return Opcode::kFnmadd;
+    case ARM64_INS_FNMSUB:
+        return Opcode::kFnmsub;
     case ARM64_INS_FDIV:
         return Opcode::kFdiv;
     case ARM64_INS_FABS:
@@ -746,6 +802,8 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFrintz;
     case ARM64_INS_FRINTX:
         return Opcode::kFrintx;
+    case ARM64_INS_FRINTI:
+        return Opcode::kFrinti;
     case ARM64_INS_INS:
         return Opcode::kIns;
     case ARM64_INS_UMOV:
@@ -757,6 +815,12 @@ Opcode map_opcode(unsigned int id)
         return Opcode::kFcmp;
     case ARM64_INS_FCMPE:
         return Opcode::kFcmpe;
+    case ARM64_INS_FCCMP:
+        return Opcode::kFccmp;
+    case ARM64_INS_FCCMPE:
+        return Opcode::kFccmpe;
+    case ARM64_INS_FCSEL:
+        return Opcode::kFcsel;
     case ARM64_INS_TBNZ:
         return Opcode::kTbnz;
     case ARM64_INS_ADR:
@@ -913,6 +977,9 @@ bool has_cond_operand(Opcode opcode)
     case Opcode::kCneg:
     case Opcode::kCcmp:
     case Opcode::kCcmn:
+    case Opcode::kFccmp:
+    case Opcode::kFccmpe:
+    case Opcode::kFcsel:
         return true;
     default:
         return false;
@@ -1055,7 +1122,22 @@ void set_flag_usage(Insn *insn, bool capstone_update_flags)
     case Opcode::kCneg:
     case Opcode::kCcmp:
     case Opcode::kCcmn:
+    case Opcode::kFccmp:
+    case Opcode::kFccmpe:
+    case Opcode::kFcsel:
         insn->reads_flags = true;
+        break;
+    case Opcode::kFjcvtzs:
+        insn->sets_flags = true;
+        break;
+    case Opcode::kCfinv:
+    case Opcode::kAxflag:
+    case Opcode::kXaflag:
+    case Opcode::kSetf8:
+    case Opcode::kSetf16:
+    case Opcode::kRmif:
+        insn->reads_flags = true;
+        insn->sets_flags = true;
         break;
     default:
         break;
@@ -1079,14 +1161,21 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
     }
     sf = word >> 31;
     opc = (word >> 29) & 0x3u;
+    const unsigned nbit = (word >> 22) & 0x1u;
     /* Capstone 4.0.2 lacks table entries for several BFM/SBFM/UBFM
      * aliases (notably BFI and SXTW). Decode the underlying encoding. */
-    if (opc == 3u) {
+    if (opc == 3u || nbit != sf) {
         return false;
     }
     bits = sf ? 64u : 32u;
-    immr = (word >> 16) & (bits - 1u);
-    imms = (word >> 10) & (bits - 1u);
+    immr = (word >> 16) & 0x3fu;
+    imms = (word >> 10) & 0x3fu;
+    if (!sf && (immr >= 32u || imms >= 32u)) {
+        return false;
+    }
+    auto reg_zr = [](unsigned num, unsigned width) {
+        return RegRef{num == 31u ? Gpr::kZr : static_cast<Gpr>(num), static_cast<uint8_t>(width)};
+    };
     if (opc == 1u) {
         if (immr > imms) {
             lsb = (bits - immr) & (bits - 1u);
@@ -1099,11 +1188,9 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
             out->opcode = Opcode::kBfxil;
             out->operand_count = 4;
             out->operands[0].kind = OperandKind::kReg;
-            out->operands[0].reg =
-                RegRef{static_cast<Gpr>((word >> 0) & 0x1fu), static_cast<uint8_t>(bits)};
+            out->operands[0].reg = reg_zr((word >> 0) & 0x1fu, bits);
             out->operands[1].kind = OperandKind::kReg;
-            out->operands[1].reg =
-                RegRef{static_cast<Gpr>((word >> 5) & 0x1fu), static_cast<uint8_t>(bits)};
+            out->operands[1].reg = reg_zr((word >> 5) & 0x1fu, bits);
             out->operands[2].kind = OperandKind::kImm;
             out->operands[2].imm = lsb;
             out->operands[3].kind = OperandKind::kImm;
@@ -1150,12 +1237,10 @@ static bool decode_bitfield_alias(uint32_t word, Insn *out)
     }
     out->operand_count = 4;
     out->operands[0].kind = OperandKind::kReg;
-    out->operands[0].reg =
-        RegRef{static_cast<Gpr>((word >> 0) & 0x1fu), static_cast<uint8_t>(bits)};
+    out->operands[0].reg = reg_zr((word >> 0) & 0x1fu, bits);
     out->operands[1].kind = OperandKind::kReg;
-    out->operands[1].reg =
-        RegRef{static_cast<Gpr>((word >> 5) & 0x1fu),
-               static_cast<uint8_t>(bits == 64u && sf && immr == 0u && imms == 31u ? 32u : bits)};
+    out->operands[1].reg = reg_zr(
+        (word >> 5) & 0x1fu, bits == 64u && sf && immr == 0u && imms == 31u ? 32u : bits);
     out->operands[2].kind = OperandKind::kImm;
     out->operands[2].imm = lsb;
     out->operands[3].kind = OperandKind::kImm;
@@ -2066,6 +2151,150 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+    /* LDRAA / LDRAB (FEAT_PAuth): load 64-bit register with pointer authentication on base.
+     * Encoding: 1111 1000 M S 1 imm9 W 1 Rn Rt  ((word & 0xff200400) == 0xf8200400).
+     * Signed 10-bit offset S:imm9 scaled by 8 ([-4096, +4088]); W=1 pre-indexed writeback;
+     * Rn==31 is SP, Rt==31 is XZR. */
+    if ((word & 0xff200400u) == 0xf8200400u) {
+        const bool key_b = ((word >> 23) & 1u) != 0;
+        const unsigned s = (word >> 22) & 1u;
+        const unsigned imm9 = (word >> 12) & 0x1ffu;
+        const bool wback = ((word >> 11) & 1u) != 0;
+        const unsigned rn_num = (word >> 5) & 0x1fu;
+        const unsigned rt_num = word & 0x1fu;
+        const int64_t simm10 = static_cast<int64_t>((s << 9) | imm9) - (s ? 1024 : 0);
+        const int64_t disp = simm10 * 8;
+        out.opcode = Opcode::kLdr;
+        out.pac_auth = true;
+        out.mnemonic = key_b ? "ldrab" : "ldraa";
+        out.access_width = 8;
+        out.access_count = 1;
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rt_num == 31 ? Gpr::kZr : static_cast<Gpr>(rt_num), 64};
+        out.operands[1].kind = OperandKind::kMem;
+        out.operands[1].base = RegRef{rn_num == 31 ? Gpr::kSp : static_cast<Gpr>(rn_num), 64};
+        out.operands[1].disp = disp;
+        if (wback) {
+            out.writeback = true;
+            out.post_index = false;
+            out.writeback_disp = disp;
+        }
+        return out;
+    }
+    /* FEAT_LRCPC2 (ARMv8.4): LDAPUR/LDAPURB/LDAPURH/LDAPURSB/LDAPURSH/LDAPURSW and
+     * STLUR/STLURB/STLURH (unscaled signed 9-bit offset acquire/release load/store).
+     * Encoding: size[31:30] 011001 opc[23:22] 0 imm9[20:12] 00 Rn[9:5] Rt[4:0]. */
+    if ((word & 0x3f200c00u) == 0x19000000u) {
+        const unsigned sz = (word >> 30) & 3u;
+        const unsigned opc = (word >> 22) & 3u;
+        const bool valid = (opc <= 1u) || (opc == 2u && sz <= 2u) || (opc == 3u && sz <= 1u);
+        if (valid) {
+            const unsigned imm9 = (word >> 12) & 0x1ffu;
+            const int64_t disp =
+                (imm9 & 0x100u) ? (static_cast<int64_t>(imm9) - 512) : static_cast<int64_t>(imm9);
+            const unsigned rn_num = (word >> 5) & 0x1fu;
+            const unsigned rt_num = word & 0x1fu;
+            const unsigned rt_bits = (opc == 2u) ? 64u : (opc == 3u) ? 32u : (sz == 3u ? 64u : 32u);
+            if (opc == 0u) {
+                out.opcode = sz == 0u ? Opcode::kSturb : sz == 1u ? Opcode::kSturh : Opcode::kStur;
+                out.mnemonic = sz == 0u ? "stlurb" : sz == 1u ? "stlurh" : "stlur";
+            } else if (opc == 1u) {
+                out.opcode = sz == 0u ? Opcode::kLdurb : sz == 1u ? Opcode::kLdurh : Opcode::kLdur;
+                out.mnemonic = sz == 0u ? "ldapurb" : sz == 1u ? "ldapurh" : "ldapur";
+            } else {
+                out.opcode = sz == 0u ? Opcode::kLdursb : sz == 1u ? Opcode::kLdursh : Opcode::kLdursw;
+                out.mnemonic = sz == 0u ? "ldapursb" : sz == 1u ? "ldapursh" : "ldapursw";
+            }
+            out.access_width = static_cast<uint8_t>(1u << sz);
+            out.access_count = 1;
+            out.operand_count = 2;
+            out.operands[0].kind = OperandKind::kReg;
+            out.operands[0].reg =
+                RegRef{rt_num == 31 ? Gpr::kZr : static_cast<Gpr>(rt_num), static_cast<uint8_t>(rt_bits)};
+            out.operands[1].kind = OperandKind::kMem;
+            out.operands[1].base = RegRef{rn_num == 31 ? Gpr::kSp : static_cast<Gpr>(rn_num), 64};
+            out.operands[1].disp = disp;
+            return out;
+        }
+    }
+    /* FEAT_FRINTTS (ARMv8.5): FRINT32Z/FRINT32X/FRINT64Z/FRINT64X (scalar S/D). */
+    if ((word & 0xffbe7c00u) == 0x1e284000u) {
+        const bool dbl = ((word >> 22) & 1u) != 0;
+        const bool is64 = ((word >> 16) & 1u) != 0;
+        const bool isx = ((word >> 15) & 1u) != 0;
+        out.opcode = is64 ? (isx ? Opcode::kFrint64x : Opcode::kFrint64z)
+                          : (isx ? Opcode::kFrint32x : Opcode::kFrint32z);
+        out.mnemonic = is64 ? (isx ? "frint64x" : "frint64z")
+                            : (isx ? "frint32x" : "frint32z");
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kVec;
+        out.operands[0].vec = static_cast<uint8_t>(word & 0x1fu);
+        out.operands[0].vec_width = dbl ? 8 : 4;
+        out.operands[1].kind = OperandKind::kVec;
+        out.operands[1].vec = static_cast<uint8_t>((word >> 5) & 0x1fu);
+        out.operands[1].vec_width = dbl ? 8 : 4;
+        out.access_width = dbl ? 8 : 4;
+        return out;
+    }
+    /* FEAT_JSCVT (ARMv8.3): FJCVTZS Wd, Dn. */
+    if ((word & 0xfffffc00u) == 0x1e7e0000u) {
+        const unsigned rd = word & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        out.opcode = Opcode::kFjcvtzs;
+        out.mnemonic = "fjcvtzs";
+        out.sets_flags = true;
+        out.operand_count = 2;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rd == 31 ? Gpr::kZr : static_cast<Gpr>(rd), 32};
+        out.operands[1].kind = OperandKind::kVec;
+        out.operands[1].vec = static_cast<uint8_t>(rn);
+        out.operands[1].vec_width = 8;
+        out.access_width = 8;
+        return out;
+    }
+    /* FEAT_FlagM / FEAT_FlagM2 (ARMv8.4/8.5): CFINV, AXFLAG, XAFLAG, SETF8, SETF16, RMIF. */
+    if (word == 0xd500401fu || word == 0xd500403fu || word == 0xd500405fu) {
+        out.opcode = word == 0xd500401fu ? Opcode::kCfinv
+                   : word == 0xd500403fu ? Opcode::kXaflag
+                                       : Opcode::kAxflag;
+        out.mnemonic = word == 0xd500401fu ? "cfinv"
+                     : word == 0xd500403fu ? "xaflag"
+                                           : "axflag";
+        out.reads_flags = true;
+        out.sets_flags = true;
+        out.operand_count = 0;
+        return out;
+    }
+    if ((word & 0xffffbc1fu) == 0x3a00080du) {
+        const bool is16 = ((word >> 14) & 1u) != 0;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        out.opcode = is16 ? Opcode::kSetf16 : Opcode::kSetf8;
+        out.mnemonic = is16 ? "setf16" : "setf8";
+        out.reads_flags = true;
+        out.sets_flags = true;
+        out.operand_count = 1;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rn == 31 ? Gpr::kZr : static_cast<Gpr>(rn), 32};
+        return out;
+    }
+    if ((word & 0xffe07c10u) == 0xba000400u) {
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rot = (word >> 15) & 0x3fu;
+        const unsigned mask = word & 0xfu;
+        out.opcode = Opcode::kRmif;
+        out.mnemonic = "rmif";
+        out.reads_flags = true;
+        out.sets_flags = true;
+        out.operand_count = 3;
+        out.operands[0].kind = OperandKind::kReg;
+        out.operands[0].reg = RegRef{rn == 31 ? Gpr::kZr : static_cast<Gpr>(rn), 64};
+        out.operands[1].kind = OperandKind::kImm;
+        out.operands[1].imm = rot;
+        out.operands[2].kind = OperandKind::kImm;
+        out.operands[2].imm = mask;
+        return out;
+    }
     /* EON (shifted register): capstone 4.0.2 reports the encoding as undefined
      * (found in the XNU IOBoot2/USB stack as 0xca315c6c = eon x12, x3, x17, lsl #23).
      * Logical (shifted register) with opc=10 and N=1: Xd = Xn XOR NOT(Rm shift).
@@ -2096,6 +2325,923 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+    /* AdvSIMD FP multiply/FMA (indexed & 3-same), compare (reg & #0.0),
+     * pairwise/across-lanes (FADDP/FMAXP/FMINP/FMAXV/FMINV), and reciprocal/rsqrt
+     * (FRECPE/FRSQRTE/FRECPS/FRSQRTS/FRECPX), single and double precision (S/D). */
+    {
+        auto set_vec_op = [](Operand &o, unsigned reg, unsigned eb, int elem = -1) {
+            o.kind = OperandKind::kVec;
+            o.vec = static_cast<uint8_t>(reg);
+            o.vec_width = static_cast<uint8_t>(eb);
+            o.vec_index = static_cast<int8_t>(elem);
+        };
+        const unsigned rd = word & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        /* 1a. Indexed element FMLA/FMLS/FMUL/FMULX (vector & scalar, S/D). */
+        const bool idx_vec = (word & 0x9f800400u) == 0x0f800000u;
+        const bool idx_sca = (word & 0xdf800400u) == 0x5f800000u;
+        if (idx_vec || idx_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            const unsigned l = (word >> 21) & 1u;
+            const unsigned rm = ((word >> 16) & 0xfu) | (((word >> 20) & 1u) << 4);
+            const unsigned opc = (word >> 12) & 0xfu;
+            const unsigned h = (word >> 11) & 1u;
+            int fop = -1;
+            const char *mn = nullptr;
+            if (u == 0 && opc == 1u) { fop = 0; mn = "fmla"; }
+            else if (u == 0 && opc == 5u) { fop = 1; mn = "fmls"; }
+            else if (u == 0 && opc == 9u) { fop = 2; mn = "fmul"; }
+            else if (u == 1 && opc == 9u) { fop = 3; mn = "fmulx"; }
+            const bool valid = fop >= 0 && !(sz == 1u && (l == 1u || (idx_vec && q == 0u)));
+            if (valid) {
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = idx_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                const int elem = static_cast<int>(sz ? h : ((h << 1) | l));
+                out.opcode = Opcode::kVecFpMul;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(fop);
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb, elem);
+                return out;
+            }
+        }
+        /* 1b. Three-same FMLA/FMLS (vector) and FMULX (vector & scalar), S/D. */
+        if ((word & 0xbf20fc00u) == 0x0e20cc00u) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            if (!(sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = sz ? 2u : (q ? 4u : 2u);
+                out.opcode = Opcode::kVecFpMul;
+                out.mnemonic = op23 ? "fmls" : "fmla";
+                out.vec_op = static_cast<uint8_t>(op23);
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb, -1);
+                return out;
+            }
+        }
+        const bool fmulx_vec = (word & 0xbfa0fc00u) == 0x0e20dc00u;
+        const bool fmulx_sca = (word & 0xffa0fc00u) == 0x5e20dc00u;
+        if (fmulx_vec || fmulx_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            if (!(fmulx_vec && sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = fmulx_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                out.opcode = Opcode::kVecFpMul;
+                out.mnemonic = "fmulx";
+                out.vec_op = 3;
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb, -1);
+                return out;
+            }
+        }
+        /* 2a. Three-same FP compare: FCMEQ/FCMGE/FCMGT/FACGE/FACGT (vec & sca, S/D). */
+        const bool fcmp_vec = (word & 0x9f20f400u) == 0x0e20e400u;
+        const bool fcmp_sca = (word & 0xdf20f400u) == 0x5e20e400u;
+        if (fcmp_vec || fcmp_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            const unsigned ac = (word >> 11) & 1u;
+            int cop = -1;
+            const char *mn = nullptr;
+            if (u == 0 && op23 == 0 && ac == 0) { cop = 0; mn = "fcmeq"; }
+            else if (u == 1 && op23 == 0 && ac == 0) { cop = 1; mn = "fcmge"; }
+            else if (u == 1 && op23 == 1 && ac == 0) { cop = 2; mn = "fcmgt"; }
+            else if (u == 1 && op23 == 0 && ac == 1) { cop = 5; mn = "facge"; }
+            else if (u == 1 && op23 == 1 && ac == 1) { cop = 6; mn = "facgt"; }
+            if (cop >= 0 && !(fcmp_vec && sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = fcmp_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                out.opcode = Opcode::kVecFpCmp;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(cop);
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb);
+                return out;
+            }
+        }
+        /* 2b. Compare against #0.0: FCMGT/FCMGE/FCMEQ/FCMLE/FCMLT (vec & sca, S/D). */
+        const bool fcmp0_vec = (word & 0x9fbfcc00u) == 0x0ea0c800u;
+        const bool fcmp0_sca = (word & 0xdfbfcc00u) == 0x5ea0c800u;
+        if (fcmp0_vec || fcmp0_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            const unsigned op15 = word & 0xfc00u;
+            int cop = -1;
+            const char *mn = nullptr;
+            if (u == 0 && op15 == 0xc800u) { cop = 2; mn = "fcmgt"; }
+            else if (u == 1 && op15 == 0xc800u) { cop = 1; mn = "fcmge"; }
+            else if (u == 0 && op15 == 0xd800u) { cop = 0; mn = "fcmeq"; }
+            else if (u == 1 && op15 == 0xd800u) { cop = 3; mn = "fcmle"; }
+            else if (u == 0 && op15 == 0xe800u) { cop = 4; mn = "fcmlt"; }
+            if (cop >= 0 && !(fcmp0_vec && sz == 1u && q == 0u)) {
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = fcmp0_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                out.opcode = Opcode::kVecFpCmp;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(cop);
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 2;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                return out;
+            }
+        }
+        /* 3a. Vector pairwise FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP (S/D). */
+        if ((word & 0xbf20cc00u) == 0x2e20c400u) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            const unsigned op15 = word & 0xfc00u;
+            int pop = -1;
+            const char *mn = nullptr;
+            if (op23 == 0 && op15 == 0xd400u) { pop = 0; mn = "faddp"; }
+            else if (op23 == 0 && op15 == 0xf400u) { pop = 1; mn = "fmaxp"; }
+            else if (op23 == 1 && op15 == 0xf400u) { pop = 2; mn = "fminp"; }
+            else if (op23 == 0 && op15 == 0xc400u) { pop = 3; mn = "fmaxnmp"; }
+            else if (op23 == 1 && op15 == 0xc400u) { pop = 4; mn = "fminnmp"; }
+            if (pop >= 0 && !(sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = sz ? 2u : (q ? 4u : 2u);
+                out.opcode = Opcode::kVecFpPair;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(pop);
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb);
+                return out;
+            }
+        }
+        /* 3b. Scalar pairwise FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP (2S/2D). */
+        if ((word & 0xff3fcc00u) == 0x7e30c800u) {
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            const unsigned op15 = word & 0xfc00u;
+            int pop = -1;
+            const char *mn = nullptr;
+            if (op23 == 0 && op15 == 0xd800u) { pop = 0; mn = "faddp"; }
+            else if (op23 == 0 && op15 == 0xf800u) { pop = 1; mn = "fmaxp"; }
+            else if (op23 == 1 && op15 == 0xf800u) { pop = 2; mn = "fminp"; }
+            else if (op23 == 0 && op15 == 0xc800u) { pop = 3; mn = "fmaxnmp"; }
+            else if (op23 == 1 && op15 == 0xc800u) { pop = 4; mn = "fminnmp"; }
+            if (pop >= 0) {
+                const unsigned eb = sz ? 8u : 4u;
+                out.opcode = Opcode::kVecFpPair;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(pop);
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = 2;
+                out.operand_count = 2;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                return out;
+            }
+        }
+        /* 3c. Across-lanes FMAXV/FMINV/FMAXNMV/FMINNMV (.4S). */
+        if ((word & 0xff7fcc00u) == 0x6e30c800u) {
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned op15 = word & 0xfc00u;
+            int pop = -1;
+            const char *mn = nullptr;
+            if (op23 == 0 && op15 == 0xf800u) { pop = 1; mn = "fmaxv"; }
+            else if (op23 == 1 && op15 == 0xf800u) { pop = 2; mn = "fminv"; }
+            else if (op23 == 0 && op15 == 0xc800u) { pop = 3; mn = "fmaxnmv"; }
+            else if (op23 == 1 && op15 == 0xc800u) { pop = 4; mn = "fminnmv"; }
+            if (pop >= 0) {
+                out.opcode = Opcode::kVecFpPair;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(pop);
+                out.access_width = 4;
+                out.access_count = 4;
+                out.operand_count = 2;
+                set_vec_op(out.operands[0], rd, 4);
+                set_vec_op(out.operands[1], rn, 4);
+                return out;
+            }
+        }
+        /* 4a. FRECPE/FRSQRTE (vector & scalar) and FRECPX (scalar), S/D. */
+        const bool recpe_vec = (word & 0x9fbffc00u) == 0x0ea1d800u;
+        const bool recpe_sca = (word & 0xdfbffc00u) == 0x5ea1d800u;
+        const bool recpx_sca = (word & 0xffbffc00u) == 0x5ea1f800u;
+        if (recpe_vec || recpe_sca || recpx_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            if (!(recpe_vec && sz == 1u && q == 0u)) {
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = recpe_vec ? (sz ? 2u : (q ? 4u : 2u)) : 1u;
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = recpx_sca ? 4u : u;
+                out.mnemonic = recpx_sca ? "frecpx" : (u ? "frsqrte" : "frecpe");
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 2;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                return out;
+            }
+        }
+        /* 4b. FRECPS/FRSQRTS (vector & scalar), S/D. */
+        const bool recps_vec = (word & 0xbf20fc00u) == 0x0e20fc00u;
+        const bool recps_sca = (word & 0xff20fc00u) == 0x5e20fc00u;
+        if (recps_vec || recps_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            if (!(recps_vec && sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = recps_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = static_cast<uint8_t>(2u + op23);
+                out.mnemonic = op23 ? "frsqrts" : "frecps";
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb);
+                return out;
+            }
+        }
+        /* 5. FABD (vector & scalar, S/D):
+         *   vector: 0 Q 1 01110 1 sz 1 Rm 11010 1 Rn Rd (mask 0xbfa0fc00 == 0x2ea0d400)
+         *   scalar: 0 1 1 11110 1 sz 1 Rm 11010 1 Rn Rd (mask 0xffa0fc00 == 0x7ea0d400) */
+        const bool fabd_vec = (word & 0xbfa0fc00u) == 0x2ea0d400u;
+        const bool fabd_sca = (word & 0xffa0fc00u) == 0x7ea0d400u;
+        if (fabd_vec || fabd_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned sz = (word >> 22) & 1u;
+            if (!(fabd_vec && sz == 1u && q == 0u)) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned eb = sz ? 8u : 4u;
+                const unsigned lanes = fabd_sca ? 1u : (sz ? 2u : (q ? 4u : 2u));
+                out.opcode = Opcode::kVecFpMinMax;
+                out.vec_op = 4u; /* fabd */
+                out.mnemonic = "fabd";
+                out.access_width = static_cast<uint8_t>(eb);
+                out.access_count = static_cast<uint8_t>(lanes);
+                out.operand_count = 3;
+                set_vec_op(out.operands[0], rd, eb);
+                set_vec_op(out.operands[1], rn, eb);
+                set_vec_op(out.operands[2], rm, eb);
+                return out;
+            }
+        }
+        /* 6. Scalar FEAT_FP16 (type=11) family: Capstone 4.0.2 rejects ARMv8.2-FP16
+         * encodings, causing decode() to fall through to undefined_encoding=true and
+         * inject SIGILL into userspace (backboardd t178aa: 0x1eee1009 fmov h9, #1.0).
+         * Decode all scalar half-precision data-processing, compare, select, FMA,
+         * immediate, GP-move, and int/fixed-point conversion forms before Capstone. */
+        auto set_fp16_reg = [](Operand &dst, unsigned reg) {
+            dst.kind = OperandKind::kVec;
+            dst.vec = static_cast<uint8_t>(reg);
+            dst.vec_width = 2;
+            dst.vec_index = -1;
+        };
+        auto set_gpr_op = [](Operand &dst, unsigned reg, uint8_t width) {
+            dst.kind = OperandKind::kReg;
+            dst.reg.gpr = reg == 31u ? Gpr::kZr : static_cast<Gpr>(reg);
+            dst.reg.width = width;
+        };
+        /* 6a. FMOV Hd, #imm8: 0001 1110 111 imm8 100 00000 Rd */
+        if ((word & 0xffe01fe0u) == 0x1ee01000u) {
+            const uint32_t imm8 = (word >> 13) & 0xffu;
+            const uint64_t sign = static_cast<uint64_t>((imm8 >> 7) & 1u) << 63;
+            const uint64_t b = (imm8 >> 6) & 1u;
+            const uint64_t exp = (((b ^ 1u) << 10) | (b ? (0xffull << 2) : 0ull) | ((imm8 >> 4) & 3u))
+                                 << 52;
+            const uint64_t frac = static_cast<uint64_t>(imm8 & 0xfu) << 48;
+            out.opcode = Opcode::kFmov;
+            out.mnemonic = "fmov";
+            out.access_width = 2;
+            out.operand_count = 2;
+            set_fp16_reg(out.operands[0], rd);
+            out.operands[1].kind = OperandKind::kImm;
+            out.operands[1].imm = sign | exp | frac;
+            return out;
+        }
+        /* 6b. 1-source FP16: FMOV/FABS/FNEG/FSQRT/FRINT{N,P,M,Z,A,X,I} Hd, Hn */
+        if ((word & 0xffe07c00u) == 0x1ee04000u) {
+            const unsigned opc = (word >> 15) & 0x3fu;
+            Opcode mop = Opcode::kUnsupported;
+            const char *mn = nullptr;
+            switch (opc) {
+            case 0: mop = Opcode::kFmov; mn = "fmov"; break;
+            case 1: mop = Opcode::kFabs; mn = "fabs"; break;
+            case 2: mop = Opcode::kFneg; mn = "fneg"; break;
+            case 3: mop = Opcode::kFsqrt; mn = "fsqrt"; break;
+            case 8: mop = Opcode::kFrintn; mn = "frintn"; break;
+            case 9: mop = Opcode::kFrintp; mn = "frintp"; break;
+            case 10: mop = Opcode::kFrintm; mn = "frintm"; break;
+            case 11: mop = Opcode::kFrintz; mn = "frintz"; break;
+            case 12: mop = Opcode::kFrinta; mn = "frinta"; break;
+            case 14: mop = Opcode::kFrintx; mn = "frintx"; break;
+            case 15: mop = Opcode::kFrinti; mn = "frinti"; break;
+            default: break;
+            }
+            if (mop != Opcode::kUnsupported) {
+                out.opcode = mop;
+                out.mnemonic = mn;
+                out.access_width = 2;
+                out.operand_count = 2;
+                set_fp16_reg(out.operands[0], rd);
+                set_fp16_reg(out.operands[1], rn);
+                return out;
+            }
+        }
+        /* 6c. 2-source FP16: FMUL/FDIV/FADD/FSUB/FMAX/FMIN/FMAXNM/FMINNM/FNMUL */
+        if ((word & 0xffe00c00u) == 0x1ee00800u) {
+            const unsigned opc = (word >> 12) & 0xfu;
+            static const Opcode kOps[9] = {Opcode::kFmul,   Opcode::kFdiv,   Opcode::kFadd,
+                                           Opcode::kFsub,   Opcode::kFmax,   Opcode::kFmin,
+                                           Opcode::kFmaxnm, Opcode::kFminnm, Opcode::kFnmul};
+            static const char *const kNames[9] = {"fmul",   "fdiv",   "fadd",
+                                                  "fsub",   "fmax",   "fmin",
+                                                  "fmaxnm", "fminnm", "fnmul"};
+            if (opc < 9u) {
+                const unsigned rm = (word >> 16) & 0x1fu;
+                out.opcode = kOps[opc];
+                out.mnemonic = kNames[opc];
+                out.access_width = 2;
+                out.operand_count = 3;
+                set_fp16_reg(out.operands[0], rd);
+                set_fp16_reg(out.operands[1], rn);
+                set_fp16_reg(out.operands[2], rm);
+                return out;
+            }
+        }
+        /* 6d. 3-source FP16 FMA: FMADD/FMSUB/FNMADD/FNMSUB Hd, Hn, Hm, Ha */
+        if ((word & 0xffc00000u) == 0x1fc00000u) {
+            const unsigned o1 = (word >> 21) & 1u;
+            const unsigned o0 = (word >> 15) & 1u;
+            const unsigned rm = (word >> 16) & 0x1fu;
+            const unsigned ra = (word >> 10) & 0x1fu;
+            const unsigned sel = (o1 << 1) | o0;
+            static const Opcode kFmaOps[4] = {Opcode::kFmadd, Opcode::kFmsub, Opcode::kFnmadd,
+                                              Opcode::kFnmsub};
+            static const char *const kFmaNames[4] = {"fmadd", "fmsub", "fnmadd", "fnmsub"};
+            out.opcode = kFmaOps[sel];
+            out.mnemonic = kFmaNames[sel];
+            out.access_width = 2;
+            out.operand_count = 4;
+            set_fp16_reg(out.operands[0], rd);
+            set_fp16_reg(out.operands[1], rn);
+            set_fp16_reg(out.operands[2], rm);
+            set_fp16_reg(out.operands[3], ra);
+            return out;
+        }
+        /* 6e. FCMP/FCMPE Hn, Hm / #0.0: 0001 1110 111 Rm 00 1000 Rn op2 000 */
+        if ((word & 0xffe0fc07u) == 0x1ee02000u) {
+            const unsigned rm = (word >> 16) & 0x1fu;
+            const bool sig = ((word >> 4) & 1u) != 0;
+            const bool zero = ((word >> 3) & 1u) != 0;
+            if (!zero || rm == 0) {
+                out.opcode = sig ? Opcode::kFcmpe : Opcode::kFcmp;
+                out.mnemonic = sig ? "fcmpe" : "fcmp";
+                out.sets_flags = true;
+                out.access_width = 2;
+                out.operand_count = 2;
+                set_fp16_reg(out.operands[0], rn);
+                if (zero) {
+                    out.operands[1].kind = OperandKind::kImm;
+                    out.operands[1].imm = 0;
+                } else {
+                    set_fp16_reg(out.operands[1], rm);
+                }
+                return out;
+            }
+        }
+        /* 6f. FCCMP/FCCMPE Hn, Hm, #nzcv, cond: 0001 1110 111 Rm cond 01 Rn op nzcv */
+        if ((word & 0xffe00c00u) == 0x1ee00400u) {
+            const unsigned rm = (word >> 16) & 0x1fu;
+            const unsigned cond_bits = (word >> 12) & 0xfu;
+            const bool sig = ((word >> 4) & 1u) != 0;
+            const unsigned nzcv = word & 0xfu;
+            out.opcode = sig ? Opcode::kFccmpe : Opcode::kFccmp;
+            out.mnemonic = sig ? "fccmpe" : "fccmp";
+            out.cond = static_cast<Cond>(cond_bits);
+            out.sets_flags = true;
+            out.access_width = 2;
+            out.operand_count = 3;
+            set_fp16_reg(out.operands[0], rn);
+            set_fp16_reg(out.operands[1], rm);
+            out.operands[2].kind = OperandKind::kImm;
+            out.operands[2].imm = nzcv;
+            return out;
+        }
+        /* 6g. FCSEL Hd, Hn, Hm, cond: 0001 1110 111 Rm cond 11 Rn Rd */
+        if ((word & 0xffe00c00u) == 0x1ee00c00u) {
+            const unsigned rm = (word >> 16) & 0x1fu;
+            const unsigned cond_bits = (word >> 12) & 0xfu;
+            out.opcode = Opcode::kFcsel;
+            out.mnemonic = "fcsel";
+            out.cond = static_cast<Cond>(cond_bits);
+            out.access_width = 2;
+            out.operand_count = 3;
+            set_fp16_reg(out.operands[0], rd);
+            set_fp16_reg(out.operands[1], rn);
+            set_fp16_reg(out.operands[2], rm);
+            return out;
+        }
+        /* 6h. FP16 <-> GP integer moves and conversions (int):
+         * sf 00 11110 11 1 rmode[1:0] opcode[2:0] 000000 Rn Rd */
+        if ((word & 0x7fe0fc00u) == 0x1ee00000u) {
+            const uint8_t gw = (word >> 31) ? 64u : 32u;
+            const unsigned rmode = (word >> 19) & 3u;
+            const unsigned opc = (word >> 16) & 7u;
+            if (rmode == 0 && (opc == 6u || opc == 7u)) {
+                out.opcode = Opcode::kFmov;
+                out.mnemonic = "fmov";
+                out.access_width = 2;
+                out.operand_count = 2;
+                if (opc == 7u) {
+                    set_fp16_reg(out.operands[0], rd);
+                    set_gpr_op(out.operands[1], rn, gw);
+                } else {
+                    set_gpr_op(out.operands[0], rd, gw);
+                    set_fp16_reg(out.operands[1], rn);
+                }
+                return out;
+            }
+            if (rmode == 0 && (opc == 2u || opc == 3u)) {
+                out.opcode = opc == 2u ? Opcode::kScvtf : Opcode::kUcvtf;
+                out.mnemonic = opc == 2u ? "scvtf" : "ucvtf";
+                out.access_width = 2;
+                out.operand_count = 2;
+                set_fp16_reg(out.operands[0], rd);
+                set_gpr_op(out.operands[1], rn, gw);
+                return out;
+            }
+            if ((opc == 0u || opc == 1u) || (rmode == 0 && (opc == 4u || opc == 5u))) {
+                const bool is_signed = (opc & 1u) == 0;
+                uint8_t mode_code = 0; /* 0=Z, 1=A, 2=M, 3=N, 4=P */
+                if (opc >= 4u)
+                    mode_code = 1u; /* A */
+                else if (rmode == 0u)
+                    mode_code = 3u; /* N */
+                else if (rmode == 1u)
+                    mode_code = 4u; /* P */
+                else if (rmode == 2u)
+                    mode_code = 2u; /* M */
+                else
+                    mode_code = 0u; /* Z */
+                out.opcode = is_signed ? Opcode::kFcvtzs : Opcode::kFcvtzu;
+                out.mnemonic = is_signed ? "fcvtzs" : "fcvtzu";
+                out.vec_op = mode_code;
+                out.access_width = 2;
+                out.operand_count = 2;
+                set_gpr_op(out.operands[0], rd, gw);
+                set_fp16_reg(out.operands[1], rn);
+                return out;
+            }
+        }
+        /* 6i. FP16 <-> GP fixed-point conversions:
+         * SCVTF/UCVTF: sf 00 11110 11 0 00 01 u scale[5:0] Rn Rd
+         * FCVTZS/FCVTZU: sf 00 11110 11 0 11 00 u scale[5:0] Rn Rd */
+        if ((word & 0x7ffe0000u) == 0x1ec20000u || (word & 0x7ffe0000u) == 0x1ed80000u) {
+            const uint8_t gw = (word >> 31) ? 64u : 32u;
+            const bool to_fp = (word & 0x00180000u) == 0;
+            const bool is_unsigned = ((word >> 16) & 1u) != 0;
+            const uint32_t scale = (word >> 10) & 0x3fu;
+            const uint32_t fbits = 64u - scale;
+            if (fbits >= 1u && fbits <= gw) {
+                out.opcode = to_fp ? (is_unsigned ? Opcode::kUcvtf : Opcode::kScvtf)
+                                   : (is_unsigned ? Opcode::kFcvtzu : Opcode::kFcvtzs);
+                out.mnemonic = to_fp ? (is_unsigned ? "ucvtf" : "scvtf")
+                                     : (is_unsigned ? "fcvtzu" : "fcvtzs");
+                out.access_width = 2;
+                out.operand_count = 3;
+                if (to_fp) {
+                    set_fp16_reg(out.operands[0], rd);
+                    set_gpr_op(out.operands[1], rn, gw);
+                } else {
+                    set_gpr_op(out.operands[0], rd, gw);
+                    set_fp16_reg(out.operands[1], rn);
+                }
+                out.operands[2].kind = OperandKind::kImm;
+                out.operands[2].imm = fbits;
+                return out;
+            }
+        }
+        /* 7. AdvSIMD Vector & Scalar-SIMD FEAT_FP16 (ARMv8.2-FP16, rejected by
+         * Capstone 4.0.2; e.g. t178ac 0x0e422400 = `fcmeq v0.4h, v0.4h, v2.4h`). */
+        auto set_fp16_vec = [](Operand &o, unsigned reg, uint8_t vas, int elem = -1) {
+            o.kind = OperandKind::kVec;
+            o.vec = static_cast<uint8_t>(reg);
+            o.vec_width = 2;
+            o.vas = vas;
+            o.vec_index = static_cast<int8_t>(elem);
+        };
+        /* 7a. Three-same FP16 (vector 4H/8H & scalar H):
+         *   vec: 0 Q U 01110 a 1 0 Rm 00 opc3 1 Rn Rd (mask 0x9f60c400 == 0x0e400400)
+         *   sca: 0 1 U 11110 a 1 0 Rm 00 opc3 1 Rn Rd (mask 0xdf60c400 == 0x5e400400) */
+        const bool fp16_3s_vec = (word & 0x9f60c400u) == 0x0e400400u;
+        const bool fp16_3s_sca = (word & 0xdf60c400u) == 0x5e400400u;
+        if (fp16_3s_vec || fp16_3s_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned a = (word >> 23) & 1u;
+            const unsigned rm = (word >> 16) & 0x1fu;
+            const unsigned opc3 = (word >> 11) & 0x7u;
+            const uint8_t vas = fp16_3s_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+            const uint8_t lanes = fp16_3s_sca ? 1u : (q ? 8u : 4u);
+            bool matched = true;
+            if (fp16_3s_vec && u == 0 && opc3 == 2u) {
+                out.opcode = a ? Opcode::kFsub : Opcode::kFadd;
+                out.mnemonic = a ? "fsub" : "fadd";
+                out.vec_lanes = true;
+            } else if (fp16_3s_vec && u == 1 && a == 0 && (opc3 == 3u || opc3 == 7u)) {
+                out.opcode = opc3 == 3u ? Opcode::kFmul : Opcode::kFdiv;
+                out.mnemonic = opc3 == 3u ? "fmul" : "fdiv";
+                out.vec_lanes = true;
+            } else if (fp16_3s_vec && u == 0 && opc3 == 1u) {
+                out.opcode = Opcode::kVecFpMul;
+                out.vec_op = static_cast<uint8_t>(a); /* 0=fmla, 1=fmls */
+                out.mnemonic = a ? "fmls" : "fmla";
+            } else if (u == 0 && a == 0 && opc3 == 3u) {
+                out.opcode = Opcode::kVecFpMul;
+                out.vec_op = 3u; /* fmulx */
+                out.mnemonic = "fmulx";
+            } else if (fp16_3s_vec && u == 0 && (opc3 == 0u || opc3 == 6u)) {
+                out.opcode = Opcode::kVecFpMinMax;
+                out.vec_op = opc3 == 0u ? (a ? 2u : 3u) : (a ? 0u : 1u); /* 0=fmin,1=fmax,2=fminnm,3=fmaxnm */
+                out.mnemonic = opc3 == 0u ? (a ? "fminnm" : "fmaxnm") : (a ? "fmin" : "fmax");
+            } else if (u == 1 && a == 1 && opc3 == 2u) {
+                out.opcode = Opcode::kVecFpMinMax;
+                out.vec_op = 4u; /* fabd */
+                out.mnemonic = "fabd";
+            } else if ((u == 0 && a == 0 && opc3 == 4u) ||
+                       (u == 1 && (opc3 == 4u || opc3 == 5u))) {
+                out.opcode = Opcode::kVecFpCmp;
+                if (u == 0) { out.vec_op = 0u; out.mnemonic = "fcmeq"; }
+                else if (opc3 == 4u && a == 0) { out.vec_op = 1u; out.mnemonic = "fcmge"; }
+                else if (opc3 == 4u && a == 1) { out.vec_op = 2u; out.mnemonic = "fcmgt"; }
+                else if (opc3 == 5u && a == 0) { out.vec_op = 5u; out.mnemonic = "facge"; }
+                else { out.vec_op = 6u; out.mnemonic = "facgt"; }
+            } else if (fp16_3s_vec && u == 1 &&
+                       ((a == 0 && opc3 == 2u) || opc3 == 0u || opc3 == 6u)) {
+                out.opcode = Opcode::kVecFpPair;
+                if (opc3 == 2u) { out.vec_op = 0u; out.mnemonic = "faddp"; }
+                else if (opc3 == 6u && a == 0) { out.vec_op = 1u; out.mnemonic = "fmaxp"; }
+                else if (opc3 == 6u && a == 1) { out.vec_op = 2u; out.mnemonic = "fminp"; }
+                else if (opc3 == 0u && a == 0) { out.vec_op = 3u; out.mnemonic = "fmaxnmp"; }
+                else { out.vec_op = 4u; out.mnemonic = "fminnmp"; }
+            } else if (u == 0 && opc3 == 7u) {
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = static_cast<uint8_t>(2u + a); /* 2=frecps, 3=frsqrts */
+                out.mnemonic = a ? "frsqrts" : "frecps";
+            } else {
+                matched = false;
+            }
+            if (matched) {
+                out.access_width = 2;
+                out.access_count = lanes;
+                out.operand_count = 3;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                set_fp16_vec(out.operands[2], rm, vas);
+                return out;
+            }
+        }
+        /* 7b. Indexed element FP16 FMLA/FMLS/FMUL/FMULX (vector 4H/8H & scalar H):
+         *   vec: 0 Q U 01111 00 L M Rm[3:0] opc[3:0] H 0 Rn Rd
+         *   sca: 0 1 U 11111 00 L M Rm[3:0] opc[3:0] H 0 Rn Rd */
+        const bool fp16_idx_vec = (word & 0x9fc00400u) == 0x0f000000u;
+        const bool fp16_idx_sca = (word & 0xdfc00400u) == 0x5f000000u;
+        if (fp16_idx_vec || fp16_idx_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned l = (word >> 21) & 1u;
+            const unsigned m = (word >> 20) & 1u;
+            const unsigned rm = (word >> 16) & 0xfu; /* V0..V15 */
+            const unsigned opc = (word >> 12) & 0xfu;
+            const unsigned h = (word >> 11) & 1u;
+            int fop = -1;
+            const char *mn = nullptr;
+            if (u == 0 && opc == 1u) { fop = 0; mn = "fmla"; }
+            else if (u == 0 && opc == 5u) { fop = 1; mn = "fmls"; }
+            else if (u == 0 && opc == 9u) { fop = 2; mn = "fmul"; }
+            else if (u == 1 && opc == 9u) { fop = 3; mn = "fmulx"; }
+            if (fop >= 0) {
+                const uint8_t vas = fp16_idx_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+                const uint8_t lanes = fp16_idx_sca ? 1u : (q ? 8u : 4u);
+                const int elem = static_cast<int>((h << 2) | (l << 1) | m);
+                out.opcode = Opcode::kVecFpMul;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(fop);
+                out.access_width = 2;
+                out.access_count = lanes;
+                out.operand_count = 3;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                set_fp16_vec(out.operands[2], rm, 0, elem);
+                return out;
+            }
+        }
+        /* 7b2. SQDMULH / SQRDMULH / SQRDMLAH / SQRDMLSH (3-same & indexed, vector & scalar,
+         * H/S) and SDOT / UDOT (3-same & indexed, vector 2S/4S).
+         * Handled pre-Capstone because Capstone 4.0.2 lacks ARMv8.1 RDMA / ARMv8.2 DotProd
+         * and xlt decodes SQDMULH/SQRDMULH directly into Opcode::kVecMul. */
+        {
+            auto set_int_vec = [](Operand &o, unsigned reg, uint8_t width, uint8_t vas,
+                                  int elem = -1) {
+                o.kind = OperandKind::kVec;
+                o.vec = static_cast<uint8_t>(reg);
+                o.vec_width = width;
+                o.vas = vas;
+                o.vec_index = static_cast<int8_t>(elem);
+            };
+            /* 3-same vector (0 Q U 01110 sz b21 Rm opc5 1 Rn Rd) and scalar (0 1 U 11110 ...) */
+            const bool sq_3s_vec = (word & 0x9f000400u) == 0x0e000400u;
+            const bool sq_3s_sca = (word & 0xdf000400u) == 0x5e000400u;
+            if (sq_3s_vec || sq_3s_sca) {
+                const unsigned q = (word >> 30) & 1u;
+                const unsigned u = (word >> 29) & 1u;
+                const unsigned sz = (word >> 22) & 3u;
+                const unsigned b21 = (word >> 21) & 1u;
+                const unsigned rm = (word >> 16) & 0x1fu;
+                const unsigned opc5 = (word >> 11) & 0x1fu;
+                int vop = -1;
+                const char *mn = nullptr;
+                if ((sz == 1u || sz == 2u) && b21 == 1u && opc5 == 0x16u) {
+                    vop = u ? 4 : 3;
+                    mn = u ? "sqrdmulh" : "sqdmulh";
+                } else if ((sz == 1u || sz == 2u) && u == 1u && b21 == 0u &&
+                           (opc5 == 0x10u || opc5 == 0x11u)) {
+                    vop = (opc5 == 0x10u) ? 5 : 6;
+                    mn = (opc5 == 0x10u) ? "sqrdmlah" : "sqrdmlsh";
+                } else if (sq_3s_vec && sz == 2u && b21 == 0u && opc5 == 0x12u) {
+                    vop = u ? 8 : 7;
+                    mn = u ? "udot" : "sdot";
+                }
+                if (vop >= 0) {
+                    const uint8_t eb = (sz == 1u) ? 2u : 4u;
+                    const uint8_t lanes =
+                        sq_3s_sca ? 1u : static_cast<uint8_t>((q ? 16u : 8u) / eb);
+                    const uint8_t vas =
+                        sq_3s_sca
+                            ? 0u
+                            : static_cast<uint8_t>(
+                                  sz == 1u ? (q ? ARM64_VAS_8H : ARM64_VAS_4H)
+                                           : (q ? ARM64_VAS_4S : ARM64_VAS_2S));
+                    const uint8_t src_vas =
+                        (vop == 7 || vop == 8)
+                            ? static_cast<uint8_t>(q ? ARM64_VAS_16B : ARM64_VAS_8B)
+                            : vas;
+                    const uint8_t src_w = (vop == 7 || vop == 8) ? 1u : eb;
+                    out.opcode = Opcode::kVecMul;
+                    out.mnemonic = mn;
+                    out.vec_op = static_cast<uint8_t>(vop);
+                    out.access_width = eb;
+                    out.access_count = lanes;
+                    out.operand_count = 3;
+                    set_int_vec(out.operands[0], rd, eb, vas);
+                    set_int_vec(out.operands[1], rn, src_w, src_vas);
+                    set_int_vec(out.operands[2], rm, src_w, src_vas);
+                    return out;
+                }
+            }
+            /* Indexed element vector (0 Q U 01111 sz L M Rm[3:0] opc4 H 0 Rn Rd) and scalar */
+            const bool sq_idx_vec = (word & 0x9f000400u) == 0x0f000000u;
+            const bool sq_idx_sca = (word & 0xdf000400u) == 0x5f000000u;
+            if (sq_idx_vec || sq_idx_sca) {
+                const unsigned q = (word >> 30) & 1u;
+                const unsigned u = (word >> 29) & 1u;
+                const unsigned sz = (word >> 22) & 3u;
+                const unsigned l = (word >> 21) & 1u;
+                const unsigned m = (word >> 20) & 1u;
+                const unsigned rm4 = (word >> 16) & 0xfu;
+                const unsigned opc4 = (word >> 12) & 0xfu;
+                const unsigned h = (word >> 11) & 1u;
+                int vop = -1;
+                const char *mn = nullptr;
+                if ((sz == 1u || sz == 2u) && u == 0u && (opc4 == 0xcu || opc4 == 0xdu)) {
+                    vop = (opc4 == 0xcu) ? 3 : 4;
+                    mn = (opc4 == 0xcu) ? "sqdmulh" : "sqrdmulh";
+                } else if ((sz == 1u || sz == 2u) && u == 1u && (opc4 == 0xdu || opc4 == 0xfu)) {
+                    vop = (opc4 == 0xdu) ? 5 : 6;
+                    mn = (opc4 == 0xdu) ? "sqrdmlah" : "sqrdmlsh";
+                } else if (sq_idx_vec && sz == 2u && opc4 == 0xeu) {
+                    vop = u ? 8 : 7;
+                    mn = u ? "udot" : "sdot";
+                }
+                if (vop >= 0) {
+                    const uint8_t eb = (sz == 1u) ? 2u : 4u;
+                    const uint8_t lanes =
+                        sq_idx_sca ? 1u : static_cast<uint8_t>((q ? 16u : 8u) / eb);
+                    const uint8_t vas =
+                        sq_idx_sca
+                            ? 0u
+                            : static_cast<uint8_t>(
+                                  sz == 1u ? (q ? ARM64_VAS_8H : ARM64_VAS_4H)
+                                           : (q ? ARM64_VAS_4S : ARM64_VAS_2S));
+                    const uint8_t src_vas =
+                        (vop == 7 || vop == 8)
+                            ? static_cast<uint8_t>(q ? ARM64_VAS_16B : ARM64_VAS_8B)
+                            : vas;
+                    const uint8_t src_w = (vop == 7 || vop == 8) ? 1u : eb;
+                    const unsigned rm = (sz == 1u) ? rm4 : ((m << 4) | rm4);
+                    const int elem = static_cast<int>(
+                        (sz == 1u) ? ((h << 2) | (l << 1) | m) : ((h << 1) | l));
+                    out.opcode = Opcode::kVecMul;
+                    out.mnemonic = mn;
+                    out.vec_op = static_cast<uint8_t>(vop);
+                    out.access_width = eb;
+                    out.access_count = lanes;
+                    out.operand_count = 3;
+                    set_int_vec(out.operands[0], rd, eb, vas);
+                    set_int_vec(out.operands[1], rn, src_w, src_vas);
+                    set_int_vec(out.operands[2], rm, eb, 0u, elem);
+                    return out;
+                }
+            }
+        }
+        /* 7c. Two-reg misc FP16 (vector 4H/8H & scalar H):
+         *   vec: 0 Q U 01110 a 111100 opc5 10 Rn Rd (mask 0x9f7e0c00 == 0x0e780800)
+         *   sca: 0 1 U 11110 a 111100 opc5 10 Rn Rd (mask 0xdf7e0c00 == 0x5e780800) */
+        const bool fp16_2r_vec = (word & 0x9f7e0c00u) == 0x0e780800u;
+        const bool fp16_2r_sca = (word & 0xdf7e0c00u) == 0x5e780800u;
+        if (fp16_2r_vec || fp16_2r_sca) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned u = (word >> 29) & 1u;
+            const unsigned a = (word >> 23) & 1u;
+            const unsigned opc5 = (word >> 12) & 0x1fu;
+            const uint8_t vas = fp16_2r_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+            const uint8_t lanes = fp16_2r_sca ? 1u : (q ? 8u : 4u);
+            bool matched = true;
+            if (a == 1 && (opc5 == 0x0cu || opc5 == 0x0du || (opc5 == 0x0eu && u == 0))) {
+                out.opcode = Opcode::kVecFpCmp;
+                if (opc5 == 0x0cu && u == 0) { out.vec_op = 2u; out.mnemonic = "fcmgt"; }
+                else if (opc5 == 0x0cu && u == 1) { out.vec_op = 1u; out.mnemonic = "fcmge"; }
+                else if (opc5 == 0x0du && u == 0) { out.vec_op = 0u; out.mnemonic = "fcmeq"; }
+                else if (opc5 == 0x0du && u == 1) { out.vec_op = 3u; out.mnemonic = "fcmle"; }
+                else { out.vec_op = 4u; out.mnemonic = "fcmlt"; }
+            } else if (fp16_2r_vec && a == 1 && opc5 == 0x0fu) {
+                out.opcode = u ? Opcode::kFneg : Opcode::kFabs;
+                out.mnemonic = u ? "fneg" : "fabs";
+                out.vec_lanes = true;
+            } else if (fp16_2r_vec && u == 1 && a == 1 && opc5 == 0x1fu) {
+                out.opcode = Opcode::kFsqrt;
+                out.mnemonic = "fsqrt";
+                out.vec_lanes = true;
+            } else if (fp16_2r_sca && u == 0 && a == 1 && opc5 == 0x1fu) {
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = 4u; /* frecpx */
+                out.mnemonic = "frecpx";
+            } else if (fp16_2r_vec && (opc5 == 0x18u || opc5 == 0x19u) &&
+                       !(u == 1 && a == 1 && opc5 == 0x18u)) {
+                out.vec_lanes = true;
+                if (u == 0 && a == 0 && opc5 == 0x18u) { out.opcode = Opcode::kFrintn; out.mnemonic = "frintn"; }
+                else if (u == 0 && a == 1 && opc5 == 0x18u) { out.opcode = Opcode::kFrintp; out.mnemonic = "frintp"; }
+                else if (u == 0 && a == 0 && opc5 == 0x19u) { out.opcode = Opcode::kFrintm; out.mnemonic = "frintm"; }
+                else if (u == 0 && a == 1 && opc5 == 0x19u) { out.opcode = Opcode::kFrintz; out.mnemonic = "frintz"; }
+                else if (u == 1 && a == 0 && opc5 == 0x18u) { out.opcode = Opcode::kFrinta; out.mnemonic = "frinta"; }
+                else if (u == 1 && a == 0 && opc5 == 0x19u) { out.opcode = Opcode::kFrintx; out.mnemonic = "frintx"; }
+                else { out.opcode = Opcode::kFrinti; out.mnemonic = "frinti"; }
+            } else if (a == 0 && opc5 == 0x1du) {
+                out.opcode = u ? Opcode::kUcvtf : Opcode::kScvtf;
+                out.mnemonic = u ? "ucvtf" : "scvtf";
+                out.vec_lanes = fp16_2r_vec;
+                out.vec_scalar = fp16_2r_sca;
+            } else if (a == 1 && opc5 == 0x1du) {
+                out.opcode = Opcode::kVecFpRecip;
+                out.vec_op = static_cast<uint8_t>(u); /* 0=frecpe, 1=frsqrte */
+                out.mnemonic = u ? "frsqrte" : "frecpe";
+            } else if (opc5 == 0x1au || opc5 == 0x1bu || (opc5 == 0x1cu && a == 0)) {
+                out.opcode = u ? Opcode::kFcvtzu : Opcode::kFcvtzs;
+                out.vec_lanes = fp16_2r_vec;
+                out.vec_scalar = fp16_2r_sca;
+                if (opc5 == 0x1au && a == 0) { out.vec_op = 3u; out.mnemonic = u ? "fcvtnu" : "fcvtns"; }
+                else if (opc5 == 0x1au && a == 1) { out.vec_op = 4u; out.mnemonic = u ? "fcvtpu" : "fcvtps"; }
+                else if (opc5 == 0x1bu && a == 0) { out.vec_op = 2u; out.mnemonic = u ? "fcvtmu" : "fcvtms"; }
+                else if (opc5 == 0x1bu && a == 1) { out.vec_op = 0u; out.mnemonic = u ? "fcvtzu" : "fcvtzs"; }
+                else { out.vec_op = 1u; out.mnemonic = u ? "fcvtau" : "fcvtas"; }
+            } else {
+                matched = false;
+            }
+            if (matched) {
+                out.access_width = 2;
+                out.access_count = lanes;
+                out.operand_count = 2;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                return out;
+            }
+        }
+        /* 7d. Shift-by-immediate fixed-point FP16 SCVTF/UCVTF/FCVTZS/FCVTZU
+         * (immh=001x -> imm7 in 16..31, fbits = 32 - imm7):
+         *   vec: 0 Q U 011110 001 imm4 111001/111111 Rn Rd
+         *   sca: 0 1 U 111110 001 imm4 111001/111111 Rn Rd */
+        const bool fp16_fix_vec = (word & 0x9ff0e400u) == 0x0f10e400u;
+        const bool fp16_fix_sca = (word & 0xdff0e400u) == 0x5f10e400u;
+        if (fp16_fix_vec || fp16_fix_sca) {
+            const unsigned op15 = word & 0xfc00u;
+            if (op15 == 0xe400u || op15 == 0xfc00u) {
+                const unsigned q = (word >> 30) & 1u;
+                const unsigned u = (word >> 29) & 1u;
+                const unsigned imm7 = (word >> 16) & 0x7fu;
+                const uint32_t fbits = 32u - imm7;
+                const bool to_fp = (op15 == 0xe400u);
+                const uint8_t vas =
+                    fp16_fix_sca ? 0u : static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H);
+                out.opcode = to_fp ? (u ? Opcode::kUcvtf : Opcode::kScvtf)
+                                   : (u ? Opcode::kFcvtzu : Opcode::kFcvtzs);
+                out.mnemonic = to_fp ? (u ? "ucvtf" : "scvtf") : (u ? "fcvtzu" : "fcvtzs");
+                out.vec_lanes = fp16_fix_vec;
+                out.vec_scalar = fp16_fix_sca;
+                out.access_width = 2;
+                out.access_count = fp16_fix_sca ? 1u : (q ? 8u : 4u);
+                out.operand_count = 3;
+                set_fp16_vec(out.operands[0], rd, vas);
+                set_fp16_vec(out.operands[1], rn, vas);
+                out.operands[2].kind = OperandKind::kImm;
+                out.operands[2].imm = fbits;
+                return out;
+            }
+        }
+        /* 7e. Scalar pairwise (.2H) and across-lanes (.4H/.8H) FP16:
+         *   sca pair: 010 11110 op23 0110000 op15 Rn Rd (mask 0xff7fcc00 == 0x5e30c800)
+         *   across:   0 Q 0 01110 op23 0110000 op15 Rn Rd (mask 0xbf7fcc00 == 0x0e30c800) */
+        const bool fp16_spair = (word & 0xff7fcc00u) == 0x5e30c800u;
+        const bool fp16_across = (word & 0xbf7fcc00u) == 0x0e30c800u;
+        if (fp16_spair || fp16_across) {
+            const unsigned q = (word >> 30) & 1u;
+            const unsigned op23 = (word >> 23) & 1u;
+            const unsigned op15 = word & 0xfc00u;
+            int pop = -1;
+            const char *mn = nullptr;
+            if (fp16_spair && op23 == 0 && op15 == 0xd800u) { pop = 0; mn = "faddp"; }
+            else if (op23 == 0 && op15 == 0xf800u) { pop = 1; mn = fp16_spair ? "fmaxp" : "fmaxv"; }
+            else if (op23 == 1 && op15 == 0xf800u) { pop = 2; mn = fp16_spair ? "fminp" : "fminv"; }
+            else if (op23 == 0 && op15 == 0xc800u) { pop = 3; mn = fp16_spair ? "fmaxnmp" : "fmaxnmv"; }
+            else if (op23 == 1 && op15 == 0xc800u) { pop = 4; mn = fp16_spair ? "fminnmp" : "fminnmv"; }
+            if (pop >= 0) {
+                out.opcode = Opcode::kVecFpPair;
+                out.mnemonic = mn;
+                out.vec_op = static_cast<uint8_t>(pop);
+                out.access_width = 2;
+                out.access_count = fp16_spair ? 2u : (q ? 8u : 4u);
+                out.operand_count = 2;
+                set_fp16_vec(out.operands[0], rd, 0);
+                set_fp16_vec(out.operands[1], rn, 0);
+                return out;
+            }
+        }
+        /* 7f. Vector modified immediate FMOV vD.4h/8h, #imm:
+         *   0 Q 0 0111100000 a b c 111111 d e f g h Rd (mask 0xbff8fc00 == 0x0f00fc00) */
+        if ((word & 0xbff8fc00u) == 0x0f00fc00u) {
+            const unsigned q = (word >> 30) & 1u;
+            const uint8_t imm8 =
+                static_cast<uint8_t>((((word >> 16) & 0x7u) << 5) | ((word >> 5) & 0x1fu));
+            const uint16_t sign = static_cast<uint16_t>((imm8 >> 7) & 1u);
+            const uint16_t b = static_cast<uint16_t>((imm8 >> 6) & 1u);
+            const uint16_t exp5 = static_cast<uint16_t>(
+                ((b ^ 1u) << 4) | (b << 3) | (b << 2) | ((imm8 >> 4) & 0x3u));
+            const uint16_t frac10 = static_cast<uint16_t>((imm8 & 0xfu) << 6);
+            const uint16_t fp16_bits = static_cast<uint16_t>((sign << 15) | (exp5 << 10) | frac10);
+            out.opcode = Opcode::kVecFmovImm;
+            out.mnemonic = "fmov";
+            out.access_width = 2;
+            out.access_count = q ? 8u : 4u;
+            out.operand_count = 2;
+            set_fp16_vec(out.operands[0], rd, static_cast<uint8_t>(q ? ARM64_VAS_8H : ARM64_VAS_4H));
+            out.operands[1].kind = OperandKind::kImm;
+            out.operands[1].imm = fp16_bits;
+            return out;
+        }
+    }
     uint8_t bytes[4] = {
         static_cast<uint8_t>(word),
         static_cast<uint8_t>(word >> 8),
@@ -2105,12 +3251,14 @@ Insn decode(uint64_t pc, uint32_t word)
     const uint8_t *code = bytes;
     size_t size = sizeof(bytes);
     uint64_t address = pc;
-    /* SXT{B,H,W} are SBFM with immr==0; Capstone emits only two operands for
-     * these aliases, while the neutral model (and P2) expect Rd,Rn,lsb,width. */
+    /* SXT{B,H,W} (SBFM, opc==0) and UXT{B,H} (UBFM, opc==2) with immr==0:
+     * Capstone emits only two operands for these aliases, while the neutral
+     * model (lift and P2) expect Rd,Rn,lsb,width. */
     {
         const unsigned sf = word >> 31;
+        const unsigned opc = (word >> 29) & 0x3u;
         const unsigned bits = sf ? 64u : 32u;
-        if (((word >> 29) & 0x3u) == 0u && ((word >> 16) & (bits - 1u)) == 0u &&
+        if ((opc == 0u || opc == 2u) && ((word >> 16) & (bits - 1u)) == 0u &&
             decode_bitfield_alias(word, &out)) {
             return out;
         }
@@ -2325,7 +3473,8 @@ Insn decode(uint64_t pc, uint32_t word)
 
     /* M1.22: FMADD/FMSUB scalar (S/D) four-register form.  capstone reports the
      * operands as S/D registers; the P2 model needs d,n,m,a plus the element width. */
-    if (out.opcode == Opcode::kFmadd || out.opcode == Opcode::kFmsub) {
+    if (out.opcode == Opcode::kFmadd || out.opcode == Opcode::kFmsub ||
+        out.opcode == Opcode::kFnmadd || out.opcode == Opcode::kFnmsub) {
         if (out.operand_count != 4 || out.operands[0].kind != OperandKind::kVec ||
             out.operands[1].kind != OperandKind::kVec ||
             out.operands[2].kind != OperandKind::kVec ||
@@ -2425,16 +3574,21 @@ Insn decode(uint64_t pc, uint32_t word)
         switch (ci->id) {
         case ARM64_INS_SMULL2: case ARM64_INS_UMULL2: case ARM64_INS_SMLAL2:
         case ARM64_INS_UMLAL2: case ARM64_INS_SMLSL2: case ARM64_INS_UMLSL2:
+        case ARM64_INS_SQDMULL2: case ARM64_INS_SQDMLAL2: case ARM64_INS_SQDMLSL2:
+        case ARM64_INS_SABDL2: case ARM64_INS_UABDL2:
+        case ARM64_INS_SABAL2: case ARM64_INS_UABAL2:
         case ARM64_INS_SADDL2: case ARM64_INS_UADDL2: case ARM64_INS_SSUBL2:
         case ARM64_INS_USUBL2: case ARM64_INS_SADDW2: case ARM64_INS_UADDW2:
         case ARM64_INS_SSUBW2: case ARM64_INS_USUBW2: case ARM64_INS_SSHLL2:
         case ARM64_INS_USHLL2: case ARM64_INS_XTN2: case ARM64_INS_SQXTN2:
         case ARM64_INS_SQXTUN2: case ARM64_INS_UQXTN2:
         case ARM64_INS_ADDHN2: case ARM64_INS_RADDHN2:
+        case ARM64_INS_SUBHN2: case ARM64_INS_RSUBHN2:
         case ARM64_INS_SHRN2: case ARM64_INS_RSHRN2:
         case ARM64_INS_SHLL2:
         case ARM64_INS_SQSHRN2: case ARM64_INS_UQSHRN2:
         case ARM64_INS_SQRSHRN2: case ARM64_INS_UQRSHRN2:
+        case ARM64_INS_SQSHRUN2: case ARM64_INS_SQRSHRUN2:
             upper = true;
             break;
         default:
@@ -2676,24 +3830,56 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
 
+        if ((ci->id == ARM64_INS_SQSHL || ci->id == ARM64_INS_UQSHL) &&
+            out.operand_count == 3 && out.operands[2].kind == OperandKind::kImm) {
+            out.opcode = Opcode::kVecShiftImm;
+        }
         if (out.opcode == Opcode::kVecMulWide || out.opcode == Opcode::kVecWideAddSub ||
             out.opcode == Opcode::kVecWidenShift || out.opcode == Opcode::kVecNarrow ||
             out.opcode == Opcode::kVecAddhn || out.opcode == Opcode::kVecShiftImm ||
             out.opcode == Opcode::kVecShiftReg || out.opcode == Opcode::kVecSat) {
-            /* Scalar (D) forms of the shift-by-immediate family — `shl d6,d5,#0x24`,
-             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra d — share their capstone
-             * ids and the kVecShiftImm opcode with the vector forms but carry
-             * VAS-less operands: a 64-bit scalar is one lane, and the upper 64 bits
-             * of the destination are zeroed by the executor's vec_is_64() rule.
-             * Label the operands 1D so the 64-bit path is taken (deb/seb = 8), and
-             * pin access_width/access_count to the scalar shape below. */
+            /* Scalar (D) forms of shift-by-immediate (`shl d6,d5,#0x24`,
+             * ushr/sshr/sli/sri/srshr/urshr/ssra/usra/srsra d) and scalar (D)
+             * shift-by-register (`ushl/sshl dD, dN, dM`) share their capstone
+             * ids with the vector forms but carry VAS-less operands: a 64-bit
+             * scalar is one lane, and the upper 64 bits of the destination are
+             * zeroed by the executor's vec_is_64() rule. Label them 1D so the
+             * 64-bit path is taken (deb/seb = 8), and pin access_width/count
+             * to the scalar shape below. */
             const bool scalar_shift =
                 out.opcode == Opcode::kVecShiftImm && out.operand_count == 3 && v0 && v1 &&
                 out.operands[0].vas == 0 && out.operands[1].vas == 0 &&
                 out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8;
+            const bool scalar_shift_reg =
+                out.opcode == Opcode::kVecShiftReg && out.operand_count == 3 && v0 && v1 && v2 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 && out.operands[2].vas == 0 &&
+                out.operands[0].vec_width == 8 && out.operands[1].vec_width == 8 &&
+                out.operands[2].vec_width == 8;
             if (scalar_shift) {
                 out.operands[0].vas = ARM64_VAS_1D;
                 out.operands[1].vas = ARM64_VAS_1D;
+            } else if (scalar_shift_reg) {
+                out.operands[0].vas = ARM64_VAS_1D;
+                out.operands[1].vas = ARM64_VAS_1D;
+                out.operands[2].vas = ARM64_VAS_1D;
+            }
+            /* Scalar saturating add/sub (SQADD/UQADD/SQSUB/UQSUB b/h/s/d):
+             * one lane of width 1/2/4/8 with all higher bits zeroed. */
+            if (out.opcode == Opcode::kVecSat && out.operand_count == 3 && v0 && v1 && v2 &&
+                out.operands[0].vas == 0 && out.operands[1].vas == 0 && out.operands[2].vas == 0) {
+                const uint8_t sw = out.operands[0].vec_width;
+                if ((sw == 1 || sw == 2 || sw == 4 || sw == 8) &&
+                    out.operands[1].vec_width == sw && out.operands[2].vec_width == sw) {
+                    switch (ci->id) {
+                    case ARM64_INS_SQADD: out.vec_op = 0; break;
+                    case ARM64_INS_UQADD: out.vec_op = 1; break;
+                    case ARM64_INS_SQSUB: out.vec_op = 2; break;
+                    default: out.vec_op = 3; break;
+                    }
+                    out.access_width = sw;
+                    out.access_count = 1;
+                    return out;
+                }
             }
             const unsigned debit = v0 ? vec_elem_bytes(out.operands[0].vas) : 0;
             const unsigned src = (out.operand_count > 1 && out.operands[1].kind == OperandKind::kVec)
@@ -2731,6 +3917,22 @@ Insn decode(uint64_t pc, uint32_t word)
                 }
                 return out;
             }
+            /* Scalar SQDMULL/SQDMLAL/SQDMLSL (Sd, Hn, Hm/Vm.H[i] or Dd, Sn, Sm/Vm.S[i]). */
+            if (!shape_ok && out.opcode == Opcode::kVecMulWide && out.operand_count == 3 &&
+                v0 && v1 && v2 && out.operands[0].vas == 0 && out.operands[1].vas == 0 &&
+                (ci->id == ARM64_INS_SQDMULL || ci->id == ARM64_INS_SQDMLAL ||
+                 ci->id == ARM64_INS_SQDMLSL)) {
+                const uint8_t dw = out.operands[0].vec_width;
+                const uint8_t sw = out.operands[1].vec_width;
+                if ((dw == 4 && sw == 2) || (dw == 8 && sw == 4)) {
+                    out.vec_op = ci->id == ARM64_INS_SQDMULL ? 6
+                                 : ci->id == ARM64_INS_SQDMLAL ? 7
+                                                               : 8;
+                    out.access_width = dw;
+                    out.access_count = 1;
+                    return out;
+                }
+            }
             if (!shape_ok) {
                 out.unsupported = true;
                 return out;
@@ -2743,6 +3945,13 @@ Insn decode(uint64_t pc, uint32_t word)
                 case ARM64_INS_UMLAL: case ARM64_INS_UMLAL2: out.vec_op = 3; break;
                 case ARM64_INS_SMLSL: case ARM64_INS_SMLSL2: out.vec_op = 4; break;
                 case ARM64_INS_UMLSL: case ARM64_INS_UMLSL2: out.vec_op = 5; break;
+                case ARM64_INS_SQDMULL: case ARM64_INS_SQDMULL2: out.vec_op = 6; break;
+                case ARM64_INS_SQDMLAL: case ARM64_INS_SQDMLAL2: out.vec_op = 7; break;
+                case ARM64_INS_SQDMLSL: case ARM64_INS_SQDMLSL2: out.vec_op = 8; break;
+                case ARM64_INS_SABDL: case ARM64_INS_SABDL2: out.vec_op = 9; break;
+                case ARM64_INS_UABDL: case ARM64_INS_UABDL2: out.vec_op = 10; break;
+                case ARM64_INS_SABAL: case ARM64_INS_SABAL2: out.vec_op = 11; break;
+                case ARM64_INS_UABAL: case ARM64_INS_UABAL2: out.vec_op = 12; break;
                 }
             } else if (out.opcode == Opcode::kVecWideAddSub) {
                 switch (ci->id) {
@@ -2766,15 +3975,36 @@ Insn decode(uint64_t pc, uint32_t word)
                              : (ci->id == ARM64_INS_SQXTUN || ci->id == ARM64_INS_SQXTUN2) ? 2
                                                                                           : 3;
             } else if (out.opcode == Opcode::kVecAddhn) {
-                out.vec_op = (ci->id == ARM64_INS_ADDHN || ci->id == ARM64_INS_ADDHN2) ? 0 : 1;
+                switch (ci->id) {
+                case ARM64_INS_ADDHN: case ARM64_INS_ADDHN2: out.vec_op = 0; break;
+                case ARM64_INS_RADDHN: case ARM64_INS_RADDHN2: out.vec_op = 1; break;
+                case ARM64_INS_SUBHN: case ARM64_INS_SUBHN2: out.vec_op = 2; break;
+                default: out.vec_op = 3; break; /* RSUBHN / RSUBHN2 */
+                }
             } else if (out.opcode == Opcode::kVecShiftReg) {
-                out.vec_op = (ci->id == ARM64_INS_USHL) ? 0 : 1;
+                switch (ci->id) {
+                case ARM64_INS_USHL: out.vec_op = 0; break;
+                case ARM64_INS_SSHL: out.vec_op = 1; break;
+                case ARM64_INS_URSHL: out.vec_op = 2; break;
+                case ARM64_INS_SRSHL: out.vec_op = 3; break;
+                case ARM64_INS_UQSHL: out.vec_op = 4; break;
+                case ARM64_INS_SQSHL: out.vec_op = 5; break;
+                case ARM64_INS_UQRSHL: out.vec_op = 6; break;
+                case ARM64_INS_SQRSHL: out.vec_op = 7; break;
+                default: out.unsupported = true; return out;
+                }
             } else if (out.opcode == Opcode::kVecSat) {
                 switch (ci->id) {
                 case ARM64_INS_SQADD: out.vec_op = 0; break;
                 case ARM64_INS_UQADD: out.vec_op = 1; break;
                 case ARM64_INS_SQSUB: out.vec_op = 2; break;
-                default: out.vec_op = 3; break;
+                case ARM64_INS_UQSUB: out.vec_op = 3; break;
+                case ARM64_INS_SHADD: out.vec_op = 4; break;
+                case ARM64_INS_UHADD: out.vec_op = 5; break;
+                case ARM64_INS_SRHADD: out.vec_op = 6; break;
+                case ARM64_INS_URHADD: out.vec_op = 7; break;
+                case ARM64_INS_SHSUB: out.vec_op = 8; break;
+                default: out.vec_op = 9; break; /* UHSUB */
                 }
             } else { /* kVecShiftImm */
                 switch (ci->id) {
@@ -2789,18 +4019,24 @@ Insn decode(uint64_t pc, uint32_t word)
                 case ARM64_INS_SSRA: out.vec_op = 8; break;
                 case ARM64_INS_USRA: out.vec_op = 9; break;
                 case ARM64_INS_SLI: out.vec_op = 10; break;
+                case ARM64_INS_SRI: out.vec_op = 11; break;
                 case ARM64_INS_SQSHRN: case ARM64_INS_SQSHRN2: out.vec_op = 12; break;
                 case ARM64_INS_UQSHRN: case ARM64_INS_UQSHRN2: out.vec_op = 13; break;
                 case ARM64_INS_SQRSHRN: case ARM64_INS_SQRSHRN2: out.vec_op = 14; break;
                 case ARM64_INS_UQRSHRN: case ARM64_INS_UQRSHRN2: out.vec_op = 15; break;
-                case ARM64_INS_SRI: out.vec_op = 11; break;
+                case ARM64_INS_URSRA: out.vec_op = 16; break;
+                case ARM64_INS_SQSHRUN: case ARM64_INS_SQSHRUN2: out.vec_op = 17; break;
+                case ARM64_INS_SQRSHRUN: case ARM64_INS_SQRSHRUN2: out.vec_op = 18; break;
+                case ARM64_INS_SQSHL: out.vec_op = 19; break;
+                case ARM64_INS_UQSHL: out.vec_op = 20; break;
+                case ARM64_INS_SQSHLU: out.vec_op = 21; break;
                 default: out.unsupported = true; return out;
                 }
             }
             out.vec_upper = upper;
             out.access_width = static_cast<uint8_t>(debit);
             out.access_count = static_cast<uint8_t>(16 / debit);
-            if (scalar_shift) {
+            if (scalar_shift || scalar_shift_reg) {
                 /* One 64-bit lane, not two 1D lanes: keep the shape explicit for
                  * tests and for any consumer that reads the access pattern. */
                 out.access_width = 8;
@@ -2810,7 +4046,9 @@ Insn decode(uint64_t pc, uint32_t word)
                  * keep that single encoding unsupported instead of executing it with
                  * a masked count (same gap as the 2D vector forms, tracked in the
                  * M1.8 report rather than papered over). */
-                if (out.vec_op != 0 && out.vec_op != 10 && out.operands[2].imm >= 64) {
+                if (scalar_shift && out.vec_op != 0 && out.vec_op != 10 &&
+                    out.vec_op != 19 && out.vec_op != 20 && out.vec_op != 21 &&
+                    out.operands[2].imm >= 64) {
                     out.unsupported = true;
                 }
             }
@@ -2976,6 +4214,40 @@ Insn decode(uint64_t pc, uint32_t word)
                 }
             }
         }
+        /* AdvSIMD scalar forms (VAS-less):
+         * - 64-bit D compare (cmeq/cmge/cmgt/cmhi/cmhs/cmtst dD, dN, dM and
+         *   cmeq/cmge/cmgt/cmle/cmlt dD, dN, #0)
+         * - 64-bit D unary integer neg/abs (`neg dD, dN`, `abs dD, dN`)
+         * - B/H/S/D saturating unary (`sqabs`/`sqneg`) */
+        if (v0 && out.operands[0].vas == 0) {
+            const uint8_t sw = out.operands[0].vec_width;
+            if (out.opcode == Opcode::kVecCmp && sw == 8 && out.operand_count == 3 &&
+                v1 && out.operands[1].vas == 0 && out.operands[1].vec_width == 8 &&
+                ((v2 && out.operands[2].vas == 0 && out.operands[2].vec_width == 8) ||
+                 (out.operands[2].kind == OperandKind::kImm && out.operands[2].imm == 0))) {
+                out.access_width = 8;
+                out.access_count = 1;
+                return out;
+            }
+            if ((out.opcode == Opcode::kNeg || out.opcode == Opcode::kVecAbs) && sw == 8 &&
+                out.operand_count == 2 && v1 && out.operands[1].vas == 0 &&
+                out.operands[1].vec_width == 8) {
+                if (out.opcode == Opcode::kNeg) {
+                    out.opcode = Opcode::kVecNeg;
+                    out.mnemonic = opcode_name(out.opcode);
+                }
+                out.access_width = 8;
+                out.access_count = 1;
+                return out;
+            }
+            if (out.opcode == Opcode::kVecSqUnary &&
+                (sw == 1 || sw == 2 || sw == 4 || sw == 8) && out.operand_count == 2 &&
+                v1 && out.operands[1].vas == 0 && out.operands[1].vec_width == sw) {
+                out.access_width = sw;
+                out.access_count = 1;
+                return out;
+            }
+        }
         if (out.opcode == Opcode::kVecAddp && out.operand_count == 2 && v0 && v1 &&
             !out.operands[0].vas) {
             const unsigned seb = vec_elem_bytes(out.operands[1].vas);
@@ -3089,27 +4361,58 @@ Insn decode(uint64_t pc, uint32_t word)
         out.access_count = 1;
         return out;
     }
+    if (out.opcode == Opcode::kCls) {
+        if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kReg ||
+            out.operands[1].kind != OperandKind::kReg) {
+            out.unsupported = true;
+        }
+        return out;
+    }
     if (out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf ||
         out.opcode == Opcode::kFcvtzs || out.opcode == Opcode::kFcvtzu) {
-        /* Vector forms: scvtf vD.4s, vN.4s / fcvtzs vD.2d, vN.2d, both sides
-         * the same arrangement.  Capstone reports a 128-bit VAS, so map the
-         * arrangement to the element size. */
-        /* Scalar d-register forms (`ucvtf d1, d1`, `scvtf d1, d1`, ...): capstone reports
-         * both sides as scalar vectors (VAS_NONE, width 8), so neither the vec/vec nor the
-         * vec<->reg shape matches.  One 64-bit element moves; the high half stays put. */
-        if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
+        unsigned rmode = 0;
+        switch (ci->id) {
+        case ARM64_INS_FCVTAS:
+        case ARM64_INS_FCVTAU: rmode = 1; break;
+        case ARM64_INS_FCVTMS:
+        case ARM64_INS_FCVTMU: rmode = 2; break;
+        case ARM64_INS_FCVTNS:
+        case ARM64_INS_FCVTNU: rmode = 3; break;
+        case ARM64_INS_FCVTPS:
+        case ARM64_INS_FCVTPU: rmode = 4; break;
+        default: break;
+        }
+        out.vec_op = rmode;
+        const bool has_fbits =
+            out.operand_count == 3 && out.operands[2].kind == OperandKind::kImm;
+        if ((out.operand_count != 2 && !has_fbits) || (rmode != 0 && has_fbits)) {
+            out.unsupported = true;
+            return out;
+        }
+        const uint64_t fbits = has_fbits ? out.operands[2].imm : 0;
+        /* Scalar SIMD S/D-register forms (`ucvtf s1, s1`, `scvtf d1, d1`, and fixed-point
+         * `fcvtzs s0, s1, #fbits`): both sides are scalar vectors (VAS_NONE, width 4 or 8). */
+        if (out.operands[0].kind == OperandKind::kVec &&
             out.operands[1].kind == OperandKind::kVec && out.operands[0].vas == 0 &&
-            out.operands[1].vas == 0 && out.operands[0].vec_width == 8 &&
-            out.operands[1].vec_width == 8) {
+            out.operands[1].vas == 0 &&
+            out.operands[0].vec_width == out.operands[1].vec_width &&
+            (out.operands[0].vec_width == 4 || out.operands[0].vec_width == 8)) {
+            const unsigned bits = out.operands[0].vec_width * 8u;
+            if (has_fbits && (fbits < 1 || fbits > bits)) {
+                out.unsupported = true;
+                return out;
+            }
             out.vec_scalar = true;
-            out.access_width = 8;
+            out.access_width = out.operands[0].vec_width;
             out.access_count = 1;
             return out;
         }
-        if (out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec &&
+        /* Vector SIMD forms (.2s/.4s/.2d), integer and fixed-point. */
+        if (out.operands[0].kind == OperandKind::kVec &&
             out.operands[1].kind == OperandKind::kVec) {
             const unsigned eb = vec_elem_bytes(out.operands[0].vas);
-            if ((eb != 4 && eb != 8) || vec_elem_bytes(out.operands[1].vas) != eb) {
+            if ((eb != 4 && eb != 8) || out.operands[0].vas != out.operands[1].vas ||
+                (has_fbits && (fbits < 1 || fbits > eb * 8u))) {
                 out.unsupported = true;
                 return out;
             }
@@ -3120,10 +4423,13 @@ Insn decode(uint64_t pc, uint32_t word)
             out.access_count = 1;
             return out;
         }
-        if (out.operand_count != 2 || !((out.operands[0].kind == OperandKind::kVec &&
-                                         out.operands[1].kind == OperandKind::kReg) ||
-                                        (out.operands[0].kind == OperandKind::kReg &&
-                                         out.operands[1].kind == OperandKind::kVec))) {
+        /* Scalar GP <-> FP forms (integer and fixed-point with #fbits). */
+        const bool is_from_int =
+            out.opcode == Opcode::kScvtf || out.opcode == Opcode::kUcvtf;
+        if (is_from_int ? (out.operands[0].kind != OperandKind::kVec ||
+                           out.operands[1].kind != OperandKind::kReg)
+                        : (out.operands[0].kind != OperandKind::kReg ||
+                           out.operands[1].kind != OperandKind::kVec)) {
             out.unsupported = true;
             return out;
         }
@@ -3132,7 +4438,8 @@ Insn decode(uint64_t pc, uint32_t word)
         const Operand &reg =
             out.operands[0].kind == OperandKind::kReg ? out.operands[0] : out.operands[1];
         if ((vec.vec_width != 4 && vec.vec_width != 8) ||
-            (reg.reg.width != 32 && reg.reg.width != 64)) {
+            (reg.reg.width != 32 && reg.reg.width != 64) ||
+            (has_fbits && (fbits < 1 || fbits > reg.reg.width))) {
             out.unsupported = true;
             return out;
         }
@@ -3140,10 +4447,58 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     if (out.opcode == Opcode::kFcvt) {
+        if (ci->id == ARM64_INS_FCVTN || ci->id == ARM64_INS_FCVTN2) {
+            const bool upper = ci->id == ARM64_INS_FCVTN2;
+            const unsigned deb = out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec
+                                     ? vec_elem_bytes(out.operands[0].vas)
+                                     : 0u;
+            const unsigned seb = out.operand_count == 2 && out.operands[1].kind == OperandKind::kVec
+                                     ? vec_elem_bytes(out.operands[1].vas)
+                                     : 0u;
+            const bool widths_ok = (deb == 4 && seb == 8) || (deb == 2 && seb == 4);
+            if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+                out.operands[1].kind != OperandKind::kVec || !widths_ok ||
+                vec_is_64(out.operands[0].vas) == upper ||
+                vec_is_64(out.operands[1].vas)) {
+                out.unsupported = true;
+                return out;
+            }
+            out.operands[0].vec_width = static_cast<uint8_t>(deb);
+            out.operands[1].vec_width = static_cast<uint8_t>(seb);
+            out.vec_lanes = true;
+            out.vec_upper = upper;
+            out.access_width = static_cast<uint8_t>(deb);
+            out.access_count = 1;
+            return out;
+        }
+        if (ci->id == ARM64_INS_FCVTL || ci->id == ARM64_INS_FCVTL2) {
+            const bool upper = ci->id == ARM64_INS_FCVTL2;
+            const unsigned deb = out.operand_count == 2 && out.operands[0].kind == OperandKind::kVec
+                                     ? vec_elem_bytes(out.operands[0].vas)
+                                     : 0u;
+            const unsigned seb = out.operand_count == 2 && out.operands[1].kind == OperandKind::kVec
+                                     ? vec_elem_bytes(out.operands[1].vas)
+                                     : 0u;
+            const bool widths_ok = (deb == 8 && seb == 4) || (deb == 4 && seb == 2);
+            if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+                out.operands[1].kind != OperandKind::kVec || !widths_ok ||
+                vec_is_64(out.operands[0].vas) ||
+                vec_is_64(out.operands[1].vas) == upper) {
+                out.unsupported = true;
+                return out;
+            }
+            out.operands[0].vec_width = static_cast<uint8_t>(deb);
+            out.operands[1].vec_width = static_cast<uint8_t>(seb);
+            out.vec_lanes = true;
+            out.vec_upper = upper;
+            out.access_width = static_cast<uint8_t>(deb);
+            out.access_count = 1;
+            return out;
+        }
+        const auto valid_fp_w = [](uint8_t w) { return w == 2 || w == 4 || w == 8; };
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
             out.operands[1].kind != OperandKind::kVec ||
-            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8) ||
-            (out.operands[1].vec_width != 4 && out.operands[1].vec_width != 8) ||
+            !valid_fp_w(out.operands[0].vec_width) || !valid_fp_w(out.operands[1].vec_width) ||
             out.operands[0].vec_width == out.operands[1].vec_width) {
             out.unsupported = true;
             return out;
@@ -3176,8 +4531,10 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     if (out.opcode == Opcode::kFadd || out.opcode == Opcode::kFsub || out.opcode == Opcode::kFmul ||
-        out.opcode == Opcode::kFdiv || out.opcode == Opcode::kFmin || out.opcode == Opcode::kFmax ||
-        out.opcode == Opcode::kFminnm || out.opcode == Opcode::kFmaxnm) {
+        out.opcode == Opcode::kFnmul || out.opcode == Opcode::kFdiv ||
+        out.opcode == Opcode::kFmin || out.opcode == Opcode::kFmax ||
+        out.opcode == Opcode::kFminnm || out.opcode == Opcode::kFmaxnm ||
+        out.opcode == Opcode::kFcsel) {
         if (out.operand_count != 3 || out.operands[0].kind != OperandKind::kVec ||
             out.operands[1].kind != OperandKind::kVec ||
             out.operands[2].kind != OperandKind::kVec ||
@@ -3194,7 +4551,7 @@ Insn decode(uint64_t pc, uint32_t word)
         out.opcode == Opcode::kFsqrt || out.opcode == Opcode::kFrinta ||
         out.opcode == Opcode::kFrintn || out.opcode == Opcode::kFrintp ||
         out.opcode == Opcode::kFrintm || out.opcode == Opcode::kFrintz ||
-        out.opcode == Opcode::kFrintx) {
+        out.opcode == Opcode::kFrintx || out.opcode == Opcode::kFrinti) {
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
             out.operands[1].kind != OperandKind::kVec)
             goto unsupported_unary;
@@ -3220,8 +4577,24 @@ Insn decode(uint64_t pc, uint32_t word)
         return out;
     }
     if (out.opcode == Opcode::kFcmp || out.opcode == Opcode::kFcmpe) {
+        const bool rhs_vec = out.operand_count == 2 && out.operands[1].kind == OperandKind::kVec &&
+                             out.operands[0].vec_width == out.operands[1].vec_width;
+        const bool rhs_zero = out.operand_count == 2 && out.operands[1].kind == OperandKind::kImm &&
+                              out.operands[1].imm == 0;
         if (out.operand_count != 2 || out.operands[0].kind != OperandKind::kVec ||
+            (!rhs_vec && !rhs_zero) ||
+            (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
+            out.unsupported = true;
+            return out;
+        }
+        out.sets_flags = true;
+        out.access_width = out.operands[0].vec_width;
+        return out;
+    }
+    if (out.opcode == Opcode::kFccmp || out.opcode == Opcode::kFccmpe) {
+        if (out.operand_count != 3 || out.operands[0].kind != OperandKind::kVec ||
             out.operands[1].kind != OperandKind::kVec ||
+            out.operands[2].kind != OperandKind::kImm ||
             out.operands[0].vec_width != out.operands[1].vec_width ||
             (out.operands[0].vec_width != 4 && out.operands[0].vec_width != 8)) {
             out.unsupported = true;
@@ -3563,6 +4936,8 @@ const char *opcode_name(Opcode opcode)
         return "extr";
     case Opcode::kClz:
         return "clz";
+    case Opcode::kCls:
+        return "cls";
     case Opcode::kRbit:
         return "rbit";
     case Opcode::kRev:
@@ -3661,6 +5036,16 @@ const char *opcode_name(Opcode opcode)
         return "fmaxnm";
     case Opcode::kFmul:
         return "fmul";
+    case Opcode::kFnmul:
+        return "fnmul";
+    case Opcode::kFmadd:
+        return "fmadd";
+    case Opcode::kFmsub:
+        return "fmsub";
+    case Opcode::kFnmadd:
+        return "fnmadd";
+    case Opcode::kFnmsub:
+        return "fnmsub";
     case Opcode::kFdiv:
         return "fdiv";
     case Opcode::kFabs:
@@ -3681,6 +5066,30 @@ const char *opcode_name(Opcode opcode)
         return "frintz";
     case Opcode::kFrintx:
         return "frintx";
+    case Opcode::kFrinti:
+        return "frinti";
+    case Opcode::kFrint32z:
+        return "frint32z";
+    case Opcode::kFrint32x:
+        return "frint32x";
+    case Opcode::kFrint64z:
+        return "frint64z";
+    case Opcode::kFrint64x:
+        return "frint64x";
+    case Opcode::kFjcvtzs:
+        return "fjcvtzs";
+    case Opcode::kCfinv:
+        return "cfinv";
+    case Opcode::kAxflag:
+        return "axflag";
+    case Opcode::kXaflag:
+        return "xaflag";
+    case Opcode::kSetf8:
+        return "setf8";
+    case Opcode::kSetf16:
+        return "setf16";
+    case Opcode::kRmif:
+        return "rmif";
     case Opcode::kIns:
         return "ins";
     case Opcode::kUmov:
@@ -3692,6 +5101,12 @@ const char *opcode_name(Opcode opcode)
         return "fcmp";
     case Opcode::kFcmpe:
         return "fcmpe";
+    case Opcode::kFccmp:
+        return "fccmp";
+    case Opcode::kFccmpe:
+        return "fccmpe";
+    case Opcode::kFcsel:
+        return "fcsel";
     case Opcode::kLdp:
         return "ldp";
     case Opcode::kStp:
@@ -3704,6 +5119,14 @@ const char *opcode_name(Opcode opcode)
         return "vecst";
     case Opcode::kVecFpMinMax:
         return "vecfpminmax";
+    case Opcode::kVecFpMul:
+        return "vecfpmul";
+    case Opcode::kVecFpCmp:
+        return "vecfpcmp";
+    case Opcode::kVecFpPair:
+        return "vecfppair";
+    case Opcode::kVecFpRecip:
+        return "vecfprecip";
     case Opcode::kVecCnt:
         return "cnt";
     case Opcode::kVecRbit:

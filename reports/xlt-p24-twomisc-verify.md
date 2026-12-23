@@ -129,3 +129,25 @@ This reproduces code2's t171 result exactly (same prefix bytes, same stop PC/cla
 2. Clarify F3 against the Arm ARM: decide whether a failed `stxr` (monitor not claimed) must still raise an alignment fault; if TCG's no-fault is the intended reference, move the JIT's alignment check after the monitor claim, otherwise leave the JIT strict and document the QEMU deviation.
 3. Correct the t170 report's ELR transcription (`0x40080108` → `0x40080018`).
 4. Boot flakiness remains: the 7G run stalls at 1,574 B under load and the BDS Pool.c(484) assert appears intermittently; keep the known-good varstore rule and retry when the host is idle.
+
+## Addendum — attempt 2 re-check of F2/F3 (2026-12-11, code5)
+
+The original verification stands (F1 fixed, twomisc batch and all regressions PASS, 7G long run
+reproducing the 26,628 B `cf8a777b…` prefix and the `at s1e1r` stop). This addendum re-checks the
+two remaining divergences it filed, on the current tree.
+
+| case | probe | then | now |
+|---|---|---|---|
+| **F2** | case7 `ldxr x8,[unaligned]`, P2 | `case-nofault` | `xlt: FIRST-EXC cpu=0 ec=25 iss=21 elr=40080018 spsr=3c5 far=40081001 …` — same architectural fault as TCG |
+| **F3** | case8 `stxr w2,w8,[unaligned]`, monitor unclaimed, JIT | host trap (over-strict) | `case-nofault` (rc 0), matching TCG and P2 |
+
+For F2 the JIT path also host-traps with `ESR 0x96000021 addr=0x40081001 size=8`, i.e. all four
+engines now agree on the exclusive alignment semantics: unaligned `ldxr` faults, an unclaimed
+`stxr` does not.
+
+Also re-run on the current tree: `make -C xlt test` → **43/43 test binaries PASS** (includes
+`twomisc_engine_test`, `lsealign_engine_test`, `lse`, `vec2–5`, decode, exclusive, p2_idregs,
+p2_irq).
+
+So F2 and F3 are resolved; the report's remaining recommendations (boot-flake handling, no live
+varstore copies) stay as process rules.

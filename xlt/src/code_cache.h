@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,9 @@ class DiskCodeCache
 
     /* Open (or create) the persistent pack file. Safe to call repeatedly; returns true if active. */
     bool open(const std::string &dir_override = "");
+    /* Process-wide shared thread-safe cache per directory so multi-vCPU engines share every
+     * compiled ELF object immediately in memory without duplicate compilations. */
+    static std::shared_ptr<DiskCodeCache> shared_open(const std::string &dir_override = "");
     void close();
     bool is_open() const;
     const std::string &dir() const;
