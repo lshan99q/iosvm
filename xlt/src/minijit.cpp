@@ -197,6 +197,22 @@ class MiniCompiler
     /* ---- encoders ---- */
     void mov_imm(int reg, uint64_t v)
     {
+        const int64_t sv = static_cast<int64_t>(v);
+        if (v <= 0xFFFFFFFFull) {
+            /* mov r32, imm32 zero-extends to 64 bits (5 bytes) */
+            if (reg >= 8) b8(0x41);
+            b8(static_cast<uint8_t>(0xB8 | (reg & 7)));
+            b32(static_cast<uint32_t>(v));
+            return;
+        }
+        if (sv >= INT32_MIN && sv <= INT32_MAX) {
+            /* mov r64, imm32 sign-extended (7 bytes) */
+            b8(static_cast<uint8_t>(0x48 | ((reg >> 3) & 1)));
+            b8(0xC7);
+            b8(static_cast<uint8_t>(0xC0 | (reg & 7)));
+            b32(static_cast<uint32_t>(static_cast<int32_t>(sv)));
+            return;
+        }
         b8(static_cast<uint8_t>(0x48 | ((reg >> 3) & 1)));
         b8(static_cast<uint8_t>(0xB8 | (reg & 7)));
         b64(v);
@@ -946,8 +962,10 @@ class MiniCompiler
         if (auto *ci = dyn_cast<ConstantInt>(idx)) {
             const int64_t v = ci->getSExtValue() * static_cast<int64_t>(scale);
             if (v != 0) {
-                mov_imm(RAX, static_cast<uint64_t>(v));
-                b8(0x48); b8(0x01); b8(0xC1); /* add rcx, rax */
+                if (!alu_imm(0, 8, static_cast<uint64_t>(v))) {
+                    mov_imm(RAX, static_cast<uint64_t>(v));
+                    b8(0x48); b8(0x01); b8(0xC1); /* add rcx, rax */
+                }
             }
             return;
         }
@@ -965,8 +983,10 @@ class MiniCompiler
             const int64_t o = off.getSExtValue();
             if (!emitValue(G.getPointerOperand())) return;
             if (o != 0) {
-                mov_imm(RCX, static_cast<uint64_t>(o));
-                alu_rcx(0x01, 0x00, 8);
+                if (!alu_imm(0, 8, static_cast<uint64_t>(o))) {
+                    mov_imm(RCX, static_cast<uint64_t>(o));
+                    alu_rcx(0x01, 0x00, 8);
+                }
             }
             storeSlot(&G);
             return;
@@ -987,8 +1007,10 @@ class MiniCompiler
                 const unsigned field = static_cast<unsigned>(ci->getZExtValue());
                 const uint64_t foff = DL.getStructLayout(st)->getElementOffset(field);
                 if (foff != 0) {
-                    mov_imm(RAX, foff);
-                    b8(0x48); b8(0x01); b8(0xC1);
+                    if (!alu_imm(0, 8, foff)) {
+                        mov_imm(RAX, foff);
+                        b8(0x48); b8(0x01); b8(0xC1);
+                    }
                 }
                 cur = st->getElementType(field);
             } else if (auto *at = dyn_cast<ArrayType>(cur)) {
