@@ -1415,6 +1415,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         sampling_configure();
     }
     sampling_arm_thread();
+    sampling_maybe_snapshot();
     const bool top_level = !impl_->run_started;
     if (top_level) {
         impl_->run_started = true;

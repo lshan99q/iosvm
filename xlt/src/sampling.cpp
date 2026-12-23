@@ -68,6 +68,7 @@ bool g_atexit_registered = false;
 constexpr size_t kProfCap = 1u << 21;
 std::array<uintptr_t, kProfCap> g_prof_pcs{};
 std::array<uint32_t, kProfCap> g_prof_tids{};
+std::array<uint64_t, kProfCap> g_prof_ts{};
 std::atomic<uint64_t> g_prof_total{0};
 /* For samples taken inside libc (getenv/strncmp/sched_yield/...), record the caller
  * return address via the frame pointer so hot glibc-internal paths can be attributed. */
@@ -87,6 +88,9 @@ bool g_hprof_cfg = false;
 timer_t g_prof_timer{};
 bool g_prof_timer_created = false;
 #endif
+std::atomic<int> g_snap_request{0};
+uint64_t g_snap_interval_ns = 0;
+uint64_t g_snap_last_ns = 0;
 
 void host_prof_handler(int, siginfo_t *, void *uctx)
 {
@@ -107,6 +111,17 @@ void host_prof_handler(int, siginfo_t *, void *uctx)
     const uint64_t idx = g_prof_total.fetch_add(1, std::memory_order_relaxed);
     g_prof_pcs[static_cast<size_t>(idx & (kProfCap - 1))] = pc;
     g_prof_tids[static_cast<size_t>(idx & (kProfCap - 1))] = static_cast<uint32_t>(syscall(SYS_gettid));
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_prof_ts[static_cast<size_t>(idx & (kProfCap - 1))] =
+        static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    if (g_snap_interval_ns != 0) {
+        const uint64_t now = g_prof_ts[static_cast<size_t>(idx & (kProfCap - 1))];
+        if (now - g_snap_last_ns >= g_snap_interval_ns) {
+            g_snap_last_ns = now;
+            g_snap_request.store(1, std::memory_order_relaxed);
+        }
+    }
 #if defined(__x86_64__)
     if (uctx != nullptr && g_libc_lo != 0 && pc >= g_libc_lo && pc < g_libc_hi) {
         const auto *uc = static_cast<const ucontext_t *>(uctx);
@@ -123,23 +138,10 @@ void host_prof_handler(int, siginfo_t *, void *uctx)
 #endif
 }
 
-void host_prof_dump()
+/* Write the raw PC/TID/timestamp/caller/maps files. Returns true when
+ * XLT_HOST_PROF_FILE is configured (the symbol-table fallback is skipped). */
+bool host_prof_write_files()
 {
-    if (!g_host_prof_active)
-        return;
-    g_host_prof_active = false;
-#if defined(__linux__)
-    if (g_prof_timer_created) {
-        itimerspec stop{};
-        timer_settime(g_prof_timer, 0, &stop, nullptr);
-        timer_delete(g_prof_timer);
-        g_prof_timer_created = false;
-    } else
-#endif
-    {
-        itimerval stop{};
-        setitimer(ITIMER_PROF, &stop, nullptr);
-    }
     const uint64_t total = g_prof_total.load(std::memory_order_relaxed);
     const size_t n = static_cast<size_t>(std::min<uint64_t>(total, kProfCap));
     /* Optional raw PC dump for offline symbolization (addr2line/llvm-symbolizer) when
@@ -147,7 +149,7 @@ void host_prof_dump()
     if (const char *pcs_file = std::getenv("XLT_HOST_PROF_FILE")) {
         if (pcs_file[0] != '\0') {
             Dl_info self_info{};
-            const uintptr_t base = dladdr(reinterpret_cast<void *>(&host_prof_dump), &self_info) != 0
+            const uintptr_t base = dladdr(reinterpret_cast<void *>(&host_prof_write_files), &self_info) != 0
                                        ? reinterpret_cast<uintptr_t>(self_info.dli_fbase)
                                        : 0;
             if (FILE *of = std::fopen(pcs_file, "wb")) {
@@ -158,6 +160,13 @@ void host_prof_dump()
                 std::fwrite(g_prof_pcs.data(), sizeof(uintptr_t), n, of);
                 std::fwrite(g_prof_tids.data(), sizeof(uint32_t), n, of);
                 std::fclose(of);
+                std::string ts_file = std::string(pcs_file) + ".ts";
+                if (FILE *tf = std::fopen(ts_file.c_str(), "wb")) {
+                    const uint64_t tn = static_cast<uint64_t>(n);
+                    std::fwrite(&tn, sizeof(tn), 1, tf);
+                    std::fwrite(g_prof_ts.data(), sizeof(uint64_t), n, tf);
+                    std::fclose(tf);
+                }
                 std::string caller_file = std::string(pcs_file) + ".callers";
                 if (FILE *cf = std::fopen(caller_file.c_str(), "wb")) {
                     const uint64_t ctot = g_caller_total.load(std::memory_order_relaxed);
@@ -182,13 +191,41 @@ void host_prof_dump()
                     }
                     std::fclose(mf);
                 }
-                std::fprintf(stderr, "XLTHOSTPROF raw_pcs=%zu file=%s base=0x%lx\n", n, pcs_file,
-                             static_cast<unsigned long>(base));
+                timespec wall{};
+                clock_gettime(CLOCK_REALTIME, &wall);
+                std::fprintf(stderr,
+                             "XLTHOSTPROF raw_pcs=%zu file=%s base=0x%lx epoch=%llu\n", n, pcs_file,
+                             static_cast<unsigned long>(base),
+                             static_cast<unsigned long long>(wall.tv_sec));
             }
         }
         std::fflush(stderr);
-        return;
+        return true;
     }
+    return false;
+}
+
+void host_prof_dump()
+{
+    if (!g_host_prof_active)
+        return;
+    g_host_prof_active = false;
+#if defined(__linux__)
+    if (g_prof_timer_created) {
+        itimerspec stop{};
+        timer_settime(g_prof_timer, 0, &stop, nullptr);
+        timer_delete(g_prof_timer);
+        g_prof_timer_created = false;
+    } else
+#endif
+    {
+        itimerval stop{};
+        setitimer(ITIMER_PROF, &stop, nullptr);
+    }
+    if (host_prof_write_files())
+        return;
+    const uint64_t total = g_prof_total.load(std::memory_order_relaxed);
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(total, kProfCap));
     if (n == 0) {
         std::fprintf(stderr, "XLTHOSTPROF total=0\n");
         std::fflush(stderr);
@@ -340,6 +377,19 @@ void sampling_configure()
     }
     const char *hprof = std::getenv("XLT_HOST_PROF");
     g_hprof_cfg = hprof != nullptr && hprof[0] != '\0' && std::strcmp(hprof, "0") != 0;
+    const char *snap = std::getenv("XLT_HOST_PROF_SNAPSHOT_SEC");
+    g_snap_interval_ns = (snap != nullptr && *snap != '\0')
+                             ? env_u64("XLT_HOST_PROF_SNAPSHOT_SEC", 0) * 1000000000ull
+                             : 0;
+}
+
+void sampling_maybe_snapshot()
+{
+    if (!g_host_prof_active || g_snap_request.load(std::memory_order_relaxed) == 0)
+        return;
+    if (g_snap_request.exchange(0, std::memory_order_relaxed) == 0)
+        return;
+    host_prof_write_files();
 }
 
 void sampling_arm_thread()

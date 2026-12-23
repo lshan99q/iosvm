@@ -19,6 +19,8 @@ void sampling_init();
  * per-thread SIGPROF timer and may be called on every slice. */
 void sampling_configure();
 void sampling_arm_thread();
+/* Diagnostic: write the raw host profile when a periodic snapshot was requested. */
+void sampling_maybe_snapshot();
 
 /* Slow paths; callers guard with sampling_enabled. */
 void sampling_p2(uint64_t pc, unsigned el, bool spsel);
