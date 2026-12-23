@@ -162,6 +162,11 @@ class MiniCompiler
 
     /* ---- low level bytes ---- */
     void b8(uint8_t v) { code.push_back(v); }
+    void b16(uint16_t v)
+    {
+        b8(static_cast<uint8_t>(v));
+        b8(static_cast<uint8_t>(v >> 8));
+    }
     void b32(uint32_t v)
     {
         b8(static_cast<uint8_t>(v));
@@ -223,6 +228,47 @@ class MiniCompiler
         else if (bytes == 1) { b8(op8); b8(0xC8); }
         else if (bytes == 2) { b8(0x66); b8(op32); b8(0xC8); }
         else fail("alu width");
+    }
+    /* ALU r/m, imm with the Group-1 digit (add 0, or 1, and 4, sub 5, xor 6, cmp 7).
+       Returns false when the constant needs the RCX register form. */
+    bool alu_imm(int digit, int bytes, uint64_t v)
+    {
+        const uint8_t modrm = static_cast<uint8_t>(0xC0 | (digit << 3));
+        if (bytes == 8) {
+            const int64_t sv = static_cast<int64_t>(v);
+            if (sv >= -128 && sv <= 127) {
+                b8(0x48); b8(0x83); b8(modrm); b8(static_cast<uint8_t>(static_cast<int8_t>(sv)));
+                return true;
+            }
+            if (sv >= INT32_MIN && sv <= INT32_MAX) {
+                b8(0x48); b8(0x81); b8(modrm); b32(static_cast<uint32_t>(static_cast<int32_t>(sv)));
+                return true;
+            }
+            return false;
+        }
+        if (bytes == 4) {
+            const int32_t sv = static_cast<int32_t>(static_cast<uint32_t>(v));
+            if (sv >= -128 && sv <= 127) {
+                b8(0x83); b8(modrm); b8(static_cast<uint8_t>(static_cast<int8_t>(sv)));
+                return true;
+            }
+            b8(0x81); b8(modrm); b32(static_cast<uint32_t>(v));
+            return true;
+        }
+        if (bytes == 2) {
+            const int16_t sv = static_cast<int16_t>(static_cast<uint16_t>(v));
+            if (sv >= -128 && sv <= 127) {
+                b8(0x66); b8(0x83); b8(modrm); b8(static_cast<uint8_t>(static_cast<int8_t>(sv)));
+                return true;
+            }
+            b8(0x66); b8(0x81); b8(modrm); b16(static_cast<uint16_t>(v));
+            return true;
+        }
+        if (bytes == 1) {
+            b8(0x80); b8(modrm); b8(static_cast<uint8_t>(v));
+            return true;
+        }
+        return false;
     }
     void imul_rcx(int bytes)
     {
@@ -289,6 +335,25 @@ class MiniCompiler
         if (bytes == 8) b8(0x48);
         b8(0x0F); b8(0xAD); b8(0xD0);
     }
+    void shld_rax_rdx_cl(int bytes)
+    {
+        if (bytes == 8) b8(0x48);
+        else if (bytes == 2) b8(0x66);
+        b8(0x0F); b8(0xA5); b8(0xD0);
+    }
+    void bsf_rcx_rax(int bytes)
+    {
+        if (bytes == 8) b8(0x48);
+        b8(0x0F); b8(0xBC); b8(0xC8);
+    }
+    void cmov_rax_rcx(int cc)
+    {
+        b8(0x48); b8(0x0F); b8(static_cast<uint8_t>(0x40 + cc)); b8(0xC1);
+    }
+    void cmov_rax_rdx(int cc)
+    {
+        b8(0x48); b8(0x0F); b8(static_cast<uint8_t>(0x40 + cc)); b8(0xC2);
+    }
     void bswap_rax(int bytes)
     {
         if (bytes == 8) b8(0x48);
@@ -320,6 +385,15 @@ class MiniCompiler
         if (bits == 8) { b8(0x48); b8(0x0F); b8(0xBE); b8(0xC0); }
         else if (bits == 16) { b8(0x48); b8(0x0F); b8(0xBF); b8(0xC0); }
         else if (bits == 32) { b8(0x48); b8(0x63); b8(0xC0); }
+    }
+    void sign_ext_reg_bits(int reg, int bits)
+    {
+        if (bits != 8 && bits != 16 && bits != 32) return;
+        b8(rex(true, reg, reg));
+        if (bits == 8) { b8(0x0F); b8(0xBE); }
+        else if (bits == 16) { b8(0x0F); b8(0xBF); }
+        else b8(0x63);
+        b8(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (reg & 7)));
     }
     void canonicalize(Type *t)
     {
@@ -575,6 +649,8 @@ class MiniCompiler
         if (isa<Argument>(v) || isa<Instruction>(v)) {
             auto it = slotIdx.find(v);
             if (it == slotIdx.end()) { fail("unsupported value"); return false; }
+            const int cr = cachedReg(v);
+            if (cr >= 0) { mov_rr64(RAX, cr); return true; }
             load_slot_reg(RAX, slotDispFor(it->second));
             return true;
         }
@@ -594,14 +670,125 @@ class MiniCompiler
         return true;
     }
 
+    bool simpleValue(const Value *v, int bits, bool sign)
+    {
+        if (sign && bits == 1) return false;
+        if (isa<Constant>(v)) {
+            uint64_t x = 0;
+            return constToInt(v, &x);
+        }
+        return slotIdx.find(v) != slotIdx.end();
+    }
+
+    bool emitOperandTo(const Value *v, int reg, int bits, bool sign)
+    {
+        if (isa<Constant>(v)) {
+            uint64_t x = 0;
+            if (!constToInt(v, &x)) return false;
+            if (sign && bits < 64) {
+                if (bits == 1) x = (x & 1) ? ~0ULL : 0ULL;
+                else x = static_cast<uint64_t>(static_cast<int64_t>(x << (64 - bits)) >> (64 - bits));
+            }
+            mov_imm(reg, x);
+            return true;
+        }
+        auto it = slotIdx.find(v);
+        if (it == slotIdx.end()) return false;
+        const int cr = cachedReg(v);
+        if (cr >= 0) {
+            if (cr != reg) mov_rr64(reg, cr);
+        } else {
+            load_slot_reg(reg, slotDispFor(it->second));
+        }
+        if (sign && bits > 1 && bits < 64) sign_ext_reg_bits(reg, bits);
+        return true;
+    }
+
+    /* Emit L into RAX and R into RCX, using direct loads when an operand is a
+       constant or an already-slotted SSA value (avoids tmp spill round trips). */
+    bool emitPair(const Value *L, const Value *R, int bits, bool sign)
+    {
+        const bool ls = simpleValue(L, bits, sign);
+        const bool rs = simpleValue(R, bits, sign);
+        if (rs) {
+            if (sign) { if (!emitSigned(L, bits)) return false; }
+            else if (!emitValue(L)) return false;
+            return emitOperandTo(R, RCX, bits, sign);
+        }
+        if (ls) {
+            if (sign) { if (!emitSigned(R, bits)) return false; }
+            else if (!emitValue(R)) return false;
+            mov_rr64(RCX, RAX);
+            return emitOperandTo(L, RAX, bits, sign);
+        }
+        if (sign) { if (!emitSigned(R, bits)) return false; }
+        else if (!emitValue(R)) return false;
+        storeTmp(0);
+        if (sign) { if (!emitSigned(L, bits)) return false; }
+        else if (!emitValue(L)) return false;
+        loadTmp(0, RCX);
+        return true;
+    }
+
     void storeSlot(const Value *v)
     {
         auto it = slotIdx.find(v);
         if (it == slotIdx.end()) { fail("no dest slot"); return; }
-        store_slot_reg(slotDispFor(it->second), RAX);
+        defineCached(v);
     }
     void loadScratch(int k) { load_slot_reg(RAX, scratchDisp(k)); }
     void storeScratch(int k) { store_slot_reg(scratchDisp(k), RAX); }
+
+    /* ---- per-block register cache ---- */
+    struct CacheEnt { const Value *v = nullptr; int reg = 0; bool dirty = false; };
+    CacheEnt cache[5];
+    int cacheNext = 0;
+    static int cacheRegAt(int i)
+    {
+        switch (i) {
+            case 0: return R8;
+            case 1: return R9;
+            case 2: return R10;
+            case 3: return RSI;
+            default: return RDI;
+        }
+    }
+    bool cacheable(const Value *v) const
+    {
+        auto *I = dyn_cast<Instruction>(v);
+        return I != nullptr && !isa<PHINode>(I) && slotIdx.find(v) != slotIdx.end();
+    }
+    int cachedReg(const Value *v) const
+    {
+        for (int i = 0; i < 5; i++)
+            if (cache[i].v == v) return cache[i].reg;
+        return -1;
+    }
+    void flushCache()
+    {
+        for (int i = 0; i < 5; i++) {
+            if (cache[i].v != nullptr && cache[i].dirty)
+                store_slot_reg(slotDisp(cache[i].v), cache[i].reg);
+            cache[i].v = nullptr;
+            cache[i].dirty = false;
+        }
+    }
+    void defineCached(const Value *v)
+    {
+        if (!cacheable(v)) { store_slot_reg(slotDisp(v), RAX); return; }
+        int slot = -1;
+        for (int i = 0; i < 5; i++)
+            if (cache[i].v == nullptr) { slot = i; break; }
+        if (slot < 0) {
+            slot = cacheNext;
+            cacheNext = (cacheNext + 1) % 5;
+            if (cache[slot].dirty) store_slot_reg(slotDisp(cache[slot].v), cache[slot].reg);
+        }
+        cache[slot].v = v;
+        cache[slot].reg = cacheRegAt(slot);
+        cache[slot].dirty = true;
+        if (cache[slot].reg != RAX) mov_rr64(cache[slot].reg, RAX);
+    }
 
     void emitEdgeCopies(BasicBlock *from, BasicBlock *to)
     {
@@ -702,15 +889,30 @@ class MiniCompiler
     void loadCallArgs(CallInst &C)
     {
         static const int argReg[6] = {RDI, RSI, RDX, RCX, R8, R9};
-        unsigned i = 0;
-        for (Value *a : C.args()) {
+        const unsigned argc = static_cast<unsigned>(C.arg_size());
+        std::vector<uint8_t> kind(argc, 0); /* 0=complex/stack, 1=slot, 2=const */
+        std::vector<uint64_t> cvals(argc, 0);
+        std::vector<int> slots(argc, -1);
+        for (unsigned i = 0; i < argc; i++) {
+            Value *a = C.getArgOperand(i);
+            const int bits = tyBits(a->getType());
+            if (i < 6 && bits != 0) {
+                if (isa<Constant>(a)) {
+                    uint64_t x = 0;
+                    if (constToInt(a, &x)) { kind[i] = 2; cvals[i] = x; continue; }
+                } else {
+                    auto it = slotIdx.find(a);
+                    if (it != slotIdx.end()) { kind[i] = 1; slots[i] = it->second; continue; }
+                }
+            }
             if (!emitValue(a)) return;
             store_slot_reg(argDisp(static_cast<int>(i)), RAX);
-            i++;
         }
-        const unsigned nreg = i < 6 ? i : 6;
+        const unsigned nreg = argc < 6 ? argc : 6;
         for (unsigned k = 0; k < nreg; k++) {
-            load_slot_reg(argReg[k], argDisp(static_cast<int>(k)));
+            if (kind[k] == 2) mov_imm(argReg[k], cvals[k]);
+            else if (kind[k] == 1) load_slot_reg(argReg[k], slotDispFor(slots[k]));
+            else load_slot_reg(argReg[k], argDisp(static_cast<int>(k)));
         }
     }
 
@@ -791,11 +993,98 @@ class MiniCompiler
             storeSlot(&C);
             return;
         }
+        if (name == "llvm.umax.i64" || name == "llvm.umax.i32" || name == "llvm.umax.i16" ||
+            name == "llvm.umin.i64" || name == "llvm.umin.i32" || name == "llvm.umin.i16" ||
+            name == "llvm.smax.i64" || name == "llvm.smax.i32" || name == "llvm.smax.i16" ||
+            name == "llvm.smin.i64" || name == "llvm.smin.i32" || name == "llvm.smin.i16") {
+            const int bits = name.compare(name.size() - 4, 4, ".i64") == 0 ? 64 : (name.compare(name.size() - 4, 4, ".i32") == 0 ? 32 : 16);
+            const bool is_signed = name[5] == 's';
+            const bool is_min = name.substr(6, 3) == "min";
+            if (C.arg_size() != 2) { fail("intrinsic args: " + name); return; }
+            if (!emitValue(C.getArgOperand(0))) return;
+            if (is_signed) sign_ext_rax_bits(bits);
+            storeTmp(0);
+            if (!emitValue(C.getArgOperand(1))) return;
+            if (is_signed) sign_ext_rax_bits(bits);
+            storeTmp(1);
+            loadTmp(0, RAX);
+            loadTmp(1, RCX);
+            alu_rcx(0x39, 0x38, 8); /* cmp rax, rcx */
+            if (is_min)
+                cmov_rax_rcx(is_signed ? 0x0F : 0x07); /* cmovg (signed) / cmova (unsigned) */
+            else
+                cmov_rax_rcx(is_signed ? 0x0C : 0x02); /* cmovl / cmovb */
+            canonicalize(ret);
+            storeSlot(&C);
+            return;
+        }
+        if (name == "llvm.usub.sat.i64" || name == "llvm.usub.sat.i32" || name == "llvm.usub.sat.i16") {
+            if (C.arg_size() != 2) { fail("intrinsic args: " + name); return; }
+            if (!emitValue(C.getArgOperand(0))) return;
+            storeTmp(0);
+            if (!emitValue(C.getArgOperand(1))) return;
+            storeTmp(1);
+            loadTmp(0, RAX);
+            loadTmp(1, RCX);
+            alu_rcx(0x29, 0x28, 8); /* sub rax, rcx */
+            mov_imm(RDX, 0);
+            cmov_rax_rdx(0x02); /* cmovb -> 0 on borrow */
+            canonicalize(ret);
+            storeSlot(&C);
+            return;
+        }
+        if (name == "llvm.cttz.i64" || name == "llvm.cttz.i32" || name == "llvm.cttz.i16") {
+            const bool w64 = name == "llvm.cttz.i64";
+            const int bits = w64 ? 64 : (name == "llvm.cttz.i32" ? 32 : 16);
+            if (C.arg_size() != 2) { fail("intrinsic args: " + name); return; }
+            if (!emitValue(C.getArgOperand(0))) return;
+            test_rax();
+            const size_t jz = jcc(4);
+            bsf_rcx_rax(w64 ? 8 : 4);
+            b8(0x48); b8(0x89); b8(0xC8); /* mov rax, rcx */
+            const size_t jend = jmp_rel();
+            patch32(jz, code.size());
+            mov_imm(RAX, bits);
+            patch32(jend, code.size());
+            canonicalize(ret);
+            storeSlot(&C);
+            return;
+        }
+        if (name == "llvm.fshl.i64" || name == "llvm.fshl.i32") {
+            const bool w64 = name == "llvm.fshl.i64";
+            if (C.arg_size() != 3) { fail("intrinsic args: " + name); return; }
+            if (!emitValue(C.getArgOperand(0))) return;
+            storeTmp(0);
+            if (!emitValue(C.getArgOperand(1))) return;
+            storeTmp(1);
+            if (!emitValue(C.getArgOperand(2))) return;
+            storeTmp(2);
+            loadTmp(2, RCX);
+            loadTmp(0, RAX);
+            loadTmp(1, RDX);
+            shld_rax_rdx_cl(w64 ? 8 : 4);
+            canonicalize(ret);
+            storeSlot(&C);
+            return;
+        }
+        if (name == "llvm.abs.i64" || name == "llvm.abs.i32" || name == "llvm.abs.i16") {
+            if (C.arg_size() != 1 && C.arg_size() != 2) { fail("intrinsic args: " + name); return; }
+            const int bits = name.compare(name.size() - 4, 4, ".i64") == 0 ? 64 : (name.compare(name.size() - 4, 4, ".i32") == 0 ? 32 : 16);
+            if (!emitSigned(C.getArgOperand(0), bits)) return;
+            b8(0x48); b8(0x89); b8(0xC2); /* mov rdx, rax */
+            b8(0x48); b8(0xC1); b8(0xFA); b8(0x3F); /* sar rdx, 63 */
+            b8(0x48); b8(0x31); b8(0xD0); /* xor rax, rdx */
+            b8(0x48); b8(0x29); b8(0xD0); /* sub rax, rdx */
+            canonicalize(ret);
+            storeSlot(&C);
+            return;
+        }
         fail("intrinsic call: " + name);
     }
 
     void emitCall(CallInst &C)
     {
+        flushCache();
         Function *callee = C.getCalledFunction();
         FunctionType *ft = C.getFunctionType();
         if (ft->isVarArg()) { fail("vararg call"); return; }
@@ -881,10 +1170,25 @@ class MiniCompiler
         const int vbits = tyBits(T);
         if (vbits == 0) { fail("store value type"); return; }
         const int bytes = tyBytes(T);
-        if (!emitValue(S.getValueOperand())) return;
-        storeTmp(0);
-        if (!emitValue(S.getPointerOperand())) return;
-        loadTmp(0, RCX);
+        const Value *V = S.getValueOperand();
+        const Value *P = S.getPointerOperand();
+        const bool ps = simpleValue(P, 64, false);
+        const bool vs = simpleValue(V, vbits, false);
+        if (ps) {
+            if (!emitValue(V)) return;
+            mov_rr64(RCX, RAX);
+            if (!emitOperandTo(P, RAX, 64, false)) return;
+        } else if (vs) {
+            if (!emitValue(P)) return;
+            mov_rr64(RDX, RAX);
+            if (!emitOperandTo(V, RCX, vbits, false)) return;
+            mov_rr64(RAX, RDX);
+        } else {
+            if (!emitValue(V)) return;
+            storeTmp(0);
+            if (!emitValue(P)) return;
+            loadTmp(0, RCX);
+        }
         if (S.isAtomic() && S.getOrdering() == AtomicOrdering::SequentiallyConsistent) mfence();
         store_ptr_rcx(bytes);
         if (S.isAtomic() && S.getOrdering() == AtomicOrdering::SequentiallyConsistent) mfence();
@@ -907,10 +1211,34 @@ class MiniCompiler
         switch (op) {
             case Instruction::Add: case Instruction::Sub: case Instruction::And:
             case Instruction::Or: case Instruction::Xor: {
-                if (!emitValue(R)) return;
-                storeTmp(0);
-                if (!emitValue(L)) return;
-                loadTmp(0, RCX);
+                uint64_t imm = 0;
+                if (R->getType()->isIntegerTy() && isa<Constant>(R) && constToInt(R, &imm)) {
+                    int digit = 0;
+                    if (op == Instruction::Add) digit = 0;
+                    else if (op == Instruction::Or) digit = 1;
+                    else if (op == Instruction::And) digit = 4;
+                    else if (op == Instruction::Sub) digit = 5;
+                    else digit = 6;
+                    if (!emitValue(L)) return;
+                    if (bits == 1) {
+                        if (digit == 4 || digit == 6) {
+                            if (!alu_imm(digit, 1, imm & 1)) { fail("alu imm i1"); return; }
+                        } else {
+                            mov_imm(RCX, imm & 1);
+                            uint8_t op32 = digit == 0 ? 0x01 : digit == 5 ? 0x29 : 0x09;
+                            alu_rcx(op32, 0x00, 1);
+                        }
+                    } else if (!alu_imm(digit, bytes, imm)) {
+                        mov_imm(RCX, imm);
+                        uint8_t op32 = digit == 0 ? 0x01 : digit == 5 ? 0x29 :
+                                       digit == 4 ? 0x21 : digit == 1 ? 0x09 : 0x31;
+                        uint8_t op8 = digit == 0 ? 0x00 : digit == 5 ? 0x28 :
+                                      digit == 4 ? 0x20 : digit == 1 ? 0x08 : 0x30;
+                        alu_rcx(op32, op8, bytes);
+                    }
+                    break;
+                }
+                if (!emitPair(L, R, bits, false)) return;
                 uint8_t op32 = 0, op8 = 0;
                 if (op == Instruction::Add) { op32 = 0x01; op8 = 0x00; }
                 else if (op == Instruction::Sub) { op32 = 0x29; op8 = 0x28; }
@@ -921,37 +1249,33 @@ class MiniCompiler
                 break;
             }
             case Instruction::Mul: {
-                if (!emitValue(R)) return;
-                storeTmp(0);
-                if (!emitValue(L)) return;
-                loadTmp(0, RCX);
+                if (!emitPair(L, R, bits, false)) return;
                 imul_rcx(bytes);
                 break;
             }
             case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
-                if (!emitValue(R)) return;
-                storeTmp(0);
-                if (!emitValue(L)) return;
-                loadTmp(0, RCX);
+                uint64_t imm = 0;
+                if (isa<Constant>(R) && constToInt(R, &imm) && bytes != 1 &&
+                    (imm & 0xff) == imm) {
+                    if (!emitValue(L)) return;
+                    const int sop = op == Instruction::Shl ? 4 : (op == Instruction::LShr ? 5 : 7);
+                    shift_rax_imm8(sop, bytes, static_cast<uint8_t>(imm));
+                    break;
+                }
+                if (!emitPair(L, R, bits, false)) return;
                 const int sop = op == Instruction::Shl ? 4 : (op == Instruction::LShr ? 5 : 7);
                 shift_rcx(sop, bytes);
                 break;
             }
             case Instruction::UDiv: case Instruction::URem: {
-                if (!emitValue(R)) return;
-                storeTmp(0);
-                if (!emitValue(L)) return;
-                loadTmp(0, RCX);
+                if (!emitPair(L, R, bits, false)) return;
                 b8(0x31); b8(0xD2); /* xor edx, edx */
                 b8(0x48); b8(0xF7); b8(0xF1); /* div rcx */
                 if (op == Instruction::URem) { b8(0x48); b8(0x89); b8(0xD0); } /* mov rax, rdx */
                 break;
             }
             case Instruction::SDiv: case Instruction::SRem: {
-                if (!emitSigned(R, bits)) return;
-                storeTmp(0);
-                if (!emitSigned(L, bits)) return;
-                loadTmp(0, RCX);
+                if (!emitPair(L, R, bits, true)) return;
                 b8(0x48); b8(0x99); /* cqo */
                 b8(0x48); b8(0xF7); b8(0xF9); /* idiv rcx */
                 if (op == Instruction::SRem) { b8(0x48); b8(0x89); b8(0xD0); }
@@ -972,16 +1296,46 @@ class MiniCompiler
         if (bits == 0) { fail("icmp type"); return; }
         const ICmpInst::Predicate p = I.getPredicate();
         const bool sign = ICmpInst::isSigned(p);
-        if (sign) {
-            if (!emitSigned(I.getOperand(1), bits)) return;
-            storeTmp(0);
-            if (!emitSigned(I.getOperand(0), bits)) return;
-        } else {
-            if (!emitValue(I.getOperand(1))) return;
-            storeTmp(0);
-            if (!emitValue(I.getOperand(0))) return;
+        if (bits > 1) {
+            uint64_t c = 0;
+            if (isa<Constant>(I.getOperand(1)) && constToInt(I.getOperand(1), &c)) {
+                uint64_t cv;
+                if (sign) {
+                    cv = (bits == 64) ? c
+                                      : static_cast<uint64_t>(static_cast<int64_t>(c << (64 - bits)) >>
+                                                              (64 - bits));
+                } else {
+                    cv = c;
+                    if (bits < 64) cv &= (1ULL << bits) - 1ULL;
+                }
+                const int64_t sv = static_cast<int64_t>(cv);
+                if (sv >= INT32_MIN && sv <= INT32_MAX) {
+                    if (sign) {
+                        if (!emitSigned(I.getOperand(0), bits)) return;
+                    } else if (!emitValue(I.getOperand(0))) return;
+                    alu_imm(7, 8, cv); /* cmp rax, imm32 */
+                    int cc = 4;
+                    switch (p) {
+                        case ICmpInst::ICMP_EQ: cc = 4; break;
+                        case ICmpInst::ICMP_NE: cc = 5; break;
+                        case ICmpInst::ICMP_UGT: cc = 7; break;
+                        case ICmpInst::ICMP_UGE: cc = 3; break;
+                        case ICmpInst::ICMP_ULT: cc = 2; break;
+                        case ICmpInst::ICMP_ULE: cc = 6; break;
+                        case ICmpInst::ICMP_SGT: cc = 15; break;
+                        case ICmpInst::ICMP_SGE: cc = 13; break;
+                        case ICmpInst::ICMP_SLT: cc = 12; break;
+                        case ICmpInst::ICMP_SLE: cc = 14; break;
+                        default: fail("icmp predicate: " + describe(&I)); return;
+                    }
+                    setcc_al(cc);
+                    movzx_eax_al();
+                    storeSlot(&I);
+                    return;
+                }
+            }
         }
-        loadTmp(0, RCX);
+        if (!emitPair(I.getOperand(0), I.getOperand(1), bits, sign)) return;
         b8(0x48); b8(0x39); b8(0xC8); /* cmp rax, rcx */
         int cc = 4;
         switch (p) {
@@ -1004,16 +1358,29 @@ class MiniCompiler
 
     void emitSelect(SelectInst &S)
     {
+        Type *Ty = S.getType();
+        const int bits = tyBits(Ty);
+        if (bits != 0 && simpleValue(S.getTrueValue(), bits, false) &&
+            simpleValue(S.getFalseValue(), bits, false)) {
+            if (!emitValue(S.getCondition())) return;
+            test_rax();
+            if (!emitOperandTo(S.getFalseValue(), RAX, bits, false)) return;
+            if (!emitOperandTo(S.getTrueValue(), RCX, bits, false)) return;
+            cmov_rax_rcx(5); /* cmovne: ZF from test, mov/lea do not touch flags */
+            canonicalize(Ty);
+            storeSlot(&S);
+            return;
+        }
         if (!emitValue(S.getCondition())) return;
         test_rax();
         const size_t j_else = jcc(4); /* je */
         if (!emitValue(S.getTrueValue())) return;
-        canonicalize(S.getType());
+        canonicalize(Ty);
         storeSlot(&S);
         const size_t j_end = jmp_rel();
         patch32(j_else, code.size());
         if (!emitValue(S.getFalseValue())) return;
-        canonicalize(S.getType());
+        canonicalize(Ty);
         storeSlot(&S);
         patch32(j_end, code.size());
     }
@@ -1028,6 +1395,7 @@ class MiniCompiler
 
     void emitBranch(BranchInst &B)
     {
+        flushCache();
         if (B.isUnconditional()) {
             BasicBlock *T = B.getSuccessor(0);
             emitEdgeCopies(B.getParent(), T);
@@ -1046,6 +1414,30 @@ class MiniCompiler
         fixupJmp(Fb);
     }
 
+    void emitSwitch(SwitchInst &S)
+    {
+        flushCache();
+        BasicBlock *from = S.getParent();
+        if (!emitValue(S.getCondition())) return;
+        std::vector<size_t> patches;
+        std::vector<BasicBlock *> dests;
+        for (auto &c : S.cases()) {
+            const APInt &v = c.getCaseValue()->getValue();
+            mov_imm(RCX, v.getZExtValue());
+            alu_rcx(0x39, 0x38, 8); /* cmp rax, rcx */
+            patches.push_back(jcc(4)); /* je */
+            dests.push_back(c.getCaseSuccessor());
+        }
+        emitEdgeCopies(from, S.getDefaultDest());
+        fixupJmp(S.getDefaultDest());
+        for (size_t i = 0; i < patches.size(); i++) {
+            patch32(patches[i], code.size());
+            BasicBlock *d = dests[i];
+            emitEdgeCopies(from, d);
+            fixupJmp(d);
+        }
+    }
+
     void emitRet(ReturnInst &R)
     {
         if (Value *rv = R.getReturnValue()) {
@@ -1053,6 +1445,7 @@ class MiniCompiler
             if (!emitValue(rv)) return;
             canonicalize(rv->getType());
         }
+        for (int i = 0; i < 5; i++) { cache[i].v = nullptr; cache[i].dirty = false; }
         leave_ret();
     }
 
@@ -1109,6 +1502,9 @@ class MiniCompiler
                 return;
             case Instruction::Br:
                 emitBranch(cast<BranchInst>(I));
+                return;
+            case Instruction::Switch:
+                emitSwitch(cast<SwitchInst>(I));
                 return;
             case Instruction::Unreachable:
                 ud2();
@@ -1173,7 +1569,7 @@ class MiniCompiler
                 emitCall(cast<CallInst>(I));
                 return;
             default:
-                fail("unsupported opcode");
+                fail("unsupported opcode " + std::to_string(I.getOpcode()) + ": " + describe(&I));
                 return;
         }
     }

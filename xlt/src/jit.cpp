@@ -1114,7 +1114,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     module->setDataLayout(tm.createDataLayout());
     module->setTargetTriple(tm.getTargetTriple().str());
 
-    if (impl_->minijit_enabled) {
+    if (impl_->minijit_enabled && !(opts.opt_tier == 2u && opts.out_tier == nullptr)) {
+        /* Initial compiles go through mini; hot-tier promotions are left to the LLVM hot
+         * pipeline (optimized code is worth its compile cost for blocks run thousands of times). */
         Function *entry = nullptr;
         bool multi = false;
         for (Function &f : *module) {

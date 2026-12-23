@@ -87,7 +87,8 @@ constexpr uint64_t kDevVirtioSize = 32ull * 0x200ull;
 constexpr uint64_t kDevPayloadBase = 0xf0000000ull;
 constexpr uint64_t kDevPayloadSize = 256ull * 1024ull * 1024ull; /* 0xF0000000..4GiB */
 
-bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
+__attribute__((always_inline)) inline bool window_contains(uint64_t addr, unsigned size,
+                                                   uint64_t base, uint64_t len)
 {
     return addr >= base && len >= size && addr - base <= len - size;
 }
@@ -1170,6 +1171,15 @@ struct P2Engine::Impl {
         bool valid = false;
     };
     TlbEntry tlb[512];
+    /* Last-hit caches for the host RAM/MMIO window tables.  A vCPU engine executes on one
+     * thread at a time and the host tables are immutable for the engine's lifetime, so a
+     * plain cached index is safe; every hit is re-validated against the region's range. */
+    mutable const void *ram_cache_tbl = nullptr;
+    mutable unsigned ram_cache_count = 0;
+    mutable int ram_cache_idx = -1;
+    mutable const void *mmio_cache_tbl = nullptr;
+    mutable unsigned mmio_cache_count = 0;
+    mutable int mmio_cache_idx = -1;
     uint32_t generation = 1;
     JitTlbState *soft_tlb = nullptr;
     std::unique_ptr<JitTlbState> owned_soft_tlb;
@@ -2325,12 +2335,29 @@ struct P2Engine::Impl {
         if (host == nullptr)
             return false;
         if (host->ram_regions != nullptr) {
-            for (unsigned i = 0; i < host->ram_region_count; i++) {
+            if (ram_cache_tbl != static_cast<const void *>(host->ram_regions) ||
+                ram_cache_count != host->ram_region_count) {
+                ram_cache_tbl = host->ram_regions;
+                ram_cache_count = host->ram_region_count;
+                ram_cache_idx = -1;
+            }
+            const unsigned n = host->ram_region_count;
+            if (ram_cache_idx >= 0 && static_cast<unsigned>(ram_cache_idx) < n) {
+                const HostOps::RamRegion &r = host->ram_regions[ram_cache_idx];
+                if (r.host != nullptr && (!require_exec || r.exec) &&
+                    window_contains(addr, size, r.base, r.size)) {
+                    if (out != nullptr)
+                        *out = r.host + (addr - r.base);
+                    return true;
+                }
+            }
+            for (unsigned i = 0; i < n; i++) {
                 const HostOps::RamRegion &r = host->ram_regions[i];
                 if (r.host == nullptr || (require_exec && !r.exec))
                     continue;
                 if (!window_contains(addr, size, r.base, r.size))
                     continue;
+                ram_cache_idx = static_cast<int>(i);
                 if (out != nullptr)
                     *out = r.host + (addr - r.base);
                 return true;
@@ -2504,10 +2531,24 @@ struct P2Engine::Impl {
     bool is_device_window(uint64_t addr, unsigned size) const
     {
         if (host != nullptr && host->mmio_regions != nullptr) {
-            for (unsigned i = 0; i < host->mmio_region_count; i++) {
-                if (window_contains(addr, size, host->mmio_regions[i].base,
-                                    host->mmio_regions[i].size))
+            if (mmio_cache_tbl != static_cast<const void *>(host->mmio_regions) ||
+                mmio_cache_count != host->mmio_region_count) {
+                mmio_cache_tbl = host->mmio_regions;
+                mmio_cache_count = host->mmio_region_count;
+                mmio_cache_idx = -1;
+            }
+            const unsigned n = host->mmio_region_count;
+            if (mmio_cache_idx >= 0 && static_cast<unsigned>(mmio_cache_idx) < n) {
+                const HostOps::MmioRegion &r = host->mmio_regions[mmio_cache_idx];
+                if (window_contains(addr, size, r.base, r.size))
                     return true;
+            }
+            for (unsigned i = 0; i < n; i++) {
+                const HostOps::MmioRegion &r = host->mmio_regions[i];
+                if (window_contains(addr, size, r.base, r.size)) {
+                    mmio_cache_idx = static_cast<int>(i);
+                    return true;
+                }
             }
             return false;
         }
