@@ -36,7 +36,11 @@ struct DecoderState {
     };
     static constexpr unsigned kCacheBits = 10;
     static constexpr unsigned kCacheSize = 1u << kCacheBits;
-    CacheEntry cache[kCacheSize];
+    /* Kept off the thread's static TLS block: every host thread reserves the
+     * executable's whole PT_TLS area inside its stack mapping, and a 500 KiB
+     * .tbss here would leave small-stack threads (reims-vgpu workers use a
+     * 512 KiB stack) with almost no usable stack. */
+    CacheEntry *cache = nullptr;
     uint64_t cache_hits = 0;
     uint64_t cache_misses = 0;
 
@@ -60,7 +64,9 @@ struct DecoderState {
         if (insn == nullptr) {
             cs_close(&handle);
             handle = 0;
+            return;
         }
+        cache = static_cast<CacheEntry *>(std::calloc(kCacheSize, sizeof(CacheEntry)));
     }
 
     ~DecoderState()
@@ -75,6 +81,7 @@ struct DecoderState {
         if (insn != nullptr) {
             cs_free(insn, 1);
         }
+        std::free(cache);
         if (handle != 0) {
             cs_close(&handle);
         }
@@ -3360,8 +3367,10 @@ Insn decode(uint64_t pc, uint32_t word)
         }
     }
 
-    DecoderState::CacheEntry &ce = state.cache[DecoderState::cache_index(word)];
-    if (ce.valid && ce.word == word && g_decode_verify_bypass == 0) {
+    DecoderState::CacheEntry *cep = state.cache != nullptr
+        ? &state.cache[DecoderState::cache_index(word)] : nullptr;
+    if (cep != nullptr && cep->valid && cep->word == word && g_decode_verify_bypass == 0) {
+        DecoderState::CacheEntry &ce = *cep;
         const int64_t delta = static_cast<int64_t>(pc) - static_cast<int64_t>(ce.insn.pc);
         out = ce.insn;
         out.pc = pc;
@@ -3402,7 +3411,7 @@ Insn decode(uint64_t pc, uint32_t word)
         Insn *out;
         ~CacheSaver()
         {
-            if (out->unsupported)
+            if (out->unsupported || state->cache == nullptr)
                 return;
             DecoderState::CacheEntry &e =
                 state->cache[DecoderState::cache_index(word)];
