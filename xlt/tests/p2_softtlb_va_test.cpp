@@ -169,11 +169,11 @@ void test_kernel_va_fills_softtlb()
     const uint8_t mode = engine.mmu_mode();
     CHECK(mode >= 1 && mode <= 3);
     const JitTlbEntry &e = st.tables[mode - 1][(kKernelVa >> 12) & kSoftTlbMask];
-    const uint64_t want = ((kKernelVa & ~0xfffULL) & kSoftTlbVaMask) | (5ULL << kSoftTlbAsidShift);
+    const uint64_t want = kKernelVa & ~0xfffULL;
+    const uint64_t want_gen = st.tlb_epoch | (5ULL << kSoftTlbAsidShift);
     CHECK(e.tag_r == want);
-    CHECK((e.tag_r & ~kSoftTlbVaMask) == (5ULL << kSoftTlbAsidShift));
-    CHECK((e.tag_r & kSoftTlbVaMask) == (kKernelVa & kSoftTlbVaMask));
-    CHECK(e.gen == st.tlb_epoch);
+    CHECK((e.gen >> kSoftTlbAsidShift) == 5ULL);
+    CHECK(e.gen == want_gen);
     /* addend = host RAM base + (PA - ram_base) - VA, i.e. addr + addend is the host pointer. */
     const int64_t want_addend = static_cast<int64_t>(reinterpret_cast<intptr_t>(f.ram.data())) +
                                 static_cast<int64_t>(kDataPa - kRamBase) -
@@ -183,8 +183,8 @@ void test_kernel_va_fills_softtlb()
     /* Same VA, different ASID: the tag carries ASID 5, so a probe with ASID 6 cannot match.
      * ASID-scoped invalidation retires entries with an O(1) SoftTLB epoch advance: the stale
      * slot keeps its tag but its generation no longer matches, so every ASID must re-fill. */
-    CHECK((e.tag_r >> kSoftTlbAsidShift) == 5ULL);
-    CHECK(((e.tag_r >> kSoftTlbAsidShift) != 6ULL));
+    CHECK((e.gen >> kSoftTlbAsidShift) == 5ULL);
+    CHECK(((e.gen >> kSoftTlbAsidShift) != 6ULL));
     const uint64_t ep0 = st.tlb_epoch;
     engine.tlbi_asid(6);
     CHECK(st.tlb_epoch != ep0);
@@ -192,7 +192,8 @@ void test_kernel_va_fills_softtlb()
     const uint64_t ep6 = st.tlb_epoch;
     engine.tlbi_asid(5);
     CHECK(st.tlb_epoch != ep6);
-    CHECK(st.tables[mode - 1][(kKernelVa >> 12) & kSoftTlbMask].gen != st.tlb_epoch);
+    CHECK(st.tables[mode - 1][(kKernelVa >> 12) & kSoftTlbMask].gen !=
+          (st.tlb_epoch | (5ULL << kSoftTlbAsidShift)));
 
     /* A miss re-fills through the walker. */
     got = 0;
@@ -217,7 +218,8 @@ void test_low_half_still_tagged()
     CHECK(engine.mmu_read(va, 8, va, &got));
     const uint8_t mode = engine.mmu_mode();
     const JitTlbEntry &e = st.tables[mode - 1][(va >> 12) & kSoftTlbMask];
-    CHECK(e.tag_r == ((va & ~0xfffULL) | (3ULL << kSoftTlbAsidShift)));
+    CHECK(e.tag_r == (va & ~0xfffULL));
+    CHECK(e.gen == (st.tlb_epoch | (3ULL << kSoftTlbAsidShift)));
 }
 
 void test_52bit_va_not_tagged()

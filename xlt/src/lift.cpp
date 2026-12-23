@@ -245,6 +245,9 @@ struct Region {
      * process switch (ASID change) does not have to flush the other half. */
     Value *asid_lo = nullptr;
     Value *asid_hi = nullptr;
+    /* tlb_epoch | ASID<<48 for each TTBR half; the SoftTLB gen word carries both. */
+    Value *tlb_gen_lo = nullptr;
+    Value *tlb_gen_hi = nullptr;
     Value *tlb_hits_ptr = nullptr;
 
     AllocaInst *a_x[31] = {};
@@ -1162,41 +1165,28 @@ Value *buildCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va_p
     return r.B.CreateOr(va_page, cross);
 }
 
-/* The SoftTLB tag carries the ASID of the TTBR half that owns the VA.  Selecting the half at
- * probe time keeps translated blocks ASID-agnostic: a process switch only invalidates the
- * entries whose tag carries the retired ASID (TTBR0), never the kernel half (TTBR1). */
-Value *select_asid_bits(Region &r, Value *addr)
+/* Expected SoftTLB gen word: tlb_epoch (bits 47:0, per-vCPU namespace) ORed with the ASID of
+ * the TTBR half that owns the VA, in bits 63:48.  Keeping the ASID out of the tag lets the
+ * tag be the full canonical 4 KiB page VA, so non-canonical addresses miss by construction
+ * and the probe needs no shift/mask/ASID chain. */
+Value *expectedTlbGen(Region &r, Value *addr)
 {
-    if (r.asid_lo == nullptr || r.asid_hi == nullptr)
-        return c64(r, 0);
-    Value *is_hi =
-        r.B.CreateICmpNE(r.B.CreateAnd(addr, c64(r, 1ULL << 55)), c64(r, 0));
-    return r.B.CreateSelect(is_hi, r.asid_hi, r.asid_lo);
+    if (r.tlb_gen_lo == nullptr || r.tlb_gen_hi == nullptr)
+        return r.tlb_epoch;
+    Value *is_hi = r.B.CreateICmpNE(r.B.CreateAnd(addr, c64(r, 1ULL << 55)), c64(r, 0));
+    return r.B.CreateSelect(is_hi, r.tlb_gen_hi, r.tlb_gen_lo);
 }
 
-/* Build the SoftTLB tag a probe must compare against: the page-aligned VA limited to the
- * 48-bit VA space (the bits above it are sign extension of the same address) ORed with the
- * ASID of the TTBR half that owns the VA, in bits 63:48.
- *
- * Any address whose bits [63:48] are not the sign-extension of bit 47 (e.g. a TBI-tagged
- * user pointer like 0x8000000b030038c0 or a non-canonical gap address) MUST miss the
- * SoftTLB fast path because `addr + addend` expects an untagged canonical 48-bit VA;
- * setting bit 1 in the tag forces a miss against every valid entry (low 12 bits == 0)
- * and against kSoftTlbInvalid (1ULL). */
+/* Build the SoftTLB tag a probe must compare against: the full 64-bit canonical page VA
+ * (bits above 47 are sign extension, so tagged/non-canonical pointers never match an entry). */
 Value *softTlbCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va_page = nullptr)
 {
-    Value *tag = r.B.CreateAnd(buildCmpTag(r, addr, span_bytes, out_va_page), c64(r, kSoftTlbVaMask));
-    Value *sext48 = r.B.CreateAShr(r.B.CreateShl(addr, c64(r, 16)), c64(r, 16));
-    Value *non_canon = r.B.CreateZExt(r.B.CreateICmpNE(addr, sext48), i64T(r));
-    tag = r.B.CreateOr(tag, r.B.CreateShl(non_canon, c64(r, 1)));
-    if (r.asid_lo != nullptr)
-        tag = r.B.CreateOr(tag, select_asid_bits(r, addr));
-    return tag;
+    return buildCmpTag(r, addr, span_bytes, out_va_page);
 }
 
 /* Check whether a store to [addr, addr + span_bytes) touches any 128-byte granule offset
  * currently watched by an armed ExclusiveMonitor across any vCPU.  Returns i64 0 (fast path)
- * or 1 (force slow-path invalidation). */
+ * (any nonzero bit forces slow-path invalidation). */
 Value *emitExclLineHit(Region &r, Value *addr, unsigned span_bytes)
 {
     GlobalVariable *mask_gv = externSym(r, "xlt_excl_line_mask", i64T(r));
@@ -1209,7 +1199,7 @@ Value *emitExclLineHit(Region &r, Value *addr, unsigned span_bytes)
         Value *g1 = r.B.CreateAnd(r.B.CreateLShr(end, c64(r, 7)), c64(r, 31));
         hit = r.B.CreateOr(hit, r.B.CreateLShr(mask, g1));
     }
-    return r.B.CreateAnd(hit, c64(r, 1));
+    return hit;
 }
 
 /* Build a single-branch SoftTLB miss test: (tag ^ cmp_tag) | (gen ^ tlb_epoch) [| excl] == 0.
@@ -1218,8 +1208,8 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
                                                        bool is_write, bool notify_exclusive,
                                                        Value **out_tag = nullptr)
 {
-    Value *idx = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 12)), c64(r, kSoftTlbMask));
-    Value *byte_off = r.B.CreateShl(idx, c64(r, 5)); /* * sizeof(JitTlbEntry) == 32 */
+    /* idx * sizeof(JitTlbEntry) == ((addr >> 12) & kSoftTlbMask) << 5 */
+    Value *byte_off = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 7)), c64(r, kSoftTlbMask << 5));
     Value *ent = r.B.CreateGEP(i8T(r), r.tlb_base, byte_off);
     Value *tag_p = is_write ? r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, tag_w))) : ent;
     auto *tag = r.B.CreateAlignedLoad(i64T(r), tag_p, Align(8));
@@ -1227,10 +1217,11 @@ std::tuple<Value *, Value *, Value *> emitSoftTlbProbe(Region &r, Value *addr, u
     Value *gen_p = r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitTlbEntry, gen)));
     Value *gen = r.B.CreateAlignedLoad(i64T(r), gen_p, Align(8));
     Value *va_page = nullptr;
-    Value *cmp_tag = softTlbCmpTag(r, addr, span_bytes, &va_page);
+    Value *cmp_tag = softTlbCmpTag(r, addr, span_bytes, nullptr);
     if (out_tag != nullptr)
         *out_tag = cmp_tag;
-    Value *diff = r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, r.tlb_epoch));
+    Value *diff =
+        r.B.CreateOr(r.B.CreateXor(tag, cmp_tag), r.B.CreateXor(gen, expectedTlbGen(r, addr)));
     if (is_write && notify_exclusive)
         diff = r.B.CreateOr(diff, emitExclLineHit(r, addr, span_bytes));
     return {r.B.CreateICmpEQ(diff, c64(r, 0)), ent, va_page};
@@ -1250,7 +1241,8 @@ Value *emitLoad(Region &r, Value *addr, unsigned size, Value *base_key = nullptr
                 /* P3.5 intra-BB SoftTLB probe dedup: verify same 4 KiB page + no cross-page
                  * and reuse the already-validated host addend without touching JitTlbEntry. */
                 cmp_tag = softTlbCmpTag(r, addr, size);
-                hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+                Value *diff = r.B.CreateXor(cmp_tag, cached->va_page);
+                hit = r.B.CreateICmpEQ(diff, c64(r, 0));
             } else {
                 std::tie(hit, ent, va_page) =
                     emitSoftTlbProbe(r, addr, size, false, false, &cmp_tag);
@@ -1486,7 +1478,8 @@ std::pair<Value *, Value *> emitLoadPair(Region &r, Value *addr, unsigned size,
         Value *cmp_tag = nullptr;
         if (cached != nullptr) {
             cmp_tag = softTlbCmpTag(r, addr, size * 2);
-            hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+            Value *diff = r.B.CreateXor(cmp_tag, cached->va_page);
+            hit = r.B.CreateICmpEQ(diff, c64(r, 0));
         } else {
             std::tie(hit, ent, va_page) =
                 emitSoftTlbProbe(r, addr, size * 2, false, false, &cmp_tag);
@@ -1577,7 +1570,9 @@ void emitStorePair(Region &r, Value *addr, Value *v0, Value *v1, unsigned size,
         Value *cmp_tag = nullptr;
         if (cached != nullptr) {
             cmp_tag = softTlbCmpTag(r, addr, size * 2);
-            hit = r.B.CreateICmpEQ(cmp_tag, cached->va_page);
+            Value *diff = r.B.CreateXor(cmp_tag, cached->va_page);
+            diff = r.B.CreateOr(diff, emitExclLineHit(r, addr, size * 2));
+            hit = r.B.CreateICmpEQ(diff, c64(r, 0));
         } else {
             std::tie(hit, ent, va_page) =
                 emitSoftTlbProbe(r, addr, size * 2, true, true, &cmp_tag);
@@ -5087,6 +5082,8 @@ void buildEntry(Region &r, uint64_t entry_pc)
         Value *aphi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift_hi)));
         r.asid_lo = r.B.CreateAlignedLoad(i64T(r), ap_ptr, Align(8));
         r.asid_hi = r.B.CreateAlignedLoad(i64T(r), aphi_ptr, Align(8));
+        r.tlb_gen_lo = r.B.CreateOr(r.tlb_epoch, r.asid_lo);
+        r.tlb_gen_hi = r.B.CreateOr(r.tlb_epoch, r.asid_hi);
         if (r.tlb_hits_addr != nullptr) {
             r.tlb_hits_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_hits)));
         }
@@ -5096,6 +5093,8 @@ void buildEntry(Region &r, uint64_t entry_pc)
         auto *ep_ld = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
         ep_ld->setOrdering(AtomicOrdering::Acquire);
         r.tlb_epoch = ep_ld;
+        r.tlb_gen_lo = r.tlb_epoch;
+        r.tlb_gen_hi = r.tlb_epoch;
         if (r.tlb_hits_addr != nullptr) {
             r.tlb_hits_ptr =
                 r.B.CreateIntToPtr(c64(r, (uint64_t)(uintptr_t)r.tlb_hits_addr), ptrT(r));

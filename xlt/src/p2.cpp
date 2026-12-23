@@ -3455,14 +3455,6 @@ struct P2Engine::Impl {
         drain_remote_ic();
     }
 
-    /* Rebuild the full VA a SoftTLB tag stands for: the bits above the 48-bit VA space are
-     * sign extension, so a tag whose bit 47 is set denotes a kernel (negative) address. */
-    static uint64_t soft_tlb_tag_va(uint64_t tag)
-    {
-        const uint64_t page = tag & kSoftTlbVaMask;
-        return (page & (1ULL << (kSoftTlbVaBits - 1))) != 0 ? (page | ~kSoftTlbVaMask) : page;
-    }
-
     /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
      * changes: the other half's translations (kernel text/data) stay cached. */
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
@@ -3531,16 +3523,17 @@ struct P2Engine::Impl {
             if (soft_tlb == nullptr)
                 continue;
             const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
-            const uint64_t expect_va = sub_va & kSoftTlbVaMask;
+            const uint64_t expect_va = sub_va & ~0xfffULL;
             for (unsigned m = 0; m < 3; m++) {
                 JitTlbEntry &e = soft_tlb->tables[m][slot];
                 auto drop = [&](uint64_t &tag) {
                     const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
                     if (cur == kSoftTlbInvalid)
                         return;
-                    if ((cur & kSoftTlbVaMask) != expect_va)
+                    if (cur != expect_va)
                         return;
-                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                    if (!all_asids &&
+                        (e.gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
                     __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
@@ -3612,16 +3605,17 @@ struct P2Engine::Impl {
                     code_hit = true;
                 if (soft_tlb != nullptr) {
                     const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
-                    const uint64_t expect_va = sub_va & kSoftTlbVaMask;
+                    const uint64_t expect_va = sub_va & ~0xfffULL;
                     for (unsigned m = 0; m < 3; m++) {
                         JitTlbEntry &e = soft_tlb->tables[m][slot];
                         auto drop = [&](uint64_t &tag) {
                             const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
                             if (cur == kSoftTlbInvalid)
                                 return;
-                            if ((cur & kSoftTlbVaMask) != expect_va)
+                            if (cur != expect_va)
                                 return;
-                            if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                            if (!all_asids &&
+                                (e.gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                                 return;
                             __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                             soft_tlb->tlb_selective++;
@@ -3879,7 +3873,7 @@ struct P2Engine::Impl {
         const intptr_t addend = reinterpret_cast<intptr_t>(pa_host) -
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va_page >> 12) & kSoftTlbMask];
-        const uint64_t va_tag = va_page & kSoftTlbVaMask;
+        const uint64_t va_tag = va_page;
         /* M1.17: a read-only window must never publish a writable SoftTLB entry, otherwise
          * the JIT's fast path would store straight into ROM bytes and bypass the device. */
         /* If a peer sent a remote TLBI while we were translating, drain and skip caching
@@ -3894,9 +3888,9 @@ struct P2Engine::Impl {
         __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
         __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
         e.addend = static_cast<int64_t>(addend);
-        e.gen = ep;
-        const uint64_t tr = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
-        const uint64_t tw = writable ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        e.gen = ep | asid_bits;
+        const uint64_t tr = can_r ? va_tag : kSoftTlbInvalid;
+        const uint64_t tw = writable ? va_tag : kSoftTlbInvalid;
         __atomic_store_n(&e.tag_r, tr, __ATOMIC_RELEASE);
         __atomic_store_n(&e.tag_w, tw, __ATOMIC_RELEASE);
         /* Dekker pair with request_remote_tlbi_*: if a peer broadcast arrived after
@@ -7676,12 +7670,13 @@ struct P2Engine::Impl {
                 if (m >= 1 && m <= 3) {
                     const uint64_t cva = untag_va(address, false);
                     const uint64_t vp = cva & ~0xfffULL;
-                    const uint64_t want =
-                        (vp & kSoftTlbVaMask) | ((asid_for_va(vp) & 0xffffULL) << kSoftTlbAsidShift);
+                    const uint64_t asid_bits =
+                        (asid_for_va(vp) & 0xffffULL) << kSoftTlbAsidShift;
                     const JitTlbEntry &e = soft_tlb->tables[m - 1][(vp >> 12) & kSoftTlbMask];
                     stlb_valid =
-                        __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == want &&
-                        e.gen == __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+                        __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == vp &&
+                        e.gen == (__atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE) |
+                                  asid_bits);
                 }
             }
             if (!stlb_valid)
