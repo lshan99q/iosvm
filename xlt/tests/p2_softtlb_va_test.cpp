@@ -180,15 +180,19 @@ void test_kernel_va_fills_softtlb()
                                 static_cast<int64_t>(kKernelVa);
     CHECK(e.addend == want_addend);
 
-    /* Same VA, different ASID: the tag carries ASID 5, so a probe with ASID 6 cannot match and
-     * an ASID-scoped invalidation for 6 must leave the entry alone. */
+    /* Same VA, different ASID: the tag carries ASID 5, so a probe with ASID 6 cannot match.
+     * ASID-scoped invalidation retires entries with an O(1) SoftTLB epoch advance: the stale
+     * slot keeps its tag but its generation no longer matches, so every ASID must re-fill. */
     CHECK((e.tag_r >> kSoftTlbAsidShift) == 5ULL);
     CHECK(((e.tag_r >> kSoftTlbAsidShift) != 6ULL));
+    const uint64_t ep0 = st.tlb_epoch;
     engine.tlbi_asid(6);
+    CHECK(st.tlb_epoch != ep0);
     CHECK(st.tables[mode - 1][(kKernelVa >> 12) & kSoftTlbMask].tag_r == want);
+    const uint64_t ep6 = st.tlb_epoch;
     engine.tlbi_asid(5);
-    CHECK(st.tables[mode - 1][(kKernelVa >> 12) & kSoftTlbMask].tag_r == kSoftTlbInvalid);
-    CHECK(st.tlb_selective >= 1);
+    CHECK(st.tlb_epoch != ep6);
+    CHECK(st.tables[mode - 1][(kKernelVa >> 12) & kSoftTlbMask].gen != st.tlb_epoch);
 
     /* A miss re-fills through the walker. */
     got = 0;

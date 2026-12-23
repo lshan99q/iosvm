@@ -44,6 +44,59 @@ namespace
  * before the engine treats it as a faulting-vector cascade and parks the vCPU. */
 constexpr unsigned kNestedExceptionLimit = 8;
 
+/* XLT_TLBI_STATS: count the sources of chain-epoch invalidations and TLB flushes so a
+ * full boot can show which guest behaviour keeps resetting the chain tables. */
+struct P2InvDbg {
+    std::atomic<uint64_t> tlbi_va{0}, tlbi_asid{0}, tlbi_range{0}, tlbi_vmalle1{0},
+        tlbi_vmalle1is{0}, tlbi_default{0};
+    std::atomic<uint64_t> inv_sctlr{0}, inv_tcr{0}, inv_mair{0}, inv_vbar{0},
+        inv_hvc_asid{0}, inv_sprr{0}, inv_gxf{0}, inv_reset{0}, inv_tlbi_api{0};
+    std::atomic<uint64_t> remote_ovf{0}, bump_chain_epoch{0}, codehit_chain{0}, drop_half{0},
+        drop_asid{0}, drop_va{0}, drop_range{0};
+    std::atomic<uint64_t> rpush_full{0}, rpush_va{0}, rpush_asid{0}, rpush_range{0},
+        rdrain_ops{0}, asid_scans{0};
+};
+
+P2InvDbg &p2_inv_dbg()
+{
+    static P2InvDbg dbg;
+    static const bool once = []() {
+        const char *e = std::getenv("XLT_TLBI_STATS");
+        if (e != nullptr && e[0] != '\0' && e[0] != '0') {
+            std::atexit([]() {
+                P2InvDbg &d = p2_inv_dbg();
+                auto v = [&](const char *nm, const std::atomic<uint64_t> &c) {
+                    std::fprintf(stderr, " %s=%llu", nm,
+                                 (unsigned long long)c.load(std::memory_order_relaxed));
+                };
+                std::fprintf(stderr, "XLTTLBI");
+                v("tlbi_va", d.tlbi_va); v("tlbi_asid", d.tlbi_asid);
+                v("tlbi_range", d.tlbi_range); v("tlbi_vmalle1", d.tlbi_vmalle1);
+                v("tlbi_vmalle1is", d.tlbi_vmalle1is); v("tlbi_default", d.tlbi_default);
+                v("inv_sctlr", d.inv_sctlr); v("inv_tcr", d.inv_tcr); v("inv_mair", d.inv_mair);
+                v("inv_vbar", d.inv_vbar); v("inv_hvc_asid", d.inv_hvc_asid);
+                v("inv_sprr", d.inv_sprr); v("inv_gxf", d.inv_gxf); v("inv_reset", d.inv_reset);
+                v("inv_tlbi_api", d.inv_tlbi_api); v("remote_ovf", d.remote_ovf);
+                v("bump_chain_epoch", d.bump_chain_epoch); v("codehit_chain", d.codehit_chain);
+                v("drop_half", d.drop_half); v("drop_asid", d.drop_asid);
+                v("drop_va", d.drop_va); v("drop_range", d.drop_range);
+                v("rpush_full", d.rpush_full); v("rpush_va", d.rpush_va);
+                v("rpush_asid", d.rpush_asid); v("rpush_range", d.rpush_range);
+                v("rdrain_ops", d.rdrain_ops); v("asid_scans", d.asid_scans);
+                std::fprintf(stderr, "\n");
+                std::fflush(stderr);
+            });
+            return true;
+        }
+        return false;
+    }();
+    (void)once;
+    return dbg;
+}
+
+#define P2DBG(field) p2_inv_dbg().field.fetch_add(1, std::memory_order_relaxed)
+#define P2DBG_ADD(field, n) p2_inv_dbg().field.fetch_add((n), std::memory_order_relaxed)
+
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 
@@ -1477,6 +1530,7 @@ struct P2Engine::Impl {
 
     void bump_chain_epoch()
     {
+        P2DBG(bump_chain_epoch);
         epoch.fetch_add(1, std::memory_order_release);
         chain_ep.fetch_add(1, std::memory_order_release);
     }
@@ -3072,6 +3126,7 @@ struct P2Engine::Impl {
     {
         RemoteTlbiOp op{};
         op.kind = RemoteTlbiKind::kFull;
+        P2DBG(rpush_full);
         enqueue_remote_tlbi_op(op);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (soft_tlb != nullptr) {
@@ -3092,6 +3147,7 @@ struct P2Engine::Impl {
         op.page_shift = static_cast<uint8_t>(page_shift);
         op.a = va_base;
         op.b = asid;
+        P2DBG(rpush_va);
         enqueue_remote_tlbi_op(op);
         /* Dekker pair with soft_tlb_fill(): publish remote_tlbi_seq before clearing slots. */
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3121,6 +3177,7 @@ struct P2Engine::Impl {
         op.kind = RemoteTlbiKind::kAsid;
         op.all_asids = false;
         op.b = asid;
+        P2DBG(rpush_asid);
         enqueue_remote_tlbi_op(op);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (soft_tlb != nullptr) {
@@ -3157,6 +3214,7 @@ struct P2Engine::Impl {
             op.all_asids = all_asids;
             op.a = range_descriptor;
             op.b = asid;
+            P2DBG(rpush_range);
             enqueue_remote_tlbi_op(op);
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -3214,6 +3272,7 @@ struct P2Engine::Impl {
 
     void drop_p2_tlb_va(uint64_t va_base, uint64_t asid, bool all_asids, unsigned page_shift)
     {
+        P2DBG(drop_va);
         for (auto &entry : tlb) {
             if (!entry.valid)
                 continue;
@@ -3231,6 +3290,7 @@ struct P2Engine::Impl {
         for (unsigned sub = 0; sub < subpages; ++sub) {
             if (is_compiled_va_page(va_base + (static_cast<uint64_t>(sub) << 12))) {
                 bump_code_gen();
+                P2DBG(codehit_chain);
                 bump_chain_epoch();
                 break;
             }
@@ -3239,6 +3299,7 @@ struct P2Engine::Impl {
 
     void drop_p2_tlb_asid(uint64_t asid)
     {
+        P2DBG(drop_asid);
         bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
@@ -3249,6 +3310,7 @@ struct P2Engine::Impl {
 
     void drop_p2_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
+        P2DBG(drop_range);
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -3278,6 +3340,7 @@ struct P2Engine::Impl {
             for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
                 if (is_compiled_va_page(sub_va)) {
                     bump_code_gen();
+                    P2DBG(codehit_chain);
                     bump_chain_epoch();
                     break;
                 }
@@ -3306,7 +3369,9 @@ struct P2Engine::Impl {
             new_seq = remote_tlbi_seq.load(std::memory_order_acquire);
         }
         applied_tlbi_seq = new_seq;
+        P2DBG_ADD(rdrain_ops, count);
         if (overflow) {
+            P2DBG(remote_ovf);
             generation++;
             bump_all_space();
             clear_ttbr0_asid_base();
@@ -3402,6 +3467,7 @@ struct P2Engine::Impl {
      * changes: the other half's translations (kernel text/data) stay cached. */
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
     {
+        P2DBG(drop_half);
         if (all_asids)
             bump_half_space(high_half);
         else
@@ -3418,26 +3484,10 @@ struct P2Engine::Impl {
             if (all_asids || entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
         }
-        if (soft_tlb == nullptr)
-            return;
-        for (unsigned m = 0; m < 3; m++) {
-            for (auto &e : soft_tlb->tables[m]) {
-                auto drop = [&](uint64_t &tag) {
-                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
-                    if (cur == kSoftTlbInvalid)
-                        return;
-                    const uint64_t va_page = soft_tlb_tag_va(cur);
-                    if (((va_page >> 63) != 0) != high_half)
-                        return;
-                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                        return;
-                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    soft_tlb->tlb_selective++;
-                };
-                drop(e.tag_r);
-                drop(e.tag_w);
-            }
-        }
+        /* O(1) invalidation: the soft TLB epoch advance retires every entry; the address
+         * space token bump above keeps chain tags of untouched spaces valid. */
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     /* Decode a TLBI VA operand per Arm ARM / QEMU tlb-insns.c:
@@ -3453,6 +3503,7 @@ struct P2Engine::Impl {
      * advance when an affected VA subpage actually holds compiled code (exact set check). */
     void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
     {
+        P2DBG(drop_va);
         epoch.fetch_add(1, std::memory_order_release);
         const bool use_ttbr1 = ((va >> 55) & 1ULL) != 0;
         const unsigned page_shift = granule_shift_for(use_ttbr1);
@@ -3506,27 +3557,15 @@ struct P2Engine::Impl {
 
     void invalidate_tlb_asid(uint64_t asid)
     {
+        P2DBG(drop_asid);
         bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
         }
-        if (soft_tlb == nullptr)
-            return;
-        for (unsigned m = 0; m < 3; m++) {
-            for (auto &e : soft_tlb->tables[m]) {
-                auto drop = [&](uint64_t &tag) {
-                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
-                    if (cur == kSoftTlbInvalid || (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                        return;
-                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    soft_tlb->tlb_selective++;
-                };
-                drop(e.tag_r);
-                drop(e.tag_w);
-            }
-        }
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     /* FEAT_TLBIRANGE: invalidate the window carried by a TLBI range descriptor.
@@ -3537,6 +3576,7 @@ struct P2Engine::Impl {
      * (a safe upper bound, like the other unrecognised TLBI forms). */
     void invalidate_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
+        P2DBG(drop_range);
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -3595,32 +3635,16 @@ struct P2Engine::Impl {
             }
             if (code_hit) {
                 bump_code_gen();
+                P2DBG(codehit_chain);
                 bump_chain_epoch();
             }
             return;
         }
         bump_code_gen();
+        P2DBG(codehit_chain);
         bump_chain_epoch();
-        if (soft_tlb == nullptr)
-            return;
-        for (unsigned m = 0; m < 3; m++) {
-            for (auto &e : soft_tlb->tables[m]) {
-                auto drop = [&](uint64_t &tag) {
-                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
-                    if (cur == kSoftTlbInvalid)
-                        return;
-                    const uint64_t va_page = soft_tlb_tag_va(cur);
-                    if (va_page < base || va_page >= end)
-                        return;
-                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                        return;
-                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    soft_tlb->tlb_selective++;
-                };
-                drop(e.tag_r);
-                drop(e.tag_w);
-            }
-        }
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     /* Cross-vCPU TLBI-IS broadcast: in cooperative mode every vCPU lives in g_engines on
@@ -3700,17 +3724,21 @@ struct P2Engine::Impl {
         switch (op) {
         case 0xd5088720: /* tlbi vae1, Xt */
         case 0xd50887a0: /* tlbi vale1, Xt */
+            P2DBG(tlbi_va);
             invalidate_tlb_va(va, asid, false);
             return;
         case 0xd5088760: /* tlbi vaae1, Xt: every ASID */
         case 0xd50887e0: /* tlbi vaale1, Xt: every ASID */
+            P2DBG(tlbi_va);
             invalidate_tlb_va(va, 0, true);
             return;
         case 0xd5088740: /* tlbi aside1, Xt: ASID = Xt<63:48> */
+            P2DBG(tlbi_asid);
             invalidate_tlb_asid(asid);
             return;
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
+            P2DBG(tlbi_va);
             if (g_isolated_engines) {
                 const unsigned ps = granule_shift_for(((va >> 55) & 1ULL) != 0);
                 invalidate_tlb_va(va, asid, false);
@@ -3721,6 +3749,7 @@ struct P2Engine::Impl {
             return;
         case 0xd5088360: /* tlbi vaae1is */
         case 0xd50883e0: /* tlbi vaale1is */
+            P2DBG(tlbi_va);
             if (g_isolated_engines) {
                 const unsigned ps = granule_shift_for(((va >> 55) & 1ULL) != 0);
                 invalidate_tlb_va(va, 0, true);
@@ -3730,6 +3759,7 @@ struct P2Engine::Impl {
             }
             return;
         case 0xd5088340: /* tlbi aside1is */
+            P2DBG(tlbi_asid);
             if (g_isolated_engines) {
                 invalidate_tlb_asid(asid);
                 broadcast_remote_tlbi_asid_peers(asid);
@@ -3745,12 +3775,14 @@ struct P2Engine::Impl {
         case 0xd5088660: /* tlbi rvaae1, Xt */
         case 0xd50886a0: /* tlbi rvale1, Xt */
         case 0xd50886e0: /* tlbi rvaale1, Xt */
+            P2DBG(tlbi_range);
             invalidate_tlb_range(operand, 0, true);
             return;
         case 0xd5088220: /* tlbi rvae1is, Xt */
         case 0xd5088260: /* tlbi rvaae1is, Xt */
         case 0xd50882a0: /* tlbi rvale1is, Xt */
         case 0xd50882e0: /* tlbi rvaale1is, Xt */
+            P2DBG(tlbi_range);
             if (g_isolated_engines) {
                 invalidate_tlb_range(operand, 0, true);
                 broadcast_remote_tlbi_range_peers(operand, 0, true);
@@ -3759,9 +3791,11 @@ struct P2Engine::Impl {
             }
             return;
         case 0xd5088700: /* tlbi vmalle1 */
+            P2DBG(tlbi_vmalle1);
             invalidate_tlb();
             return;
         case 0xd5088300: /* tlbi vmalle1is */
+            P2DBG(tlbi_vmalle1is);
             if (g_isolated_engines) {
                 invalidate_tlb();
                 broadcast_remote_tlbi_peers();
@@ -3771,6 +3805,7 @@ struct P2Engine::Impl {
             return;
         default:
             /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
+            P2DBG(tlbi_default);
             if (g_isolated_engines) {
                 invalidate_tlb();
                 broadcast_remote_tlbi_peers();
@@ -3789,6 +3824,16 @@ struct P2Engine::Impl {
     {
         if (soft_tlb != nullptr)
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+    }
+
+    /* SPRR permission words only change the permission view of existing translations; drop
+     * the TLB entries without touching code_gen or chain epochs so chained blocks stay hot. */
+    void invalidate_tlb_perms()
+    {
+        for (auto &entry : tlb)
+            entry.valid = false;
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     void invalidate_tlb()
@@ -5294,6 +5339,7 @@ struct P2Engine::Impl {
         guarded = true;
         regs->sp = gxf_regs[10 /* kVregSpGl11 */];
         regs->pc = gxf_regs[4 /* kVregGxfAbort */];
+        P2DBG(inv_gxf);
         invalidate_tlb();
         has_exception = true;
         in_exception = true;
@@ -6686,12 +6732,21 @@ struct P2Engine::Impl {
             const int vreg = gxf_msr_vreg(reg, &read_only);
             if (vreg >= 0) {
                 if (!read_only) {
+                    const uint64_t sprr_old = gxf_regs[static_cast<unsigned>(vreg)];
                     gxf_regs[static_cast<unsigned>(vreg)] = value;
-                    /* The TLB caches the permissions SPRR derives, so a word change
-                     * (or the config that enables the whole mechanism) drops it. */
-                    if (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
-                        vreg == kVregSprrMask || vreg == kVregSprrConfigEl1) {
-                        invalidate_tlb();
+                    /* The TLB caches the permissions SPRR derives, so a change to a
+                     * permission word (or the enable bit) drops it.  Screen kernels rewrite
+                     * the same SPRR words constantly; only a real change can alter a
+                     * translation, and kVregSprrMask is not consulted by the walker. */
+                    bool sprr_changed = sprr_old != value;
+                    if (vreg == kVregSprrConfigEl1)
+                        sprr_changed = ((sprr_old ^ value) & 1ULL) != 0;
+                    else if (vreg == kVregSprrMask)
+                        sprr_changed = false;
+                    if (sprr_changed && (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
+                                         vreg == kVregSprrConfigEl1)) {
+                        P2DBG(inv_sprr);
+                        invalidate_tlb_perms();
                         if (std::getenv("XLT_GXF_FAULT") != nullptr)
                             std::fprintf(stderr, "xlt: SPRR vreg=%d val=%016llx c1_5=%016llx "
                                                  "c1_6=%016llx c1_0=%016llx\n",
@@ -6738,8 +6793,17 @@ struct P2Engine::Impl {
                              current_el(), (unsigned long long)regs->x[29],
                              (unsigned long long)regs->x[30], (unsigned long long)regs->sp);
             }
-            sctlr = value;
-            invalidate_tlb();
+            {
+                const uint64_t old_sctlr = sctlr;
+                sctlr = value;
+                /* Cached SoftTLB/P2-TLB entries hold page-table-derived mappings, so only
+                 * toggling M changes what they mean.  OSes rewrite SCTLR (e.g. restoring
+                 * the same value across context switches) far more often than M flips. */
+                if (((old_sctlr ^ value) & 1ULL) != 0) {
+                    P2DBG(inv_sctlr);
+                    invalidate_tlb();
+                }
+            }
             return true;
         case 0xc100: {
             /* Entries in SoftTLB and P2 TLB are tagged with their 16-bit ASID, so switching
@@ -6795,17 +6859,22 @@ struct P2Engine::Impl {
             return true;
         }
         case 0xc102:
-            tcr = value;
-            invalidate_tlb();
+            if (tcr != value) {
+                tcr = value;
+                P2DBG(inv_tcr);
+                invalidate_tlb();
+            }
             return true;
         case 0xc510:
-            mair = value;
-            invalidate_tlb();
+            if (mair != value) {
+                mair = value;
+                P2DBG(inv_mair);
+                invalidate_tlb();
+            }
             return true;
         case 0xc600:
             vbar = value;
             note_kernel_vbar(value);
-            invalidate_tlb();
             return true;
         case 0xc290:
             esr = value;
@@ -8897,6 +8966,7 @@ bool P2Engine::Impl::apple_hvc(uint32_t imm)
     if ((imm & kAppleHvcGxfMask) == kAppleHvcTlbiAsid) {
         /* TLBI ASIDE1: the engine has one TLB per vCPU, so an ASID-wide flush is the
          * conservative correct answer (and always at least as strong as the request). */
+        P2DBG(inv_hvc_asid);
         invalidate_tlb();
         return true;
     }
@@ -9230,6 +9300,7 @@ void P2Engine::reset_for_cpu_on()
     std::memset(s.active_priority, 0, sizeof(s.active_priority));
     s.off_requested = false;
     s.bump_chain_epoch();
+    P2DBG(inv_reset);
     s.invalidate_tlb();
     s.pending_invalid_pages.clear();
     s.exit_reason = JitExitReason::kNormal;
@@ -9402,6 +9473,7 @@ void P2Engine::take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64
 
 void P2Engine::tlbi()
 {
+    P2DBG(inv_tlbi_api);
     impl_->invalidate_tlb();
 }
 

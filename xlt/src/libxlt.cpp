@@ -2455,8 +2455,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             const bool real_chain_inval =
                 had_page_invalidation || had_ic_verify_bump || cepoch != chain_last_cepoch ||
-                tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch ||
-                cur_active_ep == 0;
+                p2_ep != chain_last_p2_epoch || cur_active_ep == 0;
             const bool mode_changed = mode != chain_last_mode;
             const bool space_changed = space_tok != chain_last_space;
             uint64_t active_chain_ep = cur_active_ep;
@@ -2465,7 +2464,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     impl_->chain_bump_page++;
                 if (cepoch != chain_last_cepoch)
                     impl_->chain_bump_cep++;
-                if (tlb_ep != chain_last_tlb_epoch || p2_ep != chain_last_p2_epoch)
+                if (p2_ep != chain_last_p2_epoch)
                     impl_->chain_bump_tlbep++;
                 if (mode_changed)
                     impl_->chain_bump_mode++;
