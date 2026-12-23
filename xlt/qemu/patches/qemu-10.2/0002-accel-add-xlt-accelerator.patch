@@ -12,7 +12,7 @@ new file mode 100644
 index 0000000..10428f0
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2689 @@
+@@ -0,0 +1,2704 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -2096,7 +2096,22 @@ index 0000000..10428f0
 +         * lock and the BQL, gives the waiting SEP thread the CPU it needs to take the doorbell
 +         * interrupt; the slice budgets keep the cost to one sched_yield per slice.
 +         */
-+        g_thread_yield();
++        /*
++         * Kept behind XLT_SLICE_YIELD for experiments: with isolated per-vCPU
++         * engines and thread-local host state the engine lock no longer
++         * serialises vCPUs, so the yield is only scheduling noise.  Set
++         * XLT_SLICE_YIELD=0 to skip it; default 1 preserves old behaviour.
++         */
++        {
++            static int slice_yield = -1;
++            if (slice_yield < 0) {
++                const char *e = getenv("XLT_SLICE_YIELD");
++                slice_yield = (!e || g_ascii_strtoull(e, NULL, 0) != 0);
++            }
++            if (slice_yield) {
++                g_thread_yield();
++            }
++        }
 +        bql_lock();
 +        if (forensic_hit) {
 +            xlt_forensics_print(vc, &forensic);

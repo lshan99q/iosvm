@@ -31,7 +31,7 @@ enum class JitExitReason : uint8_t {
 /* P3.3 3-table Inline SoftTLB (indexed by mmu_mode - 1: 0=El1Pan0, 1=El1Pan1, 2=El0).
  * Every entry is 32 bytes (2 entries per 64B cache line) and carries the tlb_epoch at fill time
  * so TLBI / SCTLR / TTBR / TCR / MAIR invalidation is O(1) (tlb_epoch++ with zero memset). */
-constexpr uint32_t kSoftTlbBits = 11;
+constexpr uint32_t kSoftTlbBits = 13;
 constexpr uint32_t kSoftTlbEntries = 1u << kSoftTlbBits;
 constexpr uint64_t kSoftTlbMask = kSoftTlbEntries - 1;
 constexpr uint64_t kSoftTlbInvalid = 1ULL; /* low bit 1 never matches a 4 KiB aligned va_page */
