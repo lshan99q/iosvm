@@ -17,13 +17,17 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -781,6 +785,10 @@ struct RunEnvSnapshot {
     bool dump_armed = false;
     uint64_t orphan_reclaim_limit = 65536;
     bool disp_prof = false;
+    /* XLT_ASYNC_JIT=1: compile missing tier-0 blocks on a worker thread and keep
+     * interpreting with P2 until the object is ready (only active with tiering). */
+    bool async_jit = false;
+    unsigned async_workers = 1;
 };
 
 static RunEnvSnapshot parse_run_env()
@@ -878,8 +886,79 @@ static RunEnvSnapshot parse_run_env()
             e.orphan_reclaim_limit = static_cast<uint64_t>(n);
     }
     e.disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
+    v = std::getenv("XLT_ASYNC_JIT");
+    e.async_jit = nonempty(v) && std::strcmp(v, "0") != 0;
+    v = std::getenv("XLT_ASYNC_WORKERS");
+    if (nonempty(v)) {
+        const unsigned long n = std::strtoul(v, nullptr, 0);
+        if (n >= 1 && n <= 4)
+            e.async_workers = static_cast<unsigned>(n);
+    }
     return e;
 }
+
+/* 2026-12: asynchronous JIT compile (XLT_ASYNC_JIT=1, tiered mode only).  A worker thread
+ * compiles a missing block while the vCPU keeps interpreting it with P2; the result is
+ * installed on a later dispatch of the same block key. */
+struct AsyncCompileState {
+    std::atomic<bool> done{false};
+    BlockFn fn = nullptr;
+    uint64_t insns = 0;
+    uint8_t tier = 0;
+    uint64_t extra_pa[4] = {};
+    uint8_t extra_pa_count = 0;
+    Jit::Timing timing{};
+    std::string error;
+};
+
+struct AsyncPool {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> queue;
+    std::vector<std::thread> threads;
+    bool stop = false;
+
+    void submit(std::function<void()> job, unsigned worker_count)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (threads.empty()) {
+            const unsigned n = worker_count == 0 ? 1u : worker_count;
+            for (unsigned i = 0; i < n; ++i)
+                threads.emplace_back([this]() { worker_loop(); });
+        }
+        queue.push_back(std::move(job));
+        cv.notify_one();
+    }
+
+    void worker_loop()
+    {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [this]() { return stop || !queue.empty(); });
+                if (stop && queue.empty())
+                    return;
+                job = std::move(queue.front());
+                queue.pop_front();
+            }
+            job();
+        }
+    }
+
+    ~AsyncPool()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto &t : threads) {
+            if (t.joinable())
+                t.join();
+        }
+    }
+};
 
 struct LibXlt::Impl {
     HostOps host;
@@ -909,6 +988,20 @@ struct LibXlt::Impl {
             }
         }
         return {host.ram, host.ram_base, host.ram_size, -1};
+    }
+    /* Physical-address lookup for MMU-on translations: the host region that covers
+     * pa.  Returns a null host when no host-backed RAM region covers pa. */
+    RamMap ram_map_for_pa(uint64_t pa) const
+    {
+        if (host.ram_regions != nullptr && host.ram_region_count != 0) {
+            for (unsigned i = 0; i < host.ram_region_count; i++) {
+                const HostOps::RamRegion &r = host.ram_regions[i];
+                if (r.host != nullptr && pa - r.base < r.size) {
+                    return {r.host, r.base, r.size, static_cast<int>(i)};
+                }
+            }
+        }
+        return {nullptr, 0, 0, -1};
     }
     /* M1.32bu: guards creation/initialisation of `jit` and the one-time publication of
      * `ram_region_hosts`.  vCPU threads of one engine can enter run_impl() together; without
@@ -1082,6 +1175,13 @@ struct LibXlt::Impl {
     FILE *stats_fp = nullptr;
     bool close_stats_fp = false;
     bool emit_final_stats = false;
+
+    /* Async JIT state.  Declared last so ~Impl runs AsyncPool's destructor (joining compile
+     * workers) before the maps holding worker state and the JIT/TLB/chain objects die. */
+    std::unordered_map<BlockKey, std::shared_ptr<AsyncCompileState>, BlockKeyHash> async_compiles;
+    std::unordered_map<BlockKey, std::shared_ptr<AsyncCompileState>, BlockKeyHash> async_promotes;
+    std::atomic<uint32_t> async_promote_pending{0};
+    AsyncPool async_pool;
 
     static Impl *active_stats_impl;
     static bool stats_atexit_registered;
@@ -1597,6 +1697,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
          * 25 s boot, 755 promotions x ~20 ms) while the measured throughput gain was
          * negative.  Non-tiered blocks are compiled once with the lean hot pipeline. */
         const bool tiered = re.tiered;
+        const bool async_jit = re.async_jit && tiered;
         const uint32_t hot_threshold = re.hot_threshold;
         uint32_t jit_threshold = re.jit_threshold;
         const uint64_t raw_chain_budget = re.raw_chain_budget;
@@ -1646,6 +1747,24 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         } else if (top_level) {
             /* A fresh top-level run invalidates every cached block through the epoch. */
             mc.tier0_hits.clear();
+            /* Async state may outlive the run: drop only finished results, workers still
+             * reference the shared state through their own shared_ptr. */
+            for (auto it = impl_->async_compiles.begin();
+                 it != impl_->async_compiles.end();) {
+                if (it->second->done.load(std::memory_order_acquire))
+                    it = impl_->async_compiles.erase(it);
+                else
+                    ++it;
+            }
+            for (auto it = impl_->async_promotes.begin();
+                 it != impl_->async_promotes.end();) {
+                if (it->second->done.load(std::memory_order_acquire)) {
+                    impl_->async_promote_pending.fetch_sub(1, std::memory_order_relaxed);
+                    it = impl_->async_promotes.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             mc.seen_vas.clear();
             mc.invalid_pages.clear();
             mc.l2.clear();
@@ -1814,6 +1933,238 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         uint64_t prof_pre = 0, prof_call = 0, prof_post = 0, prof_loop_ts = 0;
         JitDirectEdge *patch_edge = nullptr;
         impl_->chain_state->pending_patch_edge = nullptr;
+
+        /* ---- 2026-12 async JIT helpers (see XLT_ASYNC_JIT) ---- */
+        auto add_jit_timing = [&](const Jit::Timing &t) {
+            impl_->translate_ns_value += t.translate_ns;
+            impl_->pass_ns_value += t.pass_ns;
+            impl_->codegen_ns_value += t.codegen_ns;
+            impl_->codegen_obj_ns_value += t.codegen_obj_ns;
+            impl_->load_ns_value += t.load_ns;
+            impl_->diskput_ns_value += t.diskput_ns;
+            impl_->opt_jit_ns_value += t.opt_jit_ns;
+        };
+        auto run_tier0_block = [&]() -> int {
+            uint64_t step_cap = 64ULL;
+            if (max_instructions != 0) {
+                const uint64_t rem =
+                    max_instructions > impl_->stats.instructions_executed
+                        ? (max_instructions - impl_->stats.instructions_executed)
+                        : 0ULL;
+                if (rem == 0) {
+                    if (error != nullptr) {
+                        *error = "instruction limit exceeded at " + hex_value(pc);
+                    }
+                    close_stats();
+                    return -1;
+                }
+                step_cap = std::min<uint64_t>(step_cap, rem);
+            }
+            regs->pc = pc;
+            uint64_t stepped = 0;
+            if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
+                close_stats();
+                return -1;
+            }
+            impl_->stats.instructions_executed += stepped;
+            impl_->stats.blocks_executed++;
+            impl_->cache_stats.lookups--;
+            impl_->cache_stats.tier0_blocks++;
+            impl_->dispatch_count++;
+            if (stats_interval_ns != 0 && (impl_->dispatch_count & 63ULL) == 0) {
+                const uint64_t now = now_ns();
+                if (now - last_stats_ns >= stats_interval_ns) {
+                    emit_cache_stats_line(regs->pc, now);
+                    last_stats_ns = now;
+                }
+            }
+            if (max_instructions != 0 &&
+                impl_->stats.instructions_executed > max_instructions) {
+                if (error != nullptr) {
+                    *error = "instruction limit exceeded at " + hex_value(pc);
+                }
+                close_stats();
+                return -1;
+            }
+            if (regs->halted != 0)
+                return 1;
+            pc = regs->pc;
+            patch_edge = nullptr;
+            return 0;
+        };
+        auto submit_async_job = [&](const BlockKey &key, uint64_t job_pc, uint64_t job_pa,
+                                    uint64_t job_cepoch, uint8_t job_mode, bool job_mmu_now,
+                                    uint8_t job_tier, bool promotion) -> bool {
+            if (promotion) {
+                if (impl_->async_promotes.find(key) != impl_->async_promotes.end())
+                    return true;
+            } else {
+                if (impl_->async_compiles.find(key) != impl_->async_compiles.end())
+                    return true;
+                if (impl_->async_compiles.size() >= 8192u) {
+                    for (auto it = impl_->async_compiles.begin();
+                         it != impl_->async_compiles.end();) {
+                        if (it->second->done.load(std::memory_order_acquire))
+                            it = impl_->async_compiles.erase(it);
+                        else
+                            ++it;
+                    }
+                }
+            }
+            /* The worker thread has no vCPU thread-local state: it can fetch guest code
+             * only from the host RAM region handed to Jit::get.  MMU-on translations fetch
+             * by physical address (entry page only), so pick the region covering pa_page;
+             * MMU-off translations fetch by (identity) pc plus up to the longest
+             * straight-line block (256 instructions).  When the region table cannot cover
+             * the fetch, decline the async job: the caller then compiles synchronously on
+             * the vCPU thread, where p2_read_phys_u32 / xlt_host_probe_read can serve any
+             * physical page.  (Before this check, a kernel block at a PA outside the legacy
+             * single-window map was translated from zero words into an all-UDF block that
+             * fell back to P2 at every instruction: boot hung right after iBoot.) */
+            Impl::RamMap map{};
+            if (job_mmu_now) {
+                const uint64_t pa_pg = job_pa & ~0xfffULL;
+                map = impl_->ram_map_for_pa(pa_pg);
+                if (map.host == nullptr || pa_pg < map.base ||
+                    pa_pg + 0x1000ULL > map.base + map.size)
+                    return false;
+            } else {
+                map = impl_->ram_map_for(job_pc);
+                if (map.host == nullptr || job_pc < map.base ||
+                    job_pc + 257ULL * 4ULL > map.base + map.size)
+                    return false;
+            }
+            auto st = std::make_shared<AsyncCompileState>();
+            st->tier = job_tier;
+            TranslateOptions opts = make_opts(job_mmu_now, job_pa, job_cepoch, job_mode, job_tier);
+            opts.out_tier = &st->tier;
+            opts.out_extra_pages = st->extra_pa;
+            opts.out_extra_page_count = &st->extra_pa_count;
+            /* The worker must not touch the vCPU's statistics counters. */
+            opts.page_splits = nullptr;
+            Jit *jit = impl_->jit.get();
+            AsyncCompileState *raw = st.get();
+            impl_->async_pool.submit(
+                [jit, raw, job_pc, map, opts]() {
+                    std::string err;
+                    uint64_t insns = 0;
+                    BlockFn fn = jit->get(job_pc, map.host, map.base, map.size, &insns, &err, opts,
+                                          map.index);
+                    raw->fn = fn;
+                    raw->insns = insns;
+                    raw->error = std::move(err);
+                    raw->timing = jit->timing();
+                    raw->done.store(true, std::memory_order_release);
+                },
+                re.async_workers);
+            if (promotion) {
+                impl_->async_promotes.emplace(key, st);
+                impl_->async_promote_pending.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                impl_->async_compiles.emplace(key, st);
+            }
+            return true;
+        };
+        auto poll_promotion = [&](const BlockKey &key, BlockFn &fn_ref, uint64_t &insns_ref,
+                                  uint8_t &tier_ref, uint64_t &active_chain_ep) -> bool {
+            auto pit = impl_->async_promotes.find(key);
+            if (pit == impl_->async_promotes.end())
+                return false;
+            auto st = pit->second;
+            if (!st->done.load(std::memory_order_acquire))
+                return false;
+            impl_->async_promotes.erase(pit);
+            impl_->async_promote_pending.fetch_sub(1, std::memory_order_relaxed);
+            add_jit_timing(st->timing);
+            if (st->fn == nullptr)
+                return false;
+            fn_ref = st->fn;
+            insns_ref = st->insns;
+            tier_ref = 2;
+            impl_->cache_stats.tier_promotions++;
+            impl_->cache_stats.live_modules = impl_->jit->live_modules();
+            if (chain_enabled) {
+                if (++chain_gen == 0)
+                    chain_gen = 1;
+                mc.chain_gen_by_mode[key.mmu_mode & 7u] = chain_gen;
+                active_chain_ep = encode_chain_epoch(chain_gen, key.mmu_mode);
+                __atomic_store_n(&impl_->chain_state->active_epoch_mode, active_chain_ep,
+                                 __ATOMIC_RELEASE);
+            }
+            return true;
+        };
+        auto sweep_pa_page = [&](uint64_t pa_pg, uint64_t sweep_ic_gen) -> bool {
+            auto pit = l2_by_pa_page.find(pa_pg);
+            if (pit == l2_by_pa_page.end())
+                return true;
+            const uint64_t cur_pg_hash = full_page_hash_cached(pa_pg);
+            auto &vec = pit->second;
+            size_t write_idx = 0;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                auto lit = l2.find(vec[i]);
+                if (lit == l2.end())
+                    continue;
+                if (lit->second.verified_ic_gen != sweep_ic_gen &&
+                    !verify_cached_block(lit->second, lit->first.pa & ~0xfffULL)) {
+                    l2.erase(lit);
+                    orphan_evictions++;
+                    continue;
+                }
+                if (cur_pg_hash != 0 && (lit->first.pa & ~0xfffULL) == pa_pg &&
+                    lit->second.pa_page_hash != 0 &&
+                    lit->second.pa_page_hash != cur_pg_hash) {
+                    l2.erase(lit);
+                    orphan_evictions++;
+                    continue;
+                }
+                vec[write_idx++] = vec[i];
+            }
+            vec.resize(write_idx);
+            if (orphan_evictions >= orphan_reclaim_limit) {
+                impl_->p2->bump_code_epoch();
+                orphan_evictions = 0;
+                return false;
+            }
+            return true;
+        };
+        auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, uint64_t cb_insns,
+                                       uint8_t cb_tier, const uint64_t *extra_pa_pages,
+                                       uint8_t extra_pa_count, uint64_t cb_ic_gen, L1Slot &cb_slot,
+                                       uint64_t cb_pa) {
+            const uint64_t pa_pg = cb_pa & ~0xfffULL;
+            CachedBlock cb{};
+            cb.fn = cb_fn;
+            cb.insns = cb_insns;
+            cb.exec_count = 1u;
+            cb.tier = cb_tier;
+            cb.extra_pa_count = extra_pa_count;
+            cb.verified_ic_gen = cb_ic_gen;
+            cb.pa_page_hash = full_page_hash_cached(pa_pg);
+            if (extra_pa_count <= 4u) {
+                for (uint8_t i = 0; i < extra_pa_count; ++i) {
+                    cb.extra_pa[i] = extra_pa_pages[i] & ~0xfffULL;
+                    cb.extra_hash[i] = full_page_hash_cached(cb.extra_pa[i]);
+                }
+            }
+            l2.emplace(cb_key, cb);
+            index_l2_entry(cb_key, cb);
+            /* P2 records every compiled code page for guest IC IVAU/IALLU and
+             * cross-engine invalidation (p2_register_compiled_page is a no-op when
+             * called from an async compile worker, which has no thread-local
+             * P2 engine).  Register on the vCPU thread at install time so sync and
+             * async compiles populate the same invalidation sets. */
+            impl_->p2->register_compiled_page(cb_key.va, cb_pa);
+            for (uint8_t i = 0; i < extra_pa_count && i < 4u; ++i)
+                impl_->p2->register_compiled_page(extra_pa_pages[i], extra_pa_pages[i]);
+            cb_slot.key = cb_key;
+            cb_slot.fn = cb_fn;
+            cb_slot.insns = cb_insns;
+            cb_slot.exec_count = 1u;
+            cb_slot.tier = cb_tier;
+            impl_->stats.blocks_translated++;
+            impl_->stats.instructions_translated += cb_insns;
+            impl_->cache_stats.live_modules = impl_->jit->live_modules();
+        };
         while (regs->halted == 0) {
             if (slice_reason != nullptr && impl_->p2->take_off_request()) {
                 *slice_reason = kSliceOff;
@@ -2146,8 +2497,24 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
 
             if (slot.fn != nullptr && slot.key == key) {
                 impl_->cache_stats.l1_hits++;
+                if (async_jit && slot.tier == 0 &&
+                    impl_->async_promote_pending.load(std::memory_order_relaxed) != 0 &&
+                    poll_promotion(key, slot.fn, slot.insns, slot.tier, active_chain_ep)) {
+                    auto it = l2.find(key);
+                    if (it != l2.end()) {
+                        it->second.fn = slot.fn;
+                        it->second.insns = slot.insns;
+                        it->second.tier = 2;
+                        it->second.exec_count = slot.exec_count;
+                    }
+                }
                 if (tiered && slot.tier == 0 && hot_threshold != 0 &&
                     ++slot.exec_count == hot_threshold) {
+                    /* A declined async job (RAM map cannot cover the worker's fetch) falls
+                     * back to the synchronous hot-tier compile below. */
+                    if (async_jit &&
+                        submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
+                    } else {
                     uint64_t hot_insns = 0;
                     TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
                     hot_opts.page_splits = nullptr;
@@ -2185,6 +2552,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                              active_chain_ep, __ATOMIC_RELEASE);
                         }
                     }
+                    }
                 }
                 fn = slot.fn;
                 insns = slot.insns;
@@ -2208,8 +2576,16 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 if (it != l2.end()) {
                     dbg_level = "l2hit";
                     impl_->cache_stats.l2_hits++;
+                    if (async_jit && it->second.tier == 0 &&
+                        impl_->async_promote_pending.load(std::memory_order_relaxed) != 0) {
+                        poll_promotion(key, it->second.fn, it->second.insns, it->second.tier,
+                                       active_chain_ep);
+                    }
                     if (tiered && it->second.tier == 0 && hot_threshold != 0 &&
                         ++it->second.exec_count == hot_threshold) {
+                        if (async_jit &&
+                            submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
+                        } else {
                         uint64_t hot_insns = 0;
                         TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
                         hot_opts.page_splits = nullptr;
@@ -2236,6 +2612,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                                  active_chain_ep, __ATOMIC_RELEASE);
                             }
                         }
+                        }
                     }
                     fn = it->second.fn;
                     insns = it->second.insns;
@@ -2245,7 +2622,57 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     slot.exec_count = it->second.exec_count;
                     slot.tier = it->second.tier;
                 } else {
-                    if (mmu_now && jit_threshold > 1u && !has_stop_pc &&
+                    bool async_handled = false;
+                    if (async_jit) {
+                        auto ap = impl_->async_compiles.find(key);
+                        if (ap != impl_->async_compiles.end()) {
+                            auto st = ap->second;
+                            if (!st->done.load(std::memory_order_acquire)) {
+                                const int rc = run_tier0_block();
+                                if (rc < 0)
+                                    return -1;
+                                if (rc > 0)
+                                    break;
+                                continue;
+                            }
+                            impl_->async_compiles.erase(ap);
+                            add_jit_timing(st->timing);
+                            dbg_level = "miss";
+                            dbg_compile_ns = st->timing.translate_ns + st->timing.opt_jit_ns;
+                            BlockFn afn = st->fn;
+                            const uint64_t ainsns = st->insns;
+                            const uint8_t atier = st->tier;
+                            uint64_t aextra[4] = {};
+                            const uint8_t aextra_count = st->extra_pa_count;
+                            for (unsigned i = 0; i < 4; ++i)
+                                aextra[i] = st->extra_pa[i];
+                            if (afn == nullptr) {
+                                if (error != nullptr && error->empty()) {
+                                    *error = st->error.empty()
+                                                 ? "cannot translate pc " + hex_value(pc)
+                                                 : st->error;
+                                }
+                                close_stats();
+                                return -1;
+                            }
+                            if (ainsns == 0) {
+                                if (error != nullptr)
+                                    *error = "empty region at " + hex_value(pc);
+                                close_stats();
+                                return -1;
+                            }
+                            if (!sweep_pa_page(pa & ~0xfffULL, cur_ic_gen)) {
+                                patch_edge = nullptr;
+                                continue;
+                            }
+                            install_compiled_cb(key, afn, ainsns, atier, aextra, aextra_count,
+                                                cur_ic_gen, slot, pa);
+                            fn = afn;
+                            insns = ainsns;
+                            async_handled = true;
+                        }
+                    }
+                    if (!async_handled && mmu_now && jit_threshold > 1u && !has_stop_pc &&
                         after_pc == std::numeric_limits<uint64_t>::max()) {
                         if (tier0_hits.size() >= 65536u) {
                             tier0_hits.clear();
@@ -2253,55 +2680,29 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         uint32_t &hits = tier0_hits[key];
                         hits++;
                         if (hits < jit_threshold) {
-                            uint64_t step_cap = 64ULL;
-                            if (max_instructions != 0) {
-                                const uint64_t rem =
-                                    max_instructions > impl_->stats.instructions_executed
-                                        ? (max_instructions - impl_->stats.instructions_executed)
-                                        : 0ULL;
-                                if (rem == 0) {
-                                    if (error != nullptr) {
-                                        *error = "instruction limit exceeded at " + hex_value(pc);
-                                    }
-                                    close_stats();
-                                    return -1;
-                                }
-                                step_cap = std::min<uint64_t>(step_cap, rem);
-                            }
-                            regs->pc = pc;
-                            uint64_t stepped = 0;
-                            if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
-                                close_stats();
+                            const int rc = run_tier0_block();
+                            if (rc < 0)
                                 return -1;
-                            }
-                            impl_->stats.instructions_executed += stepped;
-                            impl_->stats.blocks_executed++;
-                            impl_->cache_stats.lookups--;
-                            impl_->cache_stats.tier0_blocks++;
-                            impl_->dispatch_count++;
-                            if (stats_interval_ns != 0 && (impl_->dispatch_count & 63ULL) == 0) {
-                                const uint64_t now = now_ns();
-                                if (now - last_stats_ns >= stats_interval_ns) {
-                                    emit_cache_stats_line(regs->pc, now);
-                                    last_stats_ns = now;
-                                }
-                            }
-                            if (max_instructions != 0 &&
-                                impl_->stats.instructions_executed > max_instructions) {
-                                if (error != nullptr) {
-                                    *error = "instruction limit exceeded at " + hex_value(pc);
-                                }
-                                close_stats();
-                                return -1;
-                            }
-                            if (regs->halted != 0) {
+                            if (rc > 0)
                                 break;
-                            }
-                            pc = regs->pc;
-                            patch_edge = nullptr;
                             continue;
                         }
                         tier0_hits.erase(key);
+                        if (async_jit &&
+                            submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 0, false)) {
+                            dbg_level = "miss";
+                            was_miss = true;
+                            impl_->cache_stats.misses++;
+                            if (!seen_vas.insert(pc).second) {
+                                impl_->cache_stats.recompiles++;
+                            }
+                            const int rc = run_tier0_block();
+                            if (rc < 0)
+                                return -1;
+                            if (rc > 0)
+                                break;
+                            continue;
+                        }
                     }
                     dbg_level = "miss";
                     was_miss = true;
@@ -2316,37 +2717,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     const uint64_t pa_pg = pa & ~0xfffULL;
                     /* Sweep any stale-content entries on this same PA page (e.g. prologue SMC
                      * where cur_code_fp changed so l2.find(key) missed the old entry). */
-                    auto pit = l2_by_pa_page.find(pa_pg);
-                    if (pit != l2_by_pa_page.end()) {
-                        const uint64_t cur_pg_hash = full_page_hash_cached(pa_pg);
-                        auto &vec = pit->second;
-                        size_t write_idx = 0;
-                        for (size_t i = 0; i < vec.size(); ++i) {
-                            auto lit = l2.find(vec[i]);
-                            if (lit == l2.end())
-                                continue;
-                            if (lit->second.verified_ic_gen != cur_ic_gen &&
-                                !verify_cached_block(lit->second, lit->first.pa & ~0xfffULL)) {
-                                l2.erase(lit);
-                                orphan_evictions++;
-                                continue;
-                            }
-                            if (cur_pg_hash != 0 && (lit->first.pa & ~0xfffULL) == pa_pg &&
-                                lit->second.pa_page_hash != 0 &&
-                                lit->second.pa_page_hash != cur_pg_hash) {
-                                l2.erase(lit);
-                                orphan_evictions++;
-                                continue;
-                            }
-                            vec[write_idx++] = vec[i];
-                        }
-                        vec.resize(write_idx);
-                        if (orphan_evictions >= orphan_reclaim_limit) {
-                            impl_->p2->bump_code_epoch();
-                            orphan_evictions = 0;
-                            patch_edge = nullptr;
-                            continue;
-                        }
+                    if (!sweep_pa_page(pa_pg, cur_ic_gen)) {
+                        patch_edge = nullptr;
+                        continue;
                     }
                     const Impl::RamMap map = impl_->ram_map_for(pc);
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
@@ -2378,30 +2751,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         close_stats();
                         return -1;
                     }
-                    CachedBlock cb{};
-                    cb.fn = fn;
-                    cb.insns = insns;
-                    cb.exec_count = 1u;
-                    cb.tier = actual_tier;
-                    cb.extra_pa_count = extra_pa_count;
-                    cb.verified_ic_gen = cur_ic_gen;
-                    cb.pa_page_hash = full_page_hash_cached(pa_pg);
-                    if (extra_pa_count <= 4u) {
-                        for (uint8_t i = 0; i < extra_pa_count; ++i) {
-                            cb.extra_pa[i] = extra_pa_pages[i] & ~0xfffULL;
-                            cb.extra_hash[i] = full_page_hash_cached(cb.extra_pa[i]);
-                        }
-                    }
-                    l2.emplace(key, cb);
-                    index_l2_entry(key, cb);
-                    slot.key = key;
-                    slot.fn = fn;
-                    slot.insns = insns;
-                    slot.exec_count = 1u;
-                    slot.tier = actual_tier;
-                    impl_->stats.blocks_translated++;
-                    impl_->stats.instructions_translated += insns;
-                    impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                    install_compiled_cb(key, fn, insns, actual_tier, extra_pa_pages,
+                                        extra_pa_count, cur_ic_gen, slot, pa);
                 }
             }
             if (chain_enabled) {

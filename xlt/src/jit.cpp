@@ -494,7 +494,9 @@ struct Jit::Impl {
     void *sym_ram = nullptr;
     void *sym_tlb_state = nullptr;
     void *sym_chain_state = nullptr;
-    uint64_t live_module_count = 0;
+    /* Lock-free: the dispatcher samples live_modules() every block while an async JIT
+     * worker may hold mu for a full translate+codegen. */
+    std::atomic<uint64_t> live_module_count{0};
     uint64_t reclaimed_module_count = 0;
     uint64_t reclaimed_epoch_count = 0;
     Timing timing;
@@ -623,7 +625,7 @@ bool Jit::init(std::string *error)
     impl_->sym_ram = nullptr;
     impl_->sym_tlb_state = nullptr;
     impl_->sym_chain_state = nullptr;
-    impl_->live_module_count = 0;
+    impl_->live_module_count.store(0, std::memory_order_relaxed);
 
     auto define_symbols = [&](LLJIT &target, std::string *err_out) -> bool {
         SymbolMap symbols;
@@ -936,7 +938,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 return nullptr;
             }
             tracker.modules++;
-            impl_->live_module_count++;
+            impl_->live_module_count.fetch_add(1, std::memory_order_relaxed);
             impl_->loaded_syms[sym_name] = opts.code_epoch;
         } else {
             if (auto err = impl_->jit->addObjectFile(std::move(obj_buf))) {
@@ -1235,7 +1237,7 @@ uint64_t Jit::reclaim_before(uint64_t min_live_epoch)
                 }
             }
             freed += it->second.modules;
-            impl_->live_module_count -= it->second.modules;
+            impl_->live_module_count.fetch_sub(it->second.modules, std::memory_order_relaxed);
             impl_->reclaimed_module_count += it->second.modules;
             impl_->reclaimed_epoch_count++;
             it = impl_->epoch_trackers.erase(it);
@@ -1279,8 +1281,7 @@ uint64_t Jit::disk_cache_writes() const
 
 uint64_t Jit::live_modules() const
 {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    return impl_->live_module_count;
+    return impl_->live_module_count.load(std::memory_order_relaxed);
 }
 
 uint64_t Jit::reclaimed_modules() const

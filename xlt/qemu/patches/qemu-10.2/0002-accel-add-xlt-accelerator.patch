@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..10428f0
+index 0000000..c5e6df7
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2704 @@
+@@ -0,0 +1,2719 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1590,6 +1590,21 @@ index 0000000..10428f0
 +    if (vc->engine_failed) {
 +        error_setg(errp, "xlt vCPU %u engine failed to initialise", vc->index);
 +        return false;
++    }
++
++    /* QEMU default: tiered translation (cold blocks start in the fast LLVM pipeline and
++     * are promoted after XLT_HOT_THRESHOLD runs).  The xlt library itself keeps tiering
++     * opt-in (XLT_TIER) so unit tests keep their deterministic non-tiered behaviour; only
++     * the accelerator turns it on by default.  Background compilation (XLT_ASYNC_JIT) is
++     * experimental and stays opt-in. */
++    {
++        static gsize defaults_once = 0;
++        if (g_once_init_enter(&defaults_once)) {
++            if (getenv("XLT_TIER") == NULL) {
++                setenv("XLT_TIER", "1", 0);
++            }
++            g_once_init_leave(&defaults_once, 1);
++        }
 +    }
 +
 +    env = getenv("XLT_QEMU_SLICE");
