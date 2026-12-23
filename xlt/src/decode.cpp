@@ -11,6 +11,8 @@
 
 #include <capstone/capstone.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace xlt
@@ -22,6 +24,26 @@ namespace
 struct DecoderState {
     csh handle = 0;
     cs_insn *insn = nullptr;
+
+    /* Per-thread decoded-instruction cache keyed by the 32-bit instruction word. Most words
+     * repeat constantly (kernel hot paths, shared libraries); decoding one with capstone costs
+     * hundreds of nanoseconds while a hit is a plain copy plus a pc-relative fix-up. */
+    struct CacheEntry {
+        uint32_t word = 0;
+        bool valid = false;
+        bool pc_rel = false;
+        Insn insn;
+    };
+    static constexpr unsigned kCacheBits = 10;
+    static constexpr unsigned kCacheSize = 1u << kCacheBits;
+    CacheEntry cache[kCacheSize];
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+
+    static unsigned cache_index(uint32_t word)
+    {
+        return (word * 2654435761u) >> (32 - kCacheBits);
+    }
 
     DecoderState()
     {
@@ -43,6 +65,13 @@ struct DecoderState {
 
     ~DecoderState()
     {
+        const char *e = std::getenv("XLT_DECODE_STATS");
+        if (e != nullptr && e[0] != '\0' && e[0] != '0') {
+            std::fprintf(stderr, "XTLDECODE hits=%llu misses=%llu\n",
+                         (unsigned long long)cache_hits,
+                         (unsigned long long)cache_misses);
+            std::fflush(stderr);
+        }
         if (insn != nullptr) {
             cs_free(insn, 1);
         }
@@ -56,6 +85,73 @@ struct DecoderState {
         return handle != 0 && insn != nullptr;
     }
 };
+
+
+/* Opcodes whose decoded Immediates are absolute guest addresses computed from pc. For these
+ * the cached result is valid at any pc after adding (pc - cached_pc). */
+bool decode_is_pc_relative(const Insn &in)
+{
+    switch (in.opcode) {
+    case Opcode::kB:
+    case Opcode::kBCond:
+    case Opcode::kBl:
+    case Opcode::kCbz:
+    case Opcode::kCbnz:
+    case Opcode::kTbz:
+    case Opcode::kTbnz:
+    case Opcode::kAdr:
+    case Opcode::kAdrp:
+    case Opcode::kVecLdrLit:
+        return true;
+    case Opcode::kLdr:
+    case Opcode::kLdrb:
+    case Opcode::kLdrh:
+    case Opcode::kLdrsb:
+    case Opcode::kLdrsh:
+    case Opcode::kLdrsw: {
+        /* GPR PC-relative literal load (ldr x0, label): capstone reports the
+         * absolute address as an Imm and there is no memory operand. */
+        for (unsigned i = 0; i < in.operand_count; ++i)
+            if (in.operands[i].kind == OperandKind::kMem)
+                return false;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+thread_local int g_decode_verify_bypass = 0;
+
+bool decode_insn_equal(const Insn &a, const Insn &b)
+{
+    if (a.opcode != b.opcode || a.operand_count != b.operand_count ||
+        a.access_width != b.access_width || a.access_count != b.access_count ||
+        a.vec_op != b.vec_op || a.vec_upper != b.vec_upper || a.vec_lanes != b.vec_lanes ||
+        a.vec_scalar != b.vec_scalar || a.vec_replicate != b.vec_replicate ||
+        a.cond != b.cond || a.sets_flags != b.sets_flags || a.reads_flags != b.reads_flags ||
+        a.writeback != b.writeback || a.post_index != b.post_index ||
+        a.writeback_disp != b.writeback_disp || a.is_branch != b.is_branch ||
+        a.is_call != b.is_call || a.pac_auth != b.pac_auth || a.is_return != b.is_return ||
+        a.has_target != b.has_target || a.trap != b.trap ||
+        a.undefined_encoding != b.undefined_encoding || a.unsupported != b.unsupported ||
+        a.lse_op != b.lse_op || a.lse_order != b.lse_order || a.at_op != b.at_op)
+        return false;
+    for (unsigned i = 0; i < a.operand_count && i < 8; ++i) {
+        const Operand &x = a.operands[i];
+        const Operand &y = b.operands[i];
+        if (x.kind != y.kind || x.reg.gpr != y.reg.gpr || x.reg.width != y.reg.width ||
+            x.base.gpr != y.base.gpr || x.base.width != y.base.width ||
+            x.index.gpr != y.index.gpr || x.index.width != y.index.width ||
+            x.vec != y.vec || x.vec_width != y.vec_width || x.vas != y.vas ||
+            x.vec_index != y.vec_index || x.imm != y.imm || x.disp != y.disp ||
+            x.shift != y.shift || x.shift_amount != y.shift_amount ||
+            x.extend != y.extend || x.extend_amount != y.extend_amount ||
+            x.sysreg != y.sysreg || x.pstate != y.pstate || x.cond != y.cond)
+            return false;
+    }
+    return true;
+}
 
 DecoderState &decoder_state()
 {
@@ -3263,6 +3359,60 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
+
+    DecoderState::CacheEntry &ce = state.cache[DecoderState::cache_index(word)];
+    if (ce.valid && ce.word == word && g_decode_verify_bypass == 0) {
+        const int64_t delta = static_cast<int64_t>(pc) - static_cast<int64_t>(ce.insn.pc);
+        out = ce.insn;
+        out.pc = pc;
+        if (delta != 0 && ce.pc_rel) {
+            /* ADRP encodes a page base plus a fixed page offset, so only the
+             * pc page difference may be added, not the full byte delta. */
+            const uint64_t patch_delta = out.opcode == Opcode::kAdrp
+                ? ((pc & ~0xfffULL) - (ce.insn.pc & ~0xfffULL))
+                : static_cast<uint64_t>(delta);
+            for (int i = static_cast<int>(out.operand_count) - 1; i >= 0; --i) {
+                if (out.operands[i].kind == OperandKind::kImm) {
+                    out.operands[i].imm += patch_delta;
+                    break;
+                }
+            }
+            if (out.has_target)
+                out.target += patch_delta;
+        }
+        static const bool verify_decode = std::getenv("XLT_DECODE_VERIFY") != nullptr;
+        if (verify_decode) {
+            g_decode_verify_bypass = 1;
+            Insn slow = decode(pc, word);
+            g_decode_verify_bypass = 0;
+            if (!decode_insn_equal(out, slow)) {
+                std::fprintf(stderr, "XTLDECODE MISMATCH pc=%llx word=%08x cached_pc=%llx op=%d/%d\n",
+                             (unsigned long long)pc, word,
+                             (unsigned long long)ce.insn.pc, (int)out.opcode, (int)slow.opcode);
+                std::fflush(stderr);
+            }
+        }
+        state.cache_hits++;
+        return out;
+    }
+    state.cache_misses++;
+    struct CacheSaver {
+        DecoderState *state;
+        uint32_t word;
+        Insn *out;
+        ~CacheSaver()
+        {
+            if (out->unsupported)
+                return;
+            DecoderState::CacheEntry &e =
+                state->cache[DecoderState::cache_index(word)];
+            e.word = word;
+            e.valid = true;
+            e.pc_rel = decode_is_pc_relative(*out);
+            e.insn = *out;
+        }
+    } cache_saver{&state, word, &out};
+
     if (cs_disasm_iter(state.handle, &code, &size, &address, state.insn) == 0 ||
         state.insn->size != 4) {
         /* Unallocated HINT encodings (0xd503201f | imm7 << 5) are
