@@ -12,7 +12,7 @@ new file mode 100644
 index 0000000..c5e6df7
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2719 @@
+@@ -0,0 +1,2726 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -1602,6 +1602,13 @@ index 0000000..c5e6df7
 +        if (g_once_init_enter(&defaults_once)) {
 +            if (getenv("XLT_TIER") == NULL) {
 +                setenv("XLT_TIER", "1", 0);
++            }
++            /* The mini-JIT backend compiles cold/tier-1 blocks ~50x faster than
++             * LLVM's FastISel pipeline; hot-tier promotions still go through LLVM.
++             * Keep it env-overridable (XLT_MINIJIT=0 disables, =1 forces) for the
++             * same reason as XLT_TIER. */
++            if (getenv("XLT_MINIJIT") == NULL) {
++                setenv("XLT_MINIJIT", "1", 0);
 +            }
 +            g_once_init_leave(&defaults_once, 1);
 +        }
