@@ -78,7 +78,7 @@ static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets
  * match (key_va == next_pc && key_epoch == active_epoch_mode) before executing a `musttail`
  * indirect jump directly into the target block without returning to the C++ dispatcher.
  * Any epoch, TLB, IC, or privilege/mode change increments active_epoch_mode for O(1) flush. */
-constexpr uint32_t kChainBits = 14;
+constexpr uint32_t kChainBits = 17;
 constexpr uint32_t kChainEntries = 1u << kChainBits;
 constexpr uint64_t kChainMask = kChainEntries - 1;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */

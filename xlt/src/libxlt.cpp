@@ -2756,7 +2756,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
             }
             if (chain_enabled) {
-                JitChainEntry &ce = impl_->chain_state->slots[slot_idx];
+                const uint32_t chain_idx =
+                    static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & kChainMask);
+                JitChainEntry &ce = impl_->chain_state->slots[chain_idx];
                 if (ce.key_va != pc || ce.key_epoch != active_chain_ep || ce.fn != fn) {
                     ce.key_va = pc;
                     ce.key_epoch = active_chain_ep;

@@ -1046,6 +1046,9 @@ void test_code_cache_microbench()
     setenv("XLT_JIT_MMU", "1", 1);
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
+    /* This test verifies L1 conflict -> L2 hit behaviour; block chaining would
+     * satisfy most of the repeated jumps before the dispatcher sees them. */
+    setenv("XLT_CHAIN_BUDGET", "0", 1);
 
     GuestFixture f;
     /* Place two helpers whose VAs intentionally collide in the 16K-slot L1 index
@@ -1094,6 +1097,7 @@ void test_code_cache_microbench()
                 static_cast<unsigned long long>(cs.recompiles),
                 100.0 * static_cast<double>(hits) / static_cast<double>(cs.lookups),
                 static_cast<unsigned long long>(cs.live_modules));
+    unsetenv("XLT_CHAIN_BUDGET");
 }
 
 void test_softtlb_invalidation_and_mmu_off()
