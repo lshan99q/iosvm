@@ -4967,7 +4967,11 @@ struct P2Engine::Impl {
             r.trap_pc = trap_pc;
             r.from_el = current_el();
         }
-        if (ec == 0x20u || trap_pc == 0 || std::getenv("XLT_PC_RING") != nullptr)
+        /* The PC ring is debug instrumentation: a normal EL0 page fault (EC=0x20) used to
+         * print 16 lines per exception, flooding stderr (111k lines in a single iOS boot).
+         * Off by default; set XLT_PC_RING=1 to bring it back. */
+        static const bool pc_ring_log = std::getenv("XLT_PC_RING") != nullptr;
+        if (pc_ring_log)
             dump_pc_ring("exc", ec, trap_pc);
         if (exc_trace())
             std::fprintf(stderr,
@@ -5160,7 +5164,9 @@ struct P2Engine::Impl {
         enter_exception_pstate(0x3c0u | 0x5u, sctlr);
         load_active_sp();
         const uint64_t vec = to_guarded ? gxf_regs[kVregVbarGl11] : vbar;
-        if (getenv("XLT_VEC_TRACE") != nullptr || nested_exceptions != 0)
+        /* Same story as the PC ring above: once a nested exception had happened this printed
+         * one synchronous stderr line for every later exception (83k lines in t178as). */
+        if (getenv("XLT_VEC_TRACE") != nullptr)
             std::fprintf(stderr,
                          "xlt: vec pc=%016llx base=%016llx off=%03llx guarded=%d gl=%d "
                          "vbar=%016llx vbar_gl1=%016llx\n",
