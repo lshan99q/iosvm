@@ -12,7 +12,7 @@ new file mode 100644
 index 0000000..10428f0
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2683 @@
+@@ -0,0 +1,2689 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -766,8 +766,11 @@ index 0000000..10428f0
 + */
 +static int xlt_accel_timer_read(void *opaque, uint32_t reg, uint64_t *value)
 +{
++    static int timer_trace = -1;
++    if (timer_trace < 0)
++        timer_trace = getenv("XLT_TIMER_TRACE") != NULL;
 +    *value = xlt_accel_read_sysreg(opaque, reg);
-+    if (getenv("XLT_TIMER_TRACE")) {
++    if (timer_trace) {
 +        XltVcpuState *vc = opaque;
 +
 +        fprintf(stderr, "xlt: TIMER vCPU %u read  reg=0x%04x value=0x%llx\n",
@@ -778,9 +781,12 @@ index 0000000..10428f0
 +
 +static int xlt_accel_timer_write(void *opaque, uint32_t reg, uint64_t value)
 +{
++    static int timer_trace = -1;
++    if (timer_trace < 0)
++        timer_trace = getenv("XLT_TIMER_TRACE") != NULL;
 +    XltVcpuState *vc = opaque;
 +
-+    if (getenv("XLT_TIMER_TRACE")) {
++    if (timer_trace) {
 +        fprintf(stderr, "xlt: TIMER vCPU %u write reg=0x%04x value=0x%llx\n",
 +                vc->index, reg, (unsigned long long)value);
 +    }
@@ -2095,7 +2101,7 @@ index 0000000..10428f0
 +        if (forensic_hit) {
 +            xlt_forensics_print(vc, &forensic);
 +        }
-+        if (getenv("XLT_QEMU_DEBUG") != NULL) {
++        if (xlt_debug_level() != 0) {
 +            fprintf(stderr, "xlt-debug: vCPU %u slice rc=%d reason=%d pc=0x%" PRIx64
 +                    " pstate=0x%x x0=0x%" PRIx64 " disp=%" PRIu64 "\n",
 +                    vc->index, rc, reason, vc->regs.pc, cpu_env(cs)->pstate,
@@ -2108,7 +2114,7 @@ index 0000000..10428f0
 +         * other vCPUs, which already have the per-slice debug line above.
 +         */
 +        if (!vc->slice_logged &&
-+            (vc->index == 1 || getenv("XLT_QEMU_DEBUG") != NULL)) {
++            (vc->index == 1 || xlt_debug_level() != 0)) {
 +            vc->slice_logged = true;
 +            info_report("xlt: vCPU %u first slice return (rc=%d reason=%d pc=0x%" PRIx64
 +                        " pstate=0x%x)", vc->index, rc, reason, vc->regs.pc,

@@ -1047,6 +1047,11 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 }
                 uint64_t t2 = nowNs();
                 impl_->timing.translate_ns = 0;
+                impl_->timing.pass_ns = 0;
+                impl_->timing.codegen_ns = 0;
+                impl_->timing.codegen_obj_ns = 0;
+                impl_->timing.load_ns = 0;
+                impl_->timing.diskput_ns = 0;
                 impl_->timing.opt_jit_ns = t2 - t0;
                 return fn;
             }

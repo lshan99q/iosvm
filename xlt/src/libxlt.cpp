@@ -741,8 +741,152 @@ struct MmuCache {
     MmuCache() : l1(1u << 14) {}
 };
 
+/* Parsed once per engine (LibXlt::Impl construction).  Tests set the XLT_* knobs before
+ * constructing LibXlt/P2Engine, so a per-instance snapshot preserves their semantics while
+ * removing ~50 getenv/strtoull calls from every run_impl() slice entry (profiled at ~15-25%
+ * of boot CPU in 2026-12). */
+struct RunEnvSnapshot {
+    uint64_t stop_pc = ~0ULL;
+    bool has_stop_pc = false;
+    uint64_t stop_before_pc = ~0ULL;
+    bool has_stop_before = false;
+    uint64_t watch_pc = 0;
+    uint64_t watch_limit = 200;
+    uint64_t pa_log_pc = 0;
+    uint64_t pa_log_mask = ~0ULL;
+    uint64_t pa_log_want = 0;
+    unsigned long pa_log_limit = 1;
+    bool br_trace = false;
+    uint64_t after_pc = ~0ULL;
+    bool has_watch_reg = false;
+    int watch_reg = -1;
+    uint64_t watch_arm_off = ~0ULL;
+    uint64_t watch_arm_pc = ~0ULL;
+    uint64_t watch_skip = 0;
+    uint64_t after_off = ~0ULL;
+    bool has_after_off = false;
+    bool cache_stats_en = false;
+    uint64_t stats_interval_ns = 0;
+    std::string stats_file;
+    uint64_t debug_miss_limit = 0;
+    uint64_t dbg_pc_start = 0;
+    uint64_t dbg_pc_end = ~0ULL;
+    bool soft_tlb_en = true;
+    bool opt_override = false;
+    bool tiered = false;
+    uint32_t hot_threshold = 256;
+    uint32_t jit_threshold = 16;
+    uint64_t raw_chain_budget = 64;
+    bool trace_window_armed = false;
+    bool dump_armed = false;
+    uint64_t orphan_reclaim_limit = 65536;
+    bool disp_prof = false;
+};
+
+static RunEnvSnapshot parse_run_env()
+{
+    RunEnvSnapshot e;
+    const char *v = nullptr;
+    auto nonempty = [](const char *s) { return s != nullptr && s[0] != '\0'; };
+    v = std::getenv("XLT_STOP_PC");
+    e.stop_pc = v != nullptr ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    e.has_stop_pc = nonempty(v);
+    v = std::getenv("XLT_STOP_BEFORE_PC");
+    e.stop_before_pc = nonempty(v) ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    e.has_stop_before = e.stop_before_pc != ~0ULL;
+    v = std::getenv("XLT_WATCH_PC");
+    e.watch_pc = nonempty(v) ? std::strtoull(v, nullptr, 0) : 0ULL;
+    v = std::getenv("XLT_WATCH_LIMIT");
+    e.watch_limit = nonempty(v) ? std::strtoull(v, nullptr, 0) : 200ULL;
+    v = std::getenv("XLT_PA_LOG_PC");
+    e.pa_log_pc = nonempty(v) ? std::strtoull(v, nullptr, 0) : 0ULL;
+    if (nonempty(v)) {
+        const char *digits = v;
+        if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
+            digits += 2;
+        unsigned n = 0;
+        while (digits[n] != '\0')
+            n++;
+        if (n > 0 && n < 16) {
+            e.pa_log_mask = ~((1ULL << (4u * (16u - n))) - 1ULL);
+            e.pa_log_want = e.pa_log_pc << (4u * (16u - n));
+        }
+    }
+    if (e.pa_log_mask == ~0ULL)
+        e.pa_log_want = e.pa_log_pc;
+    v = std::getenv("XLT_PA_LOG_LIMIT");
+    e.pa_log_limit = nonempty(v) ? std::strtoul(v, nullptr, 0) : 1UL;
+    v = std::getenv("XLT_BR_TRACE");
+    e.br_trace = nonempty(v) && v[0] != '0';
+    v = std::getenv("XLT_P2_AFTER_PC");
+    e.after_pc = v != nullptr ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    v = std::getenv("XLT_WATCH_REG");
+    if (nonempty(v)) {
+        e.has_watch_reg = true;
+        e.watch_reg = std::atoi(v);
+    }
+    v = std::getenv("XLT_WATCH_ARM_OFF");
+    e.watch_arm_off = nonempty(v) ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    v = std::getenv("XLT_WATCH_ARM_PC");
+    e.watch_arm_pc = nonempty(v) ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    v = std::getenv("XLT_WATCH_ARM_SKIP");
+    e.watch_skip = v != nullptr ? std::strtoull(v, nullptr, 0) : 0ULL;
+    v = std::getenv("XLT_P2_AFTER_PC_OFF");
+    e.after_off = nonempty(v) ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    e.has_after_off = e.after_off != ~0ULL;
+    v = std::getenv("XLT_CACHE_STATS");
+    e.cache_stats_en = nonempty(v) && std::strcmp(v, "0") != 0;
+    v = std::getenv("XLT_STATS_INTERVAL");
+    double interval_sec = v != nullptr ? std::strtod(v, nullptr) : 0.0;
+    if (interval_sec < 0.0)
+        interval_sec = 0.0;
+    e.stats_interval_ns = interval_sec > 0.0 ? static_cast<uint64_t>(interval_sec * 1e9) : 0ULL;
+    v = std::getenv("XLT_STATS_FILE");
+    if (nonempty(v))
+        e.stats_file = v;
+    v = std::getenv("XLT_JIT_DEBUG_MISS");
+    e.debug_miss_limit = v != nullptr ? std::strtoull(v, nullptr, 0) : 0ULL;
+    v = std::getenv("XLT_JIT_DEBUG_PC_START");
+    e.dbg_pc_start = v != nullptr ? std::strtoull(v, nullptr, 0) : 0ULL;
+    v = std::getenv("XLT_JIT_DEBUG_PC_END");
+    e.dbg_pc_end = v != nullptr ? std::strtoull(v, nullptr, 0) : ~0ULL;
+    v = std::getenv("XLT_SOFTTLB");
+    e.soft_tlb_en = v == nullptr || (v[0] != '\0' && std::strcmp(v, "0") != 0);
+    e.opt_override = std::getenv("XLT_OPT") != nullptr;
+    v = std::getenv("XLT_TIER");
+    e.tiered = !e.opt_override && nonempty(v) && std::strcmp(v, "0") != 0;
+    v = std::getenv("XLT_HOT_THRESHOLD");
+    e.hot_threshold = v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 256u;
+    v = std::getenv("XLT_JIT_THRESHOLD");
+    e.jit_threshold =
+        v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 16u;
+    if (e.jit_threshold == 0)
+        e.jit_threshold = 1u;
+    v = std::getenv("XLT_CHAIN_BUDGET");
+    e.raw_chain_budget = v != nullptr ? std::strtoull(v, nullptr, 0) : 64ULL;
+    e.trace_window_armed = nonempty(std::getenv("XLT_REGS_TRACE")) ||
+                           nonempty(std::getenv("XLT_INSN_TRACE_PC_OFF")) ||
+                           nonempty(std::getenv("XLT_INSN_TRACE_LINK")) ||
+                           nonempty(std::getenv("XLT_INSN_TRACE_RELVBAR"));
+    e.dump_armed = nonempty(std::getenv("XLT_STOP_DUMP_PC")) ||
+                   nonempty(std::getenv("XLT_DUMP_AT_PC")) ||
+                   nonempty(std::getenv("XLT_DUMP_VA_AT"));
+    v = std::getenv("XLT_ORPHAN_RECLAIM_LIMIT");
+    if (nonempty(v)) {
+        const unsigned long long n = std::strtoull(v, nullptr, 0);
+        if (n >= 1ULL)
+            e.orphan_reclaim_limit = static_cast<uint64_t>(n);
+    }
+    e.disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
+    return e;
+}
+
 struct LibXlt::Impl {
     HostOps host;
+    /* 2026-12: env snapshot, see RunEnvSnapshot. */
+    RunEnvSnapshot run_env = parse_run_env();
+    bool watch_reg_applied = false;
+    bool sampling_configured = false;
     /* M1.4a: the RAM region a block is compiled against. `baked` means the host pointer is an
      * immediate in generated code (region table path) and the block must not read
      * xlt_sym_ram; the legacy single window keeps the runtime symbol so its behaviour is
@@ -1164,7 +1308,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->jit_ready = true;
         }
     }
-    sampling_init();
+    if (!impl_->sampling_configured) {
+        impl_->sampling_configured = true;
+        sampling_configure();
+    }
+    sampling_arm_thread();
     const bool top_level = !impl_->run_started;
     if (top_level) {
         impl_->run_started = true;
@@ -1258,106 +1406,54 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     impl_->prev_emit_chains = 0;
     impl_->prev_emit_opt_ns = 0;
 
-    const char *stop_env = std::getenv("XLT_STOP_PC");
-    const uint64_t stop_pc = stop_env != nullptr ? std::strtoull(stop_env, nullptr, 0)
-                                                 : std::numeric_limits<uint64_t>::max();
-    const bool has_stop_pc = stop_env != nullptr && stop_env[0] != '\0';
+    const RunEnvSnapshot &re = impl_->run_env;
+    const uint64_t stop_pc = re.stop_pc;
+    const bool has_stop_pc = re.has_stop_pc;
     /* M1.17 diagnostics for the iBoot 0xe4fe abort:
      *  - XLT_STOP_BEFORE_PC=<pc>: print the full register file when the guest is about to
      *    execute that PC, then stop (pre-state, unlike XLT_STOP_PC which stops on arrival).
      *  - XLT_BR_TRACE=1: log any control transfer whose target is below 0x10000 (a low
      *    branch target is never legitimate code) with prev PC and x0..x30.  Frequency is
      *    low by construction, so it is safe on a 76k-exception boot. */
-    const char *stop_before_env = std::getenv("XLT_STOP_BEFORE_PC");
-    const uint64_t stop_before_pc =
-        stop_before_env != nullptr && stop_before_env[0] != '\0'
-            ? std::strtoull(stop_before_env, nullptr, 0)
-            : std::numeric_limits<uint64_t>::max();
-    const bool has_stop_before = stop_before_pc != std::numeric_limits<uint64_t>::max();
+    const uint64_t stop_before_pc = re.stop_before_pc;
+    const bool has_stop_before = re.has_stop_before;
     /* XLT_WATCH_PC=<pc>: block-level watch for integration bring-up.  The region split
      * (stop_split_pc) makes the PC a block boundary, chaining is disabled so every
      * iteration passes the dispatcher, and the first XLT_WATCH_LIMIT (default 200) hits
      * print the full register file.  Low frequency by construction. */
-    const char *watch_pc_env = std::getenv("XLT_WATCH_PC");
-    const uint64_t watch_pc = watch_pc_env != nullptr && watch_pc_env[0] != '\0'
-                                  ? std::strtoull(watch_pc_env, nullptr, 0)
-                                  : 0ULL;
-    const char *watch_limit_env = std::getenv("XLT_WATCH_LIMIT");
-    const uint64_t watch_limit =
-        watch_limit_env != nullptr && watch_limit_env[0] != '\0'
-            ? std::strtoull(watch_limit_env, nullptr, 0)
-            : 200ULL;
+    const uint64_t watch_pc = re.watch_pc;
+    const uint64_t watch_limit = re.watch_limit;
     uint64_t watch_hits = 0;
     /* XLT_PA_LOG_PC: JIT-path counterpart of the P2 XLT_FETCH_LOG_PC.  Chaining is disabled
      * so the PC reaches the dispatcher, and the engine reports VA->PA plus 64 instruction
      * bytes through the live mapping. */
-    const char *pa_log_env = std::getenv("XLT_PA_LOG_PC");
-    const uint64_t pa_log_pc = pa_log_env != nullptr && pa_log_env[0] != '\0'
-                                   ? std::strtoull(pa_log_env, nullptr, 0)
-                                   : 0ULL;
     /* A value shorter than 16 hex digits is a *prefix* pattern (XLT_PA_LOG_PC=0xfffffe00),
-     * because hot PCs in the real VM keep a fixed page offset but randomise the high bits. */
-    uint64_t pa_log_mask = ~0ULL;
-    if (pa_log_env != nullptr && pa_log_env[0] != '\0') {
-        const char *digits = pa_log_env;
-        if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
-            digits += 2;
-        unsigned n = 0;
-        while (digits[n] != '\0')
-            n++;
-        if (n > 0 && n < 16)
-            pa_log_mask = ~((1ULL << (4u * (16u - n))) - 1ULL);
-    }
-    const unsigned pa_log_digits = [&] {
-        const char *d = pa_log_env != nullptr ? pa_log_env : "";
-        if (d[0] == '0' && (d[1] == 'x' || d[1] == 'X'))
-            d += 2;
-        unsigned n = 0;
-        while (d[n] != '\0')
-            n++;
-        return n;
-    }();
-    /* A short pattern names the *high* bits: XLT_PA_LOG_PC=0xfffffe00 matches every
-     * 0xfffffe00_xxxxxxxx address. */
-    const uint64_t pa_log_want = pa_log_digits > 0 && pa_log_digits < 16
-                                     ? (pa_log_pc << (4u * (16u - pa_log_digits)))
-                                     : pa_log_pc;
-    const char *pa_log_limit_env = std::getenv("XLT_PA_LOG_LIMIT");
-    const unsigned long pa_log_limit =
-        pa_log_limit_env != nullptr && pa_log_limit_env[0] != '\0'
-            ? std::strtoul(pa_log_limit_env, nullptr, 0)
-            : 1UL;
+     * because hot PCs in the real VM keep a fixed page offset but randomise the high bits.
+     * parse_run_env() computes the mask/want pair once per engine. */
+    const uint64_t pa_log_pc = re.pa_log_pc;
+    const uint64_t pa_log_mask = re.pa_log_mask;
+    const uint64_t pa_log_want = re.pa_log_want;
+    const unsigned long pa_log_limit = re.pa_log_limit;
     unsigned long pa_log_hits = 0;
     auto pa_log_match = [&](uint64_t addr) {
         return pa_log_pc != 0 && (addr & pa_log_mask) == pa_log_want;
     };
     bool pa_logged = false;
-    const char *br_env = std::getenv("XLT_BR_TRACE");
-    const bool br_trace = br_env != nullptr && br_env[0] != '\0' && br_env[0] != '0';
+    const bool br_trace = re.br_trace;
 
-    const char *after_env = std::getenv("XLT_P2_AFTER_PC");
-    const uint64_t after_pc = after_env != nullptr ? std::strtoull(after_env, nullptr, 0)
-                                                   : std::numeric_limits<uint64_t>::max();
+    const uint64_t after_pc = re.after_pc;
     bool after_hit = false;
 
     /* M1.17: XLT_P2_AFTER_PC_OFF=<offset from VBAR> switches to the interpreter once the guest
      * reaches VBAR+offset (the iBoot image base is randomised, VBAR+offset is not), and
      * XLT_WATCH_REG=<n> then reports every interpreter instruction that changes x[n]. */
-    const char *watch_env = std::getenv("XLT_WATCH_REG");
-    if (watch_env != nullptr && watch_env[0] != '\0') {
-        impl_->p2->set_watch_reg(std::atoi(watch_env));
+    if (re.has_watch_reg && !impl_->watch_reg_applied) {
+        impl_->p2->set_watch_reg(re.watch_reg);
+        impl_->watch_reg_applied = true;
     }
-    const char *watch_arm_env = std::getenv("XLT_WATCH_ARM_OFF");
-    const uint64_t watch_arm_off = watch_arm_env != nullptr && watch_arm_env[0] != '\0'
-                                       ? std::strtoull(watch_arm_env, nullptr, 0)
-                                       : std::numeric_limits<uint64_t>::max();
-    const char *watch_arm_pc_env = std::getenv("XLT_WATCH_ARM_PC");
-    const uint64_t watch_arm_pc = watch_arm_pc_env != nullptr && watch_arm_pc_env[0] != '\0'
-                                      ? std::strtoull(watch_arm_pc_env, nullptr, 0)
-                                      : std::numeric_limits<uint64_t>::max();
-    const char *watch_skip_env = std::getenv("XLT_WATCH_ARM_SKIP");
-    const uint64_t watch_skip = watch_skip_env != nullptr ? std::strtoull(watch_skip_env, nullptr, 0)
-                                                          : 0ULL;
+    const uint64_t watch_arm_off = re.watch_arm_off;
+    const uint64_t watch_arm_pc = re.watch_arm_pc;
+    const uint64_t watch_skip = re.watch_skip;
     /* Process-static: a run slice is a short function call, so arming state must survive
      * across slices (otherwise every slice re-arms and SKIP loses its meaning). */
     static bool watch_armed = watch_arm_off == std::numeric_limits<uint64_t>::max() &&
@@ -1418,11 +1514,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                          (unsigned long long)watch_skip);
         }
     };
-    const char *after_off_env = std::getenv("XLT_P2_AFTER_PC_OFF");
-    const uint64_t after_off = after_off_env != nullptr && after_off_env[0] != '\0'
-                                  ? std::strtoull(after_off_env, nullptr, 0)
-                                  : std::numeric_limits<uint64_t>::max();
-    const bool has_after_off = after_off != std::numeric_limits<uint64_t>::max();
+    const uint64_t after_off = re.after_off;
+    const bool has_after_off = re.has_after_off;
 
     auto dump_gprs = [&](const char *tag, uint64_t at, uint64_t prev, CpuRegs *r) {
         std::fprintf(stderr, "xlt: %s at=%016llx prev=%016llx sp=%016llx nzcv=%08x\n", tag,
@@ -1439,20 +1532,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }
     };
 
-    const char *cache_stats_env = std::getenv("XLT_CACHE_STATS");
-    const bool cache_stats_en = cache_stats_env != nullptr && cache_stats_env[0] != '\0' &&
-                                std::strcmp(cache_stats_env, "0") != 0;
-    const char *interval_env = std::getenv("XLT_STATS_INTERVAL");
-    double interval_sec = interval_env != nullptr ? std::strtod(interval_env, nullptr) : 0.0;
-    if (interval_sec < 0.0)
-        interval_sec = 0.0;
-    const uint64_t stats_interval_ns =
-        interval_sec > 0.0 ? static_cast<uint64_t>(interval_sec * 1e9) : 0ULL;
-    const char *stats_file_env = std::getenv("XLT_STATS_FILE");
+    const bool cache_stats_en = re.cache_stats_en;
+    const uint64_t stats_interval_ns = re.stats_interval_ns;
     FILE *stats_fp = stderr;
     bool close_stats_fp = false;
-    if (stats_file_env != nullptr && stats_file_env[0] != '\0') {
-        FILE *f = std::fopen(stats_file_env, "a");
+    if (!re.stats_file.empty()) {
+        FILE *f = std::fopen(re.stats_file.c_str(), "a");
         if (f != nullptr) {
             stats_fp = f;
             close_stats_fp = true;
@@ -1497,67 +1582,33 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }
     };
 
-    const char *debug_miss_env = std::getenv("XLT_JIT_DEBUG_MISS");
-    const uint64_t debug_miss_limit =
-        debug_miss_env != nullptr ? std::strtoull(debug_miss_env, nullptr, 0) : 0ULL;
-    const char *dbg_pc_start_env = std::getenv("XLT_JIT_DEBUG_PC_START");
-    const uint64_t dbg_pc_start =
-        dbg_pc_start_env != nullptr ? std::strtoull(dbg_pc_start_env, nullptr, 0) : 0ULL;
-    const char *dbg_pc_end_env = std::getenv("XLT_JIT_DEBUG_PC_END");
-    const uint64_t dbg_pc_end = dbg_pc_end_env != nullptr
-                                    ? std::strtoull(dbg_pc_end_env, nullptr, 0)
-                                    : ~0ULL;
+    const uint64_t debug_miss_limit = re.debug_miss_limit;
+    const uint64_t dbg_pc_start = re.dbg_pc_start;
+    const uint64_t dbg_pc_end = re.dbg_pc_end;
     uint64_t debug_dispatches = 0;
 
     if (impl_->p2->jit_mmu_enabled()) {
         /* P3.2/P3.3 two-level keyed code cache + 3-table Inline SoftTLB + tiered opt.
          * L1 direct-mapped + L2 hash map keyed by (va, pa, mmu_mode, code_epoch). */
-        const char *stlb_env = std::getenv("XLT_SOFTTLB");
-        const bool soft_tlb_en =
-            stlb_env == nullptr || (stlb_env[0] != '\0' && std::strcmp(stlb_env, "0") != 0);
-        const char *tier_env = std::getenv("XLT_TIER");
-        const bool opt_override = std::getenv("XLT_OPT") != nullptr;
+        const bool soft_tlb_en = re.soft_tlb_en;
+        const bool opt_override = re.opt_override;
         /* Tier promotion is opt-in (XLT_TIER=1): a promoted block is recompiled from
          * scratch, and on real firmware the second compile dominated the run (15 s of a
          * 25 s boot, 755 promotions x ~20 ms) while the measured throughput gain was
          * negative.  Non-tiered blocks are compiled once with the lean hot pipeline. */
-        const bool tiered =
-            !opt_override && tier_env != nullptr && tier_env[0] != '\0' &&
-            std::strcmp(tier_env, "0") != 0;
-        const char *hot_env = std::getenv("XLT_HOT_THRESHOLD");
-        const uint32_t hot_threshold =
-            hot_env != nullptr ? static_cast<uint32_t>(std::strtoul(hot_env, nullptr, 0)) : 256u;
-        const char *jit_thr_env = std::getenv("XLT_JIT_THRESHOLD");
-        uint32_t jit_threshold =
-            jit_thr_env != nullptr ? static_cast<uint32_t>(std::strtoul(jit_thr_env, nullptr, 0))
-                                   : 16u;
-        if (jit_threshold == 0)
-            jit_threshold = 1u;
-        const char *chain_env = std::getenv("XLT_CHAIN_BUDGET");
-        const uint64_t raw_chain_budget =
-            chain_env != nullptr ? std::strtoull(chain_env, nullptr, 0) : 64ULL;
+        const bool tiered = re.tiered;
+        const uint32_t hot_threshold = re.hot_threshold;
+        uint32_t jit_threshold = re.jit_threshold;
+        const uint64_t raw_chain_budget = re.raw_chain_budget;
         /* Per-instruction traces live in the interpreter and need the dispatcher to see
          * every pc inside the window.  Chaining would musttail straight into a traced block
          * (and a warm cached block may not even carry the window split), so disable it. */
-        const char *regs_trace_env = std::getenv("XLT_REGS_TRACE");
-        const char *insn_off_env = std::getenv("XLT_INSN_TRACE_PC_OFF");
-        const char *insn_link_env = std::getenv("XLT_INSN_TRACE_LINK");
-        const char *insn_relvb_env = std::getenv("XLT_INSN_TRACE_RELVBAR");
-        const bool trace_window_armed =
-            (regs_trace_env != nullptr && regs_trace_env[0] != '\0') ||
-            (insn_off_env != nullptr && insn_off_env[0] != '\0') ||
-            (insn_link_env != nullptr && insn_link_env[0] != '\0') ||
-            (insn_relvb_env != nullptr && insn_relvb_env[0] != '\0');
+        const bool trace_window_armed = re.trace_window_armed;
         /* Dump channels (M1.30): the stop-dump / dump-at / dump-va-at hooks run in the
          * dispatcher at block boundaries.  Chaining would musttail straight into the next
          * block and skip that hook (and the dump pc split would be invisible), so disable
          * chaining while any such channel is armed. */
-        bool dump_armed = false;
-        for (const char *knob : {"XLT_STOP_DUMP_PC", "XLT_DUMP_AT_PC", "XLT_DUMP_VA_AT"}) {
-            const char *v = std::getenv(knob);
-            if (v != nullptr && v[0] != '\0')
-                dump_armed = true;
-        }
+        const bool dump_armed = re.dump_armed;
         const bool chain_enabled =
             raw_chain_budget > 0 && !has_stop_pc && !trace_window_armed && !dump_armed &&
             after_pc == std::numeric_limits<uint64_t>::max() && debug_miss_limit == 0 && !trace &&
@@ -1748,15 +1799,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
         };
 
-        const uint64_t orphan_reclaim_limit = []() -> uint64_t {
-            const char *v = std::getenv("XLT_ORPHAN_RECLAIM_LIMIT");
-            if (v != nullptr && v[0] != '\0') {
-                const unsigned long long n = std::strtoull(v, nullptr, 0);
-                if (n >= 1ULL)
-                    return static_cast<uint64_t>(n);
-            }
-            return 65536ULL;
-        }();
+        const uint64_t orphan_reclaim_limit = re.orphan_reclaim_limit;
 
         bool diag_halted = false;
         /* WFE back-off: consecutive yields before a short sleep (env override for tuning). */
@@ -1767,7 +1810,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }();
         unsigned wfe_yields = 0;
         /* XLT_DISP_PROF: default-off per-segment dispatch timing (M1.13 throughput work). */
-        const bool disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
+        const bool disp_prof = re.disp_prof;
         uint64_t prof_pre = 0, prof_call = 0, prof_post = 0, prof_loop_ts = 0;
         JitDirectEdge *patch_edge = nullptr;
         impl_->chain_state->pending_patch_edge = nullptr;

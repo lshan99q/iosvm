@@ -155,7 +155,8 @@ bool xlt_device_window(uint64_t addr, unsigned size)
                     window_contains(addr, size, kDevVirtioBase, kDevVirtioSize) ||
                     window_contains(addr, size, kDevPayloadBase, kDevPayloadSize) ||
                     window_contains(addr, size, kGicrBase, kGicrFrame * kGicrFrames);
-    if (!ok && std::getenv("XLT_DEV_LOG") != nullptr) {
+    static const bool dev_log = std::getenv("XLT_DEV_LOG") != nullptr;
+    if (!ok && dev_log) {
         static unsigned rejected = 0;
         if (++rejected <= 48u || (rejected & 0xfffffu) == 0u)
             std::fprintf(stderr, "xlt: DEV-REJECT addr=%016llx size=%u n=%u\n",
@@ -518,9 +519,8 @@ inline RegsTrace regs_trace_cfg()
 
 /* The window bounds are run through force_ret_va(), so XLT_REGS_TRACE accepts exactly the
  * same forms as XLT_FORCE_RET_PC (kernelcache file offset, low link VA or runtime VA). */
-inline bool in_regs_trace_window(uint64_t pc, uint64_t kernel_anchor)
+inline bool in_regs_trace_window(const RegsTrace &c, uint64_t pc, uint64_t kernel_anchor)
 {
-    const RegsTrace c = regs_trace_cfg();
     if (!c.on)
         return false;
     const uint64_t lo = force_ret_va(c.lo, kernel_anchor);
@@ -580,9 +580,8 @@ inline StoreTrace store_trace_cfg()
     return c;
 }
 
-inline bool in_store_trace_window(uint64_t addr, uint64_t kernel_anchor)
+inline bool in_store_trace_window(const StoreTrace &c, uint64_t addr, uint64_t kernel_anchor)
 {
-    const StoreTrace c = store_trace_cfg();
     if (!c.on)
         return false;
     const uint64_t lo = force_ret_va(c.lo, kernel_anchor);
@@ -712,10 +711,9 @@ inline DumpVaCfg dump_va_cfg()
     return c;
 }
 
-inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0,
-                          const HostOps *host = nullptr)
+inline bool force_ret_take(const ForceRet &fr, CpuRegs *regs, uint64_t pc,
+                          uint64_t kernel_anchor = 0, const HostOps *host = nullptr)
 {
-    const ForceRet fr = force_ret_cfg();
     if (!fr.on)
         return false;
     for (const ForceRet::Entry &en : fr.entries) {
@@ -840,6 +838,33 @@ struct P2Engine::Impl {
      * current-engine slot (g_engine) to this vCPU without a scheduler call. */
     P2Engine *owner = nullptr;
     CpuRegs *regs = nullptr;
+    /* Environment knobs consulted on every interpreted instruction / block dispatch / eret /
+     * guest store.  They are parsed once per engine at construction: the 2026-12 ignition
+     * profile showed getenv+strncmp at ~25% of total boot CPU because these were re-read on
+     * every instruction.  The accelerator and the tests set the environment before
+     * constructing the engine, so per-engine caching preserves their semantics. */
+    bool call_trace_dbg_ = std::getenv("XLT_CALL_TRACE_DBG") != nullptr;
+    bool tramp_trace_ = std::getenv("XLT_TRAMP_TRACE") != nullptr;
+    bool dbg_pc_ = std::getenv("XLT_DBG_PC") != nullptr;
+    bool sev_trace_ = std::getenv("XLT_SEV_TRACE") != nullptr;
+    bool smp_trace_ = std::getenv("XLT_SMP_TRACE") != nullptr;
+    bool gl0_permissive_ = std::getenv("XLT_GL0_PERMISSIVE") != nullptr;
+    bool gl0_entry_log_ = std::getenv("XLT_GL0_ENTRY_LOG") != nullptr;
+    bool eret_log_ = std::getenv("XLT_ERET_LOG") != nullptr;
+    bool elr_trace_ = std::getenv("XLT_ELR_TRACE") != nullptr;
+    bool sctlr_trace_ = std::getenv("XLT_SCTLR_TRACE") != nullptr;
+    bool stop_dump_env_ = [] {
+        const char *e = std::getenv("XLT_STOP_DUMP_PC");
+        return e != nullptr && *e != '\0';
+    }();
+    bool dump_at_pc_env_ = [] {
+        const char *e = std::getenv("XLT_DUMP_AT_PC");
+        return e != nullptr && *e != '\0';
+    }();
+    ForceRet fr_cfg_ = force_ret_cfg();
+    RegsTrace regs_trace_cfg_ = regs_trace_cfg();
+    StoreTrace store_trace_cfg_ = store_trace_cfg();
+    DumpVaCfg dump_va_state_ = dump_va_cfg();
 
     /* M1.27: period-2 panic-loop detection for the per-vCPU LAST-PCS ring. */
     uint64_t last_pcs_hist[2] = {0, 0};
@@ -1074,13 +1099,13 @@ struct P2Engine::Impl {
         p.site = cur_pc;
         p.tgt = target;
         p.ret = cur_pc + 4;
-        if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
+        if (call_trace_dbg_)
             std::fprintf(stderr, "XLTC-ARM pc=0x%llx depth=%u\n", (unsigned long long)cur_pc,
                          pending_call_count_);
     }
     void call_trace_check(uint64_t pc)
     {
-        if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
+        if (call_trace_dbg_)
             std::fprintf(stderr, "XLTC-CHK pc=0x%llx pending=%u\n", (unsigned long long)pc,
                          pending_call_count_);
         /* Pop every pending call whose return point this is (nested returns can coincide).
@@ -1102,8 +1127,9 @@ struct P2Engine::Impl {
     /* M1.29: XLT_STORE_TRACE — one XS line per guest store in the window. */
     void store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value)
     {
-        const StoreTrace c = store_trace_cfg();
-        if (!c.on || store_trace_count_ >= c.limit || !in_store_trace_window(addr, kernel_anchor_))
+        const StoreTrace &c = store_trace_cfg_;
+        if (!c.on || store_trace_count_ >= c.limit ||
+            !in_store_trace_window(c, addr, kernel_anchor_))
             return;
         ++store_trace_count_;
         print_store_trace(pc, addr, size, value);
@@ -2461,7 +2487,8 @@ struct P2Engine::Impl {
     {
         bad_phys_events++;
         const bool first = bad_phys_events <= 8 || (bad_phys_events & 0xffffu) == 0;
-        if (!first && std::getenv("XLT_PHYS_LOG") == nullptr)
+        static const bool phys_log = std::getenv("XLT_PHYS_LOG") != nullptr;
+        if (!first && !phys_log)
             return;
         std::fprintf(stderr,
                      "xlt: BADPHYS cpu=%u %s addr=%016llx size=%u sp=%016llx elr=%016llx "
@@ -2788,7 +2815,7 @@ struct P2Engine::Impl {
         /* Temporary discriminator: with XLT_GL0_PERMISSIVE set, guarded EL0 skips the
          * AP/SPRR permission test (the walk still runs) so a run can tell a permission
          * semantics bug from a register/data divergence. */
-        if (el0 && current_guarded() && std::getenv("XLT_GL0_PERMISSIVE") != nullptr) {
+        if (el0 && current_guarded() && gl0_permissive_) {
             *read_ok = af;
             *write_ok = af;
             *exec_ok = af;
@@ -4422,22 +4449,7 @@ struct P2Engine::Impl {
     /* --- M1.30: XLT_DUMP_VA channel (see dump_va_cfg) --- */
     const DumpVaCfg &dump_va_config() const
     {
-        /* Re-parse when either knob's environment value changes (tests and the accelerator
-         * adjust the environment between runs); the cached form keeps the dispatch-time
-         * check cheap in the steady state. */
-        static thread_local std::string cached_env;
-        static thread_local std::string cached_at;
-        static thread_local DumpVaCfg cached;
-        const char *e = std::getenv("XLT_DUMP_VA");
-        const char *at = std::getenv("XLT_DUMP_VA_AT");
-        const std::string se = (e != nullptr) ? std::string(e) : std::string();
-        const std::string sa = (at != nullptr) ? std::string(at) : std::string();
-        if (cached_env != se || cached_at != sa) {
-            cached = dump_va_cfg();
-            cached_env = se;
-            cached_at = sa;
-        }
-        return cached;
+        return dump_va_state_;
     }
 
     /* One line per armed channel every time the anchor becomes known: the resolved runtime
@@ -4447,7 +4459,7 @@ struct P2Engine::Impl {
     {
         if (!dump_channel_active())
             return;
-        const ForceRet fr = force_ret_cfg();
+        const ForceRet &fr = fr_cfg_;
         for (const ForceRet::Entry &en : fr.entries) {
             if (!en.stop_dump || en.pc == 0)
                 continue;
@@ -4469,16 +4481,8 @@ struct P2Engine::Impl {
 
     bool dump_channel_active()
     {
-        if (const char *e = std::getenv("XLT_STOP_DUMP_PC")) {
-            if (e != nullptr && *e != '\0')
-                return true;
-        }
-        if (const char *e = std::getenv("XLT_DUMP_AT_PC")) {
-            if (e != nullptr && *e != '\0')
-                return true;
-        }
-        const DumpVaCfg &c = dump_va_config();
-        return c.on && c.at_pc != 0;
+        return stop_dump_env_ || dump_at_pc_env_ ||
+               (dump_va_state_.on && dump_va_state_.at_pc != 0);
     }
 
     void dump_guest_range(const DumpVaRange &r, uint64_t va)
@@ -4550,7 +4554,7 @@ struct P2Engine::Impl {
 
     bool dump_va_at_matches(uint64_t pc)
     {
-        const DumpVaCfg &c = dump_va_config();
+        const DumpVaCfg &c = dump_va_state_;
         if (!c.on || c.at_pc == 0 || kernel_anchor_ == 0)
             return false;
         return force_ret_va(c.at_pc, kernel_anchor_) == pc;
@@ -4582,7 +4586,7 @@ struct P2Engine::Impl {
         }
         /* A stop-dump pc must also become a block boundary, otherwise the JIT main loop's
          * per-block force-ret check never sees a pc in the middle of a block. */
-        const ForceRet fr = force_ret_cfg();
+        const ForceRet &fr = fr_cfg_;
         for (const ForceRet::Entry &en : fr.entries) {
             if (en.stop_dump) {
                 return force_ret_va(en.pc, kernel_anchor_);
@@ -4594,7 +4598,7 @@ struct P2Engine::Impl {
     /* XLT_REGS_TRACE window bounds as runtime VAs (~0 when unset/anchor unknown). */
     uint64_t regs_split_va(bool hi) const
     {
-        const RegsTrace c = regs_trace_cfg();
+        const RegsTrace &c = regs_trace_cfg_;
         if (!c.on || kernel_anchor_ == 0) {
             return ~0ULL;
         }
@@ -4813,7 +4817,7 @@ struct P2Engine::Impl {
 
     bool in_regs_trace(uint64_t pc) const
     {
-        return in_regs_trace_window(pc, kernel_anchor_);
+        return in_regs_trace_window(regs_trace_cfg_, pc, kernel_anchor_);
     }
 
     bool in_insn_trace_window(uint64_t pc) const
@@ -4911,7 +4915,7 @@ struct P2Engine::Impl {
     void note_dispatch(uint64_t pc, uint64_t next)
     {
         if (next != 0 && (next >= 0xfffffe0000000000ULL || pc == 0xaca000e4ULL) &&
-            std::getenv("XLT_TRAMP_TRACE") != nullptr) {
+            tramp_trace_) {
             std::fprintf(stderr, "xlt: TRAMP pc=%llx next=%llx x29=%llx x30=%llx sp=%llx win:",
                          (unsigned long long)pc, (unsigned long long)next,
                          (unsigned long long)regs->x[29], (unsigned long long)regs->x[30],
@@ -6046,7 +6050,7 @@ struct P2Engine::Impl {
             static_cast<uint32_t>(from_guarded ? gxf_regs[kVregSpsrGl11] : spsr);
         const unsigned cur_el = current_el();
         const unsigned target_el = (saved >> 2) & 3u;
-        if (std::getenv("XLT_ERET_LOG") != nullptr || exc_trace()) {
+        if (eret_log_ || exc_trace()) {
             static unsigned long long eret_no = 0;
             std::fprintf(stderr,
                          "xlt: ERET #%llu elr=%016llx spsr=%08x cur_el=%u target_el=%u "
@@ -6097,7 +6101,7 @@ struct P2Engine::Impl {
          * gxf_status_el[0] (helper-a64.c:743-749). */
         if (target_el == 0)
             guarded_el0 = from_guarded;
-        if (target_el == 0 && from_guarded && std::getenv("XLT_GL0_ENTRY_LOG") != nullptr) {
+        if (target_el == 0 && from_guarded && gl0_entry_log_) {
             std::fprintf(stderr,
                          "xlt: GL0ENTRY elr=%016llx spsr=%08x x0=%016llx x1=%016llx "
                          "x2=%016llx x3=%016llx elr_gl1=%016llx sp_gl1=%016llx "
@@ -6172,7 +6176,7 @@ struct P2Engine::Impl {
 
     void note_block_pc(uint64_t pc)
     {
-        (void)force_ret_take(regs, pc, kernel_anchor_, host);
+        (void)force_ret_take(fr_cfg_, regs, pc, kernel_anchor_, host);
         block_pc_hint = pc;
         /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
          * execution here, and faults/traces in that block should name its start. */
@@ -6564,7 +6568,7 @@ struct P2Engine::Impl {
             case 4u: gxf_regs[9 /* kVregAspsrGl11 */] = value; return true;
             case 5u: esr = value; return true;
             case 6u:
-                if (std::getenv("XLT_ELR_TRACE") != nullptr) {
+                if (elr_trace_) {
                     uint64_t wpa = 0;
                     const uint32_t word = fetch_word(regs->pc, &wpa);
                     std::fprintf(stderr,
@@ -6635,7 +6639,7 @@ struct P2Engine::Impl {
             par_el1 = value;
             return true;
         case 0xc080:
-            if (((sctlr ^ value) & 1u) != 0 && std::getenv("XLT_SCTLR_TRACE") != nullptr) {
+            if (((sctlr ^ value) & 1u) != 0 && sctlr_trace_) {
                 uint64_t wpa = 0;
                 const uint32_t word = fetch_word(regs->pc, &wpa);
                 std::fprintf(stderr,
@@ -6724,7 +6728,7 @@ struct P2Engine::Impl {
             far = value;
             return true;
         case 0xc201:
-            if (std::getenv("XLT_ELR_TRACE") != nullptr) {
+            if (elr_trace_) {
                 uint64_t wpa = 0;
                 const uint32_t word = fetch_word(regs->pc, &wpa);
                 std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx insn=%08x pa=%llx\n",
@@ -6985,7 +6989,7 @@ struct P2Engine::Impl {
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             call_trace_check(cur_pc);
-            if (force_ret_take(regs, cur_pc, kernel_anchor_, host))
+            if (force_ret_take(fr_cfg_, regs, cur_pc, kernel_anchor_, host))
                 continue;
             if (p2_br_trace && cur_pc < 0x10000ULL) {
                 std::fprintf(stderr,
@@ -7846,7 +7850,7 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         cur_pc = regs->pc;
         call_trace_check(cur_pc);
-        if (force_ret_take(regs, cur_pc, kernel_anchor_, host))
+        if (force_ret_take(fr_cfg_, regs, cur_pc, kernel_anchor_, host))
             return 0;
         if ((pstate & (1u << 20)) != 0) {
             deliver_illegal_state(cur_pc);
@@ -8123,7 +8127,7 @@ struct P2Engine::Impl {
     {
         g_dump_impl_void = this;
         g_dump_cb = stop_dump_thunk;
-        if (force_ret_take(regs, regs->pc, kernel_anchor_, host)) {
+        if (force_ret_take(fr_cfg_, regs, regs->pc, kernel_anchor_, host)) {
             if (executed != nullptr)
                 *executed = 1;
             return 0;
@@ -8430,7 +8434,7 @@ void P2Engine::make_current()
     /* Trace one line per vCPU switch: enough to prove every vCPU runs its own slice without
      * perturbing the schedule. */
     thread_local unsigned trace_cpu = ~0u;
-    if (std::getenv("XLT_SMP_TRACE") != nullptr && impl_->cpu_index != trace_cpu) {
+    if (impl_->smp_trace_ && impl_->cpu_index != trace_cpu) {
         trace_cpu = impl_->cpu_index;
         std::fprintf(stderr, "XLTSMP cpu=%u tlb_epoch=%llx excl=%d event=%d\n", impl_->cpu_index,
                      static_cast<unsigned long long>(impl_->tlb_epoch_local),
@@ -8501,7 +8505,8 @@ void P2Engine::broadcast_event()
     /* SEV is local-only for an isolated engine: the registry snapshot is empty in that mode, so
      * the flag below never leaves this vCPU.  Trace it when asked so bring-up can prove the
      * guest never relies on a cross-CPU SEV (XLT_SEV_TRACE=1). */
-    if (std::getenv("XLT_SEV_TRACE") != nullptr) {
+    static const bool sev_trace = std::getenv("XLT_SEV_TRACE") != nullptr;
+    if (sev_trace) {
         std::lock_guard<std::mutex> lock(g_engines_mutex);
         std::fprintf(stderr, "xlt: SEV isolated=%d peers=%zu\n", g_isolated_engines ? 1 : 0,
                      g_engines.size());
@@ -9453,7 +9458,7 @@ void P2Engine::note_block_pc(uint64_t pc)
     {
         static int dbg_pc_n = 0;
         static int dbg_high_n = 0;
-        if (std::getenv("XLT_DBG_PC") != nullptr) {
+        if (impl_->dbg_pc_) {
             if (dbg_pc_n < 5) {
                 std::fprintf(stderr, "xlt: DISP pc=%llx\n", (unsigned long long)pc);
                 ++dbg_pc_n;
@@ -9593,8 +9598,8 @@ int P2Engine::step_one(std::string *error)
 
 int P2Engine::step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
 {
-    if (impl_->regs != nullptr && force_ret_take(impl_->regs, impl_->regs->pc,
-                                                 impl_->kernel_anchor_)) {
+    if (impl_->regs != nullptr &&
+        force_ret_take(impl_->fr_cfg_, impl_->regs, impl_->regs->pc, impl_->kernel_anchor_)) {
         if (executed != nullptr)
             *executed = 1;
         return 0;
@@ -12217,7 +12222,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kHvc:
     case Opcode::kSmc: {
         const uint32_t hv_imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0);
-        if (std::getenv("XLT_HVC_LOG") != nullptr) {
+        static const bool hvc_log = std::getenv("XLT_HVC_LOG") != nullptr;
+        if (hvc_log) {
             static unsigned long long hvc_no = 0;
             std::fprintf(stderr,
                          "xlt: HVC #%llu %s imm=0x%04x pc=%016llx el=%u pstate=%08x "
@@ -12350,7 +12356,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     case Opcode::kSvc: {
         const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;
-        if (std::getenv("XLT_SVC_TRACE") != nullptr && current_el() == 0) {
+        static const bool svc_trace_enabled = std::getenv("XLT_SVC_TRACE") != nullptr;
+        if (svc_trace_enabled && current_el() == 0) {
             const uint64_t scno = regs->x[16];
             if (scno == 294u || scno == 536u) {
                 svc_trace = true;
