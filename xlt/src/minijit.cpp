@@ -2,6 +2,7 @@
 /* minijit.cpp — stack-slot x86-64 emitter for the integer subset of lift.cpp IR. */
 #include "minijit.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -29,7 +30,7 @@ namespace
 {
 using namespace llvm;
 
-enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, RBP = 5 };
+enum Reg : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15, RBP = 5 };
 
 void *alloc_exec(size_t n, size_t align);
 
@@ -220,6 +221,25 @@ class MiniCompiler
         b8(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 5));
         b32(static_cast<uint32_t>(disp));
     }
+    /* Narrow stores/loads against the frame (alloca contents kept in cache registers). */
+    void store_slot_bytes(int32_t disp, int reg, int bytes)
+    {
+        if (bytes == 8) { store_slot_reg(disp, reg); return; }
+        const uint8_t modrm = static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 5);
+        if (bytes == 4) { b8(rex(false, reg, RBP)); b8(0x89); b8(modrm); }
+        else if (bytes == 2) { b8(0x66); b8(rex(false, reg, RBP)); b8(0x89); b8(modrm); }
+        else { b8(rex(false, reg, RBP)); b8(0x88); b8(modrm); }
+        b32(static_cast<uint32_t>(disp));
+    }
+    void load_slot_bytes(int reg, int32_t disp, int bytes)
+    {
+        if (bytes == 8) { load_slot_reg(reg, disp); return; }
+        const uint8_t modrm = static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 5);
+        if (bytes == 4) { b8(rex(false, reg, RBP)); b8(0x8B); b8(modrm); }
+        else if (bytes == 2) { b8(rex(false, reg, RBP)); b8(0x0F); b8(0xB7); b8(modrm); }
+        else { b8(rex(false, reg, RBP)); b8(0x0F); b8(0xB6); b8(modrm); }
+        b32(static_cast<uint32_t>(disp));
+    }
     void lea_rax_rbp(int32_t disp) { b8(0x48); b8(0x8D); b8(0x85); b32(static_cast<uint32_t>(disp)); }
     void alu_rcx(uint8_t op32, uint8_t op8, int bytes)
     {
@@ -310,6 +330,20 @@ class MiniCompiler
     void mfence() { b8(0x0F); b8(0xAE); b8(0xF0); }
     void ud2() { b8(0x0F); b8(0x0B); }
     void leave_ret() { b8(0xC9); b8(0xC3); }
+    void push_reg(int reg) { if (reg >= 8) b8(0x41); b8(static_cast<uint8_t>(0x50 | (reg & 7))); }
+    void pop_reg(int reg) { if (reg >= 8) b8(0x41); b8(static_cast<uint8_t>(0x58 | (reg & 7))); }
+    void lea_rsp_rbp(int32_t disp) { b8(0x48); b8(0x8D); b8(0xA5); b32(static_cast<uint32_t>(disp)); }
+    /* Saved callee-saved registers sit below the slot frame: 8 bytes of padding
+       (to keep rsp 16-byte aligned at calls) + rbx, r12, r13, r14, r15. */
+    static constexpr int64_t kSaveBytes = 48;
+    void restore_saved()
+    {
+        lea_rsp_rbp(-static_cast<int32_t>(frame + kSaveBytes));
+        pop_reg(R15); pop_reg(R14); pop_reg(R13); pop_reg(R12); pop_reg(RBX);
+        add_rsp_imm32(static_cast<uint32_t>(frame + 8));
+        pop_reg(RBP);
+    }
+    void epilogue() { restore_saved(); b8(0xC3); }
     void and_eax1() { b8(0x25); b32(1); }
     void movzx_eax_al() { b8(0x0F); b8(0xB6); b8(0xC0); }
     void movzx_eax_ax() { b8(0x0F); b8(0xB7); b8(0xC0); }
@@ -404,15 +438,16 @@ class MiniCompiler
     }
 
     /* ---- layout ---- */
-    std::unordered_map<const Value *, int> slotIdx;
-    std::unordered_map<const GlobalValue *, uint64_t> globalAddrs;
-    std::unordered_map<const AllocaInst *, int32_t> allocaDisp;
+    DenseMap<const Value *, int> slotIdx;
+    DenseMap<const GlobalValue *, uint64_t> globalAddrs;
+    struct AllocaInfo { int32_t disp; int32_t bytes; bool cacheable; };
+    DenseMap<const AllocaInst *, AllocaInfo> allocaInfo;
     int nextSlot = 0;
     int maxPhi = 0;
     int maxArgs = 6;
     int64_t frame = 0;
     std::vector<BasicBlock *> blocks;
-    std::unordered_map<const BasicBlock *, int> bbId;
+    DenseMap<const BasicBlock *, int> bbId;
     std::vector<size_t> bbStart;
     struct Fix { size_t pos; int bb; };
     std::vector<Fix> fixups;
@@ -483,13 +518,40 @@ class MiniCompiler
                 if (al < 1) al = 1;
                 cur = (cur + static_cast<int64_t>(al) - 1) & ~static_cast<int64_t>(al - 1);
                 const int64_t sizeA = (size + static_cast<int64_t>(al) - 1) & ~static_cast<int64_t>(al - 1);
-                allocaDisp[AI] = -static_cast<int32_t>(baseAlloc + cur + sizeA);
+                allocaInfo[AI] = AllocaInfo{-static_cast<int32_t>(baseAlloc + cur + sizeA), 0, false};
                 cur += sizeA;
             }
         }
         frame = (baseAlloc + cur + 15) & ~static_cast<int64_t>(15);
         if (frame <= 0) frame = 16;
         if (frame > 0x7fff0000LL) { fail("frame too large"); return false; }
+        /* Allocas whose uses are all direct non-atomic loads/stores of the full
+         * allocated width can keep their contents in the register cache instead of
+         * touching the frame on every access (lifted IR keeps guest registers in
+         * allocas, so this removes most frame traffic). */
+        for (BasicBlock &BB : *F) {
+            for (Instruction &I : BB) {
+                auto *AI = dyn_cast<AllocaInst>(&I);
+                if (AI == nullptr) continue;
+                AllocaInfo &info = allocaInfo[AI];
+                const uint64_t nb = DL.getTypeAllocSize(AI->getAllocatedType()).getFixedValue();
+                if (nb != 1 && nb != 2 && nb != 4 && nb != 8) continue;
+                bool ok = true;
+                for (User *U : AI->users()) {
+                    if (auto *LI = dyn_cast<LoadInst>(U)) {
+                        if (LI->getPointerOperand() != AI || LI->isAtomic() || LI->isVolatile() ||
+                            tyBits(LI->getType()) != static_cast<int>(nb) * 8 ||
+                            tyBytes(LI->getType()) != static_cast<int>(nb)) { ok = false; break; }
+                    } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+                        if (SI->getPointerOperand() != AI || SI->isAtomic() || SI->isVolatile() ||
+                            tyBits(SI->getValueOperand()->getType()) != static_cast<int>(nb) * 8 ||
+                            tyBytes(SI->getValueOperand()->getType()) != static_cast<int>(nb)) { ok = false; break; }
+                    } else { ok = false; break; }
+                }
+                info.bytes = static_cast<int32_t>(nb);
+                info.cacheable = ok;
+            }
+        }
         return true;
     }
 
@@ -740,9 +802,19 @@ class MiniCompiler
     void storeScratch(int k) { store_slot_reg(scratchDisp(k), RAX); }
 
     /* ---- per-block register cache ---- */
-    struct CacheEnt { const Value *v = nullptr; int reg = 0; bool dirty = false; };
-    CacheEnt cache[5];
+    struct CacheEnt {
+        const Value *v = nullptr;
+        int reg = 0;
+        bool dirty = false;
+        bool isAlloca = false;
+        int32_t disp = 0;
+        int32_t bytes = 8;
+        int64_t lastUsed = 0;
+    };
+    static constexpr int kCacheN = 10;
+    CacheEnt cache[kCacheN];
     int cacheNext = 0;
+    int64_t useClock = 0;
     static int cacheRegAt(int i)
     {
         switch (i) {
@@ -750,7 +822,12 @@ class MiniCompiler
             case 1: return R9;
             case 2: return R10;
             case 3: return RSI;
-            default: return RDI;
+            case 4: return RDI;
+            case 5: return RBX;
+            case 6: return R12;
+            case 7: return R13;
+            case 8: return R14;
+            default: return R15;
         }
     }
     bool cacheable(const Value *v) const
@@ -758,36 +835,82 @@ class MiniCompiler
         auto *I = dyn_cast<Instruction>(v);
         return I != nullptr && !isa<PHINode>(I) && slotIdx.find(v) != slotIdx.end();
     }
-    int cachedReg(const Value *v) const
+    int cachedReg(const Value *v)
     {
-        for (int i = 0; i < 5; i++)
-            if (cache[i].v == v) return cache[i].reg;
+        for (int i = 0; i < kCacheN; i++) {
+            if (!cache[i].isAlloca && cache[i].v == v) {
+                cache[i].lastUsed = ++useClock;
+                return cache[i].reg;
+            }
+        }
         return -1;
+    }
+    int cachedRegAlloca(const Value *v)
+    {
+        for (int i = 0; i < kCacheN; i++) {
+            if (cache[i].isAlloca && cache[i].v == v) {
+                cache[i].lastUsed = ++useClock;
+                return cache[i].reg;
+            }
+        }
+        return -1;
+    }
+    void evictCacheSlot(int i)
+    {
+        if (cache[i].v != nullptr && cache[i].dirty) {
+            if (cache[i].isAlloca) store_slot_bytes(cache[i].disp, cache[i].reg, cache[i].bytes);
+            else store_slot_reg(cache[i].disp, cache[i].reg);
+        }
+        cache[i] = CacheEnt{};
     }
     void flushCache()
     {
-        for (int i = 0; i < 5; i++) {
-            if (cache[i].v != nullptr && cache[i].dirty)
-                store_slot_reg(slotDisp(cache[i].v), cache[i].reg);
+        for (int i = 0; i < kCacheN; i++)
+            evictCacheSlot(i);
+        cacheNext = 0;
+    }
+    void clearCache()
+    {
+        for (int i = 0; i < kCacheN; i++)
             cache[i].v = nullptr;
-            cache[i].dirty = false;
+        cacheNext = 0;
+    }
+    int allocCacheSlot()
+    {
+        int slot = -1;
+        for (int i = 0; i < kCacheN; i++)
+            if (cache[i].v == nullptr) { slot = i; break; }
+        if (slot < 0) {
+            slot = 0;
+            for (int i = 1; i < kCacheN; i++)
+                if (cache[i].lastUsed < cache[slot].lastUsed) slot = i;
+            evictCacheSlot(slot);
         }
+        return slot;
+    }
+    void installCache(const Value *v, bool isAlloca, int32_t disp, int32_t bytes, bool dirty)
+    {
+        const int slot = allocCacheSlot();
+        cache[slot].reg = cacheRegAt(slot);
+        cache[slot].v = v;
+        cache[slot].dirty = dirty;
+        cache[slot].isAlloca = isAlloca;
+        cache[slot].disp = disp;
+        cache[slot].bytes = bytes;
+        cache[slot].lastUsed = ++useClock;
+        if (cache[slot].reg != RAX) mov_rr64(cache[slot].reg, RAX);
     }
     void defineCached(const Value *v)
     {
         if (!cacheable(v)) { store_slot_reg(slotDisp(v), RAX); return; }
-        int slot = -1;
-        for (int i = 0; i < 5; i++)
-            if (cache[i].v == nullptr) { slot = i; break; }
-        if (slot < 0) {
-            slot = cacheNext;
-            cacheNext = (cacheNext + 1) % 5;
-            if (cache[slot].dirty) store_slot_reg(slotDisp(cache[slot].v), cache[slot].reg);
+        const int cr = cachedReg(v);
+        if (cr >= 0) {
+            if (cr != RAX) mov_rr64(cr, RAX);
+            for (int i = 0; i < kCacheN; i++)
+                if (!cache[i].isAlloca && cache[i].v == v) { cache[i].dirty = true; break; }
+            return;
         }
-        cache[slot].v = v;
-        cache[slot].reg = cacheRegAt(slot);
-        cache[slot].dirty = true;
-        if (cache[slot].reg != RAX) mov_rr64(cache[slot].reg, RAX);
+        installCache(v, false, slotDisp(v), 8, true);
     }
 
     void emitEdgeCopies(BasicBlock *from, BasicBlock *to)
@@ -1117,8 +1240,7 @@ class MiniCompiler
             loadCallArgs(C);
             if (failed) return;
             loadTmp(1, R11);
-            b8(0x48); b8(0x89); b8(0xEC); /* mov rsp, rbp */
-            b8(0x5D); /* pop rbp */
+            restore_saved();
             jmp_r11();
             return;
         }
@@ -1157,6 +1279,26 @@ class MiniCompiler
     {
         Type *T = L.getType();
         const int bytes = tyBytes(T);
+        if (!L.isAtomic() && !L.isVolatile()) {
+            if (auto *AI = dyn_cast<AllocaInst>(L.getPointerOperand())) {
+                auto ai = allocaInfo.find(AI);
+                if (ai != allocaInfo.end() && ai->second.cacheable &&
+                    tyBits(T) == ai->second.bytes * 8) {
+                    const int cr = cachedRegAlloca(AI);
+                    if (cr >= 0) {
+                        mov_rr64(RAX, cr);
+                        canonicalize(T);
+                        storeSlot(&L);
+                        return;
+                    }
+                    load_slot_bytes(RAX, ai->second.disp, bytes);
+                    canonicalize(T);
+                    installCache(AI, true, ai->second.disp, ai->second.bytes, false);
+                    storeSlot(&L);
+                    return;
+                }
+            }
+        }
         if (!emitValue(L.getPointerOperand())) return;
         load_ptr(bytes, false);
         canonicalize(T);
@@ -1172,6 +1314,25 @@ class MiniCompiler
         const int bytes = tyBytes(T);
         const Value *V = S.getValueOperand();
         const Value *P = S.getPointerOperand();
+        if (!S.isAtomic() && !S.isVolatile()) {
+            if (auto *AI = dyn_cast<AllocaInst>(P)) {
+                auto ai = allocaInfo.find(AI);
+                if (ai != allocaInfo.end() && ai->second.cacheable &&
+                    vbits == ai->second.bytes * 8) {
+                    if (!emitValue(V)) return;
+                    canonicalize(T);
+                    const int cr = cachedRegAlloca(AI);
+                    if (cr >= 0) {
+                        mov_rr64(cr, RAX);
+                        for (int i = 0; i < kCacheN; i++)
+                            if (cache[i].isAlloca && cache[i].v == AI) { cache[i].dirty = true; break; }
+                    } else {
+                        installCache(AI, true, ai->second.disp, ai->second.bytes, true);
+                    }
+                    return;
+                }
+            }
+        }
         const bool ps = simpleValue(P, 64, false);
         const bool vs = simpleValue(V, vbits, false);
         if (ps) {
@@ -1445,8 +1606,8 @@ class MiniCompiler
             if (!emitValue(rv)) return;
             canonicalize(rv->getType());
         }
-        for (int i = 0; i < 5; i++) { cache[i].v = nullptr; cache[i].dirty = false; }
-        leave_ret();
+        clearCache();
+        epilogue();
     }
 
     void emitInst(Instruction &I)
@@ -1547,9 +1708,9 @@ class MiniCompiler
                 emitSelect(cast<SelectInst>(I));
                 return;
             case Instruction::Alloca: {
-                auto it = allocaDisp.find(cast<AllocaInst>(&I));
-                if (it == allocaDisp.end()) { fail("alloca missing"); return; }
-                lea_rax_rbp(it->second);
+                auto it = allocaInfo.find(cast<AllocaInst>(&I));
+                if (it == allocaInfo.end()) { fail("alloca missing"); return; }
+                lea_rax_rbp(it->second.disp);
                 storeSlot(&I);
                 return;
             }
@@ -1581,7 +1742,12 @@ class MiniCompiler
         /* prologue */
         b8(0x55); /* push rbp */
         b8(0x48); b8(0x89); b8(0xE5); /* mov rbp, rsp */
-        b8(0x48); b8(0x81); b8(0xEC); b32(static_cast<uint32_t>(frame)); /* sub rsp, frame */
+        b8(0x48); b8(0x81); b8(0xEC); b32(static_cast<uint32_t>(frame + 8)); /* sub rsp, frame+8 */
+        push_reg(RBX);
+        push_reg(R12);
+        push_reg(R13);
+        push_reg(R14);
+        push_reg(R15);
         static const int argReg[6] = {RDI, RSI, RDX, RCX, R8, R9};
         unsigned ai = 0;
         for (Argument &A : F->args()) {
@@ -1595,7 +1761,7 @@ class MiniCompiler
                 if (failed) return false;
             }
         }
-        leave_ret(); /* fallthrough guard */
+        epilogue(); /* fallthrough guard */
         for (const Fix &fx : fixups)
             patch32(fx.pos, bbStart[fx.bb]);
         return !failed;
