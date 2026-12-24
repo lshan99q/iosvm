@@ -1051,25 +1051,31 @@ void test_code_cache_microbench()
     setenv("XLT_CHAIN_BUDGET", "0", 1);
 
     GuestFixture f;
-    /* Place two helpers whose VAs intentionally collide in the 16K-slot L1 index
+    /* Place three helpers whose VAs intentionally collide in the 16K-set, 2-way L1 index
      * (((va >> 2) ^ (va >> 16)) & 0x3fff):
      *   fn1 = 0x40080000 -> ((0x10020000) ^ (0x4008)) & 0x3fff = 0x0008
-     *   fn2 = 0x40090004 -> ((0x10024001) ^ (0x4009)) & 0x3fff = 0x0008 (exact L1 collision!)
+     *   fn2 = 0x40090004 -> ((0x10024001) ^ (0x4009)) & 0x3fff = 0x0008
+     *   fn3 = 0x400a0008 -> ((0x10028002) ^ (0x400a)) & 0x3fff = 0x0008
+     * Three blocks in a two-way set overflow to L2 every round.
      * Verify L2 catches every collision with 0 recompiles and >99% total hit rate! */
     const uint64_t fn1 = GuestFixture::kBase + 0x80000ULL;
     const uint64_t fn2 = GuestFixture::kBase + 0x90004ULL;
+    const uint64_t fn3 = GuestFixture::kBase + 0xa0008ULL;
     f.write_code(fn1, {enc_add_imm(0, 0, 3), kInsnRet});
     f.write_code(fn2, {enc_add_imm(0, 0, 5), kInsnRet});
+    f.write_code(fn3, {enc_add_imm(0, 0, 7), kInsnRet});
 
     std::vector<uint32_t> c;
     f.emit_enable_mmu(c);
     emit_mov64(c, 10, fn1);
     emit_mov64(c, 11, fn2);
+    emit_mov64(c, 13, fn3);
     c.push_back(enc_movz(0, 0, 0));
     c.push_back(enc_movz(12, 2000, 0));               /* 2000 iterations * 4 lookups = 8000 lookups */
     const size_t loop_idx = c.size();
     c.push_back(enc_blr(10));
     c.push_back(enc_blr(11));
+    c.push_back(enc_blr(13));
     c.push_back(enc_sub_imm_s(12, 12, 1));
     c.push_back(enc_cbnz64(12, static_cast<int32_t>(loop_idx) - static_cast<int32_t>(c.size())));
     c.push_back(kInsnHltSemi);
@@ -1081,7 +1087,7 @@ void test_code_cache_microbench()
     std::string err;
     const int rc = f.run(&regs, &stats, &err, &cs, 2000000);
     CHECK(rc == 0);
-    CHECK(regs.exit_code == 16000ULL);                /* 2000 * (3 + 5) */
+    CHECK(regs.exit_code == 30000ULL);                /* 2000 * (3 + 5 + 7) */
     CHECK(cs.recompiles == 0);                        /* L2 eliminates all L1 conflict recompiles */
     CHECK(cs.l2_hits >= 3900);                        /* confirms L1 collision actually hit L2 */
     const uint64_t hits = cs.l1_hits + cs.l2_hits;

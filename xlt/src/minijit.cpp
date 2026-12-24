@@ -1364,7 +1364,7 @@ class MiniCompiler
     }
     /* Reserve a cache register for a result that will be written directly into
        it (avoids the RAX staging move).  Never evicts avoidReg. */
-    int beginCacheResult(const Value *v, int avoidReg = -1)
+    int beginCacheResultAvoid(const Value *v, int avoid1, int avoid2)
     {
         if (!cacheable(v)) return -1;
         if (cacheSlotIndex(v) >= 0) return -1;
@@ -1374,7 +1374,8 @@ class MiniCompiler
         if (slot < 0) {
             slot = -1;
             for (int i = 0; i < kCacheN; i++) {
-                if (cacheRegAt(i) == avoidReg) continue;
+                const int r = cacheRegAt(i);
+                if (r == avoid1 || r == avoid2) continue;
                 if (slot < 0 || cache[i].lastUsed < cache[slot].lastUsed) slot = i;
             }
             if (slot < 0) return -1;
@@ -1389,6 +1390,10 @@ class MiniCompiler
         e.bytes = 8;
         e.lastUsed = ++useClock;
         return slot;
+    }
+    int beginCacheResult(const Value *v, int avoidReg = -1)
+    {
+        return beginCacheResultAvoid(v, avoidReg, -1);
     }
     void installCacheFromReg(const Value *v, bool isAlloca, int32_t disp, int32_t bytes,
                              bool dirty, int srcReg)
@@ -2266,6 +2271,43 @@ class MiniCompiler
                         break;
                     }
                 }
+                /* Copy L into the result register and compute there: avoids the
+                   RAX staging moves when L is still live or R is not cached. */
+                {
+                    const int lslot2 = cacheSlotIndex(L);
+                    if (lslot2 >= 0) {
+                        const int lreg = cache[lslot2].reg;
+                        const int rslot2 = cacheSlotIndex(R);
+                        const int rreg = rslot2 >= 0 ? cache[rslot2].reg : -1;
+                        uint64_t c = 0;
+                        const bool rconst = isa<Constant>(R) && constToInt(R, &c);
+                        int rdisp = -1;
+                        if (!rconst && rreg < 0 && !isa<Constant>(R)) {
+                            auto rit = slotIdx.find(R);
+                            if (rit != slotIdx.end() && foldedAlloca(R) == nullptr)
+                                rdisp = slotDispFor(rit->second);
+                        }
+                        if (rconst || rreg >= 0 || rdisp >= 0) {
+                            const int ds = beginCacheResultAvoid(&I, lreg, rreg);
+                            if (ds >= 0) {
+                                const int dr = cache[ds].reg;
+                                mov_rr64(dr, lreg);
+                                if (rconst) {
+                                    if (!alu_imm(digit, bytes, c, dr)) {
+                                        mov_imm(RCX, c);
+                                        alu_rr(op32, op8, dr, RCX, bytes);
+                                    }
+                                } else if (rreg >= 0) {
+                                    alu_rr(op32, op8, dr, rreg, bytes);
+                                } else {
+                                    alu_rm(digit, dr, rdisp, bytes);
+                                }
+                                canonicalize_reg(dr, bits);
+                                return;
+                            }
+                        }
+                    }
+                }
                 uint64_t imm = 0;
                 if (R->getType()->isIntegerTy() && isa<Constant>(R) && constToInt(R, &imm)) {
                     if (!emitValue(L)) return;
@@ -2435,6 +2477,15 @@ class MiniCompiler
                         if (!emitSigned(I.getOperand(0), bits)) return;
                     } else if (!emitValue(I.getOperand(0))) return;
                     alu_imm(7, 8, cv); /* cmp rax, imm32 */
+                    {
+                        const int ds = beginCacheResult(&I);
+                        if (ds >= 0) {
+                            const int dr = cache[ds].reg;
+                            setcc_reg(dr, cc);
+                            canonicalize_reg(dr, 1);
+                            return;
+                        }
+                    }
                     setcc_al(cc);
                     movzx_eax_al();
                     storeSlot(&I);
@@ -2444,6 +2495,15 @@ class MiniCompiler
         }
         if (!emitPair(I.getOperand(0), I.getOperand(1), bits, sign)) return;
         b8(0x48); b8(0x39); b8(0xC8); /* cmp rax, rcx */
+        {
+            const int ds = beginCacheResult(&I);
+            if (ds >= 0) {
+                const int dr = cache[ds].reg;
+                setcc_reg(dr, cc);
+                canonicalize_reg(dr, 1);
+                return;
+            }
+        }
         setcc_al(cc);
         movzx_eax_al();
         storeSlot(&I);

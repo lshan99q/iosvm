@@ -709,9 +709,16 @@ struct L1Slot {
     uint32_t exec_count = 0;
     uint8_t tier = 0;
 };
+/* Two-way set-associative first-level block cache: a direct-mapped table with ~1.4k live
+ * blocks collides hot pairs (two blocks alternating into the same slot), which showed up as
+ * ~18% of dispatches falling through to the unordered_map l2 lookup. */
+struct L1Set {
+    L1Slot way[2];
+    uint8_t next = 0;
+};
 
 struct MmuCache {
-    std::vector<L1Slot> l1;
+    std::vector<L1Set> l1;
     std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
     std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_va_page;
     std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_pa_page;
@@ -1791,8 +1798,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.l2_by_pa_page.clear();
             mc.verified_page_hashes.clear();
             for (auto &slot : mc.l1) {
-                slot.fn = nullptr;
-                slot.key = BlockKey{};
+                slot.way[0].fn = nullptr;
+                slot.way[0].key = BlockKey{};
+                slot.way[1].fn = nullptr;
+                slot.way[1].key = BlockKey{};
             }
             mc.reclaimed_epoch = impl_->p2->code_epoch();
             mc.last_ic_verify_gen = impl_->p2->ic_verify_gen();
@@ -1883,7 +1892,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             l2_by_pa_page.clear();
             verified_page_hashes.clear();
             for (auto &slot : l1) {
-                slot.fn = nullptr;
+                slot.way[0].fn = nullptr;
+                slot.way[1].fn = nullptr;
             }
             tier0_hits.clear();
             if (impl_->chain_state->direct_edges != nullptr)
@@ -1938,8 +1948,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     static_cast<uint32_t>(((k.va >> 2) ^ (k.va >> 16) ^
                                            (static_cast<uint64_t>(k.mmu_mode) * 0x9e37ULL)) &
                                           0x3fffu);
-                if (l1[sidx].fn != nullptr && l1[sidx].key == k)
-                    l1[sidx].fn = nullptr;
+                for (unsigned w = 0; w < 2; ++w) {
+                    if (l1[sidx].way[w].fn != nullptr && l1[sidx].way[w].key == k)
+                        l1[sidx].way[w].fn = nullptr;
+                }
             }
         };
 
@@ -2410,8 +2422,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 had_ic_verify_bump = true;
                 last_ic_verify_gen = cur_ic_gen;
                 verified_page_hashes.clear();
-                for (auto &slot : l1)
-                    slot.fn = nullptr;
+                for (auto &set : l1) {
+                    set.way[0].fn = nullptr;
+                    set.way[1].fn = nullptr;
+                }
                 patch_edge = nullptr;
             }
             const uint64_t cepoch = impl_->p2->code_epoch();
@@ -2526,7 +2540,21 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                static_cast<uint32_t>(impl_->p2->cpu_index())};
             const uint32_t slot_idx = static_cast<uint32_t>(
                 ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & 0x3fffu);
-            L1Slot &slot = l1[slot_idx];
+            L1Set &set = l1[slot_idx];
+            L1Slot *slotp = nullptr;
+            if (set.way[0].fn != nullptr && set.way[0].key == key)
+                slotp = &set.way[0];
+            else if (set.way[1].fn != nullptr && set.way[1].key == key)
+                slotp = &set.way[1];
+            else if (set.way[0].fn == nullptr)
+                slotp = &set.way[0];
+            else if (set.way[1].fn == nullptr)
+                slotp = &set.way[1];
+            else {
+                slotp = &set.way[set.next];
+                set.next ^= 1;
+            }
+            L1Slot &slot = *slotp;
             impl_->cache_stats.lookups++;
             BlockFn fn = nullptr;
             uint64_t insns = 0;
