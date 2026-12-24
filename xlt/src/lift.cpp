@@ -1186,18 +1186,21 @@ Value *softTlbCmpTag(Region &r, Value *addr, unsigned span_bytes, Value **out_va
 
 /* Check whether a store to [addr, addr + span_bytes) touches any 128-byte granule offset
  * currently watched by an armed ExclusiveMonitor across any vCPU.  Returns i64 0 (fast path)
- * (any nonzero bit forces slow-path invalidation). */
+ * or 1 (slow-path invalidation).  Only the exact granule bit(s) count: without the &1 the
+ * shift result is nonzero whenever *any* higher-indexed granule is armed, which made nearly
+ * every store take the slow path while a single monitor was armed (multithreaded userland
+ * mutex/atomic code keeps monitors armed constantly). */
 Value *emitExclLineHit(Region &r, Value *addr, unsigned span_bytes)
 {
     GlobalVariable *mask_gv = externSym(r, "xlt_excl_line_mask", i64T(r));
     auto *mask = r.B.CreateAlignedLoad(i64T(r), mask_gv, Align(8));
     mask->setOrdering(AtomicOrdering::Acquire);
     Value *g0 = r.B.CreateAnd(r.B.CreateLShr(addr, c64(r, 7)), c64(r, 31));
-    Value *hit = r.B.CreateLShr(mask, g0);
+    Value *hit = r.B.CreateAnd(r.B.CreateLShr(mask, g0), c64(r, 1));
     if (span_bytes > 1u) {
         Value *end = r.B.CreateAdd(addr, c64(r, span_bytes - 1u));
         Value *g1 = r.B.CreateAnd(r.B.CreateLShr(end, c64(r, 7)), c64(r, 31));
-        hit = r.B.CreateOr(hit, r.B.CreateLShr(mask, g1));
+        hit = r.B.CreateOr(hit, r.B.CreateAnd(r.B.CreateLShr(mask, g1), c64(r, 1)));
     }
     return hit;
 }
