@@ -667,6 +667,9 @@ class MiniCompiler
     DenseMap<const Value *, uint32_t> useOff;
     DenseMap<const Value *, uint32_t> useCnt;
     std::vector<uint32_t> useSeqs;
+    DenseMap<const Instruction *, uint32_t> seqOf;
+    /* A folded alloca load defers the alloca's read to its consumer position. */
+    DenseMap<const AllocaInst *, uint32_t> foldedLiveUntil;
     uint32_t curSeq = 0;
     bool haveUseInfo = false;
 
@@ -697,6 +700,7 @@ class MiniCompiler
     struct Fix { size_t pos; int bb; };
     std::vector<Fix> fixups;
     DenseMap<const Instruction *, char> fusedBranchCmp;
+    DenseMap<const Instruction *, char> fusedSelectCmp;
     BasicBlock *nextBlock = nullptr;
     struct ColdEdge { BasicBlock *from; BasicBlock *to; size_t patch; };
     std::vector<ColdEdge> coldEdges;
@@ -913,15 +917,41 @@ class MiniCompiler
             if (uses != 1 || !onlyBranch) continue;
             fusedBranchCmp[IC] = 1;
         }
+        /* Fuse a single-use icmp feeding a select with simple operands into
+         * the select itself: compare + cmovcc instead of materialising i1. */
+        for (BasicBlock *BB : blocks) {
+            for (Instruction &I : *BB) {
+                auto *S = dyn_cast<SelectInst>(&I);
+                if (S == nullptr) continue;
+                const int bits = tyBits(S->getType());
+                if (bits == 0 || !simpleValue(S->getTrueValue(), bits, false) ||
+                    !simpleValue(S->getFalseValue(), bits, false)) continue;
+                const Value *C = resolveAlias(S->getCondition());
+                auto *IC = dyn_cast<ICmpInst>(C);
+                if (IC == nullptr || IC->getParent() != BB) continue;
+                if (aliasOf.find(IC) != aliasOf.end()) continue;
+                if (fusedBranchCmp.find(IC) != fusedBranchCmp.end()) continue;
+                if (tyBits(IC->getOperand(0)->getType()) <= 1) continue;
+                int uses = 0; bool onlySelect = true;
+                for (const User *U : IC->users()) {
+                    uses++;
+                    if (U != S) { onlySelect = false; break; }
+                }
+                if (uses != 1 || !onlySelect) continue;
+                fusedSelectCmp[IC] = 1;
+            }
+        }
         {
             uint32_t seq = 0;
             for (BasicBlock *BB : blocks) {
                 for (Instruction &I : *BB) {
                     ++seq;
+                    seqOf[&I] = seq;
                     /* A fused icmp is emitted with its branch; move its
                      * operand uses to the branch position so next-use / dead
                      * value analysis keeps them alive until then. */
-                    if (isa<ICmpInst>(&I) && fusedBranchCmp.find(&I) != fusedBranchCmp.end()) continue;
+                    if (isa<ICmpInst>(&I) && (fusedBranchCmp.find(&I) != fusedBranchCmp.end() ||
+                                              fusedSelectCmp.find(&I) != fusedSelectCmp.end())) continue;
                     auto countOne = [&](Value *op) {
                         const Value *r = resolveAlias(op);
                         if (isa<Instruction>(r) && slotIdx.find(r) != slotIdx.end())
@@ -935,6 +965,13 @@ class MiniCompiler
                                 if (fusedBranchCmp.find(CI) != fusedBranchCmp.end())
                                     for (Value *op : CI->operands()) countOne(op);
                         }
+                    } else if (auto *SI = dyn_cast<SelectInst>(&I)) {
+                        const Value *c = resolveAlias(SI->getCondition());
+                        if (auto *CI = dyn_cast<ICmpInst>(c))
+                            if (fusedSelectCmp.find(CI) != fusedSelectCmp.end()) {
+                                seqOf[CI] = seq;
+                                for (Value *op : CI->operands()) countOne(op);
+                            }
                     }
                 }
             }
@@ -951,7 +988,9 @@ class MiniCompiler
             for (BasicBlock *BB : blocks) {
                 for (Instruction &I : *BB) {
                     ++seq;
-                    if (isa<ICmpInst>(&I) && fusedBranchCmp.find(&I) != fusedBranchCmp.end()) continue;
+                    seqOf[&I] = seq;
+                    if (isa<ICmpInst>(&I) && (fusedBranchCmp.find(&I) != fusedBranchCmp.end() ||
+                                              fusedSelectCmp.find(&I) != fusedSelectCmp.end())) continue;
                     auto addOne = [&](Value *op) {
                         const Value *r = resolveAlias(op);
                         auto it = fill.find(r);
@@ -963,9 +1002,18 @@ class MiniCompiler
                         if (BI->isConditional()) {
                             const Value *c = resolveAlias(BI->getCondition());
                             if (auto *CI = dyn_cast<ICmpInst>(c))
-                                if (fusedBranchCmp.find(CI) != fusedBranchCmp.end())
+                                if (fusedBranchCmp.find(CI) != fusedBranchCmp.end()) {
+                                    seqOf[CI] = seq;
                                     for (Value *op : CI->operands()) addOne(op);
+                                }
                         }
+                    } else if (auto *SI = dyn_cast<SelectInst>(&I)) {
+                        const Value *c = resolveAlias(SI->getCondition());
+                        if (auto *CI = dyn_cast<ICmpInst>(c))
+                            if (fusedSelectCmp.find(CI) != fusedSelectCmp.end()) {
+                                seqOf[CI] = seq;
+                                for (Value *op : CI->operands()) addOne(op);
+                            }
                     }
                 }
             }
@@ -1075,6 +1123,11 @@ class MiniCompiler
                 if (!ok) continue;
                 foldedOperandLoad[L] = AI;
                 fusedSkip[L] = 1;
+                auto su = seqOf.find(U);
+                if (su != seqOf.end()) {
+                    auto &need = foldedLiveUntil[AI];
+                    if (su->second > need) need = su->second;
+                }
             }
         }
         return true;
@@ -1392,14 +1445,21 @@ class MiniCompiler
     uint32_t nextUse(const Value *v, uint32_t seq) const
     {
         v = resolveAlias(v);
+        uint32_t res = UINT32_MAX;
         auto it = useOff.find(v);
-        if (it == useOff.end()) return UINT32_MAX;
         auto cit = useCnt.find(v);
-        if (cit == useCnt.end()) return UINT32_MAX;
-        const uint32_t *b = useSeqs.data() + it->second;
-        const uint32_t *e = b + cit->second;
-        const uint32_t *p = std::lower_bound(b, e, seq);
-        return p == e ? UINT32_MAX : *p;
+        if (it != useOff.end() && cit != useCnt.end()) {
+            const uint32_t *b = useSeqs.data() + it->second;
+            const uint32_t *e = b + cit->second;
+            const uint32_t *p = std::lower_bound(b, e, seq);
+            if (p != e) res = *p;
+        }
+        if (auto *AI = dyn_cast<AllocaInst>(v)) {
+            auto lu = foldedLiveUntil.find(AI);
+            if (lu != foldedLiveUntil.end() && seq <= lu->second)
+                res = std::min(res, lu->second);
+        }
+        return res;
     }
     bool deadDrop(const Value *v) const
     {
@@ -1665,6 +1725,74 @@ class MiniCompiler
     {
         if (failed) return;
         if (to->phis().empty()) return;
+        /* Fast path: when no incoming value may be clobbered by a destination
+           phi slot, write each phi directly without scratch round-trips. */
+        enum EdgeKind { EK_BAD, EK_SKIP, EK_REG, EK_R15, EK_CONST, EK_FOLDED, EK_SLOT };
+        struct EdgeOp { PHINode *phi; EdgeKind kind; int reg; uint64_t imm; const AllocaInst *ai; int32_t disp; };
+        std::vector<EdgeOp> ops;
+        SmallPtrSet<const Value *, 16> destSlots;
+        bool direct = true;
+        for (PHINode &phi : to->phis()) {
+            if (slotIdx.find(&phi) == slotIdx.end()) { direct = false; break; }
+            destSlots.insert(&phi);
+        }
+        if (direct) {
+            for (PHINode &phi : to->phis()) {
+                Value *val = nullptr;
+                int count = 0;
+                for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+                    if (phi.getIncomingBlock(i) == from) {
+                        count++;
+                        val = phi.getIncomingValue(i);
+                    }
+                }
+                if (count != 1 || val == nullptr) { fail("phi edge ambiguity"); return; }
+                if (val == &phi) { ops.push_back({&phi, EK_SKIP, -1, 0, nullptr, 0}); continue; }
+                const Value *rv = resolveAlias(val);
+                if (const AllocaInst *FA = foldedAlloca(val)) {
+                    auto ai = allocaInfo.find(FA);
+                    if (ai == allocaInfo.end()) { direct = false; break; }
+                    const int cr = cachedRegAlloca(FA);
+                    if (cr >= 0) ops.push_back({&phi, EK_REG, cr, 0, nullptr, 0});
+                    else ops.push_back({&phi, EK_FOLDED, -1, 0, FA, ai->second.disp});
+                    continue;
+                }
+                if (rv == pinnedArg) { ops.push_back({&phi, EK_R15, R15, 0, nullptr, 0}); continue; }
+                if (isa<Constant>(rv)) {
+                    uint64_t x = 0;
+                    if (!constToInt(rv, &x)) { direct = false; break; }
+                    ops.push_back({&phi, EK_CONST, -1, x, nullptr, 0});
+                    continue;
+                }
+                if (isa<Argument>(rv) || isa<Instruction>(rv)) {
+                    auto it = slotIdx.find(rv);
+                    if (it == slotIdx.end()) { direct = false; break; }
+                    const int cr = cachedReg(rv);
+                    if (cr >= 0) ops.push_back({&phi, EK_REG, cr, 0, nullptr, 0});
+                    else if (!destSlots.count(rv))
+                        ops.push_back({&phi, EK_SLOT, -1, 0, nullptr, slotDispFor(it->second)});
+                    else { direct = false; break; }
+                    continue;
+                }
+                direct = false;
+                break;
+            }
+        }
+        if (direct) {
+            for (const EdgeOp &op : ops) {
+                const int32_t dst = slotDispFor(slotIdx.find(op.phi)->second);
+                switch (op.kind) {
+                case EK_SKIP: break;
+                case EK_REG: store_slot_reg(dst, op.reg); break;
+                case EK_R15: store_slot_reg(dst, R15); break;
+                case EK_CONST: mov_imm(RAX, op.imm); store_slot_reg(dst, RAX); break;
+                case EK_FOLDED: load_slot_bytes(RAX, op.disp, allocaInfo.find(op.ai)->second.bytes); store_slot_reg(dst, RAX); break;
+                case EK_SLOT: load_slot_reg(RAX, op.disp); store_slot_reg(dst, RAX); break;
+                default: break;
+                }
+            }
+            return;
+        }
         int k = 0;
         for (PHINode &phi : to->phis()) {
             Value *val = nullptr;
@@ -1780,8 +1908,13 @@ class MiniCompiler
                 if (bslot >= 0) {
                     mov_rr64(RDX, cache[bslot].reg);
                 } else {
-                    if (!emitValue(B)) return;
-                    mov_rr64(RDX, RAX);
+                    uint64_t bv = 0;
+                    if (isa<Constant>(B) && constToInt(B, &bv)) {
+                        mov_imm(RDX, bv);
+                    } else {
+                        if (!emitValue(B)) return;
+                        mov_rr64(RDX, RAX);
+                    }
                 }
                 const uint64_t scale = DL.getTypeAllocSize(G.getSourceElementType()).getFixedValue();
                 if (auto *ci = dyn_cast<ConstantInt>(idx)) {
@@ -1805,8 +1938,13 @@ class MiniCompiler
         if (gslot >= 0) {
             mov_rr64(RDX, cache[gslot].reg);
         } else {
-            if (!emitValue(B0)) return;
-            mov_rr64(RDX, RAX);
+            uint64_t bv = 0;
+            if (isa<Constant>(B0) && constToInt(B0, &bv)) {
+                mov_imm(RDX, bv);
+            } else {
+                if (!emitValue(B0)) return;
+                mov_rr64(RDX, RAX);
+            }
         }
         b8(0x31); b8(0xC9); /* xor ecx, ecx */
         Type *cur = G.getSourceElementType();
@@ -2532,6 +2670,37 @@ class MiniCompiler
                         }
                     }
                 }
+                /* Direct-write path: read operands straight into the result
+                   register, avoiding RAX staging when L is not reusable. */
+                if (bits > 1 && simpleValue(L, bits, false) &&
+                    simpleValue(R, bits, false)) {
+                    uint64_t c = 0;
+                    const bool rconst = isa<Constant>(R) && constToInt(R, &c);
+                    int lreg = cachedReg(L);
+                    if (lreg < 0) {
+                        if (const AllocaInst *FA = foldedAlloca(L)) lreg = cachedRegAlloca(FA);
+                    }
+                    int rreg = cachedReg(R);
+                    if (rreg < 0) {
+                        if (const AllocaInst *FA = foldedAlloca(R)) rreg = cachedRegAlloca(FA);
+                    }
+                    const int ds = beginCacheResultAvoid(&I, lreg, rreg);
+                    if (ds >= 0) {
+                        const int dr = cache[ds].reg;
+                        if (!emitOperandTo(L, dr, bits, false)) return;
+                        if (rconst) {
+                            if (!alu_imm(digit, bytes, c, dr)) {
+                                mov_imm(RCX, c);
+                                alu_rr(op32, op8, dr, RCX, bytes);
+                            }
+                        } else {
+                            if (!emitOperandTo(R, RCX, bits, false)) return;
+                            alu_rr(op32, op8, dr, RCX, bytes);
+                        }
+                        canonicalize_reg(dr, bits);
+                        return;
+                    }
+                }
                 uint64_t imm = 0;
                 if (R->getType()->isIntegerTy() && isa<Constant>(R) && constToInt(R, &imm)) {
                     if (!emitValue(L)) return;
@@ -2587,6 +2756,36 @@ class MiniCompiler
                         if (renameCache(lslot, &I)) return;
                         mov_rr64(RAX, lcr);
                         break;
+                    }
+                }
+                /* Direct-write shift into the result register. */
+                {
+                    uint64_t c = 0;
+                    const bool rconst = isa<Constant>(R) && constToInt(R, &c);
+                    if (simpleValue(L, bits, false) &&
+                        (rconst || simpleValue(R, 64, false)) &&
+                        (!rconst || (c & 0xff) == c)) {
+                        int lreg = cachedReg(L);
+                        if (lreg < 0) {
+                            if (const AllocaInst *FA = foldedAlloca(L)) lreg = cachedRegAlloca(FA);
+                        }
+                        int rreg = cachedReg(R);
+                        if (rreg < 0) {
+                            if (const AllocaInst *FA = foldedAlloca(R)) rreg = cachedRegAlloca(FA);
+                        }
+                        const int ds = beginCacheResultAvoid(&I, lreg, rreg);
+                        if (ds >= 0) {
+                            const int dr = cache[ds].reg;
+                            if (!emitOperandTo(L, dr, bits, false)) return;
+                            if (rconst) {
+                                shift_imm_reg(sop, bytes, dr, static_cast<uint8_t>(c));
+                            } else {
+                                if (!emitOperandTo(R, RCX, bits, false)) return;
+                                shift_cl_reg(sop, bytes, dr);
+                            }
+                            canonicalize_reg(dr, bits);
+                            return;
+                        }
                     }
                 }
                 uint64_t imm = 0;
@@ -2665,16 +2864,26 @@ class MiniCompiler
                     }
                     const int64_t sv = static_cast<int64_t>(cv);
                     if (sv >= INT32_MIN && sv <= INT32_MAX) {
-                        if (sign && bits < 64) sign_ext_reg_bits(lcr, bits);
-                        alu_imm(7, 8, cv, lcr);
+                        int cr = lcr;
+                        if (sign && bits < 64) {
+                            mov_rr64(RAX, lcr);
+                            sign_ext_reg_bits(RAX, bits);
+                            cr = RAX;
+                        }
+                        alu_imm(7, 8, cv, cr);
                         if (fastSlot != nullptr) *fastSlot = lslot;
                         return true;
                     }
                 }
                 if (simpleValue(R, bits, sign)) {
-                    if (sign && bits < 64) sign_ext_reg_bits(lcr, bits);
+                    int cr = lcr;
+                    if (sign && bits < 64) {
+                        mov_rr64(RAX, lcr);
+                        sign_ext_reg_bits(RAX, bits);
+                        cr = RAX;
+                    }
                     if (!emitOperandTo(R, RCX, bits, sign)) return false;
-                    cmp_rr(lcr, RCX);
+                    cmp_rr(cr, RCX);
                     if (fastSlot != nullptr) *fastSlot = lslot;
                     return true;
                 }
@@ -2738,18 +2947,34 @@ class MiniCompiler
         const int bits = tyBits(Ty);
         if (bits != 0 && simpleValue(S.getTrueValue(), bits, false) &&
             simpleValue(S.getFalseValue(), bits, false)) {
-            const int cslot = cacheSlotIndex(S.getCondition());
-            if (cslot >= 0) {
-                test_reg(cache[cslot].reg);
-            } else {
-                if (!emitValue(S.getCondition())) return;
-                test_rax();
+            int cmovcc = 5; /* cmovne: ZF from test */
+            bool fusedCmp = false;
+            int fastSlot = -1;
+            if (const Instruction *CI = dyn_cast<Instruction>(resolveAlias(S.getCondition()))) {
+                if (isa<ICmpInst>(CI) && fusedSelectCmp.find(CI) != fusedSelectCmp.end()) {
+                    int cc = 4;
+                    if (!emitICmpCompare(const_cast<ICmpInst &>(*cast<ICmpInst>(CI)), cc,
+                                         &fastSlot))
+                        return;
+                    cmovcc = cc;
+                    fusedCmp = true;
+                }
             }
-            const int ds = beginCacheResult(&S, -1);
+            if (!fusedCmp) {
+                const int cslot = cacheSlotIndex(S.getCondition());
+                if (cslot >= 0) {
+                    test_reg(cache[cslot].reg);
+                } else {
+                    if (!emitValue(S.getCondition())) return;
+                    test_rax();
+                }
+            }
+            const int ds = beginCacheResultAvoid(&S, -1, -1);
+            if (ds < 0) { fail("select cache slot"); return; }
             const int dr = cache[ds].reg;
             if (!emitOperandTo(S.getFalseValue(), dr, bits, false)) return;
             if (!emitOperandTo(S.getTrueValue(), RCX, bits, false)) return;
-            cmov_reg_reg(5, dr, RCX); /* cmovne: ZF from test, mov/load do not touch flags */
+            cmov_reg_reg(cmovcc, dr, RCX); /* mov/load do not touch flags */
             canonicalize_reg(dr, bits);
             return;
         }
@@ -2803,7 +3028,6 @@ class MiniCompiler
         if (fit != fusedBranchCmp.end()) {
             if (!emitICmpCompare(const_cast<ICmpInst &>(*cast<ICmpInst>(CI)), cc, &fastSlot)) return;
             fused = true;
-            if (fastSlot >= 0) cache[fastSlot].v = nullptr;
         } else {
             const int cslot = cacheSlotIndex(C);
             if (cslot >= 0) {
@@ -2889,6 +3113,7 @@ class MiniCompiler
         if (failed) return;
         if (aliasOf.find(&I) != aliasOf.end()) return;
         if (fusedBranchCmp.find(&I) != fusedBranchCmp.end()) return;
+        if (fusedSelectCmp.find(&I) != fusedSelectCmp.end()) return;
         if (dis != 0)
         {
             const unsigned op = I.getOpcode();
