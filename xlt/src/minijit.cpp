@@ -1642,6 +1642,12 @@ class MiniCompiler
         auto it = resolvedUses.find(v);
         return it != resolvedUses.end() && it->second == 1;
     }
+    /* An operand's cached register can be overwritten in place when this is its
+       last use (not only when it has exactly one use in the whole function). */
+    bool operandReusable(const Value *v) const
+    {
+        return singleUseSsa(v) || deadAfter(v, curSeq + 1);
+    }
     bool renameCache(int slot, const Value *nv)
     {
         if (slot < 0 || slot >= kCacheN) return false;
@@ -2457,7 +2463,7 @@ class MiniCompiler
                 else if (op == Instruction::And) { digit = 4; op32 = 0x21; op8 = 0x20; }
                 else if (op == Instruction::Or) { digit = 1; op32 = 0x09; op8 = 0x08; }
                 else { digit = 6; op32 = 0x31; op8 = 0x30; }
-                const int lslot = singleUseSsa(L) ? cacheSlotIndex(L) : -1;
+                const int lslot = operandReusable(L) ? cacheSlotIndex(L) : -1;
                 if (lslot >= 0) {
                     const int lcr = cache[lslot].reg;
                     bool done = false;
@@ -2553,7 +2559,7 @@ class MiniCompiler
             }
             case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
                 const int sop = op == Instruction::Shl ? 4 : (op == Instruction::LShr ? 5 : 7);
-                const int lslot = singleUseSsa(L) ? cacheSlotIndex(L) : -1;
+                const int lslot = operandReusable(L) ? cacheSlotIndex(L) : -1;
                 if (lslot >= 0) {
                     const int lcr = cache[lslot].reg;
                     bool done = false;
@@ -2642,7 +2648,7 @@ class MiniCompiler
         }
         if (bits > 1) {
             const Value *L = resolveAlias(I.getOperand(0)), *R = resolveAlias(I.getOperand(1));
-            const int lslot = singleUseSsa(L) ? cacheSlotIndex(L) : -1;
+            const int lslot = operandReusable(L) ? cacheSlotIndex(L) : -1;
             if (lslot >= 0) {
                 const int lcr = cache[lslot].reg;
                 uint64_t c = 0;
