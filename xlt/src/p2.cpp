@@ -55,6 +55,7 @@ struct P2InvDbg {
         drop_asid{0}, drop_va{0}, drop_range{0};
     std::atomic<uint64_t> rpush_full{0}, rpush_va{0}, rpush_asid{0}, rpush_range{0},
         rdrain_ops{0}, asid_scans{0};
+    std::atomic<uint64_t> chain_va_inval{0}, chain_va_edges{0};
 };
 
 P2InvDbg &p2_inv_dbg()
@@ -83,6 +84,7 @@ P2InvDbg &p2_inv_dbg()
                 v("rpush_full", d.rpush_full); v("rpush_va", d.rpush_va);
                 v("rpush_asid", d.rpush_asid); v("rpush_range", d.rpush_range);
                 v("rdrain_ops", d.rdrain_ops); v("asid_scans", d.asid_scans);
+                v("chain_va_inval", d.chain_va_inval); v("chain_va_edges", d.chain_va_edges);
                 std::fprintf(stderr, "\n");
                 std::fflush(stderr);
             });
@@ -394,6 +396,73 @@ uint64_t sext(uint64_t value, unsigned bits)
 }
 
 } // namespace
+
+void JitDirectEdgeRegistry::add(JitDirectEdge *edge)
+{
+    if (edge == nullptr)
+        return;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!seen.insert(edge).second)
+        return;
+    const uint64_t va = __atomic_load_n(&edge->expected_va, __ATOMIC_ACQUIRE);
+    by_page[va >> 12].push_back(edge);
+}
+
+void JitDirectEdgeRegistry::invalidate_range(uint64_t base, uint64_t end)
+{
+    if (end <= base)
+        return;
+    std::lock_guard<std::mutex> lock(mu);
+    const uint64_t first_page = base >> 12;
+    const uint64_t last_page = (end - 1) >> 12;
+    /* Retire matching edges from the registry: they are re-added by the next patch,
+     * so stale edges from promoted/recompiled blocks do not accumulate and make every
+     * invalidation walk a huge list. */
+    auto scrub = [&](std::vector<JitDirectEdge *> &vec) {
+        size_t w = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            JitDirectEdge *e = vec[i];
+            const uint64_t va = __atomic_load_n(&e->expected_va, __ATOMIC_ACQUIRE);
+            if (va != kChainInvalidVa && va >= base && va < end) {
+                __atomic_store_n(&e->key_epoch, 0ULL, __ATOMIC_RELEASE);
+                P2DBG(chain_va_edges);
+                seen.erase(e);
+            } else {
+                vec[w++] = e;
+            }
+        }
+        vec.resize(w);
+        return vec.empty();
+    };
+    if (last_page - first_page <= 4096) {
+        for (uint64_t p = first_page; p <= last_page; ++p) {
+            auto it = by_page.find(p);
+            if (it == by_page.end())
+                continue;
+            if (scrub(it->second))
+                by_page.erase(it);
+        }
+    } else {
+        for (auto it = by_page.begin(); it != by_page.end();) {
+            if (it->first < first_page || it->first > last_page) {
+                ++it;
+                continue;
+            }
+            if (scrub(it->second))
+                it = by_page.erase(it);
+            else
+                ++it;
+        }
+    }
+}
+
+void JitDirectEdgeRegistry::clear()
+{
+    std::lock_guard<std::mutex> lock(mu);
+    by_page.clear();
+    seen.clear();
+}
+
 
 static void excl_invalidate_peers(uint64_t addr, uint32_t size);
 
@@ -1535,6 +1604,29 @@ struct P2Engine::Impl {
         chain_ep.fetch_add(1, std::memory_order_release);
     }
 
+    /* Selective code-page TLBI: retire only the chain-table slots and patched direct
+     * edges whose target VA lies in [base, end) instead of invalidating every chain
+     * entry through bump_chain_epoch().  The table is a fixed 16K-entry scan, so the
+     * cost is independent of the range size. */
+    void invalidate_chain_va_range(uint64_t base, uint64_t end)
+    {
+        if (chain_state == nullptr || end <= base)
+            return;
+        /* A translated region may span a page boundary; its chain slot / direct
+         * edge is keyed by the region's start VA, so a code write to the second
+         * page must also retire regions starting in the preceding page. */
+        const uint64_t lo = base > 4096ULL ? base - 4096ULL : 0ULL;
+        P2DBG(chain_va_inval);
+        for (uint32_t i = 0; i < kChainEntries; ++i) {
+            JitChainEntry &e = chain_state->slots[i];
+            const uint64_t key = __atomic_load_n(&e.key_va, __ATOMIC_ACQUIRE);
+            if (key != kChainInvalidVa && key >= lo && key < end)
+                __atomic_store_n(&e.key_epoch, 0ULL, __ATOMIC_RELEASE);
+        }
+        if (chain_state->direct_edges != nullptr)
+            chain_state->direct_edges->invalidate_range(lo, end);
+    }
+
     /* Per-ASID and per-half address-space generations folded into the JIT chain epoch
      * tags by the dispatcher.  TTBR0 context switches, TLBI ASIDE1 and TTBR base changes
      * only advance the affected generation, so chain entries of untouched spaces (notably
@@ -1579,7 +1671,7 @@ struct P2Engine::Impl {
 
     /* Cross-vCPU lock-free coherence mailboxes for isolated multi-threaded engines
      * (TLBI *IS and IC IALLUIS/IC IVAU). */
-    enum class RemoteTlbiKind : uint8_t { kFull = 0, kVa = 1, kAsid = 2, kRange = 3 };
+    enum class RemoteTlbiKind : uint8_t { kFull = 0, kVa = 1, kAsid = 2, kRange = 3, kRangeBig = 4 };
     struct RemoteTlbiOp {
         RemoteTlbiKind kind = RemoteTlbiKind::kFull;
         bool all_asids = true;
@@ -3119,7 +3211,8 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
+                             __ATOMIC_RELEASE);
     }
 
     void request_remote_tlbi()
@@ -3167,8 +3260,12 @@ struct P2Engine::Impl {
                 }
             }
         }
-        if (code_hit)
-            invalidate_remote_code_chain();
+        if (code_hit) {
+            if (soft_tlb != nullptr)
+                __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+            invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
 
     void request_remote_tlbi_asid(uint64_t asid)
@@ -3184,7 +3281,9 @@ struct P2Engine::Impl {
             const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
             (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
         }
-        invalidate_remote_code_chain();
+        if (soft_tlb != nullptr)
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
@@ -3233,11 +3332,31 @@ struct P2Engine::Impl {
                 if (end - sub_va <= 4096ULL)
                     break;
             }
-            if (code_hit)
-                invalidate_remote_code_chain();
+            if (code_hit) {
+                if (soft_tlb != nullptr)
+                    __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+                invalidate_chain_va_range(base, end);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
             return;
         }
-        request_remote_tlbi();
+        /* Large range: keep the same eager code_gen/chain retirement as the local path
+         * instead of falling back to a full chain-epoch broadcast.  The peer bumps its
+         * SoftTLB epoch in drain_remote_tlbi(). */
+        {
+            RemoteTlbiOp op{};
+            op.kind = RemoteTlbiKind::kRangeBig;
+            op.all_asids = all_asids;
+            op.a = range_descriptor;
+            op.b = asid;
+            P2DBG(rpush_range);
+            enqueue_remote_tlbi_op(op);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (soft_tlb != nullptr)
+                __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+            invalidate_chain_va_range(base, end);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
 
     void request_remote_ic()
@@ -3247,7 +3366,8 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
+                             __ATOMIC_RELEASE);
     }
 
     void request_remote_ic_va(uint64_t va_page, uint64_t pa_page)
@@ -3267,7 +3387,8 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
+                             __ATOMIC_RELEASE);
     }
 
     void drop_p2_tlb_va(uint64_t va_base, uint64_t asid, bool all_asids, unsigned page_shift)
@@ -3291,7 +3412,9 @@ struct P2Engine::Impl {
             if (is_compiled_va_page(va_base + (static_cast<uint64_t>(sub) << 12))) {
                 bump_code_gen();
                 P2DBG(codehit_chain);
-                bump_chain_epoch();
+                const unsigned pshift =
+                    (page_shift >= 12u && page_shift <= 16u) ? page_shift : 12u;
+                invalidate_chain_va_range(va_base, va_base + (1ULL << pshift));
                 break;
             }
         }
@@ -3341,7 +3464,7 @@ struct P2Engine::Impl {
                 if (is_compiled_va_page(sub_va)) {
                     bump_code_gen();
                     P2DBG(codehit_chain);
-                    bump_chain_epoch();
+                    invalidate_chain_va_range(base, end);
                     break;
                 }
                 if (end - sub_va <= 4096ULL)
@@ -3400,6 +3523,9 @@ struct P2Engine::Impl {
                 drop_p2_tlb_range(op.a, op.b, op.all_asids);
                 if (soft_tlb != nullptr)
                     soft_tlb->tlb_selective++;
+                break;
+            case RemoteTlbiKind::kRangeBig:
+                drop_p2_tlb_range(op.a, op.b, op.all_asids);
                 break;
             case RemoteTlbiKind::kFull:
             default:
@@ -3530,10 +3656,11 @@ struct P2Engine::Impl {
                     const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
                     if (cur == kSoftTlbInvalid)
                         return;
+                    const uint64_t gen = __atomic_load_n(&e.gen, __ATOMIC_ACQUIRE);
                     if (cur != expect_va)
                         return;
                     if (!all_asids &&
-                        (e.gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                        (gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
                     __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
@@ -3544,7 +3671,8 @@ struct P2Engine::Impl {
         }
         if (code_hit) {
             bump_code_gen();
-            bump_chain_epoch();
+            P2DBG(codehit_chain);
+            invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
         }
     }
 
@@ -3612,10 +3740,11 @@ struct P2Engine::Impl {
                             const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
                             if (cur == kSoftTlbInvalid)
                                 return;
+                            const uint64_t gen = __atomic_load_n(&e.gen, __ATOMIC_ACQUIRE);
                             if (cur != expect_va)
                                 return;
                             if (!all_asids &&
-                                (e.gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                                (gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                                 return;
                             __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                             soft_tlb->tlb_selective++;
@@ -3630,13 +3759,13 @@ struct P2Engine::Impl {
             if (code_hit) {
                 bump_code_gen();
                 P2DBG(codehit_chain);
-                bump_chain_epoch();
+                invalidate_chain_va_range(base, end);
             }
             return;
         }
         bump_code_gen();
         P2DBG(codehit_chain);
-        bump_chain_epoch();
+        invalidate_chain_va_range(base, end);
         if (soft_tlb != nullptr)
             bump_tlb_epoch();
     }

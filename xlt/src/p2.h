@@ -15,7 +15,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -85,6 +88,10 @@ constexpr uint32_t kChainBuckets = 1u << kChainBucketBits;
 constexpr uint64_t kChainBucketMask = kChainBuckets - 1;
 constexpr uint32_t kChainEntries = kChainBuckets * 2u;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
+/* Non-zero sentinel stored into active_epoch_mode to force a chain miss on a remote vCPU.
+ * Must never equal 0 (the key_epoch of an unpatched direct edge / invalidated entry) nor
+ * any value produced by encode_chain_epoch(). */
+constexpr uint64_t kChainForceInvalidEpoch = 0x9E3779B97F4A7C15ULL;
 
 struct alignas(32) JitChainEntry {
     uint64_t key_va = kChainInvalidVa;
@@ -106,6 +113,20 @@ struct alignas(32) JitDirectEdge {
 static_assert(sizeof(JitDirectEdge) == 32, "JitDirectEdge must be 32 bytes");
 static_assert(std::is_standard_layout<JitDirectEdge>::value, "JIT computes offsets on JitDirectEdge");
 
+/* Registry of patched JitDirectEdge slots (one per engine, owned by LibXlt::Impl) so a
+ * selective TLBI can retire only the direct edges of the affected VA page instead of
+ * bumping the global chain epoch.  Key_epoch is the only field the chain probe reads
+ * before the hit path, so clearing it makes the edge miss and re-patch through the
+ * dispatcher; expected_va is immutable once the edge has been added. */
+struct JitDirectEdgeRegistry {
+    std::mutex mu;
+    std::unordered_map<uint64_t, std::vector<JitDirectEdge *>> by_page;
+    std::unordered_set<JitDirectEdge *> seen;
+    void add(JitDirectEdge *edge);
+    void invalidate_range(uint64_t base, uint64_t end);
+    void clear();
+};
+
 struct alignas(64) JitChainState {
     uint64_t active_epoch_mode = 0;
     uint64_t budget = 0;
@@ -113,7 +134,8 @@ struct alignas(64) JitChainState {
     uint64_t chained_insns = 0;
     uint64_t chain_misses = 0;
     JitDirectEdge *pending_patch_edge = nullptr;
-    uint64_t pad[2] = {};
+    JitDirectEdgeRegistry *direct_edges = nullptr;
+    uint64_t pad = 0;
     JitChainEntry slots[kChainEntries];
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");

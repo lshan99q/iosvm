@@ -1014,6 +1014,7 @@ struct LibXlt::Impl {
     std::unique_ptr<Jit> jit;
     std::unique_ptr<JitTlbState> soft_tlb;
     std::unique_ptr<JitChainState> chain_state;
+    std::unique_ptr<JitDirectEdgeRegistry> direct_edges;
     struct Vcpu {
         CpuRegs *regs = nullptr;
         std::unique_ptr<P2Engine> p2;
@@ -1460,6 +1461,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     if (impl_->chain_state == nullptr) {
         impl_->chain_state = std::make_unique<JitChainState>();
         impl_->chain_state->active_epoch_mode = 1;
+        impl_->direct_edges = std::make_unique<JitDirectEdgeRegistry>();
+        impl_->chain_state->direct_edges = impl_->direct_edges.get();
     } else if (top_level) {
         impl_->chain_state->active_epoch_mode++;
         if (impl_->chain_state->active_epoch_mode == 0)
@@ -1738,7 +1741,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             v ^= v >> 27;
             v *= 0x94D049BB133111EBULL;
             v ^= v >> 31;
-            return v == 0 ? 1ULL : v;
+            if (v == 0 || v == kChainForceInvalidEpoch)
+                v ^= 2ULL;
+            return v;
         };
         if (!mc.started) {
             mc.started = true;
@@ -1881,6 +1886,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 slot.fn = nullptr;
             }
             tier0_hits.clear();
+            if (impl_->chain_state->direct_edges != nullptr)
+                impl_->chain_state->direct_edges->clear();
             impl_->jit->reclaim_before(cur_epoch);
             impl_->cache_stats.epoch_flushes++;
             impl_->cache_stats.modules_reclaimed = impl_->jit->reclaimed_modules();
@@ -2458,7 +2465,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             const bool real_chain_inval =
                 had_page_invalidation || had_ic_verify_bump || cepoch != chain_last_cepoch ||
-                p2_ep != chain_last_p2_epoch || cur_active_ep == 0;
+                p2_ep != chain_last_p2_epoch || cur_active_ep == 0 ||
+                cur_active_ep == kChainForceInvalidEpoch;
             const bool mode_changed = mode != chain_last_mode;
             const bool space_changed = space_tok != chain_last_space;
             uint64_t active_chain_ep = cur_active_ep;
@@ -2482,8 +2490,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                  __ATOMIC_RELEASE);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (__atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE) != code_gen) {
-                    __atomic_store_n(&impl_->chain_state->active_epoch_mode, 0ULL,
-                                     __ATOMIC_RELEASE);
+                    __atomic_store_n(&impl_->chain_state->active_epoch_mode,
+                                     kChainForceInvalidEpoch, __ATOMIC_RELEASE);
                     continue;
                 }
                 impl_->cache_stats.chain_flushes++;
@@ -2506,8 +2514,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                  __ATOMIC_RELEASE);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (__atomic_load_n(&impl_->soft_tlb->code_gen, __ATOMIC_ACQUIRE) != code_gen) {
-                    __atomic_store_n(&impl_->chain_state->active_epoch_mode, 0ULL,
-                                     __ATOMIC_RELEASE);
+                    __atomic_store_n(&impl_->chain_state->active_epoch_mode,
+                                     kChainForceInvalidEpoch, __ATOMIC_RELEASE);
                     continue;
                 }
                 chain_last_mode = mode;
@@ -2806,17 +2814,22 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 else
                     ce_p = &ways[0];
                 JitChainEntry &ce = *ce_p;
-                if (ce.key_va != pc || ce.key_epoch != active_chain_ep || ce.fn != fn) {
-                    ce.key_va = pc;
-                    ce.key_epoch = active_chain_ep;
-                    ce.fn = fn;
-                    ce.insns = insns;
+                if (__atomic_load_n(&ce.key_va, __ATOMIC_ACQUIRE) != pc ||
+                    __atomic_load_n(&ce.key_epoch, __ATOMIC_ACQUIRE) != active_chain_ep ||
+                    ce.fn != fn) {
+                    __atomic_store_n(&ce.key_va, pc, __ATOMIC_RELAXED);
+                    __atomic_store_n(&ce.fn, fn, __ATOMIC_RELAXED);
+                    __atomic_store_n(&ce.insns, insns, __ATOMIC_RELAXED);
+                    __atomic_store_n(&ce.key_epoch, active_chain_ep, __ATOMIC_RELEASE);
                 }
                 if (patch_edge != nullptr) {
                     if (patch_edge->expected_va == pc) {
-                        patch_edge->fn = fn;
-                        patch_edge->insns = insns;
-                        patch_edge->key_epoch = active_chain_ep;
+                        __atomic_store_n(&patch_edge->fn, fn, __ATOMIC_RELAXED);
+                        __atomic_store_n(&patch_edge->insns, insns, __ATOMIC_RELAXED);
+                        __atomic_store_n(&patch_edge->key_epoch, active_chain_ep,
+                                         __ATOMIC_RELEASE);
+                        if (impl_->chain_state->direct_edges != nullptr)
+                            impl_->chain_state->direct_edges->add(patch_edge);
                     }
                     patch_edge = nullptr;
                 }
@@ -3340,7 +3353,14 @@ int LibXlt::reset_vcpu(std::size_t index)
         if (impl_->soft_tlb == nullptr) {
             impl_->soft_tlb = std::make_unique<JitTlbState>();
         }
+        if (impl_->chain_state == nullptr) {
+            impl_->chain_state = std::make_unique<JitChainState>();
+            impl_->chain_state->active_epoch_mode = 1;
+            impl_->direct_edges = std::make_unique<JitDirectEdgeRegistry>();
+            impl_->chain_state->direct_edges = impl_->direct_edges.get();
+        }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        vc.p2->set_chain_state(impl_->chain_state.get());
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());
@@ -3416,7 +3436,14 @@ void LibXlt::inject_sgi(std::size_t index, unsigned intid)
         if (impl_->soft_tlb == nullptr) {
             impl_->soft_tlb = std::make_unique<JitTlbState>();
         }
+        if (impl_->chain_state == nullptr) {
+            impl_->chain_state = std::make_unique<JitChainState>();
+            impl_->chain_state->active_epoch_mode = 1;
+            impl_->direct_edges = std::make_unique<JitDirectEdgeRegistry>();
+            impl_->chain_state->direct_edges = impl_->direct_edges.get();
+        }
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, vc.regs, impl_->soft_tlb.get());
+        vc.p2->set_chain_state(impl_->chain_state.get());
         if (impl_->host_id_regs_valid)
             vc.p2->set_id_regs(impl_->host_id_regs, 16);
         vc.p2->set_cpu(impl_->logical_vcpu_index(index), impl_->logical_vcpu_count());

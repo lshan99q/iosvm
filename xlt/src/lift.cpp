@@ -4990,6 +4990,7 @@ void finalizeRegion(Region &r)
         Value *key_ep = r.B.CreateAlignedLoad(
             i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, offsetof(JitDirectEdge, key_epoch))),
             Align(8));
+        cast<LoadInst>(key_ep)->setOrdering(AtomicOrdering::Acquire);
         createWeightedBr(r, r.B.CreateICmpEQ(key_ep, active_ep), hit_bb, miss_bb, true);
     } else {
         BasicBlock *probe1_bb = BasicBlock::Create(r.C, "chain.probe1", r.F);
@@ -5000,17 +5001,21 @@ void finalizeRegion(Region &r)
         Value *bucket = r.B.CreateGEP(i8T(r), slots_base, r.B.CreateShl(idx, c64(r, 6)));
         Value *ent0 = bucket;
         Value *key_va = r.B.CreateAlignedLoad(i64T(r), ent0, Align(8));
+        cast<LoadInst>(key_va)->setOrdering(AtomicOrdering::Acquire);
         Value *key_ep = r.B.CreateAlignedLoad(
             i64T(r), r.B.CreateGEP(i8T(r), ent0, c64(r, offsetof(JitChainEntry, key_epoch))),
             Align(8));
+        cast<LoadInst>(key_ep)->setOrdering(AtomicOrdering::Acquire);
         Value *mismatch = r.B.CreateOr(r.B.CreateXor(key_va, phi), r.B.CreateXor(key_ep, active_ep));
         createWeightedBr(r, r.B.CreateICmpEQ(mismatch, c64(r, 0)), hit_bb, probe1_bb, true);
         r.B.SetInsertPoint(probe1_bb);
         Value *ent1 = r.B.CreateGEP(i8T(r), bucket, c64(r, 32));
         Value *key_va1 = r.B.CreateAlignedLoad(i64T(r), ent1, Align(8));
+        cast<LoadInst>(key_va1)->setOrdering(AtomicOrdering::Acquire);
         Value *key_ep1 = r.B.CreateAlignedLoad(
             i64T(r), r.B.CreateGEP(i8T(r), ent1, c64(r, offsetof(JitChainEntry, key_epoch))),
             Align(8));
+        cast<LoadInst>(key_ep1)->setOrdering(AtomicOrdering::Acquire);
         Value *mismatch1 =
             r.B.CreateOr(r.B.CreateXor(key_va1, phi), r.B.CreateXor(key_ep1, active_ep));
         createWeightedBr(r, r.B.CreateICmpEQ(mismatch1, c64(r, 0)), hit_bb, miss_bb, true);
