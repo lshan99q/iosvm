@@ -731,7 +731,7 @@ struct L1Slot {
  * blocks collides hot pairs (two blocks alternating into the same slot), which showed up as
  * ~18% of dispatches falling through to the unordered_map l2 lookup. */
 struct L1Set {
-    L1Slot way[2];
+    L1Slot way[4];
     uint8_t next = 0;
 };
 
@@ -769,7 +769,7 @@ struct MmuCache {
     unsigned fault_streak = 0;
     bool started = false;
 
-    MmuCache() : l1(1u << 14) {}
+    MmuCache() : l1(1u << 15) {}
 };
 
 /* Parsed once per engine (LibXlt::Impl construction).  Tests set the XLT_* knobs before
@@ -815,6 +815,7 @@ struct RunEnvSnapshot {
     /* XLT_ASYNC_JIT=1: compile missing tier-0 blocks on a worker thread and keep
      * interpreting with P2 until the object is ready (only active with tiering). */
     bool async_jit = false;
+    bool async_promote = false;
     unsigned async_workers = 1;
 };
 
@@ -915,6 +916,8 @@ static RunEnvSnapshot parse_run_env()
     e.disp_prof = std::getenv("XLT_DISP_PROF") != nullptr;
     v = std::getenv("XLT_ASYNC_JIT");
     e.async_jit = nonempty(v) && std::strcmp(v, "0") != 0;
+    v = std::getenv("XLT_ASYNC_PROMOTE");
+    e.async_promote = nonempty(v) && std::strcmp(v, "0") != 0;
     v = std::getenv("XLT_ASYNC_WORKERS");
     if (nonempty(v)) {
         const unsigned long n = std::strtoul(v, nullptr, 0);
@@ -1729,6 +1732,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
          * negative.  Non-tiered blocks are compiled once with the lean hot pipeline. */
         const bool tiered = re.tiered;
         const bool async_jit = re.async_jit && tiered;
+        const bool async_promote = async_jit || (re.async_promote && tiered);
         const uint32_t hot_threshold = re.hot_threshold;
         uint32_t jit_threshold = re.jit_threshold;
         const uint64_t raw_chain_budget = re.raw_chain_budget;
@@ -1816,10 +1820,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.l2_by_pa_page.clear();
             mc.verified_page_hashes.clear();
             for (auto &slot : mc.l1) {
-                slot.way[0].fn = nullptr;
-                slot.way[0].key = BlockKey{};
-                slot.way[1].fn = nullptr;
-                slot.way[1].key = BlockKey{};
+                for (unsigned w = 0; w < 4; ++w) {
+                    slot.way[w].fn = nullptr;
+                    slot.way[w].key = BlockKey{};
+                }
             }
             mc.reclaimed_epoch = impl_->p2->code_epoch();
             mc.last_ic_verify_gen = impl_->p2->ic_verify_gen();
@@ -1910,8 +1914,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             l2_by_pa_page.clear();
             verified_page_hashes.clear();
             for (auto &slot : l1) {
-                slot.way[0].fn = nullptr;
-                slot.way[1].fn = nullptr;
+                for (unsigned w = 0; w < 4; ++w)
+                    slot.way[w].fn = nullptr;
             }
             tier0_hits.clear();
             if (impl_->chain_state->direct_edges != nullptr)
@@ -1965,8 +1969,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 const uint32_t sidx =
                     static_cast<uint32_t>(((k.va >> 2) ^ (k.va >> 16) ^
                                            (static_cast<uint64_t>(k.mmu_mode) * 0x9e37ULL)) &
-                                          0x3fffu);
-                for (unsigned w = 0; w < 2; ++w) {
+                                          0x7fffu);
+                for (unsigned w = 0; w < 4; ++w) {
                     if (l1[sidx].way[w].fn != nullptr && l1[sidx].way[w].key == k)
                         l1[sidx].way[w].fn = nullptr;
                 }
@@ -2441,8 +2445,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 last_ic_verify_gen = cur_ic_gen;
                 verified_page_hashes.clear();
                 for (auto &set : l1) {
-                    set.way[0].fn = nullptr;
-                    set.way[1].fn = nullptr;
+                    for (unsigned w = 0; w < 4; ++w)
+                        set.way[w].fn = nullptr;
                 }
                 patch_edge = nullptr;
             }
@@ -2557,20 +2561,26 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const BlockKey key{pc, pa, cepoch, cur_code_fp, mode,
                                static_cast<uint32_t>(impl_->p2->cpu_index())};
             const uint32_t slot_idx = static_cast<uint32_t>(
-                ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & 0x3fffu);
+                ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & 0x7fffu);
             L1Set &set = l1[slot_idx];
             L1Slot *slotp = nullptr;
-            if (set.way[0].fn != nullptr && set.way[0].key == key)
-                slotp = &set.way[0];
-            else if (set.way[1].fn != nullptr && set.way[1].key == key)
-                slotp = &set.way[1];
-            else if (set.way[0].fn == nullptr)
-                slotp = &set.way[0];
-            else if (set.way[1].fn == nullptr)
-                slotp = &set.way[1];
-            else {
+            for (unsigned w = 0; w < 4; ++w) {
+                if (set.way[w].fn != nullptr && set.way[w].key == key) {
+                    slotp = &set.way[w];
+                    break;
+                }
+            }
+            if (slotp == nullptr) {
+                for (unsigned w = 0; w < 4; ++w) {
+                    if (set.way[w].fn == nullptr) {
+                        slotp = &set.way[w];
+                        break;
+                    }
+                }
+            }
+            if (slotp == nullptr) {
                 slotp = &set.way[set.next];
-                set.next ^= 1;
+                set.next = static_cast<uint8_t>((set.next + 1) & 3);
             }
             L1Slot &slot = *slotp;
             impl_->cache_stats.lookups++;
@@ -2586,7 +2596,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
 
             if (slot.fn != nullptr && slot.key == key) {
                 impl_->cache_stats.l1_hits++;
-                if (async_jit && slot.tier == 0 &&
+                if (async_promote && slot.tier == 0 &&
                     impl_->async_promote_pending.load(std::memory_order_relaxed) != 0 &&
                     poll_promotion(key, slot.fn, slot.insns, slot.tier, active_chain_ep)) {
                     auto it = l2.find(key);
@@ -2601,7 +2611,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     ++slot.exec_count == hot_threshold) {
                     /* A declined async job (RAM map cannot cover the worker's fetch) falls
                      * back to the synchronous hot-tier compile below. */
-                    if (async_jit &&
+                    if (async_promote &&
                         submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
                     } else {
                     uint64_t hot_insns = 0;
@@ -2665,14 +2675,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 if (it != l2.end()) {
                     dbg_level = "l2hit";
                     impl_->cache_stats.l2_hits++;
-                    if (async_jit && it->second.tier == 0 &&
+                    if (async_promote && it->second.tier == 0 &&
                         impl_->async_promote_pending.load(std::memory_order_relaxed) != 0) {
                         poll_promotion(key, it->second.fn, it->second.insns, it->second.tier,
                                        active_chain_ep);
                     }
                     if (tiered && it->second.tier == 0 && hot_threshold != 0 &&
                         ++it->second.exec_count == hot_threshold) {
-                        if (async_jit &&
+                        if (async_promote &&
                             submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
                         } else {
                         uint64_t hot_insns = 0;

@@ -34,7 +34,7 @@ struct DecoderState {
         bool pc_rel = false;
         Insn insn;
     };
-    static constexpr unsigned kCacheBits = 10;
+    static constexpr unsigned kCacheBits = 12;
     static constexpr unsigned kCacheSize = 1u << kCacheBits;
     /* Kept off the thread's static TLS block: every host thread reserves the
      * executable's whole PT_TLS area inside its stack mapping, and a 500 KiB

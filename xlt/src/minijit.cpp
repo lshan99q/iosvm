@@ -221,6 +221,7 @@ class MiniCompiler
     }
     void mov_rr64(int dst, int src)
     {
+        if (dst == src) return;
         b8(rex(true, src, dst));
         b8(0x89);
         b8(static_cast<uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
@@ -1407,6 +1408,16 @@ class MiniCompiler
         return nextUse(cv, curSeq) == UINT32_MAX &&
                crossBlockUse.find(cv) == crossBlockUse.end();
     }
+    /* True when v has no uses after instruction position `seq` anywhere in
+       the function (so its register can be repurposed without materialising
+       its own slot). */
+    bool deadAfter(const Value *v, uint32_t seq) const
+    {
+        if (!haveUseInfo) return false;
+        const Value *cv = resolveAlias(v);
+        return nextUse(cv, seq) == UINT32_MAX &&
+               crossBlockUse.find(cv) == crossBlockUse.end();
+    }
     bool cacheable(const Value *v) const
     {
         v = resolveAlias(v);
@@ -2291,6 +2302,30 @@ class MiniCompiler
                     vbits == ai->second.bytes * 8) {
                     const int cr = cachedRegAlloca(AI);
                     const int vslot = cacheSlotIndex(V);
+                    /* If the stored value is dead after this store, hand its
+                       register over to the alloca instead of copying: the
+                       alloca slot is overwritten, so its previous register
+                       contents can be discarded without a write-back. */
+                    if (vslot >= 0 && deadAfter(V, curSeq + 1)) {
+                        int aslot = -1;
+                        for (int i = 0; i < kCacheN; i++)
+                            if (cache[i].isAlloca && cache[i].v == AI) { aslot = i; break; }
+                        if (aslot >= 0) {
+                            if (cache[aslot].reg == cache[vslot].reg) {
+                                markAllocaDirty(AI);
+                                return;
+                            }
+                            /* old alloca value is overwritten: discard, no write-back */
+                            cache[aslot] = CacheEnt{};
+                        }
+                        cache[vslot].v = AI;
+                        cache[vslot].isAlloca = true;
+                        cache[vslot].disp = ai->second.disp;
+                        cache[vslot].bytes = ai->second.bytes;
+                        cache[vslot].dirty = true;
+                        cache[vslot].lastUsed = ++useClock;
+                        return;
+                    }
                     if (cr >= 0 && vslot >= 0) {
                         mov_rr64(cr, cache[vslot].reg);
                         markAllocaDirty(AI);
