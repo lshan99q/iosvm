@@ -695,6 +695,10 @@ class MiniCompiler
     std::vector<size_t> bbStart;
     struct Fix { size_t pos; int bb; };
     std::vector<Fix> fixups;
+    DenseMap<const Instruction *, char> fusedBranchCmp;
+    BasicBlock *nextBlock = nullptr;
+    struct ColdEdge { BasicBlock *from; BasicBlock *to; size_t patch; };
+    std::vector<ColdEdge> coldEdges;
 
     int32_t slotDispFor(int idx) const { return -static_cast<int32_t>(8 * (idx + 1)); }
     int32_t slotDisp(const Value *v)
@@ -889,15 +893,47 @@ class MiniCompiler
         }
         /* Use positions for next-use eviction (same instruction order as
          * emit()).  Only instruction values can enter the register cache. */
+        /* Fuse a single-use icmp feeding the block terminator into the
+         * branch itself: emit compare+jcc directly instead of materialising
+         * an i1 (setcc/and/test). */
+        for (BasicBlock *BB : blocks) {
+            auto *B = dyn_cast<BranchInst>(BB->getTerminator());
+            if (B == nullptr || B->isUnconditional()) continue;
+            const Value *C = resolveAlias(B->getCondition());
+            auto *IC = dyn_cast<ICmpInst>(C);
+            if (IC == nullptr || IC->getParent() != BB) continue;
+            if (aliasOf.find(IC) != aliasOf.end()) continue;
+            if (tyBits(IC->getOperand(0)->getType()) <= 1) continue;
+            int uses = 0; bool onlyBranch = true;
+            for (const User *U : IC->users()) {
+                uses++;
+                if (U != B) { onlyBranch = false; break; }
+            }
+            if (uses != 1 || !onlyBranch) continue;
+            fusedBranchCmp[IC] = 1;
+        }
         {
             uint32_t seq = 0;
             for (BasicBlock *BB : blocks) {
                 for (Instruction &I : *BB) {
                     ++seq;
-                    for (Value *op : I.operands()) {
+                    /* A fused icmp is emitted with its branch; move its
+                     * operand uses to the branch position so next-use / dead
+                     * value analysis keeps them alive until then. */
+                    if (isa<ICmpInst>(&I) && fusedBranchCmp.find(&I) != fusedBranchCmp.end()) continue;
+                    auto countOne = [&](Value *op) {
                         const Value *r = resolveAlias(op);
                         if (isa<Instruction>(r) && slotIdx.find(r) != slotIdx.end())
                             useCnt[r]++;
+                    };
+                    for (Value *op : I.operands()) countOne(op);
+                    if (auto *BI = dyn_cast<BranchInst>(&I)) {
+                        if (BI->isConditional()) {
+                            const Value *c = resolveAlias(BI->getCondition());
+                            if (auto *CI = dyn_cast<ICmpInst>(c))
+                                if (fusedBranchCmp.find(CI) != fusedBranchCmp.end())
+                                    for (Value *op : CI->operands()) countOne(op);
+                        }
                     }
                 }
             }
@@ -914,11 +950,21 @@ class MiniCompiler
             for (BasicBlock *BB : blocks) {
                 for (Instruction &I : *BB) {
                     ++seq;
-                    for (Value *op : I.operands()) {
+                    if (isa<ICmpInst>(&I) && fusedBranchCmp.find(&I) != fusedBranchCmp.end()) continue;
+                    auto addOne = [&](Value *op) {
                         const Value *r = resolveAlias(op);
                         auto it = fill.find(r);
-                        if (it == fill.end()) continue;
+                        if (it == fill.end()) return;
                         useSeqs[it->second++] = seq;
+                    };
+                    for (Value *op : I.operands()) addOne(op);
+                    if (auto *BI = dyn_cast<BranchInst>(&I)) {
+                        if (BI->isConditional()) {
+                            const Value *c = resolveAlias(BI->getCondition());
+                            if (auto *CI = dyn_cast<ICmpInst>(c))
+                                if (fusedBranchCmp.find(CI) != fusedBranchCmp.end())
+                                    for (Value *op : CI->operands()) addOne(op);
+                        }
                     }
                 }
             }
@@ -1444,6 +1490,24 @@ class MiniCompiler
                 cache[i] = CacheEnt{};
         }
         cacheNext = 0;
+    }
+    /* Before a fall-through branch whose other edges leave the block: make all
+       cross-block values visible in their slots (so away-edges and cold stubs
+       see the same state) while keeping them live in registers for the
+       fall-through successor. */
+    void flushCacheBlockEndKeep()
+    {
+        for (int i = 0; i < kCacheN; i++) {
+            if (cache[i].v == nullptr) continue;
+            if (crossBlockUse.find(resolveAlias(cache[i].v)) == crossBlockUse.end()) {
+                cache[i] = CacheEnt{};
+                continue;
+            }
+            if (!cache[i].dirty) continue;
+            if (cache[i].isAlloca) store_slot_bytes(cache[i].disp, cache[i].reg, cache[i].bytes);
+            else store_slot_reg(cache[i].disp, cache[i].reg);
+            cache[i].dirty = false;
+        }
     }
     void clearCache()
     {
@@ -2517,14 +2581,17 @@ class MiniCompiler
         storeSlot(&I);
     }
 
-    void emitICmp(ICmpInst &I)
+    /* Emit only the comparison for an icmp, leaving the flags set for a
+     * following setcc or jcc.  When the LHS cache slot is rewritten in place
+     * its index is returned through fastSlot so emitICmp can reuse it. */
+    bool emitICmpCompare(ICmpInst &I, int &cc, int *fastSlot)
     {
+        if (fastSlot != nullptr) *fastSlot = -1;
         Type *T = I.getOperand(0)->getType();
         const int bits = tyBits(T);
-        if (bits == 0) { fail("icmp type"); return; }
+        if (bits == 0) { fail("icmp type"); return false; }
         const ICmpInst::Predicate p = I.getPredicate();
         const bool sign = ICmpInst::isSigned(p);
-        int cc = 4;
         switch (p) {
             case ICmpInst::ICMP_EQ: cc = 4; break;
             case ICmpInst::ICMP_NE: cc = 5; break;
@@ -2536,14 +2603,13 @@ class MiniCompiler
             case ICmpInst::ICMP_SGE: cc = 13; break;
             case ICmpInst::ICMP_SLT: cc = 12; break;
             case ICmpInst::ICMP_SLE: cc = 14; break;
-            default: fail("icmp predicate: " + describe(&I)); return;
+            default: fail("icmp predicate: " + describe(&I)); return false;
         }
         if (bits > 1) {
             const Value *L = resolveAlias(I.getOperand(0)), *R = resolveAlias(I.getOperand(1));
             const int lslot = singleUseSsa(L) ? cacheSlotIndex(L) : -1;
             if (lslot >= 0) {
                 const int lcr = cache[lslot].reg;
-                bool done = false;
                 uint64_t c = 0;
                 if (isa<Constant>(R) && constToInt(R, &c)) {
                     uint64_t cv;
@@ -2560,22 +2626,16 @@ class MiniCompiler
                     if (sv >= INT32_MIN && sv <= INT32_MAX) {
                         if (sign && bits < 64) sign_ext_reg_bits(lcr, bits);
                         alu_imm(7, 8, cv, lcr);
-                        done = true;
+                        if (fastSlot != nullptr) *fastSlot = lslot;
+                        return true;
                     }
                 }
-                if (!done && simpleValue(R, bits, sign)) {
+                if (simpleValue(R, bits, sign)) {
                     if (sign && bits < 64) sign_ext_reg_bits(lcr, bits);
-                    if (!emitOperandTo(R, RCX, bits, sign)) return;
+                    if (!emitOperandTo(R, RCX, bits, sign)) return false;
                     cmp_rr(lcr, RCX);
-                    done = true;
-                }
-                if (done) {
-                    setcc_reg(lcr, cc);
-                    canonicalize_reg(lcr, 1);
-                    if (renameCache(lslot, &I)) return;
-                    mov_rr64(RAX, lcr);
-                    store_slot_reg(slotDisp(&I), RAX);
-                    return;
+                    if (fastSlot != nullptr) *fastSlot = lslot;
+                    return true;
                 }
             }
             uint64_t c = 0;
@@ -2593,35 +2653,38 @@ class MiniCompiler
                 const int64_t sv = static_cast<int64_t>(cv);
                 if (sv >= INT32_MIN && sv <= INT32_MAX) {
                     if (sign) {
-                        if (!emitSigned(I.getOperand(0), bits)) return;
-                    } else if (!emitValue(I.getOperand(0))) return;
+                        if (!emitSigned(I.getOperand(0), bits)) return false;
+                    } else if (!emitValue(I.getOperand(0))) return false;
                     alu_imm(7, 8, cv); /* cmp rax, imm32 */
-                    {
-                        const int ds = beginCacheResult(&I);
-                        if (ds >= 0) {
-                            const int dr = cache[ds].reg;
-                            setcc_reg(dr, cc);
-                            canonicalize_reg(dr, 1);
-                            return;
-                        }
-                    }
-                    setcc_al(cc);
-                    movzx_eax_al();
-                    storeSlot(&I);
-                    return;
+                    return true;
                 }
             }
         }
-        if (!emitPair(I.getOperand(0), I.getOperand(1), bits, sign)) return;
+        if (!emitPair(I.getOperand(0), I.getOperand(1), bits, sign)) return false;
         b8(0x48); b8(0x39); b8(0xC8); /* cmp rax, rcx */
-        {
-            const int ds = beginCacheResult(&I);
-            if (ds >= 0) {
-                const int dr = cache[ds].reg;
-                setcc_reg(dr, cc);
-                canonicalize_reg(dr, 1);
-                return;
-            }
+        return true;
+    }
+
+    void emitICmp(ICmpInst &I)
+    {
+        int cc = 4;
+        int fastSlot = -1;
+        if (!emitICmpCompare(I, cc, &fastSlot)) return;
+        if (fastSlot >= 0) {
+            const int lcr = cache[fastSlot].reg;
+            setcc_reg(lcr, cc);
+            canonicalize_reg(lcr, 1);
+            if (renameCache(fastSlot, &I)) return;
+            mov_rr64(RAX, lcr);
+            store_slot_reg(slotDisp(&I), RAX);
+            return;
+        }
+        const int ds = beginCacheResult(&I);
+        if (ds >= 0) {
+            const int dr = cache[ds].reg;
+            setcc_reg(dr, cc);
+            canonicalize_reg(dr, 1);
+            return;
         }
         setcc_al(cc);
         movzx_eax_al();
@@ -2671,27 +2734,73 @@ class MiniCompiler
         fixups.push_back(Fix{pos, it->second});
     }
 
+    /* A block ending in a fall-through to the physically next block that has
+       no other predecessor enters it with exactly the cache state left behind,
+       so the register cache can stay live across the boundary. */
+    bool persistsInto(BasicBlock *from, BasicBlock *to) const
+    {
+        return to != nullptr && to == nextBlock && to->getSinglePredecessor() == from;
+    }
     void emitBranch(BranchInst &B)
     {
         if (B.isUnconditional()) {
-            flushCacheBlockEnd();
             BasicBlock *T = B.getSuccessor(0);
+            if (persistsInto(B.getParent(), T)) flushCacheBlockEndKeep();
+            else flushCacheBlockEnd();
             emitEdgeCopies(B.getParent(), T);
-            fixupJmp(T);
+            if (T != nextBlock) fixupJmp(T);
             return;
         }
         BasicBlock *T = B.getSuccessor(0);
         BasicBlock *Fb = B.getSuccessor(1);
         const Value *C = B.getCondition();
-        const int cslot = cacheSlotIndex(C);
-        if (cslot >= 0) {
-            test_reg(cache[cslot].reg);
+        int cc = 4;
+        bool fused = false;
+        int fastSlot = -1;
+        const Instruction *CI = dyn_cast<Instruction>(resolveAlias(C));
+        auto fit = CI != nullptr ? fusedBranchCmp.find(CI) : fusedBranchCmp.end();
+        if (fit != fusedBranchCmp.end()) {
+            if (!emitICmpCompare(const_cast<ICmpInst &>(*cast<ICmpInst>(CI)), cc, &fastSlot)) return;
+            fused = true;
+            if (fastSlot >= 0) cache[fastSlot].v = nullptr;
         } else {
-            if (!emitValue(C)) return;
-            test_rax();
+            const int cslot = cacheSlotIndex(C);
+            if (cslot >= 0) {
+                test_reg(cache[cslot].reg);
+            } else {
+                if (!emitValue(C)) return;
+                test_rax();
+            }
+            cc = 4; /* je when the i1 condition is false */
         }
-        flushCacheBlockEnd();
-        const size_t j_else = jcc(4); /* je -> false edge */
+        const bool tnext = (T == nextBlock);
+        const bool fnext = (Fb == nextBlock);
+        const bool keepT = persistsInto(B.getParent(), T) && T != Fb;
+        const bool keepF = persistsInto(B.getParent(), Fb) && T != Fb;
+        if (T == Fb) {
+            if (persistsInto(B.getParent(), T)) flushCacheBlockEndKeep();
+            else flushCacheBlockEnd();
+            emitEdgeCopies(B.getParent(), T);
+            if (T != nextBlock) fixupJmp(T);
+            return;
+        }
+        if (keepT || keepF) flushCacheBlockEndKeep();
+        else flushCacheBlockEnd();
+        if (tnext) {
+            /* Fall through on the true edge; false edge goes to a cold stub. */
+            const size_t jpos = jcc(fused ? (cc ^ 1) : 4);
+            emitEdgeCopies(B.getParent(), T);
+            coldEdges.push_back({B.getParent(), Fb, jpos});
+            return;
+        }
+        if (fnext) {
+            /* Fall through on the false edge; true edge goes to a cold stub. */
+            const size_t jpos = jcc(fused ? cc : 5);
+            emitEdgeCopies(B.getParent(), Fb);
+            coldEdges.push_back({B.getParent(), T, jpos});
+            return;
+        }
+        const size_t j_else = jcc(fused ? (cc ^ 1) : 4); /* jump when false */
         emitEdgeCopies(B.getParent(), T);
         fixupJmp(T);
         patch32(j_else, code.size());
@@ -2738,6 +2847,7 @@ class MiniCompiler
     {
         if (failed) return;
         if (aliasOf.find(&I) != aliasOf.end()) return;
+        if (fusedBranchCmp.find(&I) != fusedBranchCmp.end()) return;
         if (dis != 0)
         {
             const unsigned op = I.getOpcode();
@@ -2895,6 +3005,7 @@ class MiniCompiler
         }
         for (size_t bi = 0; bi < blocks.size(); bi++) {
             bbStart[bi] = code.size();
+            nextBlock = (bi + 1 < blocks.size()) ? blocks[bi + 1] : nullptr;
             for (Instruction &I : *blocks[bi]) {
                 ++curSeq;
                 emitInst(I);
@@ -2902,6 +3013,12 @@ class MiniCompiler
             }
         }
         epilogue(); /* fallthrough guard */
+        for (const ColdEdge &ce : coldEdges) {
+            patch32(ce.patch, code.size());
+            clearCache();
+            emitEdgeCopies(ce.from, ce.to);
+            fixupJmp(ce.to);
+        }
         for (const Fix &fx : fixups)
             patch32(fx.pos, bbStart[fx.bb]);
         return !failed;
