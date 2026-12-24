@@ -1928,7 +1928,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     orphan_evictions++;
                 }
                 const uint32_t sidx =
-                    static_cast<uint32_t>(((k.va >> 2) ^ (k.va >> 16)) & 0x3fffu);
+                    static_cast<uint32_t>(((k.va >> 2) ^ (k.va >> 16) ^
+                                           (static_cast<uint64_t>(k.mmu_mode) * 0x9e37ULL)) &
+                                          0x3fffu);
                 if (l1[sidx].fn != nullptr && l1[sidx].key == k)
                     l1[sidx].fn = nullptr;
             }
@@ -2514,7 +2516,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             const BlockKey key{pc, pa, cepoch, cur_code_fp, mode,
                                static_cast<uint32_t>(impl_->p2->cpu_index())};
-            const uint32_t slot_idx = static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & 0x3fffu);
+            const uint32_t slot_idx = static_cast<uint32_t>(
+                ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & 0x3fffu);
             L1Slot &slot = l1[slot_idx];
             impl_->cache_stats.lookups++;
             BlockFn fn = nullptr;
