@@ -806,7 +806,7 @@ struct RunEnvSnapshot {
     bool opt_override = false;
     bool tiered = false;
     uint32_t hot_threshold = 256;
-    uint32_t jit_threshold = 16;
+    uint32_t jit_threshold = 4;
     uint64_t raw_chain_budget = 64;
     bool trace_window_armed = false;
     bool dump_armed = false;

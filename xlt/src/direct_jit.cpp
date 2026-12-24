@@ -577,6 +577,12 @@ private:
         if (imm) *imm = o.imm;
         return true;
     }
+    static bool opVec(const Insn &in, int idx)
+    {
+        if (idx < 0 || idx >= static_cast<int>(in.operand_count)) return false;
+        const Operand &o = in.operands[idx];
+        return o.kind == OperandKind::kVec && o.vec < 32;
+    }
     static bool opRegOrImm(const Insn &in, int idx)
     {
         if (idx < 0 || idx >= static_cast<int>(in.operand_count)) return false;
@@ -662,6 +668,25 @@ private:
         if (isMmuCtl(d.sysreg)) return true;
         return P.mmu_on && isJitCtl(d.sysreg);
     }
+    bool blockEnding(const Insn &in) const
+    {
+        if (in.opcode == Opcode::kMsr) return msrEndsBlock(in);
+        if (!P.mmu_on) return false;
+        switch (in.opcode) {
+        case Opcode::kWfe:
+        case Opcode::kWfi:
+        case Opcode::kSvc:
+        case Opcode::kBrk:
+        case Opcode::kAt:
+        case Opcode::kEret:
+        case Opcode::kIc:
+            return true;
+        case Opcode::kTlbi:
+            return true;
+        default:
+            return false;
+        }
+    }
 
     bool supported(const Insn &in) const
     {
@@ -677,7 +702,21 @@ private:
         case Opcode::kIsb:
         case Opcode::kDsb:
         case Opcode::kDmb:
+        case Opcode::kWfe:
+        case Opcode::kWfi:
+        case Opcode::kDc:
             return true;
+        case Opcode::kSvc:
+        case Opcode::kBrk:
+        case Opcode::kAt:
+        case Opcode::kEret:
+        case Opcode::kTlbi:
+        case Opcode::kIc:
+            return P.mmu_on;
+        case Opcode::kPacga:
+            return in.operand_count >= 3 && opReg(in, 0) && opReg(in, 1) && opReg(in, 2);
+        case Opcode::kRbit:
+            return in.operand_count == 2 && opReg(in, 0) && opReg(in, 1);
         case Opcode::kMov:
         case Opcode::kMovz:
         case Opcode::kMovn:
@@ -800,6 +839,47 @@ private:
         case Opcode::kLdpsw:
             return opReg(in, 0) && opReg(in, 1) && in.operand_count >= 3 &&
                    in.operands[2].kind == OperandKind::kMem;
+        case Opcode::kVecLd:
+        case Opcode::kVecSt: {
+            if (in.operand_count < 2 || !opVec(in, 0)) return false;
+            const bool pair = in.access_count == 2;
+            if (pair) {
+                if (!opVec(in, 1)) return false;
+                if (in.operand_count < 3 || in.operands[2].kind != OperandKind::kMem) return false;
+                return in.access_width == 4 || in.access_width == 8 || in.access_width == 16;
+            }
+            if (in.operands[1].kind != OperandKind::kMem) return false;
+            const unsigned w = in.access_width ? in.access_width : 16;
+            return w == 1 || w == 2 || w == 4 || w == 8 || w == 16;
+        }
+        case Opcode::kVecMovi:
+        case Opcode::kVecMvni:
+        case Opcode::kVecFmovImm:
+            return in.operand_count == 2 && opVec(in, 0) && opImm(in, 1) &&
+                   in.access_width >= 1 && in.access_width <= 8 && in.access_count >= 1;
+        case Opcode::kVecCopy:
+        case Opcode::kVecAnd:
+        case Opcode::kVecOrr:
+        case Opcode::kVecEor:
+        case Opcode::kVecBic:
+        case Opcode::kVecOrn:
+        case Opcode::kVecBsl:
+        case Opcode::kVecBit:
+        case Opcode::kVecBif:
+            if (in.operand_count != 2 && in.operand_count != 3) return false;
+            for (int i = 0; i < static_cast<int>(in.operand_count); ++i)
+                if (!opVec(in, i)) return false;
+            return true;
+        case Opcode::kVecExt:
+            return in.operand_count == 4 && opVec(in, 0) && opVec(in, 1) && opVec(in, 2) &&
+                   opImm(in, 3);
+        case Opcode::kDup:
+            if (in.operand_count != 2 || !opVec(in, 0)) return false;
+            if (in.access_width < 1 || in.access_width > 8 || in.access_count < 1 ||
+                in.access_count * in.access_width > 16)
+                return false;
+            if (in.vec_op == 1) return opVec(in, 1) && in.operands[1].vec_index >= 0;
+            return opReg(in, 1);
         case Opcode::kFmov:
             if (in.vec_lanes || in.operand_count != 2) return false;
             if (fpVecOk(in, 0)) {
@@ -1032,9 +1112,20 @@ private:
                     done = true;
                     break;
                 case Opcode::kMsr:
-                    if (msrEndsBlock(in)) {
+                case Opcode::kWfe:
+                case Opcode::kWfi:
+                case Opcode::kSvc:
+                case Opcode::kBrk:
+                case Opcode::kAt:
+                case Opcode::kEret:
+                case Opcode::kTlbi:
+                case Opcode::kIc:
+                    if (blockEnding(in)) {
                         bb.term = TermKind::kExit;
-                        bb.exit_pc = p + 4;
+                        bb.exit_pc = (in.opcode == Opcode::kMsr || in.opcode == Opcode::kTlbi ||
+                                      in.opcode == Opcode::kIc)
+                                         ? p + 4
+                                         : p;
                         bb.exit_chainable = false;
                         done = true;
                         break;
@@ -1511,6 +1602,7 @@ private:
     void emitFp(const Insn &in);
     void emitSystem(const Insn &in);
     void emitExclusiveLse(const Insn &in);
+    void emitVec(const Insn &in);
     void emitFpFlushNow();
     void pacLowerReg(int reg);
 };
@@ -2162,6 +2254,262 @@ void Builder::emitFp(const Insn &in)
     }
 }
 
+void Builder::emitVec(const Insn &in)
+{
+    auto vOff = [](const Operand &o) { return static_cast<int>(kCpuVecOff) + 16 * o.vec; };
+    auto loadLo = [&](const Operand &o, int dst) { E.mov_rmem(true, dst, R15, vOff(o)); };
+    auto loadHi = [&](const Operand &o, int dst) { E.mov_rmem(true, dst, R15, vOff(o) + 8); };
+    auto storeLo = [&](const Operand &o, int src) { E.mov_mreg(true, R15, vOff(o), src); };
+    auto storeHi = [&](const Operand &o, int src) { E.mov_mreg(true, R15, vOff(o) + 8, src); };
+    const uint64_t pc = in.pc;
+    switch (in.opcode) {
+    case Opcode::kVecMovi:
+    case Opcode::kVecMvni:
+    case Opcode::kVecFmovImm: {
+        const int off = vOff(in.operands[0]);
+        E.lea(RDI, R15, off);
+        E.lea(RSI, R15, off + 8);
+        E.mov_ri(true, RDX, in.operands[1].imm);
+        E.mov_ri(false, RCX, in.access_width);
+        E.mov_ri(false, R8, in.access_count);
+        callHelperName(in.opcode == Opcode::kVecFmovImm ? "xlt_vec_fmov_imm" : "xlt_vec_movi_imm");
+        return;
+    }
+    case Opcode::kVecCopy: {
+        const Operand &s = in.operands[1];
+        const Operand &d = in.operands[0];
+        loadLo(s, RAX);
+        storeLo(d, RAX);
+        loadHi(s, RAX);
+        storeHi(d, RAX);
+        return;
+    }
+    case Opcode::kVecAnd:
+    case Opcode::kVecOrr:
+    case Opcode::kVecEor:
+    case Opcode::kVecBic:
+    case Opcode::kVecOrn: {
+        const Operand &d = in.operands[0];
+        for (int hi = 0; hi < 2; ++hi) {
+            if (hi && in.access_width == 8) {
+                E.mov_ri(true, R10, 0);
+                storeHi(d, R10);
+                break;
+            }
+            loadLo(in.operands[1], RAX);
+            loadLo(in.operands[2], RCX);
+            if (hi) {
+                loadHi(in.operands[1], RAX);
+                loadHi(in.operands[2], RCX);
+            }
+            if (in.opcode == Opcode::kVecAnd) E.alu_rr(4, true, RAX, RCX);
+            else if (in.opcode == Opcode::kVecOrr) E.alu_rr(1, true, RAX, RCX);
+            else if (in.opcode == Opcode::kVecEor) E.alu_rr(6, true, RAX, RCX);
+            else if (in.opcode == Opcode::kVecBic) {
+                E.not_r(true, RCX);
+                E.alu_rr(4, true, RAX, RCX);
+            } else {
+                E.not_r(true, RCX);
+                E.alu_rr(1, true, RAX, RCX);
+            }
+            if (hi) storeHi(d, RAX);
+            else storeLo(d, RAX);
+        }
+        return;
+    }
+    case Opcode::kVecBsl:
+    case Opcode::kVecBit:
+    case Opcode::kVecBif: {
+        const Operand &d = in.operands[0];
+        const Operand &vn = in.operands[1];
+        const Operand &vm = in.operands[2];
+        for (int hi = 0; hi < 2; ++hi) {
+            if (hi && in.access_width == 8) {
+                E.mov_ri(true, R10, 0);
+                storeHi(d, R10);
+                break;
+            }
+            if (in.opcode == Opcode::kVecBsl) {
+                if (hi) { loadHi(d, RDX); loadHi(vn, RAX); loadHi(vm, RCX); }
+                else { loadLo(d, RDX); loadLo(vn, RAX); loadLo(vm, RCX); }
+            } else if (in.opcode == Opcode::kVecBit) {
+                if (hi) { loadHi(vm, RDX); loadHi(vn, RAX); loadHi(d, RCX); }
+                else { loadLo(vm, RDX); loadLo(vn, RAX); loadLo(d, RCX); }
+            } else {
+                if (hi) { loadHi(vm, RDX); loadHi(d, RAX); loadHi(vn, RCX); }
+                else { loadLo(vm, RDX); loadLo(d, RAX); loadLo(vn, RCX); }
+            }
+            E.alu_rr(4, true, RAX, RDX);
+            E.not_r(true, RDX);
+            E.alu_rr(4, true, RCX, RDX);
+            E.alu_rr(1, true, RAX, RCX);
+            if (hi) storeHi(d, RAX);
+            else storeLo(d, RAX);
+        }
+        return;
+    }
+    case Opcode::kVecExt: {
+        const unsigned width = in.access_width == 8 ? 8u : 16u;
+        const int d = vOff(in.operands[0]);
+        E.lea(RDI, R15, d);
+        E.lea(RSI, R15, d + 8);
+        loadLo(in.operands[1], RDX);
+        loadHi(in.operands[1], RCX);
+        loadLo(in.operands[2], R8);
+        loadHi(in.operands[2], R9);
+        E.mov_ri(false, RAX, in.operands[3].imm);
+        E.mov_mreg(true, RSP, 0, RAX);
+        E.mov_ri(false, RAX, width);
+        E.mov_mreg(true, RSP, 8, RAX);
+        callHelperName("xlt_vec_ext");
+        if (width == 8) {
+            E.mov_ri(true, R10, 0);
+            E.mov_mreg(true, R15, d + 8, R10);
+        }
+        return;
+    }
+    case Opcode::kDup: {
+        const Operand &d = in.operands[0];
+        if (in.vec_op == 1) {
+            const Operand &s = in.operands[1];
+            E.mov_ri(false, RDI, in.access_width);
+            E.mov_ri(false, RSI, in.access_count);
+            E.mov_ri(false, RDX, static_cast<unsigned>(s.vec_index));
+            loadLo(s, RCX);
+            loadHi(s, R8);
+            const int off = vOff(d);
+            E.lea(R9, R15, off);
+            E.lea(RAX, R15, off + 8);
+            E.mov_mreg(true, RSP, 0, RAX);
+            callHelperName("xlt_vec_dup_elem");
+            return;
+        }
+        const unsigned eb = in.access_width;
+        const unsigned lanes = in.access_count;
+        if (eb == 0 || lanes == 0 || lanes * eb > 16) return;
+        readRegRef(in.operands[1].reg, RAX);
+        const uint64_t mask = eb == 8 ? ~0ULL : ((1ULL << (eb * 8)) - 1ULL);
+        andImmReg(true, RAX, mask);
+        if (eb == 1) {
+            E.mov_ri(true, RCX, 0x0101010101010101ULL);
+            E.imul_rr(true, RAX, RCX);
+        } else if (eb == 2) {
+            E.mov_rr(true, RCX, RAX);
+            E.shift_ri(4, true, RAX, 16);
+            E.alu_rr(1, true, RAX, RCX);
+            E.mov_rr(true, RCX, RAX);
+            E.shift_ri(4, true, RAX, 32);
+            E.alu_rr(1, true, RAX, RCX);
+        } else if (eb == 4) {
+            E.mov_rr(true, RCX, RAX);
+            E.shift_ri(4, true, RAX, 32);
+            E.alu_rr(1, true, RAX, RCX);
+        }
+        storeLo(d, RAX);
+        if (lanes * eb > 8) storeHi(d, RAX);
+        else {
+            E.mov_ri(true, R10, 0);
+            storeHi(d, R10);
+        }
+        return;
+    }
+    case Opcode::kVecLd:
+    case Opcode::kVecSt: {
+        const bool store = in.opcode == Opcode::kVecSt;
+        const bool pair = in.access_count == 2;
+        const Operand &mo = in.operands[pair ? 2 : 1];
+        const unsigned width = in.access_width ? in.access_width : 16;
+        bool wb = false;
+        RegRef wbreg;
+        emitAddr(in, mo, wb, wbreg);
+        E.mov_mreg(true, RBP, SLOT_ADDR, RDI);
+        if (!store) {
+            if (!pair) {
+                const Operand &d = in.operands[0];
+                if (width == 16) {
+                    emitMemLoad(pc, 8, false, 8);
+                    storeLo(d, R8);
+                    E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                    addImmReg(RDI, 8);
+                    emitMemLoad(pc, 8, false, 8);
+                    storeHi(d, R8);
+                } else {
+                    emitMemLoad(pc, width, false, width);
+                    storeLo(d, R8);
+                    E.mov_ri(true, R10, 0);
+                    storeHi(d, R10);
+                }
+            } else {
+                for (int i = 0; i < 2; ++i) {
+                    const Operand &d = in.operands[i];
+                    const int off = i * static_cast<int>(width);
+                    if (width == 16) {
+                        E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                        if (off) addImmReg(RDI, off);
+                        emitMemLoad(pc, 8, false, 8);
+                        storeLo(d, R8);
+                        E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                        addImmReg(RDI, off + 8);
+                        emitMemLoad(pc, 8, false, 8);
+                        storeHi(d, R8);
+                    } else {
+                        E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                        if (off) addImmReg(RDI, off);
+                        emitMemLoad(pc, width, false, width);
+                        storeLo(d, R8);
+                        E.mov_ri(true, R10, 0);
+                        storeHi(d, R10);
+                    }
+                }
+            }
+        } else {
+            if (!pair) {
+                const Operand &s = in.operands[0];
+                if (width == 16) {
+                    loadLo(s, R8);
+                    emitMemStore(pc, 8, 8, true);
+                    E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                    addImmReg(RDI, 8);
+                    loadHi(s, R8);
+                    emitMemStore(pc, 8, 8, true);
+                } else {
+                    loadLo(s, R8);
+                    emitMemStore(pc, width, width, true);
+                }
+            } else {
+                for (int i = 0; i < 2; ++i) {
+                    const Operand &s = in.operands[i];
+                    const int off = i * static_cast<int>(width);
+                    if (width == 16) {
+                        E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                        if (off) addImmReg(RDI, off);
+                        loadLo(s, R8);
+                        emitMemStore(pc, 8, 8, true);
+                        E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                        addImmReg(RDI, off + 8);
+                        loadHi(s, R8);
+                        emitMemStore(pc, 8, 8, true);
+                    } else {
+                        E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+                        if (off) addImmReg(RDI, off);
+                        loadLo(s, R8);
+                        emitMemStore(pc, width, width, true);
+                    }
+                }
+            }
+        }
+        if (wb) {
+            E.mov_rmem(true, RAX, RBP, SLOT_WB);
+            writeRegRef(wbreg, RAX);
+        }
+        return;
+    }
+    default:
+        fail("emitVec unsupported opcode");
+        return;
+    }
+}
+
 void Builder::emitSystem(const Insn &in)
 {
     if (in.opcode == Opcode::kMrs) {
@@ -2458,6 +2806,89 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kDmb: {
         const unsigned crm = (in.raw >> 8) & 3;
         if (crm != 1 && crm != 2) E.mfence();
+        return;
+    }
+    case Opcode::kWfe:
+    case Opcode::kWfi:
+        if (P.mmu_on) callHelperName("xlt_request_p2_step");
+        return;
+    case Opcode::kSvc:
+    case Opcode::kBrk:
+    case Opcode::kAt:
+    case Opcode::kEret:
+        callHelperName("xlt_request_p2_step");
+        return;
+    case Opcode::kTlbi:
+        E.mov_ri(false, RDI, static_cast<uint32_t>(in.raw));
+        callHelperName("xlt_tlbi_op");
+        return;
+    case Opcode::kIc:
+        if ((in.raw & 0xffffffe0u) == 0xd50b7520u) {
+            const unsigned rt = in.raw & 0x1fu;
+            if (rt == 31u)
+                E.mov_ri(true, RDI, 0);
+            else
+                readRegRef(RegRef{static_cast<Gpr>(rt), 64}, RDI);
+            callHelperName("xlt_ic_ivau");
+        } else {
+            callHelperName("xlt_ic_invalidate");
+        }
+        return;
+    case Opcode::kDc: {
+        if ((in.raw & 0xffffffe0u) != 0xd50b7420u) return;
+        RegRef rr{};
+        bool found = false;
+        for (int i = 0; i < in.operand_count; ++i) {
+            if (in.operands[i].kind == OperandKind::kReg && in.operands[i].reg.valid()) {
+                rr = in.operands[i].reg;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            const unsigned rt = in.raw & 0x1fu;
+            if (rt != 31u) {
+                rr = RegRef{static_cast<Gpr>(rt), 64};
+                found = true;
+            }
+        }
+        if (!found) return;
+        readRegRef(rr, RAX);
+        andImmReg(true, RAX, ~63ULL);
+        E.mov_mreg(true, RBP, SLOT_ADDR, RAX);
+        for (unsigned off = 0; off < 64; off += 8) {
+            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            if (off != 0) E.alu_ri(0, true, RDI, static_cast<int32_t>(off));
+            E.mov_ri(true, R8, 0);
+            emitMemStore(in.pc, 8, 8, true);
+        }
+        return;
+    }
+    case Opcode::kPacga:
+        readRegRef(in.operands[1].reg, RDI);
+        readRegRef(in.operands[2].reg, RSI);
+        callHelperName("xlt_pacga");
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    case Opcode::kRbit: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        if (w) truncReg(RAX, true);
+        static const uint64_t kMasks[3] = {0x5555555555555555ULL, 0x3333333333333333ULL,
+                                           0x0f0f0f0f0f0f0f0fULL};
+        static const uint8_t kShifts[3] = {1, 2, 4};
+        for (int i = 0; i < 3; ++i) {
+            E.mov_rr(true, RCX, RAX);
+            E.shift_ri(5, true, RAX, kShifts[i]);
+            andImmReg(true, RAX, kMasks[i]);
+            andImmReg(true, RCX, kMasks[i]);
+            E.shift_ri(4, true, RCX, kShifts[i]);
+            E.alu_rr(1, true, RAX, RCX);
+        }
+        E.bswap(is64, RAX);
+        if (w) truncReg(RAX, true);
+        writeRegRef(in.operands[0].reg, RAX);
         return;
     }
     case Opcode::kMov: {
@@ -2955,6 +3386,24 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kLseCas:
     case Opcode::kLseCasP:
         emitExclusiveLse(in);
+        return;
+    case Opcode::kVecLd:
+    case Opcode::kVecSt:
+    case Opcode::kVecMovi:
+    case Opcode::kVecMvni:
+    case Opcode::kVecFmovImm:
+    case Opcode::kVecCopy:
+    case Opcode::kVecAnd:
+    case Opcode::kVecOrr:
+    case Opcode::kVecEor:
+    case Opcode::kVecBic:
+    case Opcode::kVecOrn:
+    case Opcode::kVecBsl:
+    case Opcode::kVecBit:
+    case Opcode::kVecBif:
+    case Opcode::kVecExt:
+    case Opcode::kDup:
+        emitVec(in);
         return;
     case Opcode::kFmov:
     case Opcode::kScvtf:
