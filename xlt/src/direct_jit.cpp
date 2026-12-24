@@ -1,0 +1,2432 @@
+// SPDX-License-Identifier: MIT
+/* direct_jit.cpp — direct AArch64 -> x86-64 Tier-1 emitter.
+ *
+ * The emitter decodes a single-page region of guest instructions and writes x86-64 machine code
+ * directly, without building LLVM IR.  Supported scalar integer instructions, direct branches and
+ * loads/stores are emitted inline; an instruction the emitter does not implement terminates the
+ * region so the dispatcher hands that PC to the existing lift+mini/LLVM path.  The generated
+ * function uses the same BlockFn ABI and SoftTLB layout as lifted blocks and can be mixed with
+ * them through the chain slots.
+ */
+#include "direct_jit.h"
+
+#include "decode.h"
+#include "lift.h"
+#include "p2.h"
+#include "xlt.h"
+#include "xlt_insn.h"
+
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace xlt {
+
+namespace {
+
+enum Reg : int {
+    RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
+    R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15
+};
+
+constexpr int64_t SLOT_WB = -48;
+constexpr int64_t SLOT_SLOW = -56;
+constexpr int64_t SLOT_LOOP = -64;
+constexpr int64_t SLOT_ADDR = -72;
+constexpr int64_t SLOT_TMP = -80;
+constexpr int64_t SLOT_INV_A = -88;
+constexpr int64_t SLOT_INV_V = -96;
+
+constexpr uint64_t kCpuSpOff = 248;
+constexpr uint64_t kCpuNzcvOff = 264;
+constexpr uint64_t kTlbEpochOff = 786432;
+constexpr uint64_t kTlbAsidLoOff = 786480;
+constexpr uint64_t kTlbAsidHiOff = 786488;
+constexpr uint64_t kTlbEntryAddendOff = 16;
+constexpr uint64_t kTlbEntryGenOff = 24;
+
+/* ---------------------------------------------------------------- x86-64 assembler */
+
+class X64 {
+public:
+    std::vector<uint8_t> buf;
+    std::vector<int> labs;
+    struct Fix {
+        int pos;
+        int lab;
+    };
+    std::vector<Fix> fix;
+
+    int label()
+    {
+        labs.push_back(-1);
+        return static_cast<int>(labs.size()) - 1;
+    }
+    void bind(int id)
+    {
+        labs[static_cast<size_t>(id)] = static_cast<int>(buf.size());
+    }
+
+    void u8(uint8_t v) { buf.push_back(v); }
+    void u32(uint32_t v)
+    {
+        buf.push_back(static_cast<uint8_t>(v));
+        buf.push_back(static_cast<uint8_t>(v >> 8));
+        buf.push_back(static_cast<uint8_t>(v >> 16));
+        buf.push_back(static_cast<uint8_t>(v >> 24));
+    }
+    void u64(uint64_t v)
+    {
+        u32(static_cast<uint32_t>(v));
+        u32(static_cast<uint32_t>(v >> 32));
+    }
+    void rex2(bool q, int reg, int base)
+    {
+        if (q || reg >= 8 || base >= 8) {
+            uint8_t r = 0x40;
+            if (q) r |= 8;
+            if (reg >= 8) r |= 4;
+            if (base >= 8) r |= 1;
+            u8(r);
+        }
+    }
+    void modrm_rr(int reg, int rm)
+    {
+        u8(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+    }
+    void modrm_mem(int reg, int base, int64_t disp)
+    {
+        const int b = base & 7;
+        const bool sib = (b == 4);
+        int mod;
+        if (disp == 0 && b != 5) mod = 0;
+        else if (disp >= -128 && disp <= 127) mod = 1;
+        else mod = 2;
+        u8(static_cast<uint8_t>((mod << 6) | ((reg & 7) << 3) | (sib ? 4 : b)));
+        if (sib) u8(0x24);
+        if (mod == 1) u8(static_cast<uint8_t>(static_cast<int8_t>(disp)));
+        else if (mod == 2) u32(static_cast<uint32_t>(static_cast<int32_t>(disp)));
+    }
+
+    void mov_rr(bool q, int dst, int src)
+    {
+        rex2(q, src, dst);
+        u8(0x89);
+        modrm_rr(src, dst);
+    }
+    void mov_ri(bool q, int dst, uint64_t imm)
+    {
+        if (q) {
+            u8(static_cast<uint8_t>(0x48 | (dst >= 8 ? 1 : 0)));
+            u8(static_cast<uint8_t>(0xB8 + (dst & 7)));
+            u64(imm);
+        } else {
+            if (dst >= 8) u8(0x41);
+            u8(static_cast<uint8_t>(0xB8 + (dst & 7)));
+            u32(static_cast<uint32_t>(imm));
+        }
+    }
+    void mov_rmem(bool q, int dst, int base, int64_t disp)
+    {
+        rex2(q, dst, base);
+        u8(0x8B);
+        modrm_mem(dst, base, disp);
+    }
+    void mov_mreg(bool q, int base, int64_t disp, int src)
+    {
+        rex2(q, src, base);
+        u8(0x89);
+        modrm_mem(src, base, disp);
+    }
+    void store_mreg(unsigned size, int base, int64_t disp, int src)
+    {
+        if (size == 2) u8(0x66);
+        const bool q = (size == 8);
+        const bool r = src >= 8;
+        const bool b = base >= 8;
+        if (q || r || b || (size == 1 && (src & 7) >= 4)) {
+            uint8_t rex = 0x40;
+            if (q) rex |= 8;
+            if (r) rex |= 4;
+            if (b) rex |= 1;
+            u8(rex);
+        }
+        u8(size == 1 ? 0x88 : 0x89);
+        modrm_mem(src, base, disp);
+    }
+
+    void movzx8_mem(int dst, int base, int64_t disp)
+    {
+        rex2(false, dst, base);
+        u8(0x0F);
+        u8(0xB6);
+        modrm_mem(dst, base, disp);
+    }
+    void movzx16_mem(int dst, int base, int64_t disp)
+    {
+        rex2(false, dst, base);
+        u8(0x0F);
+        u8(0xB7);
+        modrm_mem(dst, base, disp);
+    }
+    void movsx8_mem64(int dst, int base, int64_t disp)
+    {
+        rex2(true, dst, base);
+        u8(0x0F);
+        u8(0xBE);
+        modrm_mem(dst, base, disp);
+    }
+    void movsx16_mem64(int dst, int base, int64_t disp)
+    {
+        rex2(true, dst, base);
+        u8(0x0F);
+        u8(0xBF);
+        modrm_mem(dst, base, disp);
+    }
+    void movsxd_mem64(int dst, int base, int64_t disp)
+    {
+        rex2(true, dst, base);
+        u8(0x63);
+        modrm_mem(dst, base, disp);
+    }
+    void movsxd64_r32(int dst, int src)
+    {
+        rex2(true, dst, src);
+        u8(0x63);
+        modrm_rr(dst, src);
+    }
+    void movzx8_r32(int dst, int src)
+    {
+        if (dst >= 8 || src >= 8 || (src & 7) >= 4) {
+            uint8_t rex = 0x40;
+            if (dst >= 8) rex |= 4;
+            if (src >= 8) rex |= 1;
+            u8(rex);
+        }
+        u8(0x0F);
+        u8(0xB6);
+        modrm_rr(dst, src);
+    }
+    void lea(int dst, int base, int64_t disp)
+    {
+        rex2(true, dst, base);
+        u8(0x8D);
+        modrm_mem(dst, base, disp);
+    }
+    /* op: 0=add 1=or 2=adc 3=sbb 4=and 5=sub 6=xor 7=cmp */
+    void alu_rr(uint8_t op, bool q, int dst, int src)
+    {
+        rex2(q, src, dst);
+        u8(static_cast<uint8_t>(0x01 + (op << 3)));
+        modrm_rr(src, dst);
+    }
+    void alu_ri(uint8_t op, bool q, int dst, int32_t imm)
+    {
+        rex2(q, 0, dst);
+        u8(0x81);
+        modrm_rr(op, dst);
+        u32(static_cast<uint32_t>(imm));
+    }
+    void alu_rmem_imm8(uint8_t op, bool q, int base, int64_t disp, int8_t imm)
+    {
+        rex2(q, 0, base);
+        u8(0x83);
+        modrm_mem(op, base, disp);
+        u8(static_cast<uint8_t>(imm));
+    }
+    void test_rr(bool q, int a, int b)
+    {
+        rex2(q, b, a);
+        u8(0x85);
+        modrm_rr(b, a);
+    }
+    /* ext: 1=ror 4=shl 5=shr 7=sar */
+    void shift_ri(uint8_t ext, bool q, int reg, uint8_t amt)
+    {
+        rex2(q, 0, reg);
+        u8(0xC1);
+        modrm_rr(ext, reg);
+        u8(amt);
+    }
+    void shift_cl(uint8_t ext, bool q, int reg)
+    {
+        rex2(q, 0, reg);
+        u8(0xD3);
+        modrm_rr(ext, reg);
+    }
+    void setcc(uint8_t cc, int dst)
+    {
+        if (dst >= 4) u8(static_cast<uint8_t>(0x40 | (dst >= 8 ? 1 : 0)));
+        u8(0x0F);
+        u8(static_cast<uint8_t>(0x90 + cc));
+        modrm_rr(0, dst);
+    }
+    void cmovcc(bool q, uint8_t cc, int dst, int src)
+    {
+        rex2(q, dst, src);
+        u8(0x0F);
+        u8(static_cast<uint8_t>(0x40 + cc));
+        modrm_rr(dst, src);
+    }
+    void bt_ri(bool q, int reg, uint8_t bit)
+    {
+        rex2(q, 0, reg);
+        u8(0x0F);
+        u8(0xBA);
+        modrm_rr(4, reg);
+        u8(bit);
+    }
+    void bt_rr(bool q, int reg, int bitreg)
+    {
+        rex2(q, bitreg, reg);
+        u8(0x0F);
+        u8(0xA3);
+        modrm_rr(bitreg, reg);
+    }
+    void bswap(bool q, int reg)
+    {
+        rex2(q, 0, reg);
+        u8(0x0F);
+        u8(static_cast<uint8_t>(0xC8 + (reg & 7)));
+    }
+    void bsr(bool q, int dst, int src)
+    {
+        rex2(q, dst, src);
+        u8(0x0F);
+        u8(0xBD);
+        modrm_rr(dst, src);
+    }
+    void imul_rr(bool q, int dst, int src)
+    {
+        rex2(q, dst, src);
+        u8(0x0F);
+        u8(0xAF);
+        modrm_rr(dst, src);
+    }
+    void mul1(bool q, int src) { group_f7(4, q, src); }
+    void imul1(bool q, int src) { group_f7(5, q, src); }
+    void div1(bool q, int src) { group_f7(6, q, src); }
+    void idiv1(bool q, int src) { group_f7(7, q, src); }
+    void not_r(bool q, int reg) { group_f7(2, q, reg); }
+    void neg_r(bool q, int reg) { group_f7(3, q, reg); }
+    void group_f7(uint8_t ext, bool q, int reg)
+    {
+        rex2(q, 0, reg);
+        u8(0xF7);
+        modrm_rr(ext, reg);
+    }
+    void shrd(bool q, int dst, int src, uint8_t amt)
+    {
+        rex2(q, src, dst);
+        u8(0x0F);
+        u8(0xAC);
+        modrm_rr(src, dst);
+        u8(amt);
+    }
+    void cdq() { u8(0x99); }
+    void cqo()
+    {
+        u8(0x48);
+        u8(0x99);
+    }
+    void cmc() { u8(0xF5); }
+    void mfence()
+    {
+        u8(0x0F);
+        u8(0xAE);
+        u8(0xF0);
+    }
+    void push_r(int r)
+    {
+        if (r >= 8) u8(0x41);
+        u8(static_cast<uint8_t>(0x50 + (r & 7)));
+    }
+    void pop_r(int r)
+    {
+        if (r >= 8) u8(0x41);
+        u8(static_cast<uint8_t>(0x58 + (r & 7)));
+    }
+    void call_reg(int r)
+    {
+        if (r >= 8) u8(0x41);
+        u8(0xFF);
+        modrm_rr(2, r);
+    }
+    void jmp_reg(int r)
+    {
+        if (r >= 8) u8(0x41);
+        u8(0xFF);
+        modrm_rr(4, r);
+    }
+    void ret() { u8(0xC3); }
+
+    void jcc(uint8_t cc, int lab)
+    {
+        u8(0x0F);
+        u8(static_cast<uint8_t>(0x80 + cc));
+        const int pos = static_cast<int>(buf.size());
+        u32(0);
+        fix.push_back({pos, lab});
+    }
+    void jmp(int lab)
+    {
+        u8(0xE9);
+        const int pos = static_cast<int>(buf.size());
+        u32(0);
+        fix.push_back({pos, lab});
+    }
+    bool finalize()
+    {
+        for (const auto &f : fix) {
+            if (f.lab < 0 || f.lab >= static_cast<int>(labs.size()) || labs[static_cast<size_t>(f.lab)] < 0)
+                return false;
+            const int64_t rel = static_cast<int64_t>(labs[static_cast<size_t>(f.lab)]) -
+                                static_cast<int64_t>(f.pos + 4);
+            if (rel < INT32_MIN || rel > INT32_MAX) return false;
+            const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(rel));
+            buf[static_cast<size_t>(f.pos)] = static_cast<uint8_t>(v);
+            buf[static_cast<size_t>(f.pos + 1)] = static_cast<uint8_t>(v >> 8);
+            buf[static_cast<size_t>(f.pos + 2)] = static_cast<uint8_t>(v >> 16);
+            buf[static_cast<size_t>(f.pos + 3)] = static_cast<uint8_t>(v >> 24);
+        }
+        return true;
+    }
+};
+
+/* ---------------------------------------------------------------- executable arena */
+
+struct DirectArena {
+    uint8_t *cur = nullptr;
+    size_t left = 0;
+    std::mutex mu;
+};
+DirectArena g_direct_arena;
+
+void *alloc_exec(size_t n)
+{
+    std::lock_guard<std::mutex> lk(g_direct_arena.mu);
+    n = (n + 15) & ~static_cast<size_t>(15);
+    if (g_direct_arena.cur == nullptr || n > g_direct_arena.left) {
+        const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+        size_t chunk = 1u << 20;
+        if (n > chunk) chunk = (n + page - 1) & ~(page - 1);
+        void *p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        g_direct_arena.cur = static_cast<uint8_t *>(p);
+        g_direct_arena.left = chunk;
+    }
+    void *r = g_direct_arena.cur;
+    g_direct_arena.cur += n;
+    g_direct_arena.left -= n;
+    return r;
+}
+
+/* ---------------------------------------------------------------- builder */
+
+struct Edge {
+    bool is_exit = true;
+    int bb = -1;
+    uint64_t target = 0;
+    bool chainable = false;
+    bool backedge = false;
+};
+
+enum class TermKind : uint8_t { kExit, kJmp, kCond, kDynamic, kIsb };
+
+struct BB {
+    uint64_t start = 0;
+    std::vector<Insn> insns;
+    TermKind term = TermKind::kExit;
+    uint64_t exit_pc = 0;
+    bool exit_chainable = false;
+    Edge e0;
+    Edge e1;
+    bool has_e1 = false;
+    bool decoded = false;
+};
+
+struct SlowOp {
+    int slow_lbl = 0;
+    int done_lbl = 0;
+    uint64_t pc = 0;
+    unsigned size = 0;
+    bool sext = false;
+    bool store = false;
+};
+
+class Builder {
+public:
+    Builder(const DirectJitParams &p, DirectJitResult *out, std::string *err)
+        : P(p), out_(out), err_(err)
+    {
+    }
+
+    bool compile();
+
+private:
+    const DirectJitParams &P;
+    DirectJitResult *out_;
+    std::string *err_;
+    X64 E;
+
+    std::vector<BB> bbs;
+    std::vector<int> bb_label;
+    std::unordered_map<uint64_t, int> bbmap;
+    std::vector<int> worklist;
+    std::unordered_map<std::string, uint64_t> symcache;
+    std::vector<SlowOp> slow_ops;
+
+    uint64_t total_decoded = 0;
+    uint64_t page_splits = 0;
+    uint64_t entry_page = 0;
+    uint64_t run_cap_bytes = 0;
+    bool has_chain = false;
+    bool has_backedge = false;
+    bool sp_written = false;
+    bool failed = false;
+    std::string failmsg;
+
+    int lab_chain = -1;
+    int lab_ret = -1;
+    int lab_after = -1;
+
+    void fail(const std::string &m)
+    {
+        if (!failed) {
+            failed = true;
+            failmsg = m;
+        }
+    }
+    bool helper(const char *nm, uint64_t &addr)
+    {
+        auto it = symcache.find(nm);
+        if (it != symcache.end()) {
+            addr = it->second;
+            return true;
+        }
+        if (!P.resolve_symbol) {
+            fail(std::string("missing resolver for ") + nm);
+            return false;
+        }
+        uint64_t a = 0;
+        if (!P.resolve_symbol(nm, &a) || a == 0) {
+            fail(std::string("unresolved symbol ") + nm);
+            return false;
+        }
+        symcache.emplace(nm, a);
+        addr = a;
+        return true;
+    }
+
+    bool inRam4(uint64_t a) const
+    {
+        return P.ram != nullptr && P.ram_size >= 4 && a >= P.ram_base &&
+               (a - P.ram_base) <= (P.ram_size - 4);
+    }
+    bool fetch(uint64_t pc, uint32_t &word) const
+    {
+        if (P.mmu_on) {
+            const uint64_t pa = (P.pa_page & ~0xfffULL) | (pc & 0xfffULL);
+            if (inRam4(pa)) {
+                memcpy(&word, P.ram + (pa - P.ram_base), 4);
+                return true;
+            }
+            if (p2_read_phys_u32(pa, &word)) return true;
+            word = static_cast<uint32_t>(xlt_host_probe_read(pa, 4));
+            return true;
+        }
+        if (inRam4(pc)) {
+            memcpy(&word, P.ram + (pc - P.ram_base), 4);
+            return true;
+        }
+        word = static_cast<uint32_t>(xlt_host_probe_read(pc, 4));
+        return true;
+    }
+
+    static bool opReg(const Insn &in, int idx, Gpr *gpr = nullptr, uint8_t *width = nullptr)
+    {
+        if (idx < 0 || idx >= static_cast<int>(in.operand_count)) return false;
+        const Operand &o = in.operands[idx];
+        if (o.kind != OperandKind::kReg || !o.reg.valid()) return false;
+        if (gpr) *gpr = o.reg.gpr;
+        if (width) *width = o.reg.width;
+        return true;
+    }
+    static bool opImm(const Insn &in, int idx, uint64_t *imm = nullptr)
+    {
+        if (idx < 0 || idx >= static_cast<int>(in.operand_count)) return false;
+        const Operand &o = in.operands[idx];
+        if (o.kind != OperandKind::kImm) return false;
+        if (imm) *imm = o.imm;
+        return true;
+    }
+    static bool opRegOrImm(const Insn &in, int idx)
+    {
+        if (idx < 0 || idx >= static_cast<int>(in.operand_count)) return false;
+        const Operand &o = in.operands[idx];
+        if (o.kind == OperandKind::kImm) return true;
+        return o.kind == OperandKind::kReg && o.reg.valid();
+    }
+
+    bool supported(const Insn &in) const
+    {
+        if (in.unsupported || in.pac_auth) return false;
+        switch (in.opcode) {
+        case Opcode::kNop:
+        case Opcode::kSev:
+        case Opcode::kSevl:
+        case Opcode::kYield:
+        case Opcode::kIsb:
+        case Opcode::kDsb:
+        case Opcode::kDmb:
+            return true;
+        case Opcode::kMov:
+        case Opcode::kMovz:
+        case Opcode::kMovn:
+            return opReg(in, 0) && opRegOrImm(in, 1);
+        case Opcode::kMovk:
+            return opReg(in, 0) && opImm(in, 1);
+        case Opcode::kAdd:
+        case Opcode::kSub:
+        case Opcode::kAdc:
+        case Opcode::kSbc:
+        case Opcode::kMul:
+        case Opcode::kSmulh:
+        case Opcode::kUmulh:
+        case Opcode::kSdiv:
+        case Opcode::kUdiv:
+        case Opcode::kAnd:
+        case Opcode::kOrr:
+        case Opcode::kEor:
+        case Opcode::kOrn:
+        case Opcode::kBic:
+        case Opcode::kEon:
+            if (!opReg(in, 0)) return false;
+            if (in.opcode == Opcode::kAnd || in.opcode == Opcode::kOrr || in.opcode == Opcode::kEor ||
+                in.opcode == Opcode::kOrn || in.opcode == Opcode::kBic || in.opcode == Opcode::kEon)
+                return opReg(in, 1) && opRegOrImm(in, 2);
+            if (in.opcode == Opcode::kAdc || in.opcode == Opcode::kSbc || in.opcode == Opcode::kMul ||
+                in.opcode == Opcode::kSmulh || in.opcode == Opcode::kUmulh ||
+                in.opcode == Opcode::kSdiv || in.opcode == Opcode::kUdiv)
+                return opReg(in, 1) && opReg(in, 2);
+            return opReg(in, 1) && opRegOrImm(in, 2);
+        case Opcode::kMadd:
+        case Opcode::kMsub:
+            return opReg(in, 0) && opReg(in, 1) && opReg(in, 2) && opReg(in, 3);
+        case Opcode::kCmp:
+        case Opcode::kCmn:
+        case Opcode::kNeg:
+        case Opcode::kMvn:
+            return opReg(in, 0) && opRegOrImm(in, 1);
+        case Opcode::kTst:
+            return opReg(in, 0) && opRegOrImm(in, 1);
+        case Opcode::kLsl:
+        case Opcode::kLsr:
+        case Opcode::kAsr:
+        case Opcode::kRor:
+            return opReg(in, 0) && opReg(in, 1) && opRegOrImm(in, 2);
+        case Opcode::kUbfm:
+        case Opcode::kSbfm:
+        case Opcode::kBfm:
+        case Opcode::kUbfx:
+        case Opcode::kSbfx:
+        case Opcode::kBfxil:
+            return opReg(in, 0) && opReg(in, 1) && opImm(in, 2) && opImm(in, 3);
+        case Opcode::kExtr:
+            return opReg(in, 0) && opReg(in, 1) && opReg(in, 2) && opImm(in, 3);
+        case Opcode::kClz:
+        case Opcode::kCls:
+        case Opcode::kRev:
+        case Opcode::kRev16:
+        case Opcode::kRev32:
+            return opReg(in, 0) && opReg(in, 1);
+        case Opcode::kCsel:
+        case Opcode::kCsinc:
+        case Opcode::kCsinv:
+        case Opcode::kCsneg:
+            return opReg(in, 0) && opReg(in, 1) && opReg(in, 2);
+        case Opcode::kCset:
+        case Opcode::kCsetm:
+            return opReg(in, 0);
+        case Opcode::kCinc:
+        case Opcode::kCinv:
+        case Opcode::kCneg:
+            return opReg(in, 0) && opReg(in, 1);
+        case Opcode::kCcmp:
+        case Opcode::kCcmn:
+            return opReg(in, 0) && opRegOrImm(in, 1) && opImm(in, 2);
+        case Opcode::kAdr:
+        case Opcode::kAdrp:
+            return opReg(in, 0) && opImm(in, 1);
+        case Opcode::kB:
+        case Opcode::kBl:
+        case Opcode::kBCond:
+            return in.has_target;
+        case Opcode::kBr:
+        case Opcode::kBlr:
+            return opReg(in, 0);
+        case Opcode::kRet:
+            return in.operand_count == 0 || opReg(in, 0);
+        case Opcode::kCbz:
+        case Opcode::kCbnz:
+            return opReg(in, 0) && in.has_target;
+        case Opcode::kTbz:
+        case Opcode::kTbnz:
+            return opReg(in, 0) && opImm(in, 1) && in.has_target;
+        case Opcode::kLdr:
+        case Opcode::kLdur:
+            return opReg(in, 0) && in.operand_count >= 2 &&
+                   (in.operands[1].kind == OperandKind::kMem || in.operands[1].kind == OperandKind::kImm);
+        case Opcode::kStr:
+        case Opcode::kStur:
+            return opReg(in, 0) && in.operand_count >= 2 && in.operands[1].kind == OperandKind::kMem;
+        case Opcode::kLdrb:
+        case Opcode::kLdrh:
+        case Opcode::kLdrsb:
+        case Opcode::kLdrsh:
+        case Opcode::kLdrsw:
+        case Opcode::kLdurb:
+        case Opcode::kLdurh:
+        case Opcode::kLdursb:
+        case Opcode::kLdursh:
+        case Opcode::kLdursw:
+            return opReg(in, 0) && in.operand_count >= 2 &&
+                   (in.operands[1].kind == OperandKind::kMem || in.operands[1].kind == OperandKind::kImm);
+        case Opcode::kStrb:
+        case Opcode::kStrh:
+        case Opcode::kSturb:
+        case Opcode::kSturh:
+            return opReg(in, 0) && in.operand_count >= 2 && in.operands[1].kind == OperandKind::kMem;
+        case Opcode::kLdp:
+        case Opcode::kStp:
+        case Opcode::kLdpsw:
+            return opReg(in, 0) && opReg(in, 1) && in.operand_count >= 3 &&
+                   in.operands[2].kind == OperandKind::kMem;
+        default:
+            return false;
+        }
+    }
+
+    void resolve_target(uint64_t target, uint64_t from_pc, Edge &out)
+    {
+        out = Edge{};
+        if ((target & ~0xfffULL) != entry_page) {
+            if (P.mmu_on) page_splits++;
+            out.is_exit = true;
+            out.target = target;
+            out.chainable = true;
+            return;
+        }
+        if ((target & 3) != 0) {
+            out.is_exit = true;
+            out.target = target;
+            out.chainable = true;
+            return;
+        }
+        auto it = bbmap.find(target);
+        if (it != bbmap.end()) {
+            out.is_exit = false;
+            out.bb = it->second;
+            out.target = target;
+            out.backedge = (target <= from_pc);
+            return;
+        }
+        if (bbs.size() >= 64 || total_decoded >= 128) {
+            out.is_exit = true;
+            out.target = target;
+            out.chainable = true;
+            return;
+        }
+        const int ni = static_cast<int>(bbs.size());
+        bbs.push_back(BB{});
+        bbs.back().start = target;
+        bb_label.push_back(E.label());
+        bbmap[target] = ni;
+        worklist.push_back(ni);
+        out.is_exit = false;
+        out.bb = ni;
+        out.target = target;
+        out.backedge = (target <= from_pc);
+    }
+
+    void finalize_term(int idx);
+
+    bool discover()
+    {
+        bbs.push_back(BB{});
+        bbs[0].start = P.entry_pc;
+        bb_label.push_back(E.label());
+        bbmap[P.entry_pc] = 0;
+        worklist.push_back(0);
+        while (!worklist.empty()) {
+            const int bi = worklist.back();
+            worklist.pop_back();
+            if (bbs[static_cast<size_t>(bi)].decoded) continue;
+            bbs[static_cast<size_t>(bi)].decoded = true;
+            BB &bb = bbs[static_cast<size_t>(bi)];
+            uint64_t p = bb.start;
+            bool done = false;
+            while (!done) {
+                if ((p & ~0xfffULL) != entry_page) {
+                    if (P.mmu_on) page_splits++;
+                    bb.term = TermKind::kExit;
+                    bb.exit_pc = p;
+                    bb.exit_chainable = true;
+                    break;
+                }
+                uint32_t word = 0;
+                if (!fetch(p, word)) {
+                    if (bb.insns.empty() && bi == 0) {
+                        fail("fetch failed at entry");
+                        return false;
+                    }
+                    bb.term = TermKind::kExit;
+                    bb.exit_pc = p;
+                    bb.exit_chainable = true;
+                    break;
+                }
+                const Insn in = decode(p, word);
+                if (!supported(in)) {
+                    if (bb.insns.empty() && bi == 0) {
+                        fail("unsupported entry instruction");
+                        return false;
+                    }
+                    bb.term = TermKind::kExit;
+                    bb.exit_pc = p;
+                    bb.exit_chainable = true;
+                    break;
+                }
+                bb.insns.push_back(in);
+                switch (in.opcode) {
+                case Opcode::kB:
+                case Opcode::kBl:
+                    bb.term = TermKind::kJmp;
+                    done = true;
+                    break;
+                case Opcode::kBCond:
+                case Opcode::kCbz:
+                case Opcode::kCbnz:
+                case Opcode::kTbz:
+                case Opcode::kTbnz:
+                    bb.term = TermKind::kCond;
+                    done = true;
+                    break;
+                case Opcode::kBr:
+                case Opcode::kBlr:
+                case Opcode::kRet:
+                    bb.term = TermKind::kDynamic;
+                    done = true;
+                    break;
+                case Opcode::kIsb:
+                    bb.term = TermKind::kIsb;
+                    done = true;
+                    break;
+                default:
+                    p += 4;
+                    if ((p & ~0xfffULL) != entry_page) {
+                        if (P.mmu_on) page_splits++;
+                        bb.term = TermKind::kExit;
+                        bb.exit_pc = p;
+                        bb.exit_chainable = true;
+                        done = true;
+                    } else if (p - bb.start > run_cap_bytes) {
+                        bb.term = TermKind::kExit;
+                        bb.exit_pc = p;
+                        bb.exit_chainable = true;
+                        done = true;
+                    }
+                    break;
+                }
+            }
+            total_decoded += bb.insns.size();
+            finalize_term(bi);
+        }
+        return true;
+    }
+
+    /* ---- register access ---- */
+    static int regOff(Gpr g)
+    {
+        return static_cast<int>(g) * 8;
+    }
+    void readRegRef(const RegRef &rr, int dst)
+    {
+        if (!rr.valid() || rr.is_zero()) {
+            E.mov_ri(false, dst, 0);
+            return;
+        }
+        const bool q = (rr.width != 32);
+        const int off = rr.is_sp() ? static_cast<int>(kCpuSpOff) : regOff(rr.gpr);
+        E.mov_rmem(q, dst, R15, off);
+    }
+    void writeRegRef(const RegRef &rr, int src)
+    {
+        if (!rr.valid() || rr.is_zero()) return;
+        if (rr.width == 32) {
+            E.mov_rr(false, src, src);
+        }
+        const int off = rr.is_sp() ? static_cast<int>(kCpuSpOff) : regOff(rr.gpr);
+        E.mov_mreg(true, R15, off, src);
+        if (rr.is_sp()) sp_written = true;
+    }
+    void truncReg(int reg, bool w)
+    {
+        if (w) E.mov_rr(false, reg, reg);
+    }
+
+    /* ---- operand evaluation following lift.cpp's opValue ---- */
+    void shiftValueReg(int reg, ShiftType st, unsigned amt, bool w)
+    {
+        if (amt == 0 || st == ShiftType::kNone || st == ShiftType::kMsl) return;
+        uint8_t ext = 4;
+        if (st == ShiftType::kLsr) ext = 5;
+        else if (st == ShiftType::kAsr) ext = 7;
+        else if (st == ShiftType::kRor) ext = 1;
+        else ext = 4;
+        if (w) {
+            E.shift_ri(ext, false, reg, static_cast<uint8_t>(amt & 31));
+        } else {
+            E.shift_ri(ext, true, reg, static_cast<uint8_t>(amt & 63));
+        }
+    }
+    void applyExtend(int reg, ExtendType et)
+    {
+        switch (et) {
+        case ExtendType::kUxtb:
+            E.alu_ri(4, false, reg, 0xff);
+            break;
+        case ExtendType::kUxth:
+            E.alu_ri(4, false, reg, 0xffff);
+            break;
+        case ExtendType::kUxtw:
+            E.mov_rr(false, reg, reg);
+            break;
+        case ExtendType::kSxtb:
+            E.shift_ri(4, true, reg, 56);
+            E.shift_ri(7, true, reg, 56);
+            break;
+        case ExtendType::kSxth:
+            E.shift_ri(4, true, reg, 48);
+            E.shift_ri(7, true, reg, 48);
+            break;
+        case ExtendType::kSxtw:
+            E.movsxd64_r32(reg, reg);
+            break;
+        default:
+            break;
+        }
+    }
+    void emitOpValue(const Operand &o, bool w, int dst)
+    {
+        if (o.kind == OperandKind::kImm) {
+            uint64_t v = o.imm;
+            const unsigned amt = o.shift_amount;
+            if (amt != 0) {
+                switch (o.shift) {
+                case ShiftType::kLsl:
+                    v <<= (amt & 63);
+                    break;
+                case ShiftType::kLsr:
+                    v >>= (amt & 63);
+                    break;
+                case ShiftType::kAsr:
+                    v = static_cast<uint64_t>(static_cast<int64_t>(v) >> (amt & 63));
+                    break;
+                case ShiftType::kRor:
+                    v = (v >> (amt & 63)) | (v << ((64 - (amt & 63)) & 63));
+                    break;
+                default:
+                    break;
+                }
+            }
+            if (w) E.mov_ri(false, dst, static_cast<uint32_t>(v));
+            else E.mov_ri(true, dst, v);
+            return;
+        }
+        if (o.kind == OperandKind::kReg) {
+            readRegRef(o.reg, dst);
+            if (o.extend != ExtendType::kNone) {
+                applyExtend(dst, o.extend);
+                if (o.extend_amount != 0) shiftValueReg(dst, ShiftType::kLsl, o.extend_amount, w);
+            } else if (o.shift != ShiftType::kNone) {
+                shiftValueReg(dst, o.shift, o.shift_amount, w);
+            }
+            return;
+        }
+        E.mov_ri(false, dst, 0);
+    }
+    void emitOpValueForAny(const Insn &in, int idx, bool w, int dst)
+    {
+        if (idx >= 0 && idx < static_cast<int>(in.operand_count)) emitOpValue(in.operands[idx], w, dst);
+        else E.mov_ri(false, dst, 0);
+    }
+
+    /* ---- condition evaluation from materialised NZCV in R14d ---- */
+    void evalCondTo(Cond c, int dst)
+    {
+        switch (c) {
+        case Cond::kAl:
+        case Cond::kNv:
+            E.mov_ri(false, dst, 1);
+            return;
+        case Cond::kEq:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 30);
+            E.alu_ri(4, false, dst, 1);
+            return;
+        case Cond::kNe:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 30);
+            E.alu_ri(4, false, dst, 1);
+            E.alu_ri(6, false, dst, 1);
+            return;
+        case Cond::kHs:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 29);
+            E.alu_ri(4, false, dst, 1);
+            return;
+        case Cond::kLo:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 29);
+            E.alu_ri(4, false, dst, 1);
+            E.alu_ri(6, false, dst, 1);
+            return;
+        case Cond::kMi:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 31);
+            return;
+        case Cond::kPl:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 31);
+            E.alu_ri(6, false, dst, 1);
+            return;
+        case Cond::kVs:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 28);
+            E.alu_ri(4, false, dst, 1);
+            return;
+        case Cond::kVc:
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 28);
+            E.alu_ri(4, false, dst, 1);
+            E.alu_ri(6, false, dst, 1);
+            return;
+        case Cond::kHi: {
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 29);
+            E.alu_ri(4, false, dst, 3);
+            E.alu_ri(7, false, dst, 1);
+            E.setcc(4, dst);
+            E.movzx8_r32(dst, dst);
+            return;
+        }
+        case Cond::kLs: {
+            E.mov_rr(false, dst, R14);
+            E.shift_ri(5, false, dst, 29);
+            E.alu_ri(4, false, dst, 3);
+            E.alu_ri(7, false, dst, 1);
+            E.setcc(5, dst);
+            E.movzx8_r32(dst, dst);
+            return;
+        }
+        case Cond::kGe:
+        case Cond::kLt: {
+            E.mov_rr(false, RAX, R14);
+            E.mov_rr(false, RCX, R14);
+            E.shift_ri(5, false, RAX, 28);
+            E.shift_ri(5, false, RCX, 31);
+            E.alu_rr(6, false, RAX, RCX);
+            E.alu_ri(4, false, RAX, 1);
+            if (c == Cond::kGe) E.alu_ri(6, false, RAX, 1);
+            E.mov_rr(false, dst, RAX);
+            return;
+        }
+        case Cond::kGt: {
+            E.mov_rr(false, RAX, R14);
+            E.mov_rr(false, RCX, R14);
+            E.shift_ri(5, false, RAX, 28);
+            E.shift_ri(5, false, RCX, 31);
+            E.alu_rr(6, false, RAX, RCX);
+            E.alu_ri(4, false, RAX, 1);
+            E.alu_ri(6, false, RAX, 1);
+            E.mov_rr(false, RCX, R14);
+            E.shift_ri(5, false, RCX, 30);
+            E.alu_ri(4, false, RCX, 1);
+            E.alu_ri(6, false, RCX, 1);
+            E.alu_rr(4, false, RAX, RCX);
+            E.mov_rr(false, dst, RAX);
+            return;
+        }
+        case Cond::kLe: {
+            E.mov_rr(false, RAX, R14);
+            E.mov_rr(false, RCX, R14);
+            E.shift_ri(5, false, RAX, 28);
+            E.shift_ri(5, false, RCX, 31);
+            E.alu_rr(6, false, RAX, RCX);
+            E.alu_ri(4, false, RAX, 1);
+            E.mov_rr(false, RCX, R14);
+            E.shift_ri(5, false, RCX, 30);
+            E.alu_ri(4, false, RCX, 1);
+            E.alu_rr(1, false, RAX, RCX);
+            E.mov_rr(false, dst, RAX);
+            return;
+        }
+        }
+    }
+
+    /* ---- NZCV materialisation ---- */
+    void saveFlags(bool invertCarry)
+    {
+        if (invertCarry) E.cmc();
+        E.setcc(0, RAX);  // OF
+        E.setcc(2, RCX);  // CF
+        E.setcc(4, RDX);  // ZF
+        E.setcc(8, RSI);  // SF
+        E.movzx8_r32(R14, RAX);
+        E.shift_ri(4, false, R14, 28);
+        E.movzx8_r32(RAX, RCX);
+        E.shift_ri(4, false, RAX, 29);
+        E.alu_rr(1, false, R14, RAX);
+        E.movzx8_r32(RAX, RDX);
+        E.shift_ri(4, false, RAX, 30);
+        E.alu_rr(1, false, R14, RAX);
+        E.movzx8_r32(RAX, RSI);
+        E.shift_ri(4, false, RAX, 31);
+        E.alu_rr(1, false, R14, RAX);
+    }
+
+    /* ---- helpers for immediates / masks ---- */
+    void addImmReg(int reg, int64_t imm)
+    {
+        if (imm == 0) return;
+        if (imm >= INT32_MIN && imm <= INT32_MAX) {
+            E.alu_ri(0, true, reg, static_cast<int32_t>(imm));
+        } else {
+            E.mov_ri(true, R10, static_cast<uint64_t>(imm));
+            E.alu_rr(0, true, reg, R10);
+        }
+    }
+    void andImmReg(bool q, int reg, uint64_t mask)
+    {
+        if (q) {
+            if (mask == ~0ULL) return;
+            if (static_cast<int64_t>(mask) >= INT32_MIN && static_cast<int64_t>(mask) <= INT32_MAX) {
+                E.alu_ri(4, true, reg, static_cast<int32_t>(static_cast<int64_t>(mask)));
+            } else {
+                E.mov_ri(true, R10, mask);
+                E.alu_rr(4, true, reg, R10);
+            }
+        } else {
+            const uint32_t m = static_cast<uint32_t>(mask);
+            if (m == 0xffffffffu) return;
+            E.alu_ri(4, false, reg, static_cast<int32_t>(m));
+        }
+    }
+
+    /* ---- memory access emission ---- */
+    void emitFastLoad(int base, int64_t disp, unsigned size, bool sext, int dst)
+    {
+        if (!sext) {
+            if (size == 1) E.movzx8_mem(dst, base, disp);
+            else if (size == 2) E.movzx16_mem(dst, base, disp);
+            else if (size == 4) E.mov_rmem(false, dst, base, disp);
+            else E.mov_rmem(true, dst, base, disp);
+        } else {
+            if (size == 1) E.movsx8_mem64(dst, base, disp);
+            else if (size == 2) E.movsx16_mem64(dst, base, disp);
+            else if (size == 4) E.movsxd_mem64(dst, base, disp);
+            else E.mov_rmem(true, dst, base, disp);
+        }
+    }
+    void extendLoadedReg(int reg, unsigned size, bool sext)
+    {
+        if (sext) {
+            if (size == 1) {
+                E.shift_ri(4, true, reg, 56);
+                E.shift_ri(7, true, reg, 56);
+            } else if (size == 2) {
+                E.shift_ri(4, true, reg, 48);
+                E.shift_ri(7, true, reg, 48);
+            } else if (size == 4) {
+                E.movsxd64_r32(reg, reg);
+            }
+        } else {
+            if (size == 1) E.alu_ri(4, false, reg, 0xff);
+            else if (size == 2) E.alu_ri(4, false, reg, 0xffff);
+            else if (size == 4) E.mov_rr(false, reg, reg);
+        }
+    }
+    void callHelper(uint64_t addr)
+    {
+        E.mov_ri(true, R11, addr);
+        E.call_reg(R11);
+    }
+    void emitMmuProbe(bool isWrite, bool notifyExcl, unsigned span, int slowLbl)
+    {
+        E.mov_rr(true, RAX, RDI);
+        E.shift_ri(5, true, RAX, 7);
+        E.alu_ri(4, false, RAX, 0x3ffe0);
+        E.alu_rr(0, true, RAX, RBX);
+        E.mov_rmem(true, RCX, RAX, isWrite ? 8 : 0);
+        E.mov_rmem(true, RDX, RAX, static_cast<int64_t>(kTlbEntryGenOff));
+        E.mov_rr(true, RSI, R12);
+        E.mov_rr(true, R9, R13);
+        E.bt_ri(true, RDI, 55);
+        E.cmovcc(true, 2, RSI, R9);
+        E.alu_rr(6, true, RDX, RSI);
+        if (span <= 1) {
+            E.mov_rr(true, RSI, RDI);
+            E.alu_ri(4, true, RSI, -4096);
+        } else {
+            E.mov_rr(true, RSI, RDI);
+            E.alu_ri(4, false, RSI, 0xfff);
+            E.alu_ri(0, true, RSI, static_cast<int32_t>(span - 1));
+            E.shift_ri(5, true, RSI, 12);
+            E.mov_rr(true, R9, RDI);
+            E.alu_ri(4, true, R9, -4096);
+            E.alu_rr(1, true, RSI, R9);
+        }
+        E.alu_rr(6, true, RCX, RSI);
+        E.alu_rr(1, true, RDX, RCX);
+        if (isWrite && notifyExcl) {
+            uint64_t mask_addr = 0;
+            if (helper("xlt_excl_line_mask", mask_addr)) {
+                E.mov_ri(true, R11, mask_addr);
+                E.mov_rmem(true, R11, R11, 0);
+                E.mov_rr(true, R10, RDI);
+                E.shift_ri(5, true, R10, 7);
+                E.alu_ri(4, false, R10, 31);
+                E.bt_rr(true, R11, R10);
+                E.setcc(2, R10);
+                E.movzx8_r32(R10, R10);
+                E.alu_rr(1, true, RDX, R10);
+                if (span > 1) {
+                    E.mov_rr(true, R10, RDI);
+                    E.alu_ri(0, true, R10, static_cast<int32_t>(span - 1));
+                    E.shift_ri(5, true, R10, 7);
+                    E.alu_ri(4, false, R10, 31);
+                    E.bt_rr(true, R11, R10);
+                    E.setcc(2, R10);
+                    E.movzx8_r32(R10, R10);
+                    E.alu_rr(1, true, RDX, R10);
+                }
+            }
+        }
+        E.test_rr(true, RDX, RDX);
+        E.jcc(5, slowLbl);
+    }
+    void emitFlatProbe(bool isWrite, bool notifyExcl, unsigned size, int slowLbl)
+    {
+        if (isWrite && notifyExcl) {
+            uint64_t active_addr = 0;
+            uint64_t inval_addr = 0;
+            if (helper("xlt_excl_active", active_addr) && helper("xlt_excl_invalidate", inval_addr)) {
+                const int skip = E.label();
+                E.mov_ri(true, R11, active_addr);
+                E.alu_rmem_imm8(7, false, R11, 0, 0);  // cmp dword [r11],0
+                E.jcc(4, skip);
+                E.mov_mreg(true, RBP, SLOT_INV_A, RDI);
+                E.mov_mreg(true, RBP, SLOT_INV_V, R8);
+                E.mov_ri(false, RSI, size);
+                E.mov_ri(true, R11, inval_addr);
+                E.call_reg(R11);
+                E.mov_rmem(true, RDI, RBP, SLOT_INV_A);
+                E.mov_rmem(true, R8, RBP, SLOT_INV_V);
+                E.bind(skip);
+            }
+        }
+        E.mov_rr(true, RAX, RDI);
+        E.alu_rr(5, true, RAX, R12);
+        if (P.ram_size < size) {
+            E.jmp(slowLbl);
+        } else {
+            E.mov_ri(true, R10, P.ram_size - size);
+            E.alu_rr(7, true, RAX, R10);
+            E.jcc(7, slowLbl);
+            E.mov_rr(true, R10, RBX);
+            E.alu_rr(0, true, R10, RAX);
+        }
+    }
+
+    void emitMemLoad(uint64_t pc, unsigned size, bool sext, unsigned span);
+    void emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl);
+    void emitSlowStubs();
+    void emitExitStubs();
+    void emitPrologue();
+    void emitBB(int idx);
+    void emitInst(const Insn &in);
+    void emitTerm(const Insn &in, const BB &bb);
+    void emitGoEdge(const Edge &e, uint64_t from_pc);
+    void emitExitTo(uint64_t target, bool chainable);
+    void emitCondBranch(const Insn &in, const BB &bb);
+    void emitDynamicBranch(const Insn &in);
+    void emitClzCore(int reg, bool is64, uint32_t zeroVal);
+    void emitAddr(const Insn &in, const Operand &mo, bool &wb, RegRef &wbreg);
+    void emitLoadStore(const Insn &in);
+};
+
+void Builder::finalize_term(int idx)
+{
+    if (idx < 0 || idx >= static_cast<int>(bbs.size())) return;
+    if (bbs[static_cast<size_t>(idx)].term == TermKind::kExit ||
+        bbs[static_cast<size_t>(idx)].insns.empty()) {
+        bbs[static_cast<size_t>(idx)].e0 = Edge{};
+        bbs[static_cast<size_t>(idx)].e1 = Edge{};
+        bbs[static_cast<size_t>(idx)].has_e1 = false;
+        return;
+    }
+    const TermKind tk = bbs[static_cast<size_t>(idx)].term;
+    const Insn term = bbs[static_cast<size_t>(idx)].insns.back();
+    const uint64_t from = term.pc;
+    Edge e0;
+    Edge e1;
+    bool has1 = false;
+    switch (tk) {
+    case TermKind::kJmp:
+        if (term.opcode == Opcode::kBl) {
+            e0 = Edge{};
+            e0.is_exit = true;
+            e0.target = term.target;
+            e0.chainable = true;
+        } else {
+            resolve_target(term.target, from, e0);
+        }
+        break;
+    case TermKind::kCond:
+        resolve_target(term.target, from, e0);
+        resolve_target(from + 4, from, e1);
+        has1 = true;
+        break;
+    default:
+        break;
+    }
+    if (!e0.is_exit && e0.backedge) has_backedge = true;
+    if (has1 && !e1.is_exit && e1.backedge) has_backedge = true;
+    bbs[static_cast<size_t>(idx)].e0 = e0;
+    bbs[static_cast<size_t>(idx)].e1 = e1;
+    bbs[static_cast<size_t>(idx)].has_e1 = has1;
+}
+
+void Builder::emitMemLoad(uint64_t pc, unsigned size, bool sext, unsigned span)
+{
+    const int slow = E.label();
+    const int done = E.label();
+    if (P.mmu_on) {
+        emitMmuProbe(false, false, span, slow);
+        E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
+        E.alu_rr(0, true, RDI, R10);
+        emitFastLoad(RDI, 0, size, sext, R8);
+        E.jmp(done);
+    } else {
+        emitFlatProbe(false, false, size, slow);
+        emitFastLoad(R10, 0, size, sext, R8);
+        E.jmp(done);
+    }
+    slow_ops.push_back(SlowOp{slow, done, pc, size, sext, false});
+    E.bind(done);
+}
+
+void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl)
+{
+    const int slow = E.label();
+    const int done = E.label();
+    if (P.mmu_on) {
+        emitMmuProbe(true, notifyExcl, span, slow);
+        E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
+        E.alu_rr(0, true, RDI, R10);
+        E.store_mreg(size, RDI, 0, R8);
+        E.jmp(done);
+    } else {
+        emitFlatProbe(true, notifyExcl, size, slow);
+        E.store_mreg(size, R10, 0, R8);
+        E.jmp(done);
+    }
+    slow_ops.push_back(SlowOp{slow, done, pc, size, false, true});
+    E.bind(done);
+}
+
+void Builder::emitSlowStubs()
+{
+    for (const SlowOp &so : slow_ops) {
+        E.bind(so.slow_lbl);
+        const int lOk = E.label();
+        if (P.mmu_on) {
+            if (!so.store) {
+                E.mov_ri(false, RSI, so.size);
+                E.mov_ri(true, RDX, so.pc);
+                E.lea(RCX, RBP, SLOT_SLOW);
+                uint64_t fn = 0;
+                if (!helper("xlt_mmu_slow_ld", fn)) return;
+                callHelper(fn);
+                E.test_rr(false, RAX, RAX);
+                E.jcc(4, lOk);
+                E.mov_ri(true, RAX, so.pc);
+                E.jmp(lab_ret);
+                E.bind(lOk);
+                E.mov_rmem(true, R8, RBP, SLOT_SLOW);
+                extendLoadedReg(R8, so.size, so.sext);
+                E.jmp(so.done_lbl);
+            } else {
+                E.mov_rr(true, RSI, R8);
+                E.mov_ri(false, RDX, so.size);
+                E.mov_ri(true, RCX, so.pc);
+                uint64_t fn = 0;
+                if (!helper("xlt_mmu_slow_st", fn)) return;
+                callHelper(fn);
+                E.test_rr(false, RAX, RAX);
+                E.jcc(4, lOk);
+                E.mov_ri(true, RAX, so.pc);
+                E.jmp(lab_ret);
+                E.bind(lOk);
+                E.jmp(so.done_lbl);
+            }
+        } else if (!so.store) {
+            E.mov_ri(false, RSI, so.size);
+            E.mov_ri(true, RDX, so.pc);
+            uint64_t fn = 0;
+            if (!helper("xlt_host_read", fn)) return;
+            callHelper(fn);
+            E.mov_mreg(true, RBP, SLOT_SLOW, RAX);
+            uint64_t ff = 0;
+            if (!helper("xlt_flat_faulted", ff)) return;
+            callHelper(ff);
+            E.test_rr(false, RAX, RAX);
+            E.jcc(4, lOk);
+            E.mov_ri(true, RAX, so.pc);
+            E.jmp(lab_ret);
+            E.bind(lOk);
+            E.mov_rmem(true, R8, RBP, SLOT_SLOW);
+            extendLoadedReg(R8, so.size, so.sext);
+            E.jmp(so.done_lbl);
+        } else {
+            E.mov_rr(true, RSI, R8);
+            E.mov_ri(false, RDX, so.size);
+            E.mov_ri(true, RCX, so.pc);
+            uint64_t fn = 0;
+            if (!helper("xlt_host_write", fn)) return;
+            callHelper(fn);
+            uint64_t ff = 0;
+            if (!helper("xlt_flat_faulted", ff)) return;
+            callHelper(ff);
+            E.test_rr(false, RAX, RAX);
+            E.jcc(4, lOk);
+            E.mov_ri(true, RAX, so.pc);
+            E.jmp(lab_ret);
+            E.bind(lOk);
+            E.jmp(so.done_lbl);
+        }
+    }
+}
+
+void Builder::emitClzCore(int reg, bool is64, uint32_t zeroVal)
+{
+    const int lZero = E.label();
+    const int lDone = E.label();
+    E.test_rr(is64, reg, reg);
+    E.jcc(4, lZero);
+    E.bsr(is64, reg, reg);
+    if (is64) E.alu_ri(6, true, reg, 63);
+    else E.alu_ri(6, false, reg, 31);
+    E.jmp(lDone);
+    E.bind(lZero);
+    E.mov_ri(is64, reg, zeroVal);
+    E.bind(lDone);
+}
+
+void Builder::emitAddr(const Insn &in, const Operand &mo, bool &wb, RegRef &wbreg)
+{
+    wb = false;
+    wbreg = RegRef{};
+    const RegRef base = mo.base;
+    if (base.valid()) readRegRef(base, RDI);
+    else E.mov_ri(true, RDI, 0);
+    const bool has_index = mo.index.valid();
+    const bool wr = in.writeback && base.valid();
+    const bool pre_wb = wr && !has_index && mo.disp == in.writeback_disp && mo.disp != 0;
+    if (wr && !pre_wb) {
+        E.mov_rr(true, RAX, RDI);
+        addImmReg(RAX, in.writeback_disp);
+        E.mov_mreg(true, RBP, SLOT_WB, RAX);
+    }
+    if (has_index) {
+        readRegRef(mo.index, RAX);
+        if (mo.extend != ExtendType::kNone) {
+            applyExtend(RAX, mo.extend);
+            if (mo.extend_amount != 0) shiftValueReg(RAX, ShiftType::kLsl, mo.extend_amount, false);
+        } else if (mo.shift != ShiftType::kNone) {
+            shiftValueReg(RAX, mo.shift, mo.shift_amount, false);
+        }
+        E.alu_rr(0, true, RDI, RAX);
+    }
+    if (mo.disp != 0) addImmReg(RDI, mo.disp);
+    if (wr && pre_wb) E.mov_mreg(true, RBP, SLOT_WB, RDI);
+    if (wr) {
+        wb = true;
+        wbreg = base;
+    }
+}
+
+void Builder::emitLoadStore(const Insn &in)
+{
+    bool pair = false;
+    bool store = false;
+    bool sext = false;
+    unsigned size = 0;
+    switch (in.opcode) {
+    case Opcode::kLdp:
+        pair = true;
+        size = in.access_width ? in.access_width : ((in.operands[0].reg.width == 32) ? 4 : 8);
+        break;
+    case Opcode::kLdpsw:
+        pair = true;
+        sext = true;
+        size = 4;
+        break;
+    case Opcode::kStp:
+        pair = true;
+        store = true;
+        size = in.access_width ? in.access_width : ((in.operands[0].reg.width == 32) ? 4 : 8);
+        break;
+    case Opcode::kStr:
+    case Opcode::kStur:
+        store = true;
+        size = in.access_width ? in.access_width : ((in.operands[0].reg.width == 32) ? 4 : 8);
+        break;
+    case Opcode::kStrb:
+    case Opcode::kSturb:
+        store = true;
+        size = 1;
+        break;
+    case Opcode::kStrh:
+    case Opcode::kSturh:
+        store = true;
+        size = 2;
+        break;
+    case Opcode::kLdr:
+    case Opcode::kLdur:
+        size = in.access_width ? in.access_width : ((in.operands[0].reg.width == 32) ? 4 : 8);
+        break;
+    case Opcode::kLdrb:
+    case Opcode::kLdurb:
+        size = 1;
+        break;
+    case Opcode::kLdrh:
+    case Opcode::kLdurh:
+        size = 2;
+        break;
+    case Opcode::kLdrsb:
+    case Opcode::kLdursb:
+        size = 1;
+        sext = true;
+        break;
+    case Opcode::kLdrsh:
+    case Opcode::kLdursh:
+        size = 2;
+        sext = true;
+        break;
+    case Opcode::kLdrsw:
+    case Opcode::kLdursw:
+        size = 4;
+        sext = true;
+        break;
+    default:
+        fail("bad load/store opcode");
+        return;
+    }
+    if (size != 1 && size != 2 && size != 4 && size != 8) {
+        fail("bad access width");
+        return;
+    }
+    const Operand &mo = in.operands[pair ? 2 : 1];
+    const RegRef rt0 = in.operands[0].reg;
+    const RegRef rt1 = pair ? in.operands[1].reg : RegRef{};
+    bool wb = false;
+    RegRef wbreg;
+    bool literal = false;
+    if (!pair && !store && in.operands[1].kind == OperandKind::kImm) {
+        literal = true;
+        E.mov_ri(true, RDI, in.operands[1].imm);
+    } else {
+        emitAddr(in, mo, wb, wbreg);
+    }
+    if (pair) {
+        E.mov_mreg(true, RBP, SLOT_ADDR, RDI);
+        if (!store) {
+            emitMemLoad(in.pc, size, sext, size);
+            E.mov_mreg(true, RBP, SLOT_TMP, R8);
+            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            addImmReg(RDI, static_cast<int64_t>(size));
+            emitMemLoad(in.pc, size, sext, size);
+            E.mov_mreg(true, RBP, SLOT_SLOW, R8);
+            E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+            writeRegRef(rt0, RAX);
+            E.mov_rmem(true, RAX, RBP, SLOT_SLOW);
+            writeRegRef(rt1, RAX);
+        } else {
+            readRegRef(rt0, R8);
+            emitMemStore(in.pc, size, size, true);
+            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            addImmReg(RDI, static_cast<int64_t>(size));
+            readRegRef(rt1, R8);
+            emitMemStore(in.pc, size, size, true);
+        }
+    } else if (!store) {
+        emitMemLoad(in.pc, size, sext, size);
+        writeRegRef(rt0, R8);
+    } else {
+        readRegRef(rt0, R8);
+        emitMemStore(in.pc, size, size, true);
+    }
+    if (wb && !literal) {
+        E.mov_rmem(true, RAX, RBP, SLOT_WB);
+        writeRegRef(wbreg, RAX);
+    }
+}
+
+void Builder::emitInst(const Insn &in)
+{
+    Cond cc = in.cond;
+    for (int i = 0; i < in.operand_count; ++i) {
+        if (in.operands[i].kind == OperandKind::kCond) { cc = in.operands[i].cond; break; }
+    }
+    switch (in.opcode) {
+    case Opcode::kNop:
+    case Opcode::kSev:
+    case Opcode::kSevl:
+    case Opcode::kYield:
+        return;
+    case Opcode::kDsb:
+    case Opcode::kDmb: {
+        const unsigned crm = (in.raw >> 8) & 3;
+        if (crm != 1 && crm != 2) E.mfence();
+        return;
+    }
+    case Opcode::kMov: {
+        const bool w = in.operands[0].reg.width == 32;
+        emitOpValue(in.operands[1], w, RAX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kMovz:
+    case Opcode::kMovn: {
+        const bool w = in.operands[0].reg.width == 32;
+        uint64_t imm = 0;
+        if (in.operands[1].kind == OperandKind::kImm) imm = in.operands[1].imm << in.operands[1].shift_amount;
+        const uint64_t mask = w ? 0xffffffffULL : ~0ULL;
+        const uint64_t v = (in.opcode == Opcode::kMovz) ? (imm & mask) : ((~imm) & mask);
+        E.mov_ri(!w, RAX, v);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kMovk: {
+        const bool w = in.operands[0].reg.width == 32;
+        const unsigned sh = in.operands[1].shift_amount;
+        const uint64_t imm = (in.operands[1].kind == OperandKind::kImm ? in.operands[1].imm : 0) << sh;
+        const uint64_t mask = w ? 0xffffffffULL : ~0ULL;
+        const uint64_t keep = ~(0xffffULL << sh) & mask;
+        readRegRef(in.operands[0].reg, RAX);
+        truncReg(RAX, w);
+        andImmReg(true, RAX, keep);
+        const uint64_t im = imm & mask;
+        if (im != 0) {
+            E.mov_ri(true, RCX, im);
+            E.alu_rr(1, true, RAX, RCX);
+        }
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kAdd:
+    case Opcode::kSub: {
+        const bool w = in.operands[0].reg.valid() && in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        emitOpValue(in.operands[2], w, RCX);
+        truncReg(RCX, w);
+        const bool sub = (in.opcode == Opcode::kSub);
+        E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        writeRegRef(in.operands[0].reg, RAX);
+        if (in.sets_flags) saveFlags(sub);
+        return;
+    }
+    case Opcode::kCmp:
+    case Opcode::kCmn: {
+        const bool w = in.operands[0].reg.valid() && in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[0].reg, RAX);
+        truncReg(RAX, w);
+        emitOpValue(in.operands[1], w, RCX);
+        truncReg(RCX, w);
+        const bool sub = (in.opcode == Opcode::kCmp);
+        E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        saveFlags(sub);
+        return;
+    }
+    case Opcode::kNeg: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        emitOpValue(in.operands[1], w, RAX);
+        truncReg(RAX, w);
+        E.neg_r(is64, RAX);
+        writeRegRef(in.operands[0].reg, RAX);
+        if (in.sets_flags) saveFlags(true);
+        return;
+    }
+    case Opcode::kAdc:
+    case Opcode::kSbc: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        readRegRef(in.operands[2].reg, RCX);
+        truncReg(RCX, w);
+        E.bt_ri(false, R14, 29);
+        if (in.opcode == Opcode::kSbc) E.cmc();
+        E.alu_rr(in.opcode == Opcode::kSbc ? 3 : 2, is64, RAX, RCX);
+        writeRegRef(in.operands[0].reg, RAX);
+        if (in.sets_flags) saveFlags(in.opcode == Opcode::kSbc);
+        return;
+    }
+    case Opcode::kMul:
+    case Opcode::kMadd:
+    case Opcode::kMsub: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        readRegRef(in.operands[2].reg, RCX);
+        truncReg(RCX, w);
+        if (!w && in.mul_signed && in.operands[1].reg.width == 32 && in.operands[2].reg.width == 32) {
+            E.movsxd64_r32(RAX, RAX);
+            E.movsxd64_r32(RCX, RCX);
+        }
+        E.imul_rr(is64, RAX, RCX);
+        if (in.opcode == Opcode::kMadd) {
+            readRegRef(in.operands[3].reg, RDX);
+            truncReg(RDX, w);
+            E.alu_rr(0, is64, RAX, RDX);
+        } else if (in.opcode == Opcode::kMsub) {
+            readRegRef(in.operands[3].reg, RDX);
+            truncReg(RDX, w);
+            E.mov_rr(true, RCX, RAX);
+            E.mov_rr(is64, RAX, RDX);
+            E.alu_rr(5, is64, RAX, RCX);
+        }
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kSmulh:
+    case Opcode::kUmulh: {
+        readRegRef(in.operands[1].reg, RAX);
+        readRegRef(in.operands[2].reg, RCX);
+        if (in.opcode == Opcode::kSmulh) E.imul1(true, RCX);
+        else E.mul1(true, RCX);
+        E.mov_rr(true, RAX, RDX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kUdiv: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        readRegRef(in.operands[2].reg, RCX);
+        truncReg(RCX, w);
+        const int lZero = E.label();
+        const int lDone = E.label();
+        E.test_rr(is64, RCX, RCX);
+        E.jcc(4, lZero);
+        E.alu_rr(6, false, RDX, RDX);
+        E.div1(is64, RCX);
+        E.jmp(lDone);
+        E.bind(lZero);
+        E.mov_ri(false, RAX, 0);
+        E.bind(lDone);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kSdiv: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        readRegRef(in.operands[2].reg, RCX);
+        truncReg(RCX, w);
+        const int lZero = E.label();
+        const int lDiv = E.label();
+        const int lDone = E.label();
+        E.test_rr(is64, RCX, RCX);
+        E.jcc(4, lZero);
+        E.alu_ri(7, is64, RCX, -1);
+        E.jcc(5, lDiv);
+        E.neg_r(is64, RAX);
+        E.jmp(lDone);
+        E.bind(lDiv);
+        if (is64) E.cqo();
+        else E.cdq();
+        E.idiv1(is64, RCX);
+        E.jmp(lDone);
+        E.bind(lZero);
+        E.mov_ri(false, RAX, 0);
+        E.bind(lDone);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kAnd:
+    case Opcode::kOrr:
+    case Opcode::kEor:
+    case Opcode::kOrn:
+    case Opcode::kBic:
+    case Opcode::kEon: {
+        const bool w = in.operands[0].reg.valid() ? (in.operands[0].reg.width == 32)
+                                                   : (in.operands[1].reg.valid() && in.operands[1].reg.width == 32);
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        emitOpValue(in.operands[2], w, RCX);
+        truncReg(RCX, w);
+        const bool invert = (in.opcode == Opcode::kOrn || in.opcode == Opcode::kBic || in.opcode == Opcode::kEon);
+        if (invert) E.not_r(is64, RCX);
+        uint8_t op = 4;
+        if (in.opcode == Opcode::kOrr || in.opcode == Opcode::kOrn) op = 1;
+        else if (in.opcode == Opcode::kEor || in.opcode == Opcode::kEon) op = 6;
+        E.alu_rr(op, is64, RAX, RCX);
+        writeRegRef(in.operands[0].reg, RAX);
+        if (in.sets_flags) saveFlags(false);
+        return;
+    }
+    case Opcode::kMvn: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        E.not_r(is64, RAX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kTst: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[0].reg, RAX);
+        truncReg(RAX, w);
+        emitOpValue(in.operands[1], w, RCX);
+        truncReg(RCX, w);
+        E.alu_rr(4, is64, RAX, RCX);
+        saveFlags(false);
+        return;
+    }
+    case Opcode::kLsl:
+    case Opcode::kLsr:
+    case Opcode::kAsr:
+    case Opcode::kRor: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        uint8_t ext = 4;
+        if (in.opcode == Opcode::kLsr) ext = 5;
+        else if (in.opcode == Opcode::kAsr) ext = 7;
+        else if (in.opcode == Opcode::kRor) ext = 1;
+        if (in.operands[2].kind == OperandKind::kImm) {
+            const unsigned amt = static_cast<unsigned>(in.operands[2].imm) & (is64 ? 63u : 31u);
+            E.shift_ri(ext, is64, RAX, static_cast<uint8_t>(amt));
+        } else {
+            readRegRef(in.operands[2].reg, RCX);
+            truncReg(RCX, w);
+            E.alu_ri(4, false, RCX, static_cast<int32_t>(is64 ? 63 : 31));
+            E.shift_cl(ext, is64, RAX);
+        }
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kUbfm:
+    case Opcode::kSbfm:
+    case Opcode::kBfm:
+    case Opcode::kUbfx:
+    case Opcode::kSbfx:
+    case Opcode::kBfxil: {
+        const bool w = in.operands[0].reg.width == 32;
+        const unsigned bits = w ? 32u : 64u;
+        const uint64_t wmask = w ? 0xffffffffULL : ~0ULL;
+        readRegRef(in.operands[1].reg, RAX);
+        if (w) truncReg(RAX, true);
+        const unsigned lsb = static_cast<unsigned>(in.operands[2].imm) & (bits - 1);
+        const unsigned width = static_cast<unsigned>(in.operands[3].imm);
+        const uint64_t vmask = (width >= bits ? ~0ULL : ((1ULL << width) - 1ULL)) & wmask;
+        const bool sign = (in.opcode == Opcode::kSbfx || in.opcode == Opcode::kSbfm);
+        const bool bfxil = (in.opcode == Opcode::kBfxil);
+        const bool bfm = (bfxil || in.opcode == Opcode::kBfm);
+        auto signExtend = [&](int reg) {
+            if (sign && width > 0 && width < 64) {
+                E.shift_ri(4, true, reg, static_cast<uint8_t>(64 - width));
+                E.shift_ri(7, true, reg, static_cast<uint8_t>(64 - width));
+            }
+        };
+        if (in.bitfield_insert && !bfm) {
+            if (vmask != ~0ULL) andImmReg(true, RAX, vmask);
+            signExtend(RAX);
+            if (lsb != 0) E.shift_ri(4, true, RAX, static_cast<uint8_t>(lsb));
+            if (w) truncReg(RAX, true);
+        } else if (!bfm) {
+            if (lsb != 0) E.shift_ri(5, true, RAX, static_cast<uint8_t>(lsb));
+            if (vmask != ~0ULL) andImmReg(true, RAX, vmask);
+            signExtend(RAX);
+            if (w) truncReg(RAX, true);
+        } else if (bfxil) {
+            readRegRef(in.operands[0].reg, RCX);
+            if (w) truncReg(RCX, true);
+            if (lsb != 0) E.shift_ri(5, true, RAX, static_cast<uint8_t>(lsb));
+            if (vmask != ~0ULL) andImmReg(true, RAX, vmask);
+            const uint64_t keep = (~vmask) & wmask;
+            if (keep != ~0ULL) andImmReg(true, RCX, keep);
+            E.alu_rr(1, true, RAX, RCX);
+            if (w) truncReg(RAX, true);
+        } else {
+            readRegRef(in.operands[0].reg, RCX);
+            if (w) truncReg(RCX, true);
+            if (vmask != ~0ULL) andImmReg(true, RAX, vmask);
+            if (lsb != 0) E.shift_ri(4, true, RAX, static_cast<uint8_t>(lsb));
+            const uint64_t keep = (~(vmask << lsb)) & wmask;
+            if (keep != ~0ULL) andImmReg(true, RCX, keep);
+            E.alu_rr(1, true, RAX, RCX);
+            if (w) truncReg(RAX, true);
+        }
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kExtr: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        readRegRef(in.operands[2].reg, RCX);
+        truncReg(RCX, w);
+        const unsigned lsb = static_cast<unsigned>(in.operands[3].imm) & (is64 ? 63u : 31u);
+        E.shrd(is64, RCX, RAX, static_cast<uint8_t>(lsb));
+        E.mov_rr(is64, RAX, RCX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kClz: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        emitClzCore(RAX, is64, w ? 32u : 64u);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kCls: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        E.mov_rr(true, RCX, RAX);
+        E.shift_ri(7, is64, RCX, 1);
+        E.alu_rr(6, is64, RAX, RCX);
+        E.shift_ri(4, is64, RAX, 1);
+        if (w) truncReg(RAX, true);
+        emitClzCore(RAX, is64, w ? 31u : 63u);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kRev: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        readRegRef(in.operands[1].reg, RAX);
+        if (is64) E.bswap(true, RAX);
+        else E.bswap(false, RAX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kRev16: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        const uint64_t mask = w ? 0x00ff00ffULL : 0x00ff00ff00ff00ffULL;
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        E.mov_rr(true, RCX, RAX);
+        andImmReg(is64, RAX, mask);
+        E.shift_ri(4, is64, RAX, 8);
+        E.shift_ri(5, is64, RCX, 8);
+        andImmReg(is64, RCX, mask);
+        E.alu_rr(1, is64, RAX, RCX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kRev32: {
+        const bool w = in.operands[0].reg.width == 32;
+        readRegRef(in.operands[1].reg, RAX);
+        if (w) {
+            E.bswap(false, RAX);
+        } else {
+            E.bswap(true, RAX);
+            E.shift_ri(1, true, RAX, 32);
+        }
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kCsel:
+    case Opcode::kCsinc:
+    case Opcode::kCsinv:
+    case Opcode::kCsneg: {
+        const bool w = in.operands[0].reg.width == 32;
+        evalCondTo(cc, R9);
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        readRegRef(in.operands[2].reg, RCX);
+        truncReg(RCX, w);
+        E.mov_rr(true, RDX, RCX);
+        if (in.opcode == Opcode::kCsinc) E.alu_ri(0, true, RDX, 1);
+        else if (in.opcode == Opcode::kCsinv) E.not_r(true, RDX);
+        else if (in.opcode == Opcode::kCsneg) E.neg_r(true, RDX);
+        E.test_rr(false, R9, R9);
+        E.cmovcc(true, 4, RAX, RDX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kCset:
+    case Opcode::kCsetm: {
+        const bool w = in.operands[0].reg.width == 32;
+        evalCondTo(cc, R9);
+        E.test_rr(false, R9, R9);
+        if (in.opcode == Opcode::kCset) {
+            E.setcc(5, RAX);
+            E.movzx8_r32(RAX, RAX);
+        } else {
+            E.mov_ri(true, RAX, w ? 0xffffffffULL : ~0ULL);
+            E.mov_ri(false, RCX, 0);
+            E.cmovcc(true, 4, RAX, RCX);
+        }
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kCinc:
+    case Opcode::kCinv:
+    case Opcode::kCneg: {
+        const bool w = in.operands[0].reg.width == 32;
+        evalCondTo(cc, R9);
+        readRegRef(in.operands[1].reg, RCX);
+        truncReg(RCX, w);
+        E.mov_rr(true, RAX, RCX);
+        if (in.opcode == Opcode::kCinc) E.alu_ri(0, true, RAX, 1);
+        else if (in.opcode == Opcode::kCinv) E.not_r(true, RAX);
+        else E.neg_r(true, RAX);
+        E.test_rr(false, R9, R9);
+        E.cmovcc(true, 4, RAX, RCX);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kCcmp:
+    case Opcode::kCcmn: {
+        const bool w = in.operands[0].reg.width == 32;
+        const bool is64 = !w;
+        evalCondTo(cc, R9);
+        readRegRef(in.operands[0].reg, RAX);
+        truncReg(RAX, w);
+        emitOpValue(in.operands[1], w, RCX);
+        truncReg(RCX, w);
+        const bool sub = (in.opcode == Opcode::kCcmp);
+        E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        saveFlags(sub);
+        const uint32_t imm4 = static_cast<uint32_t>(in.operands[2].imm) & 0xfu;
+        E.mov_ri(false, RAX, imm4 << 28);
+        E.test_rr(false, R9, R9);
+        E.cmovcc(true, 4, R14, RAX);
+        return;
+    }
+    case Opcode::kAdr:
+    case Opcode::kAdrp: {
+        E.mov_ri(true, RAX, in.operands[1].imm);
+        writeRegRef(in.operands[0].reg, RAX);
+        return;
+    }
+    case Opcode::kB:
+    case Opcode::kBl:
+    case Opcode::kBCond:
+    case Opcode::kBr:
+    case Opcode::kBlr:
+    case Opcode::kRet:
+    case Opcode::kCbz:
+    case Opcode::kCbnz:
+    case Opcode::kTbz:
+    case Opcode::kTbnz:
+    case Opcode::kIsb:
+        return;
+    case Opcode::kLdr:
+    case Opcode::kStr:
+    case Opcode::kLdur:
+    case Opcode::kStur:
+    case Opcode::kLdrb:
+    case Opcode::kStrb:
+    case Opcode::kLdrh:
+    case Opcode::kStrh:
+    case Opcode::kLdrsb:
+    case Opcode::kLdrsh:
+    case Opcode::kLdrsw:
+    case Opcode::kLdp:
+    case Opcode::kStp:
+    case Opcode::kLdpsw:
+    case Opcode::kLdurb:
+    case Opcode::kSturb:
+    case Opcode::kLdurh:
+    case Opcode::kSturh:
+    case Opcode::kLdursb:
+    case Opcode::kLdursh:
+    case Opcode::kLdursw:
+        emitLoadStore(in);
+        return;
+    default:
+        fail("emitInst unsupported opcode");
+        return;
+    }
+}
+
+void Builder::emitGoEdge(const Edge &e, uint64_t from_pc)
+{
+    (void)from_pc;
+    if (e.is_exit) {
+        emitExitTo(e.target, e.chainable);
+        return;
+    }
+    if (e.backedge) {
+        const int lCont = E.label();
+        E.mov_rmem(false, R10, RBP, SLOT_LOOP);
+        E.alu_ri(5, false, R10, 1);
+        E.store_mreg(4, RBP, SLOT_LOOP, R10);
+        E.test_rr(false, R10, R10);
+        E.jcc(5, lCont);
+        E.mov_ri(true, RAX, e.target);
+        E.jmp(lab_ret);
+        E.bind(lCont);
+        E.jmp(bb_label[static_cast<size_t>(e.bb)]);
+    } else {
+        E.jmp(bb_label[static_cast<size_t>(e.bb)]);
+    }
+}
+
+void Builder::emitExitTo(uint64_t target, bool chainable)
+{
+    E.mov_ri(true, RAX, target);
+    E.jmp((chainable && has_chain) ? lab_chain : lab_ret);
+}
+
+void Builder::emitCondBranch(const Insn &in, const BB &bb)
+{
+    Cond cc = in.cond;
+    for (int i = 0; i < in.operand_count; ++i) {
+        if (in.operands[i].kind == OperandKind::kCond) { cc = in.operands[i].cond; break; }
+    }
+    const int lFalse = E.label();
+    if (in.opcode == Opcode::kBCond) {
+        evalCondTo(cc, R9);
+        E.test_rr(false, R9, R9);
+        E.jcc(4, lFalse);
+    } else if (in.opcode == Opcode::kCbz || in.opcode == Opcode::kCbnz) {
+        const bool w = in.operands[0].reg.width == 32;
+        readRegRef(in.operands[0].reg, R9);
+        truncReg(R9, w);
+        E.test_rr(!w, R9, R9);
+        E.jcc(in.opcode == Opcode::kCbz ? 5 : 4, lFalse);
+    } else {
+        const bool w = in.operands[0].reg.width == 32;
+        readRegRef(in.operands[0].reg, R9);
+        truncReg(R9, w);
+        const unsigned bit = static_cast<unsigned>(in.operands[1].imm) & 63u;
+        E.bt_ri(true, R9, static_cast<uint8_t>(bit));
+        E.jcc(in.opcode == Opcode::kTbz ? 2 : 3, lFalse);
+    }
+    emitGoEdge(bb.e0, in.pc);
+    E.bind(lFalse);
+    emitGoEdge(bb.e1, in.pc);
+}
+
+void Builder::emitDynamicBranch(const Insn &in)
+{
+    RegRef rt;
+    if (in.opcode == Opcode::kRet) {
+        if (in.operand_count > 0 && in.operands[0].kind == OperandKind::kReg && in.operands[0].reg.valid())
+            rt = in.operands[0].reg;
+        else
+            rt = RegRef{Gpr::k30, 64};
+    } else {
+        rt = in.operands[0].reg;
+    }
+    readRegRef(rt, RAX);
+    if (in.opcode == Opcode::kBlr) {
+        E.mov_ri(true, R9, in.pc + 4);
+        writeRegRef(RegRef{Gpr::k30, 64}, R9);
+    }
+    E.jmp(has_chain ? lab_chain : lab_ret);
+}
+
+void Builder::emitTerm(const Insn &in, const BB &bb)
+{
+    switch (bb.term) {
+    case TermKind::kIsb:
+        E.mov_ri(true, RAX, in.pc + 4);
+        E.jmp(lab_ret);
+        return;
+    case TermKind::kJmp:
+        if (in.opcode == Opcode::kBl) {
+            E.mov_ri(true, R9, in.pc + 4);
+            writeRegRef(RegRef{Gpr::k30, 64}, R9);
+        }
+        emitGoEdge(bb.e0, in.pc);
+        return;
+    case TermKind::kCond:
+        emitCondBranch(in, bb);
+        return;
+    case TermKind::kDynamic:
+        emitDynamicBranch(in);
+        return;
+    case TermKind::kExit:
+    default:
+        emitExitTo(bb.exit_pc, bb.exit_chainable);
+        return;
+    }
+}
+
+void Builder::emitBB(int idx)
+{
+    if (idx < 0 || idx >= static_cast<int>(bbs.size())) return;
+    E.bind(bb_label[static_cast<size_t>(idx)]);
+    const BB &bb = bbs[static_cast<size_t>(idx)];
+    const bool has_term = (bb.term != TermKind::kExit);
+    const size_t n = bb.insns.size();
+    const size_t limit = (has_term && n > 0) ? (n - 1) : n;
+    for (size_t i = 0; i < limit && !failed; ++i) emitInst(bb.insns[i]);
+    if (failed) return;
+    if (has_term && n > 0) emitTerm(bb.insns.back(), bb);
+    else emitExitTo(bb.exit_pc, bb.exit_chainable);
+}
+
+// __PART2_C__
+void Builder::emitPrologue()
+{
+    E.push_r(RBP);
+    E.mov_rr(true, RBP, RSP);
+    E.push_r(RBX);
+    E.push_r(R12);
+    E.push_r(R13);
+    E.push_r(R14);
+    E.push_r(R15);
+    E.alu_ri(5, true, RSP, 56);
+    E.mov_rr(true, R15, RDI);
+    E.mov_mreg(true, R15, static_cast<int>(kCpuSpOff), RSI);
+    E.mov_mreg(true, R15, 0, RDX);
+    E.mov_mreg(true, R15, 8, RCX);
+    E.mov_mreg(true, R15, 16, R8);
+    E.mov_mreg(true, R15, 24, R9);
+    E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
+    if (P.mmu_on) {
+        E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
+        E.mov_rmem(true, RAX, R10, static_cast<int>(kTlbEpochOff));
+        E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
+        E.mov_rr(true, R12, RAX);
+        E.alu_rr(1, true, R12, RCX);
+        E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidHiOff));
+        E.mov_rr(true, R13, RAX);
+        E.alu_rr(1, true, R13, RCX);
+        E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
+    } else {
+        if (P.ram_host_const != nullptr) {
+            E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
+        } else if (P.ram_region_index >= 0) {
+            uint64_t regions = 0;
+            if (helper("xlt_sym_ram_regions", regions)) {
+                E.mov_ri(true, R10, regions);
+                E.mov_rmem(true, RBX, R10, P.ram_region_index * 8);
+            }
+        } else if (P.ram != nullptr) {
+            E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram));
+        } else {
+            fail("flat direct jit without ram");
+        }
+        E.mov_ri(true, R12, P.ram_base);
+        E.mov_ri(true, R13, P.ram_size);
+    }
+    if (has_backedge) {
+        E.mov_ri(false, RAX, 4096);
+        E.mov_mreg(false, RBP, SLOT_LOOP, RAX);
+    }
+}
+
+void Builder::emitExitStubs()
+{
+    if (failed) return;
+    if (has_chain) {
+        const uint64_t cs = reinterpret_cast<uint64_t>(P.chain_state);
+        E.bind(lab_chain);
+        E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
+        E.mov_ri(true, RSI, cs);
+        E.mov_rmem(true, R8, RSI, 8);
+        E.test_rr(true, R8, R8);
+        E.jcc(4, lab_after);
+        E.mov_rmem(true, R9, RSI, 0);
+        E.mov_rr(true, R10, RAX);
+        E.shift_ri(5, true, R10, 2);
+        E.mov_rr(true, R11, RAX);
+        E.shift_ri(5, true, R11, 16);
+        E.alu_rr(6, true, R10, R11);
+        E.alu_ri(4, false, R10, 8191);
+        E.shift_ri(4, true, R10, 6);
+        E.alu_ri(0, true, R10, 64);
+        E.alu_rr(0, true, R10, RSI);
+        const int lHit = E.label();
+        const int lMiss = E.label();
+        E.mov_rmem(true, R11, R10, 0);
+        E.alu_rr(6, true, R11, RAX);
+        E.mov_rmem(true, RDX, R10, 8);
+        E.alu_rr(6, true, RDX, R9);
+        E.alu_rr(1, true, R11, RDX);
+        E.test_rr(true, R11, R11);
+        E.jcc(4, lHit);
+        E.alu_ri(0, true, R10, 32);
+        E.mov_rmem(true, R11, R10, 0);
+        E.alu_rr(6, true, R11, RAX);
+        E.mov_rmem(true, RDX, R10, 8);
+        E.alu_rr(6, true, RDX, R9);
+        E.alu_rr(1, true, R11, RDX);
+        E.test_rr(true, R11, R11);
+        E.jcc(5, lMiss);
+        E.bind(lHit);
+        E.alu_ri(5, true, R8, 1);
+        E.mov_mreg(true, RSI, 8, R8);
+        E.mov_rmem(true, RAX, R10, 24);
+        E.mov_rmem(true, R11, RSI, 24);
+        E.alu_rr(0, true, R11, RAX);
+        E.mov_mreg(true, RSI, 24, R11);
+        E.mov_rmem(true, R11, R10, 16);
+        E.mov_rr(true, RDI, R15);
+        E.mov_rmem(true, RSI, R15, static_cast<int>(kCpuSpOff));
+        E.mov_rmem(true, RDX, R15, 0);
+        E.mov_rmem(true, RCX, R15, 8);
+        E.mov_rmem(true, R8, R15, 16);
+        E.mov_rmem(true, R9, R15, 24);
+        E.alu_ri(0, true, RSP, 56);
+        E.pop_r(R15);
+        E.pop_r(R14);
+        E.pop_r(R13);
+        E.pop_r(R12);
+        E.pop_r(RBX);
+        E.pop_r(RBP);
+        E.jmp_reg(R11);
+        E.bind(lMiss);
+        E.alu_rmem_imm8(0, false, RSI, 32, 1);
+        E.jmp(lab_after);
+    } else {
+        E.bind(lab_chain);
+    }
+    E.bind(lab_ret);
+    E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
+    E.bind(lab_after);
+    if (sp_written) {
+        uint64_t spw = 0;
+        if (helper("xlt_sp_write", spw)) {
+            E.mov_mreg(true, RBP, SLOT_WB, RAX);
+            E.mov_rmem(true, RDI, R15, static_cast<int>(kCpuSpOff));
+            E.mov_ri(true, R11, spw);
+            E.call_reg(R11);
+            E.mov_rmem(true, RAX, RBP, SLOT_WB);
+        }
+    }
+    E.alu_ri(0, true, RSP, 56);
+    E.pop_r(R15);
+    E.pop_r(R14);
+    E.pop_r(R13);
+    E.pop_r(R12);
+    E.pop_r(RBX);
+    E.pop_r(RBP);
+    E.ret();
+}
+
+bool Builder::compile()
+{
+    if (err_) err_->clear();
+    if ((P.entry_pc & 3) != 0) {
+        fail("unaligned entry pc");
+        if (err_) *err_ = failmsg;
+        return false;
+    }
+    if (P.mmu_on) {
+        if (!P.soft_tlb || P.tlb_state == nullptr || P.tlb_table == nullptr) {
+            fail("mmu direct jit requires soft tlb");
+            if (err_) *err_ = failmsg;
+            return false;
+        }
+    } else if (P.ram == nullptr && P.ram_host_const == nullptr && P.ram_region_index < 0) {
+        fail("flat direct jit requires ram");
+        if (err_) *err_ = failmsg;
+        return false;
+    }
+    entry_page = P.entry_pc & ~0xfffULL;
+    has_chain = P.chain_state != nullptr;
+    const char *rc = getenv("XLT_RUN_CAP");
+    uint64_t cap_insns = (P.mmu_on ? 96ull : 256ull);
+    if (rc != nullptr && *rc) {
+        const unsigned long long v = strtoull(rc, nullptr, 10);
+        if (v != 0) cap_insns = v;
+    }
+    run_cap_bytes = cap_insns * 4;
+    lab_chain = E.label();
+    lab_ret = E.label();
+    lab_after = E.label();
+    if (!discover() || failed) {
+        if (err_) *err_ = failmsg.empty() ? std::string("discover failed") : failmsg;
+        return false;
+    }
+    emitPrologue();
+    for (size_t i = 0; i < bbs.size() && !failed; ++i) emitBB(static_cast<int>(i));
+    if (!failed) emitSlowStubs();
+    if (!failed) emitExitStubs();
+    if (failed) {
+        if (err_) *err_ = failmsg;
+        return false;
+    }
+    if (!E.finalize()) {
+        fail("unresolved label");
+        if (err_) *err_ = failmsg;
+        return false;
+    }
+    if (E.buf.empty()) {
+        fail("empty code");
+        if (err_) *err_ = failmsg;
+        return false;
+    }
+    void *mem = alloc_exec(E.buf.size());
+    if (mem == nullptr) {
+        fail("exec alloc failed");
+        if (err_) *err_ = failmsg;
+        return false;
+    }
+    memcpy(mem, E.buf.data(), E.buf.size());
+    if (out_ != nullptr) {
+        out_->code = mem;
+        out_->size = E.buf.size();
+        out_->instruction_count = total_decoded;
+        out_->page_splits = page_splits;
+    }
+    return true;
+}
+
+} // namespace
+
+bool direct_jit_compile(const DirectJitParams &params, DirectJitResult *out, std::string *err)
+{
+    Builder b(params, out, err);
+    return b.compile();
+}
+
+} // namespace xlt

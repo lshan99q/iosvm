@@ -15,6 +15,7 @@
 #include "minijit.h"
 #include "code_cache.h"
 #include "crash_diag.h"
+#include "direct_jit.h"
 #include "fp.h"
 
 #include "exclusive.h"
@@ -478,6 +479,11 @@ void jmap_record(uint64_t pc, const void *code, size_t size, uint32_t kind)
 }
 
 } // namespace
+
+void jmap_record_direct(uint64_t pc, const void *code, size_t size)
+{
+    jmap_record(pc, code, size, 1);
+}
 
 extern "C" void xlt_jitmap_dump_hot(const uintptr_t *pcs, size_t n)
 {
@@ -1181,6 +1187,93 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             local_opts.page_splits = &region_splits;
         if (!mmu_on && (cache_active || opts.out_extra_page_count != nullptr))
             local_opts.touched_pages = &extra_pages;
+    }
+
+    /* Wave3: direct AArch64 -> x86-64 Tier-1 emitter (opt-in while being validated). */
+    {
+        const char *direct_env = std::getenv("XLT_DIRECT_JIT");
+        const bool direct_enabled = direct_env != nullptr && std::atoi(direct_env) != 0;
+        const bool direct_mode = (mmu_on && soft_tlb && opts.tlb_state != nullptr && opts.tlb_table != nullptr) ||
+                                 (!mmu_on && ram != nullptr && ram_region_index < 0);
+        const bool debug_split = opts.stop_split_pc != ~0ULL || opts.dump_split_pc != ~0ULL ||
+                                 opts.regs_split_lo != ~0ULL || opts.regs_split_hi != ~0ULL;
+        const bool trace_env = std::getenv("XLT_BLOCK_TRACE") != nullptr ||
+                                std::getenv("XLT_CALL_TRACE") != nullptr ||
+                                std::getenv("XLT_STORE_TRACE") != nullptr ||
+                                std::getenv("XLT_LAST_PCS") != nullptr;
+        if (direct_enabled && !(opts.opt_tier == 2u && opts.out_tier == nullptr) && direct_mode &&
+            !debug_split && !trace_env) {
+            DirectJitParams dp;
+            dp.entry_pc = pc;
+            dp.ram = ram;
+            dp.ram_base = ram_base;
+            dp.ram_size = ram_size;
+            dp.mmu_on = mmu_on;
+            dp.soft_tlb = soft_tlb;
+            dp.pa_page = opts.pa_page;
+            dp.mmu_mode = opts.mmu_mode;
+            dp.tlb_state = opts.tlb_state;
+            dp.tlb_table = opts.tlb_table;
+            dp.chain_state = opts.chain_state;
+            dp.ram_host_const = opts.ram_host_const;
+            dp.ram_region_index = ram_region_index;
+            dp.ram_region_base = opts.ram_region_base;
+            dp.resolve_symbol = [&](const char *nm, uint64_t *out) -> bool {
+                if (std::strcmp(nm, "xlt_sym_ram_regions") == 0) {
+                    if (impl_->ram_region_table == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(impl_->ram_region_table));
+                    return true;
+                }
+                if (std::strcmp(nm, "xlt_sym_ram") == 0) {
+                    if (ram == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                        impl_->sym_ram != nullptr ? impl_->sym_ram : ram));
+                    return true;
+                }
+                if (std::strcmp(nm, "xlt_sym_tlb_state") == 0) {
+                    if (opts.tlb_state == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.tlb_state));
+                    return true;
+                }
+                if (std::strcmp(nm, "xlt_sym_chain_state") == 0) {
+                    if (opts.chain_state == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.chain_state));
+                    return true;
+                }
+                auto it = impl_->symbol_addrs.find(nm);
+                if (it == impl_->symbol_addrs.end()) return false;
+                *out = it->second;
+                return true;
+            };
+            DirectJitResult dres;
+            std::string derr;
+            if (direct_jit_compile(dp, &dres, &derr) && dres.code != nullptr) {
+                const uint64_t t_d = nowNs();
+                const uint64_t total = t_d - t0;
+                impl_->timing.translate_ns = 0;
+                impl_->timing.pass_ns = 0;
+                impl_->timing.codegen_ns = total;
+                impl_->timing.codegen_obj_ns = total;
+                impl_->timing.load_ns = 0;
+                impl_->timing.diskput_ns = 0;
+                impl_->timing.opt_jit_ns = total;
+                if (opts.out_tier != nullptr) *opts.out_tier = req_tier;
+                if (opts.out_extra_page_count != nullptr) *opts.out_extra_page_count = 0;
+                if (instruction_count != nullptr) *instruction_count = dres.instruction_count;
+                if (can_cache && opts.page_splits != nullptr) *opts.page_splits += dres.page_splits;
+                p2_register_compiled_page(pc & ~0xfffULL,
+                                          mmu_on ? (opts.pa_page & ~0xfffULL) : (pc & ~0xfffULL));
+                jmap_record_direct(pc, dres.code, dres.size);
+                if (std::getenv("XLT_DIRECT_JIT_LOG") != nullptr)
+                    std::fprintf(stderr, "xlt: direct_jit ok pc=%llx size=%zu insns=%llu\n",
+                                 (unsigned long long)pc, dres.size,
+                                 (unsigned long long)dres.instruction_count);
+                return reinterpret_cast<BlockFn>(dres.code);
+            }
+            if (std::getenv("XLT_DIRECT_JIT_LOG") != nullptr)
+                std::fprintf(stderr, "xlt: direct_jit fallback pc=%llx err=%s\n",
+                             (unsigned long long)pc, derr.c_str());
+        }
     }
 
     auto module = translate_region(*impl_->ctx, pc, ram, ram_base, ram_size, instruction_count,
