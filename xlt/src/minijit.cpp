@@ -658,6 +658,18 @@ class MiniCompiler
     DenseMap<const LoadInst *, const AllocaInst *> fusedLoadAlloca;
     DenseMap<const LoadInst *, const AllocaInst *> foldedOperandLoad;
     DenseMap<const Instruction *, char> fusedSkip;
+    DenseMap<const Value *, const Value *> aliasOf;
+    DenseMap<const Value *, unsigned> resolvedUses;
+
+    const Value *resolveAlias(const Value *v) const
+    {
+        for (int i = 0; i < 16 && v != nullptr; i++) {
+            auto it = aliasOf.find(v);
+            if (it == aliasOf.end() || it->second == v) break;
+            v = it->second;
+        }
+        return v;
+    }
 
     const AllocaInst *foldedAlloca(const Value *v) const
     {
@@ -780,6 +792,75 @@ class MiniCompiler
                 info.cacheable = ok;
             }
         }
+        /* Identity instructions (zero-extensions, truncations back to the
+         * operand's width, same-width pointer casts, neutral ALU constants)
+         * alias their operand so consumers use the original value directly. */
+        for (BasicBlock &BB : *F) {
+            for (Instruction &I : BB) {
+                if (isa<PHINode>(&I)) continue;
+                const Value *A = nullptr;
+                if (auto *Z = dyn_cast<ZExtInst>(&I)) {
+                    const Value *op = resolveAlias(Z->getOperand(0));
+                    if (op->getType()->isIntegerTy() && Z->getType()->isIntegerTy() &&
+                        tyBits(Z->getType()) >= tyBits(op->getType()))
+                        A = op;
+                } else if (auto *T = dyn_cast<TruncInst>(&I)) {
+                    const Value *op = resolveAlias(T->getOperand(0));
+                    if (op->getType()->isIntegerTy() && T->getType()->isIntegerTy() &&
+                        tyBits(op->getType()) == tyBits(T->getType()))
+                        A = op;
+                } else if (isa<IntToPtrInst>(&I) || isa<PtrToIntInst>(&I) || isa<BitCastInst>(&I)) {
+                    const Value *op = resolveAlias(I.getOperand(0));
+                    Type *dt = I.getType();
+                    Type *st = op->getType();
+                    if (tyBits(dt) != 0 && tyBits(dt) == tyBits(st) &&
+                        (dt->isIntegerTy() || dt->isPointerTy()) &&
+                        (st->isIntegerTy() || st->isPointerTy()))
+                        A = op;
+                } else if (isa<FreezeInst>(&I)) {
+                    A = resolveAlias(I.getOperand(0));
+                } else if (auto *B = dyn_cast<BinaryOperator>(&I)) {
+                    const unsigned opc = B->getOpcode();
+                    const Value *L = resolveAlias(B->getOperand(0));
+                    const Value *R = resolveAlias(B->getOperand(1));
+                    const int bits = tyBits(B->getType());
+                    if (bits == 1 || bits == 8 || bits == 16 || bits == 32 || bits == 64) {
+                        uint64_t c = 0;
+                        auto isConst = [&](const Value *V) -> bool {
+                            return isa<ConstantInt>(V) && constToInt(V, &c);
+                        };
+                        if (opc == Instruction::Sub) {
+                            if (isConst(R) && c == 0) A = L;
+                        } else if (opc == Instruction::Shl || opc == Instruction::LShr ||
+                                   opc == Instruction::AShr) {
+                            if (isConst(R) && c == 0) A = L;
+                        } else if (opc == Instruction::And) {
+                            const uint64_t mask = bits == 64 ? ~0ULL : ((1ULL << bits) - 1ULL);
+                            if (isConst(R) && (c & mask) == mask) A = L;
+                            else if (isConst(L) && (c & mask) == mask) A = R;
+                        } else if (opc == Instruction::Or || opc == Instruction::Xor ||
+                                   opc == Instruction::Add) {
+                            if (isConst(R) && c == 0) A = L;
+                            else if (isConst(L) && c == 0) A = R;
+                        } else if (opc == Instruction::Mul) {
+                            if (isConst(R) && c == 1) A = L;
+                            else if (isConst(L) && c == 1) A = R;
+                        }
+                    }
+                }
+                if (A != nullptr && A != &I) aliasOf[&I] = A;
+            }
+        }
+        /* Count uses after alias resolution so single-use in-place rewrites
+         * are not fooled by uses that go through aliased instructions. */
+        for (BasicBlock &BB : *F) {
+            for (Instruction &I : BB) {
+                for (Value *op : I.operands()) {
+                    const Value *r = resolveAlias(op);
+                    if (isa<Instruction>(r)) resolvedUses[r]++;
+                }
+            }
+        }
         /* Keep the CPU state pointer (arg0) in a callee-saved register for the
          * whole block and fold constant-offset GEPs off it into memory
          * operands. Lifted IR touches cpu fields on nearly every access. */
@@ -791,7 +872,7 @@ class MiniCompiler
             for (BasicBlock &BB : *F) {
                 for (Instruction &I : BB) {
                     auto *G = dyn_cast<GetElementPtrInst>(&I);
-                    if (G == nullptr || G->getPointerOperand() != pinnedArg) continue;
+                    if (G == nullptr || resolveAlias(G->getPointerOperand()) != pinnedArg) continue;
                     APInt off(64, 0, true);
                     if (!G->accumulateConstantOffset(DL, off)) continue;
                     if (!off.isSignedIntN(32)) continue;
@@ -856,8 +937,13 @@ class MiniCompiler
                 if (!L->hasOneUse()) continue;
                 auto *U = dyn_cast<Instruction>(*L->user_begin());
                 if (U == nullptr || U->getParent() != &BB) continue;
+                if (aliasOf.find(U) != aliasOf.end()) continue;
                 if (!isa<BinaryOperator>(U) && !isa<ICmpInst>(U) && !isa<CastInst>(U) &&
-                    !isa<SelectInst>(U)) continue;
+                    !isa<SelectInst>(U)) {
+                    auto *S = dyn_cast<StoreInst>(U);
+                    if (S == nullptr || S->getValueOperand() != L) continue;
+                }
+                if (fusedLoadAlloca.find(L) != fusedLoadAlloca.end()) continue;
                 auto *AI = dyn_cast<AllocaInst>(L->getPointerOperand());
                 if (AI == nullptr) continue;
                 auto ai = allocaInfo.find(AI);
@@ -1024,6 +1110,7 @@ class MiniCompiler
     bool emitValue(const Value *v)
     {
         if (failed) return false;
+        v = resolveAlias(v);
         if (v == pinnedArg) { mov_rr64(RAX, R15); return true; }
         {
             if (const AllocaInst *FA = foldedAlloca(v)) {
@@ -1062,6 +1149,7 @@ class MiniCompiler
 
     bool emitSigned(const Value *v, int bits)
     {
+        v = resolveAlias(v);
         if (bits <= 1) return emitValue(v);
         if (auto *ci = dyn_cast<ConstantInt>(v)) {
             mov_imm(RAX, static_cast<uint64_t>(ci->getSExtValue()));
@@ -1074,6 +1162,7 @@ class MiniCompiler
 
     bool simpleValue(const Value *v, int bits, bool sign)
     {
+        v = resolveAlias(v);
         if (sign && bits == 1) return false;
         if (isa<Constant>(v)) {
             uint64_t x = 0;
@@ -1084,6 +1173,7 @@ class MiniCompiler
 
     bool emitOperandTo(const Value *v, int reg, int bits, bool sign)
     {
+        v = resolveAlias(v);
         if (v == pinnedArg) {
             if (reg != R15) mov_rr64(reg, R15);
             return true;
@@ -1190,11 +1280,13 @@ class MiniCompiler
     }
     bool cacheable(const Value *v) const
     {
+        v = resolveAlias(v);
         auto *I = dyn_cast<Instruction>(v);
         return I != nullptr && !isa<PHINode>(I) && slotIdx.find(v) != slotIdx.end();
     }
     int cachedReg(const Value *v)
     {
+        v = resolveAlias(v);
         for (int i = 0; i < kCacheN; i++) {
             if (!cache[i].isAlloca && cache[i].v == v) {
                 cache[i].lastUsed = ++useClock;
@@ -1332,6 +1424,7 @@ class MiniCompiler
     }
     int cacheSlotIndex(const Value *v)
     {
+        v = resolveAlias(v);
         for (int i = 0; i < kCacheN; i++)
             if (!cache[i].isAlloca && cache[i].v == v) {
                 cache[i].lastUsed = ++useClock;
@@ -1341,10 +1434,12 @@ class MiniCompiler
     }
     bool singleUseSsa(const Value *v) const
     {
+        v = resolveAlias(v);
         auto *I = dyn_cast<Instruction>(v);
         if (I == nullptr || isa<PHINode>(I)) return false;
         if (slotIdx.find(v) == slotIdx.end()) return false;
-        return v->getNumUses() == 1;
+        auto it = resolvedUses.find(v);
+        return it != resolvedUses.end() && it->second == 1;
     }
     bool renameCache(int slot, const Value *nv)
     {
@@ -1408,10 +1503,11 @@ class MiniCompiler
 
     void emitGEP(GetElementPtrInst &G)
     {
+        const Value *B0 = resolveAlias(G.getPointerOperand());
         APInt off(64, 0, true);
         if (G.accumulateConstantOffset(DL, off)) {
             const int64_t o = off.getSExtValue();
-            const Value *B = G.getPointerOperand();
+            const Value *B = B0;
             const int bslot = cacheSlotIndex(B);
             if (bslot >= 0) {
                 const int breg = cache[bslot].reg;
@@ -1472,7 +1568,7 @@ class MiniCompiler
             const Value *idx = G.getOperand(1);
             const int ibits = tyBits(idx->getType());
             if (ibits != 0) {
-                const Value *B = G.getPointerOperand();
+                const Value *B = B0;
                 const int bslot = cacheSlotIndex(B);
                 if (bslot >= 0) {
                     mov_rr64(RDX, cache[bslot].reg);
@@ -1498,11 +1594,11 @@ class MiniCompiler
                 return;
             }
         }
-        const int gslot = cacheSlotIndex(G.getPointerOperand());
+        const int gslot = cacheSlotIndex(B0);
         if (gslot >= 0) {
             mov_rr64(RDX, cache[gslot].reg);
         } else {
-            if (!emitValue(G.getPointerOperand())) return;
+            if (!emitValue(B0)) return;
             mov_rr64(RDX, RAX);
         }
         b8(0x31); b8(0xC9); /* xor ecx, ecx */
@@ -1550,7 +1646,7 @@ class MiniCompiler
         std::vector<uint64_t> cvals(argc, 0);
         std::vector<int> slots(argc, -1);
         for (unsigned i = 0; i < argc; i++) {
-            Value *a = C.getArgOperand(i);
+            const Value *a = resolveAlias(C.getArgOperand(i));
             const int bits = tyBits(a->getType());
             if (i < 6 && bits != 0) {
                 if (isa<Constant>(a)) {
@@ -1819,7 +1915,7 @@ class MiniCompiler
         Type *T = L.getType();
         const int bytes = tyBytes(T);
         const int bits = tyBits(T);
-        const Value *P = L.getPointerOperand();
+        const Value *P = resolveAlias(L.getPointerOperand());
         if (auto *AI = dyn_cast<AllocaInst>(P)) {
             auto ai = allocaInfo.find(AI);
             if (ai != allocaInfo.end() && ai->second.cacheable && bits == ai->second.bytes * 8) {
@@ -1915,7 +2011,7 @@ class MiniCompiler
                 }
             }
         }
-        const Value *P = L.getPointerOperand();
+        const Value *P = resolveAlias(L.getPointerOperand());
         if (pinnedArg != nullptr && !L.isAtomic() && !L.isVolatile()) {
             int32_t coff = 0;
             bool cfold = false;
@@ -1999,7 +2095,7 @@ class MiniCompiler
         if (vbits == 0) { fail("store value type"); return; }
         const int bytes = tyBytes(T);
         const Value *V = S.getValueOperand();
-        const Value *P = S.getPointerOperand();
+        const Value *P = resolveAlias(S.getPointerOperand());
         if (!S.isAtomic() && !S.isVolatile()) {
             if (auto *AI = dyn_cast<AllocaInst>(P)) {
                 auto ai = allocaInfo.find(AI);
@@ -2120,7 +2216,8 @@ class MiniCompiler
         if (bits == 0) { fail("binary type"); return; }
         const int bytes = bits == 1 ? 1 : bits / 8;
         const unsigned op = I.getOpcode();
-        Value *L = I.getOperand(0), *R = I.getOperand(1);
+        const Value *L = resolveAlias(I.getOperand(0));
+        const Value *R = resolveAlias(I.getOperand(1));
         if ((op == Instruction::SDiv || op == Instruction::UDiv || op == Instruction::SRem ||
              op == Instruction::URem || op == Instruction::Shl || op == Instruction::LShr ||
              op == Instruction::AShr) && bits == 1) {
@@ -2281,7 +2378,7 @@ class MiniCompiler
             default: fail("icmp predicate: " + describe(&I)); return;
         }
         if (bits > 1) {
-            const Value *L = I.getOperand(0), *R = I.getOperand(1);
+            const Value *L = resolveAlias(I.getOperand(0)), *R = resolveAlias(I.getOperand(1));
             const int lslot = singleUseSsa(L) ? cacheSlotIndex(L) : -1;
             if (lslot >= 0) {
                 const int lcr = cache[lslot].reg;
@@ -2321,7 +2418,8 @@ class MiniCompiler
                 }
             }
             uint64_t c = 0;
-            if (isa<Constant>(I.getOperand(1)) && constToInt(I.getOperand(1), &c)) {
+            const Value *C1 = resolveAlias(I.getOperand(1));
+            if (isa<Constant>(C1) && constToInt(C1, &c)) {
                 uint64_t cv;
                 if (sign) {
                     cv = (bits == 64) ? c
@@ -2460,6 +2558,7 @@ class MiniCompiler
     void emitInst(Instruction &I)
     {
         if (failed) return;
+        if (aliasOf.find(&I) != aliasOf.end()) return;
         if (dis != 0)
         {
             const unsigned op = I.getOpcode();
@@ -2569,6 +2668,7 @@ class MiniCompiler
                         emitFusedLoad(*L, fit->second);
                         return;
                     }
+                    if (foldedAlloca(L) != nullptr) return;
                 }
                 emitLoad(cast<LoadInst>(I));
                 return;
