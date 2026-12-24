@@ -35,6 +35,9 @@ class ExclusiveMonitor
     bool claim_val(uint64_t addr, uint32_t size, bool pair, uint64_t *val_lo_out,
                    uint64_t *val_hi_out, bool *has_val_out);
     void invalidate(uint64_t addr, uint32_t size);
+    /* Preferred global watch slot for this vCPU's armed reservation; -1 = scan from 0. A
+     * per-vCPU hint avoids failed compare-exchanges on slots owned by other vCPUs. */
+    void set_watch_hint(int8_t slot) { watch_hint_ = slot; }
 
     bool valid() const
     {
@@ -84,6 +87,7 @@ class ExclusiveMonitor
     uint8_t armed_g0_ = 0;
     uint8_t armed_g1_ = 0;
     int8_t watch_slot_ = -1;
+    int8_t watch_hint_ = -1;
 };
 
 /* Monitor of the vCPU whose engine is currently running (P2Engine::make_current); p2.cpp owns

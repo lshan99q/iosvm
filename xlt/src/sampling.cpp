@@ -10,6 +10,7 @@
 #include <ctime>
 #include <cxxabi.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <signal.h>
 #include <string>
 #include <sys/syscall.h>
@@ -21,6 +22,8 @@
 
 namespace xlt
 {
+
+extern "C" void xlt_jitmap_dump_hot(const uintptr_t *pcs, size_t n) __attribute__((weak));
 
 bool sampling_enabled = false;
 bool sampling_pc_enabled = false;
@@ -64,14 +67,32 @@ bool g_atexit_registered = false;
 
 /* Optional POSIX SIGPROF host profiler (XLT_HOST_PROF=1, 1000 Hz). Works even under
  * kernel.perf_event_paranoid=4 without requiring perf_event_open privileges. */
-constexpr size_t kProfCap = 262144;
+constexpr size_t kProfCap = 1u << 21;
 std::array<uintptr_t, kProfCap> g_prof_pcs{};
+std::array<uint32_t, kProfCap> g_prof_tids{};
+std::array<uint64_t, kProfCap> g_prof_ts{};
 std::atomic<uint64_t> g_prof_total{0};
+/* For samples taken inside libc (getenv/strncmp/sched_yield/...), record the caller
+ * return address via the frame pointer so hot glibc-internal paths can be attributed. */
+constexpr size_t kCallerCap = 1u << 18;
+std::array<uintptr_t, kCallerCap> g_caller_ret{};
+std::array<uintptr_t, kCallerCap> g_caller_pc{};
+std::atomic<uint64_t> g_caller_total{0};
+uintptr_t g_libc_lo = 0;
+uintptr_t g_libc_hi = 0;
+thread_local uintptr_t t_stack_lo = 0;
+thread_local uintptr_t t_stack_hi = 0;
 bool g_host_prof_active = false;
+bool g_hprof_atexit_registered = false;
+thread_local bool t_hprof_armed = false;
+bool g_hprof_cfg = false;
 #if defined(__linux__)
 timer_t g_prof_timer{};
 bool g_prof_timer_created = false;
 #endif
+std::atomic<int> g_snap_request{0};
+uint64_t g_snap_interval_ns = 0;
+uint64_t g_snap_last_ns = 0;
 
 void host_prof_handler(int, siginfo_t *, void *uctx)
 {
@@ -91,6 +112,101 @@ void host_prof_handler(int, siginfo_t *, void *uctx)
 #endif
     const uint64_t idx = g_prof_total.fetch_add(1, std::memory_order_relaxed);
     g_prof_pcs[static_cast<size_t>(idx & (kProfCap - 1))] = pc;
+    g_prof_tids[static_cast<size_t>(idx & (kProfCap - 1))] = static_cast<uint32_t>(syscall(SYS_gettid));
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_prof_ts[static_cast<size_t>(idx & (kProfCap - 1))] =
+        static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    if (g_snap_interval_ns != 0) {
+        const uint64_t now = g_prof_ts[static_cast<size_t>(idx & (kProfCap - 1))];
+        if (now - g_snap_last_ns >= g_snap_interval_ns) {
+            g_snap_last_ns = now;
+            g_snap_request.store(1, std::memory_order_relaxed);
+        }
+    }
+#if defined(__x86_64__)
+    if (uctx != nullptr && g_libc_lo != 0 && pc >= g_libc_lo && pc < g_libc_hi) {
+        const auto *uc = static_cast<const ucontext_t *>(uctx);
+        const uintptr_t rbp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RBP]);
+        if (rbp > 0x10000 && (rbp & 7u) == 0 && t_stack_lo != 0 && rbp >= t_stack_lo + 16 &&
+            rbp + 16 <= t_stack_hi) {
+            const uint64_t ci = g_caller_total.fetch_add(1, std::memory_order_relaxed);
+            if (ci < kCallerCap) {
+                g_caller_ret[static_cast<size_t>(ci)] = *reinterpret_cast<const uintptr_t *>(rbp + 8);
+                g_caller_pc[static_cast<size_t>(ci)] = pc;
+            }
+        }
+    }
+#endif
+}
+
+/* Write the raw PC/TID/timestamp/caller/maps files. Returns true when
+ * XLT_HOST_PROF_FILE is configured (the symbol-table fallback is skipped). */
+bool host_prof_write_files()
+{
+    const uint64_t total = g_prof_total.load(std::memory_order_relaxed);
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(total, kProfCap));
+    /* Optional raw PC dump for offline symbolization (addr2line/llvm-symbolizer) when
+     * the binary has a .symtab but no .dynsym entries for xlt/LLVM code. */
+    if (const char *pcs_file = std::getenv("XLT_HOST_PROF_FILE")) {
+        if (pcs_file[0] != '\0') {
+            Dl_info self_info{};
+            const uintptr_t base = dladdr(reinterpret_cast<void *>(&host_prof_write_files), &self_info) != 0
+                                       ? reinterpret_cast<uintptr_t>(self_info.dli_fbase)
+                                       : 0;
+            if (FILE *of = std::fopen(pcs_file, "wb")) {
+                const uint64_t nraw64 = static_cast<uint64_t>(n);
+                std::fwrite(&base, sizeof(base), 1, of);
+                std::fwrite(&total, sizeof(total), 1, of);
+                std::fwrite(&nraw64, sizeof(nraw64), 1, of);
+                std::fwrite(g_prof_pcs.data(), sizeof(uintptr_t), n, of);
+                std::fwrite(g_prof_tids.data(), sizeof(uint32_t), n, of);
+                std::fclose(of);
+                std::string ts_file = std::string(pcs_file) + ".ts";
+                if (FILE *tf = std::fopen(ts_file.c_str(), "wb")) {
+                    const uint64_t tn = static_cast<uint64_t>(n);
+                    std::fwrite(&tn, sizeof(tn), 1, tf);
+                    std::fwrite(g_prof_ts.data(), sizeof(uint64_t), n, tf);
+                    std::fclose(tf);
+                }
+                std::string caller_file = std::string(pcs_file) + ".callers";
+                if (FILE *cf = std::fopen(caller_file.c_str(), "wb")) {
+                    const uint64_t ctot = g_caller_total.load(std::memory_order_relaxed);
+                    const uint64_t cn = std::min<uint64_t>(ctot, kCallerCap);
+                    std::fwrite(&ctot, sizeof(ctot), 1, cf);
+                    std::fwrite(&cn, sizeof(cn), 1, cf);
+                    for (uint64_t i = 0; i < cn; i++) {
+                        const uintptr_t pair[2] = {g_caller_ret[static_cast<size_t>(i)],
+                                                   g_caller_pc[static_cast<size_t>(i)]};
+                        std::fwrite(pair, sizeof(uintptr_t), 2, cf);
+                    }
+                    std::fclose(cf);
+                }
+                std::string maps_file = std::string(pcs_file) + ".maps";
+                if (FILE *mf = std::fopen(maps_file.c_str(), "wb")) {
+                    if (FILE *in = std::fopen("/proc/self/maps", "rb")) {
+                        char buf[8192];
+                        size_t got;
+                        while ((got = std::fread(buf, 1, sizeof(buf), in)) > 0)
+                            std::fwrite(buf, 1, got, mf);
+                        std::fclose(in);
+                    }
+                    std::fclose(mf);
+                }
+                timespec wall{};
+                clock_gettime(CLOCK_REALTIME, &wall);
+                std::fprintf(stderr,
+                             "XLTHOSTPROF raw_pcs=%zu file=%s base=0x%lx epoch=%llu\n", n, pcs_file,
+                             static_cast<unsigned long>(base),
+                             static_cast<unsigned long long>(wall.tv_sec));
+                if (xlt_jitmap_dump_hot != nullptr)
+                    xlt_jitmap_dump_hot(g_prof_pcs.data(), n);
+            }
+        }
+        std::fflush(stderr);
+        return true;
+    }
+    return false;
 }
 
 void host_prof_dump()
@@ -110,6 +226,8 @@ void host_prof_dump()
         itimerval stop{};
         setitimer(ITIMER_PROF, &stop, nullptr);
     }
+    if (host_prof_write_files())
+        return;
     const uint64_t total = g_prof_total.load(std::memory_order_relaxed);
     const size_t n = static_cast<size_t>(std::min<uint64_t>(total, kProfCap));
     if (n == 0) {
@@ -238,7 +356,7 @@ long long relative(uint64_t pc, uint64_t base)
 
 } // namespace
 
-void sampling_init()
+void sampling_configure()
 {
     const char *hb = std::getenv("XLT_HB");
     const char *period = std::getenv("XLT_PC_SAMPLE");
@@ -262,14 +380,53 @@ void sampling_init()
         std::atexit(sampling_dump);
     }
     const char *hprof = std::getenv("XLT_HOST_PROF");
-    if (hprof != nullptr && hprof[0] != '\0' && std::strcmp(hprof, "0") != 0 && !g_host_prof_active) {
+    g_hprof_cfg = hprof != nullptr && hprof[0] != '\0' && std::strcmp(hprof, "0") != 0;
+    const char *snap = std::getenv("XLT_HOST_PROF_SNAPSHOT_SEC");
+    g_snap_interval_ns = (snap != nullptr && *snap != '\0')
+                             ? env_u64("XLT_HOST_PROF_SNAPSHOT_SEC", 0) * 1000000000ull
+                             : 0;
+}
+
+void sampling_maybe_snapshot()
+{
+    if (!g_host_prof_active || g_snap_request.load(std::memory_order_relaxed) == 0)
+        return;
+    if (g_snap_request.exchange(0, std::memory_order_relaxed) == 0)
+        return;
+    host_prof_write_files();
+}
+
+void sampling_arm_thread()
+{
+    if (!g_hprof_cfg || t_hprof_armed)
+        return;
+    {
+        t_hprof_armed = true;
         g_host_prof_active = true;
-        g_prof_total.store(0, std::memory_order_relaxed);
         struct sigaction sa{};
         sa.sa_sigaction = host_prof_handler;
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGPROF, &sa, nullptr) == 0) {
+            {
+                pthread_attr_t attr{};
+                if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+                    void *stk = nullptr;
+                    size_t stksz = 0;
+                    if (pthread_attr_getstack(&attr, &stk, &stksz) == 0) {
+                        t_stack_lo = reinterpret_cast<uintptr_t>(stk);
+                        t_stack_hi = t_stack_lo + stksz;
+                    }
+                    pthread_attr_destroy(&attr);
+                }
+            }
+            if (g_libc_lo == 0) {
+                Dl_info gi{};
+                if (dladdr(reinterpret_cast<void *>(&::getenv), &gi) != 0 && gi.dli_saddr != nullptr) {
+                    g_libc_lo = reinterpret_cast<uintptr_t>(gi.dli_fbase);
+                    g_libc_hi = g_libc_lo + 0x300000; /* covers libc text */
+                }
+            }
             /* QEMU's qemu_thread_create() masks all signals on worker threads; unblock SIGPROF
              * on the engine/vCPU thread so per-thread profiling signals are delivered here. */
             sigset_t unblock;
@@ -304,11 +461,20 @@ void sampling_init()
                 it.it_value = it.it_interval;
                 setitimer(ITIMER_PROF, &it, nullptr);
             }
-            std::atexit(host_prof_dump);
+            if (!g_hprof_atexit_registered) {
+                g_hprof_atexit_registered = true;
+                std::atexit(host_prof_dump);
+            }
         } else {
             g_host_prof_active = false;
         }
     }
+}
+
+void sampling_init()
+{
+    sampling_configure();
+    sampling_arm_thread();
 }
 
 void sampling_p2(uint64_t pc, unsigned el, bool spsel)

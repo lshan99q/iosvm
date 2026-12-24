@@ -4,10 +4,11 @@
 #include <atomic>
 
 extern "C" {
-/* Non-zero while any vCPU has a reservation armed. The JIT fast path only reads this word, so it
- * can be a conservative "some reservation exists" flag; the actual invalidation is per vCPU. */
-uint32_t xlt_excl_active = 0;
+/* Low 32 bits of xlt_excl_line_mask: non-zero while any vCPU has a reservation armed.  The
+ * line mask itself only uses bits 0..31 (128-byte granule offsets within a 4 KiB page), so the
+ * two exported words are the same storage and stay coherent without any global lock. */
 uint64_t xlt_excl_line_mask = 0;
+extern uint32_t xlt_excl_active __attribute__((alias("xlt_excl_line_mask")));
 }
 
 namespace xlt
@@ -22,42 +23,23 @@ ExclusiveMonitor &fallback_monitor()
     return monitor;
 }
 
-/* Multithreaded accel: every vCPU arms/disarms its own monitor.  A tiny leaf spinlock (taken
- * ONLY on LDXR/STXR/CLREX, never on normal stores) maintains:
- *  - g_armed + xlt_excl_active (count of armed monitors)
+/* Multithreaded accel: every vCPU arms/disarms its own monitor.  LDXR/STXR/CLREX are frequent
+ * in userland (atomics in locks/objc), so the global bookkeeping below is lock-free:
  *  - g_line_refs[32] + xlt_excl_line_mask (128-byte granule offsets within a 4 KiB page)
  *  - g_armed_granules[8] + g_armed_overflow (exact physical 128B granules for lock-free
  *    filtering in xlt_excl_invalidate so non-matching stores never take g_engines_mutex). */
 constexpr unsigned kWatchSlots = 8u;
-std::atomic_flag g_meta_lock = ATOMIC_FLAG_INIT;
-unsigned g_armed_count = 0;
-unsigned g_line_refs[32] = {};
-uint64_t g_line_mask_shadow = 0;
+std::atomic<uint32_t> g_line_refs[32] = {};
 std::atomic<uint64_t> g_armed_granules[kWatchSlots] = {};
 std::atomic<uint32_t> g_armed_overflow{0};
-
-void meta_lock()
-{
-    while (g_meta_lock.test_and_set(std::memory_order_acquire)) {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        asm volatile("yield" ::: "memory");
-#endif
-    }
-}
-
-void meta_unlock()
-{
-    g_meta_lock.clear(std::memory_order_release);
-}
 
 uint64_t granule_base(uint64_t addr)
 {
     return addr & ~(ExclusiveMonitor::kGranule - 1);
 }
 
-int8_t note_armed_meta(uint64_t addr, uint32_t size, uint8_t *out_g0, uint8_t *out_g1)
+int8_t note_armed_meta(uint64_t addr, uint32_t size, int8_t hint, uint8_t *out_g0,
+                       uint8_t *out_g1)
 {
     const uint64_t base0 = granule_base(addr);
     const uint64_t base1 = granule_base(addr + (size > 0 ? size - 1 : 0));
@@ -67,26 +49,32 @@ int8_t note_armed_meta(uint64_t addr, uint32_t size, uint8_t *out_g0, uint8_t *o
     *out_g1 = g1;
     const uint64_t watch_val = (base0 == base1) ? (base0 | 1ULL) : ~0ULL;
 
-    meta_lock();
     int8_t slot = -1;
+    if (hint >= 0 && static_cast<unsigned>(hint) < kWatchSlots) {
+        uint64_t expected = 0ULL;
+        if (g_armed_granules[hint].compare_exchange_strong(expected, watch_val,
+                                                           std::memory_order_acq_rel,
+                                                           std::memory_order_relaxed))
+            slot = hint;
+    }
     for (unsigned i = 0; i < kWatchSlots; ++i) {
-        if (g_armed_granules[i].load(std::memory_order_relaxed) == 0ULL) {
-            g_armed_granules[i].store(watch_val, std::memory_order_release);
+        if (static_cast<int8_t>(i) == hint)
+            continue;
+        uint64_t expected = 0ULL;
+        if (g_armed_granules[i].compare_exchange_strong(expected, watch_val,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_relaxed)) {
             slot = static_cast<int8_t>(i);
             break;
         }
     }
     if (slot < 0)
-        g_armed_overflow.fetch_add(1u, std::memory_order_release);
+        g_armed_overflow.fetch_add(1u, std::memory_order_acq_rel);
 
-    if (++g_line_refs[g0] == 1u)
-        g_line_mask_shadow |= (1ULL << g0);
-    if (g1 != g0 && ++g_line_refs[g1] == 1u)
-        g_line_mask_shadow |= (1ULL << g1);
-    ++g_armed_count;
-    __atomic_store_n(&xlt_excl_line_mask, g_line_mask_shadow, __ATOMIC_RELEASE);
-    __atomic_store_n(&xlt_excl_active, 1u, __ATOMIC_RELEASE);
-    meta_unlock();
+    if (g_line_refs[g0].fetch_add(1u, std::memory_order_acq_rel) == 0u)
+        __atomic_fetch_or(&xlt_excl_line_mask, 1ULL << g0, __ATOMIC_RELEASE);
+    if (g1 != g0 && g_line_refs[g1].fetch_add(1u, std::memory_order_acq_rel) == 0u)
+        __atomic_fetch_or(&xlt_excl_line_mask, 1ULL << g1, __ATOMIC_RELEASE);
     /* Dekker publish: ensure g_armed_granules and xlt_excl_line_mask are globally visible
      * before the reserving vCPU reads/uses the exclusive value. */
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -95,24 +83,17 @@ int8_t note_armed_meta(uint64_t addr, uint32_t size, uint8_t *out_g0, uint8_t *o
 
 void note_disarmed_meta(uint8_t g0, uint8_t g1, int8_t slot)
 {
-    meta_lock();
     if (slot >= 0 && static_cast<unsigned>(slot) < kWatchSlots) {
         g_armed_granules[slot].store(0ULL, std::memory_order_release);
     } else {
         const uint32_t ov = g_armed_overflow.load(std::memory_order_relaxed);
         if (ov > 0u)
-            g_armed_overflow.store(ov - 1u, std::memory_order_release);
+            g_armed_overflow.fetch_sub(1u, std::memory_order_acq_rel);
     }
-    if (g_line_refs[g0] > 0u && --g_line_refs[g0] == 0u)
-        g_line_mask_shadow &= ~(1ULL << g0);
-    if (g1 != g0 && g_line_refs[g1] > 0u && --g_line_refs[g1] == 0u)
-        g_line_mask_shadow &= ~(1ULL << g1);
-    if (g_armed_count > 0u)
-        --g_armed_count;
-    __atomic_store_n(&xlt_excl_line_mask, g_line_mask_shadow, __ATOMIC_RELEASE);
-    if (g_armed_count == 0u)
-        __atomic_store_n(&xlt_excl_active, 0u, __ATOMIC_RELEASE);
-    meta_unlock();
+    if (g_line_refs[g0].fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+        __atomic_fetch_and(&xlt_excl_line_mask, ~(1ULL << g0), __ATOMIC_RELEASE);
+    if (g1 != g0 && g_line_refs[g1].fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+        __atomic_fetch_and(&xlt_excl_line_mask, ~(1ULL << g1), __ATOMIC_RELEASE);
 }
 
 bool overlaps(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size)
@@ -166,7 +147,7 @@ void ExclusiveMonitor::reserve_locked(uint64_t addr, uint32_t size)
         return;
     if (valid_)
         clear_locked();
-    watch_slot_ = note_armed_meta(addr, size, &armed_g0_, &armed_g1_);
+    watch_slot_ = note_armed_meta(addr, size, watch_hint_, &armed_g0_, &armed_g1_);
     valid_ = true;
     has_val_ = false;
     addr_ = addr;

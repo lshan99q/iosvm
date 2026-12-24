@@ -12,6 +12,7 @@
 
 #include <mutex>
 
+#include "minijit.h"
 #include "code_cache.h"
 #include "crash_diag.h"
 #include "fp.h"
@@ -451,7 +452,89 @@ size_t slab_allocator_bytes(size_t page_size)
 }
 #endif
 
+/* XLT_JITMAP: optional guest-PC -> machine-code map for profiling.  Records every block
+ * compiled by the mini backend; when the host profiler writes its raw PC samples at exit,
+ * xlt_jitmap_dump_hot() attributes them to blocks and dumps the hottest blocks' code. */
+struct JitMapEntry {
+    uint64_t pc;
+    uintptr_t base;
+    uint32_t size;
+    uint32_t kind; /* 0 = mini */
+};
+std::mutex g_jmap_mu;
+std::vector<JitMapEntry> g_jmap;
+std::string g_jmap_file;
+std::once_flag g_jmap_once;
+
+void jmap_record(uint64_t pc, const void *code, size_t size, uint32_t kind)
+{
+    std::call_once(g_jmap_once, []() {
+        const char *f = std::getenv("XLT_JITMAP");
+        if (f != nullptr && f[0] != '\0') g_jmap_file = f;
+    });
+    if (g_jmap_file.empty()) return;
+    std::lock_guard<std::mutex> lk(g_jmap_mu);
+    g_jmap.push_back({pc, reinterpret_cast<uintptr_t>(code), static_cast<uint32_t>(size), kind});
+}
+
 } // namespace
+
+extern "C" void xlt_jitmap_dump_hot(const uintptr_t *pcs, size_t n)
+{
+    if (g_jmap_file.empty()) return;
+    std::vector<JitMapEntry> ents;
+    {
+        std::lock_guard<std::mutex> lk(g_jmap_mu);
+        ents = g_jmap;
+    }
+    if (ents.empty()) return;
+    std::sort(ents.begin(), ents.end(), [](const JitMapEntry &a, const JitMapEntry &b) {
+        return a.base < b.base;
+    });
+    std::vector<uint64_t> counts(ents.size(), 0);
+    for (size_t i = 0; i < n; i++) {
+        const uintptr_t pc = pcs[i];
+        size_t lo = 0, hi = ents.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (ents[mid].base <= pc)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo == 0) continue;
+        const JitMapEntry &e = ents[lo - 1];
+        if (pc >= e.base && pc < e.base + e.size) counts[lo - 1]++;
+    }
+    std::vector<size_t> order(ents.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return counts[a] > counts[b]; });
+    FILE *f = std::fopen(g_jmap_file.c_str(), "w");
+    if (f == nullptr) return;
+    size_t written = 0;
+    for (size_t oi = 0; oi < order.size(); oi++) {
+        const size_t i = order[oi];
+        if (counts[i] == 0) break;
+        std::fprintf(f, "BLOCK %zu pc=%llx base=%llx size=%u kind=%u samples=%llu\n", oi,
+                     (unsigned long long)ents[i].pc, (unsigned long long)ents[i].base,
+                     ents[i].size, ents[i].kind, (unsigned long long)counts[i]);
+        if (oi < 128) {
+            const uint8_t *p = reinterpret_cast<const uint8_t *>(ents[i].base);
+            const size_t lim = std::min<size_t>(ents[i].size, 65536);
+            for (size_t off = 0; off < lim; off += 32) {
+                std::fprintf(f, "B ");
+                const size_t end = std::min<size_t>(off + 32, lim);
+                for (size_t k = off; k < end; k++) std::fprintf(f, "%02x", p[k]);
+                std::fprintf(f, "\n");
+            }
+        }
+        written++;
+    }
+    std::fprintf(f, "TOTAL samples=%zu blocks_with_samples=%zu blocks=%zu\n", n, written,
+                 ents.size());
+    std::fclose(f);
+}
 
 /* M1.32bu: one Jit (and with it one LLVMContext, LLJIT, two TargetMachines and their
  * SimpleCompilers) belongs to a single LibXlt / engine and is shared by all of that
@@ -494,7 +577,12 @@ struct Jit::Impl {
     void *sym_ram = nullptr;
     void *sym_tlb_state = nullptr;
     void *sym_chain_state = nullptr;
-    uint64_t live_module_count = 0;
+    /* External symbol table for the mini JIT (name -> absolute address). */
+    std::unordered_map<std::string, uint64_t> symbol_addrs;
+    bool minijit_enabled = false;
+    /* Lock-free: the dispatcher samples live_modules() every block while an async JIT
+     * worker may hold mu for a full translate+codegen. */
+    std::atomic<uint64_t> live_module_count{0};
     uint64_t reclaimed_module_count = 0;
     uint64_t reclaimed_epoch_count = 0;
     Timing timing;
@@ -623,19 +711,27 @@ bool Jit::init(std::string *error)
     impl_->sym_ram = nullptr;
     impl_->sym_tlb_state = nullptr;
     impl_->sym_chain_state = nullptr;
-    impl_->live_module_count = 0;
+    impl_->live_module_count.store(0, std::memory_order_relaxed);
+    impl_->symbol_addrs.clear();
+    {
+        const char *mj = std::getenv("XLT_MINIJIT");
+        impl_->minijit_enabled = mj != nullptr && mj[0] != 0 && std::strcmp(mj, "0") != 0;
+    }
 
     auto define_symbols = [&](LLJIT &target, std::string *err_out) -> bool {
         SymbolMap symbols;
         auto add_symbol = [&](const char *name, auto fn) {
             symbols[target.mangleAndIntern(name)] =
                 ExecutorSymbolDef(ExecutorAddr::fromPtr(fn), JITSymbolFlags::Exported);
+            impl_->symbol_addrs[name] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fn));
         };
         /* Published lazily: the region table address is stable for the JIT's lifetime. */
         if (impl_->ram_region_table != nullptr) {
             symbols[target.mangleAndIntern("xlt_sym_ram_regions")] = ExecutorSymbolDef(
                 ExecutorAddr::fromPtr(const_cast<void *const *>(impl_->ram_region_table)),
                 JITSymbolFlags::Exported);
+            impl_->symbol_addrs["xlt_sym_ram_regions"] =
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(impl_->ram_region_table));
         }
         add_symbol("xlt_bad_mem", &xlt_bad_mem);
         add_symbol("xlt_block_trace", &xlt_block_trace);
@@ -759,6 +855,10 @@ bool Jit::init(std::string *error)
             ExecutorSymbolDef(ExecutorAddr::fromPtr(&xlt_excl_active), JITSymbolFlags::Exported);
         symbols[target.mangleAndIntern("xlt_excl_line_mask")] =
             ExecutorSymbolDef(ExecutorAddr::fromPtr(&xlt_excl_line_mask), JITSymbolFlags::Exported);
+        impl_->symbol_addrs["xlt_excl_active"] =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&xlt_excl_active));
+        impl_->symbol_addrs["xlt_excl_line_mask"] =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&xlt_excl_line_mask));
         if (auto err = target.getMainJITDylib().define(absoluteSymbols(std::move(symbols)))) {
             if (err_out)
                 *err_out = "define host symbols: " + toString(std::move(err));
@@ -936,7 +1036,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 return nullptr;
             }
             tracker.modules++;
-            impl_->live_module_count++;
+            impl_->live_module_count.fetch_add(1, std::memory_order_relaxed);
             impl_->loaded_syms[sym_name] = opts.code_epoch;
         } else {
             if (auto err = impl_->jit->addObjectFile(std::move(obj_buf))) {
@@ -975,7 +1075,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     /* A region split at a debug PC (XLT_STOP_PC / XLT_WATCH_PC) disables the disk cache above:
      * cached objects were built without that split, so the PC would stay inside a block and
      * the stop/watch hook would never fire. */
-    if (cache_active && hash_guest_page(code_page, &page_digest)) {
+    auto disk_lookup = [&]() -> BlockFn {
+        if (!(cache_active && hash_guest_page(code_page, &page_digest)))
+            return nullptr;
         can_cache = true;
         req_key = make_cache_key(page_digest, req_tier);
 
@@ -1047,21 +1149,39 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 }
                 uint64_t t2 = nowNs();
                 impl_->timing.translate_ns = 0;
+                impl_->timing.pass_ns = 0;
+                impl_->timing.codegen_ns = 0;
+                impl_->timing.codegen_obj_ns = 0;
+                impl_->timing.load_ns = 0;
+                impl_->timing.diskput_ns = 0;
                 impl_->timing.opt_jit_ns = t2 - t0;
                 return fn;
             }
         }
-    }
+        return nullptr;
+    };
 
     TranslateOptions local_opts = opts;
     uint64_t region_splits = 0;
     std::vector<uint64_t> extra_pages;
-    if (can_cache) {
-        local_opts.sym_name = "xlt_b_" + req_key.hex(12);
-        local_opts.page_splits = &region_splits;
+    if (!impl_->minijit_enabled) {
+        if (BlockFn hit = disk_lookup())
+            return hit;
+        if (can_cache) {
+            local_opts.sym_name = "xlt_b_" + req_key.hex(12);
+            local_opts.page_splits = &region_splits;
+        }
+        if (!mmu_on && (can_cache || opts.out_extra_page_count != nullptr))
+            local_opts.touched_pages = &extra_pages;
+    } else {
+        /* The mini backend compiles straight from the lifted module, so page hashing,
+         * version-tag preads and disk-cache lookups are deferred until a block actually
+         * falls back to LLVM. */
+        if (cache_active)
+            local_opts.page_splits = &region_splits;
+        if (!mmu_on && (cache_active || opts.out_extra_page_count != nullptr))
+            local_opts.touched_pages = &extra_pages;
     }
-    if (!mmu_on && (can_cache || opts.out_extra_page_count != nullptr))
-        local_opts.touched_pages = &extra_pages;
 
     auto module = translate_region(*impl_->ctx, pc, ram, ram_base, ram_size, instruction_count,
                                    error, local_opts);
@@ -1075,6 +1195,100 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     SimpleCompiler &compiler = use_cold ? *impl_->cold_compiler : *impl_->hot_compiler;
     module->setDataLayout(tm.createDataLayout());
     module->setTargetTriple(tm.getTargetTriple().str());
+
+    if (impl_->minijit_enabled && !(opts.opt_tier == 2u && opts.out_tier == nullptr)) {
+        /* Initial compiles go through mini; hot-tier promotions are left to the LLVM hot
+         * pipeline (optimized code is worth its compile cost for blocks run thousands of times). */
+        Function *entry = nullptr;
+        bool multi = false;
+        for (Function &f : *module) {
+            if (f.isDeclaration()) continue;
+            if (entry != nullptr) { multi = true; break; }
+            entry = &f;
+        }
+        if (entry != nullptr && !multi) {
+            void *mcode = nullptr;
+            size_t mcode_size = 0;
+            std::string merr;
+            const char *mreason = nullptr;
+            auto resolve = [&](const std::string &nm, uint64_t *out) -> bool {
+                if (nm == "xlt_sym_ram_regions") {
+                    if (impl_->ram_region_table == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(impl_->ram_region_table));
+                    return true;
+                }
+                if (nm == "xlt_sym_ram") {
+                    if (ram == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                        impl_->sym_ram != nullptr ? impl_->sym_ram : ram));
+                    return true;
+                }
+                if (nm == "xlt_sym_tlb_state") {
+                    if (opts.tlb_state == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.tlb_state));
+                    return true;
+                }
+                if (nm == "xlt_sym_chain_state") {
+                    if (opts.chain_state == nullptr) return false;
+                    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(opts.chain_state));
+                    return true;
+                }
+                auto it = impl_->symbol_addrs.find(nm);
+                if (it == impl_->symbol_addrs.end()) return false;
+                *out = it->second;
+                return true;
+            };
+            if (mini_compile(*module, entry, resolve, &mcode, &merr, &mreason, &mcode_size)) {
+                jmap_record(pc, mcode, mcode_size, 0);
+                if (std::getenv("XLT_MINIJIT_LOG") != nullptr)
+                    std::fprintf(stderr, "xlt: minijit ok pc=%llx fn=%s\n",
+                                 (unsigned long long)pc, entry->getName().str().c_str());
+                const uint64_t t_m = nowNs();
+                impl_->timing.translate_ns = t1 - t0;
+                impl_->timing.pass_ns = 0;
+                impl_->timing.codegen_ns = t_m - t1;
+                impl_->timing.codegen_obj_ns = t_m - t1;
+                impl_->timing.load_ns = 0;
+                impl_->timing.diskput_ns = 0;
+                impl_->timing.opt_jit_ns = impl_->timing.pass_ns + impl_->timing.codegen_ns;
+                if (opts.out_tier != nullptr)
+                    *opts.out_tier = req_tier;
+                if (opts.out_extra_page_count != nullptr) {
+                    if (extra_pages.size() <= 4u) {
+                        *opts.out_extra_page_count = static_cast<uint8_t>(extra_pages.size());
+                        if (opts.out_extra_pages != nullptr) {
+                            for (size_t i = 0; i < extra_pages.size(); i++)
+                                opts.out_extra_pages[i] = extra_pages[i];
+                        }
+                    } else {
+                        *opts.out_extra_page_count = 0xffu;
+                    }
+                }
+                return reinterpret_cast<BlockFn>(mcode);
+            }
+            if (std::getenv("XLT_MINIJIT_LOG") != nullptr)
+                std::fprintf(stderr, "xlt: minijit fallback pc=%llx fn=%s reason=%s err=%s\n",
+                             (unsigned long long)pc, entry->getName().str().c_str(),
+                             mreason != nullptr ? mreason : "?",
+                             merr.c_str());
+        }
+    }
+
+    if (impl_->minijit_enabled) {
+        /* Mini-JIT failed for this block: use the normal disk-cache/LLVM path. */
+        if (BlockFn hit = disk_lookup())
+            return hit;
+        if (can_cache) {
+            const std::string cname = "xlt_b_" + req_key.hex(12);
+            local_opts.sym_name = cname;
+            for (Function &f : *module) {
+                if (!f.isDeclaration()) {
+                    f.setName(cname);
+                    break;
+                }
+            }
+        }
+    }
 
     if (opt_env == nullptr && opts.jit_mmu && opts.opt_tier == 0) {
         /* Cold-block tier: direct FunctionAnalysisManager with only the 4 analyses
@@ -1230,7 +1444,7 @@ uint64_t Jit::reclaim_before(uint64_t min_live_epoch)
                 }
             }
             freed += it->second.modules;
-            impl_->live_module_count -= it->second.modules;
+            impl_->live_module_count.fetch_sub(it->second.modules, std::memory_order_relaxed);
             impl_->reclaimed_module_count += it->second.modules;
             impl_->reclaimed_epoch_count++;
             it = impl_->epoch_trackers.erase(it);
@@ -1274,8 +1488,7 @@ uint64_t Jit::disk_cache_writes() const
 
 uint64_t Jit::live_modules() const
 {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    return impl_->live_module_count;
+    return impl_->live_module_count.load(std::memory_order_relaxed);
 }
 
 uint64_t Jit::reclaimed_modules() const

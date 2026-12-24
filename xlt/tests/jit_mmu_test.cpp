@@ -1046,27 +1046,46 @@ void test_code_cache_microbench()
     setenv("XLT_JIT_MMU", "1", 1);
     unsetenv("XLT_JIT_THRESHOLD");
     unsetenv("XLT_P2_FORCE");
+    /* This test verifies L1 conflict -> L2 hit behaviour; block chaining would
+     * satisfy most of the repeated jumps before the dispatcher sees them. */
+    setenv("XLT_CHAIN_BUDGET", "0", 1);
 
     GuestFixture f;
-    /* Place two helpers whose VAs intentionally collide in the 16K-slot L1 index
-     * (((va >> 2) ^ (va >> 16)) & 0x3fff):
-     *   fn1 = 0x40080000 -> ((0x10020000) ^ (0x4008)) & 0x3fff = 0x0008
-     *   fn2 = 0x40090004 -> ((0x10024001) ^ (0x4009)) & 0x3fff = 0x0008 (exact L1 collision!)
+    /* Place five helpers whose VAs intentionally collide in the 32K-set, 4-way L1 index
+     * (((va >> 2) ^ (va >> 16)) & 0x7fff):
+     *   fn1 = 0x40080000 -> index 0x5e3f (with mode 1's 0x9e37)
+     *   fn2 = 0x400a0008 (toggle VA bits 3 and 17, which cancel in the index)
+     *   fn3 = 0x400e0018 (toggle VA bits 4 and 18)
+     *   fn4 = 0x40060038 (toggle VA bits 5 and 19)
+     *   fn5 = 0x40160078 (toggle VA bits 6 and 20)
+     * Five blocks in a four-way set overflow to L2 every round.
      * Verify L2 catches every collision with 0 recompiles and >99% total hit rate! */
     const uint64_t fn1 = GuestFixture::kBase + 0x80000ULL;
-    const uint64_t fn2 = GuestFixture::kBase + 0x90004ULL;
+    const uint64_t fn2 = GuestFixture::kBase + 0xa0008ULL;
+    const uint64_t fn3 = GuestFixture::kBase + 0xe0018ULL;
+    const uint64_t fn4 = GuestFixture::kBase + 0x60038ULL;
+    const uint64_t fn5 = GuestFixture::kBase + 0x160078ULL;
     f.write_code(fn1, {enc_add_imm(0, 0, 3), kInsnRet});
     f.write_code(fn2, {enc_add_imm(0, 0, 5), kInsnRet});
+    f.write_code(fn3, {enc_add_imm(0, 0, 7), kInsnRet});
+    f.write_code(fn4, {enc_add_imm(0, 0, 9), kInsnRet});
+    f.write_code(fn5, {enc_add_imm(0, 0, 11), kInsnRet});
 
     std::vector<uint32_t> c;
     f.emit_enable_mmu(c);
     emit_mov64(c, 10, fn1);
     emit_mov64(c, 11, fn2);
+    emit_mov64(c, 13, fn3);
+    emit_mov64(c, 14, fn4);
+    emit_mov64(c, 15, fn5);
     c.push_back(enc_movz(0, 0, 0));
-    c.push_back(enc_movz(12, 2000, 0));               /* 2000 iterations * 4 lookups = 8000 lookups */
+    c.push_back(enc_movz(12, 2000, 0));               /* 2000 iterations * 7 lookups = 14000 lookups */
     const size_t loop_idx = c.size();
     c.push_back(enc_blr(10));
     c.push_back(enc_blr(11));
+    c.push_back(enc_blr(13));
+    c.push_back(enc_blr(14));
+    c.push_back(enc_blr(15));
     c.push_back(enc_sub_imm_s(12, 12, 1));
     c.push_back(enc_cbnz64(12, static_cast<int32_t>(loop_idx) - static_cast<int32_t>(c.size())));
     c.push_back(kInsnHltSemi);
@@ -1078,11 +1097,11 @@ void test_code_cache_microbench()
     std::string err;
     const int rc = f.run(&regs, &stats, &err, &cs, 2000000);
     CHECK(rc == 0);
-    CHECK(regs.exit_code == 16000ULL);                /* 2000 * (3 + 5) */
+    CHECK(regs.exit_code == 70000ULL);                /* 2000 * (3 + 5 + 7 + 9 + 11) */
     CHECK(cs.recompiles == 0);                        /* L2 eliminates all L1 conflict recompiles */
-    CHECK(cs.l2_hits >= 3900);                        /* confirms L1 collision actually hit L2 */
+    CHECK(cs.l2_hits >= 9900);                        /* confirms L1 collision actually hit L2 */
     const uint64_t hits = cs.l1_hits + cs.l2_hits;
-    CHECK(cs.lookups + cs.chained_hops + cs.tier0_blocks >= 8000);
+    CHECK(cs.lookups + cs.chained_hops + cs.tier0_blocks >= 12000);
     CHECK(hits * 100 >= cs.lookups * 99);             /* >= 99% hit rate */
     std::printf("  microbench: lookups=%llu l1=%llu l2=%llu chains=%llu misses=%llu recompiles=%llu "
                 "hit_rate=%.2f%% live_mods=%llu\n",
@@ -1094,6 +1113,7 @@ void test_code_cache_microbench()
                 static_cast<unsigned long long>(cs.recompiles),
                 100.0 * static_cast<double>(hits) / static_cast<double>(cs.lookups),
                 static_cast<unsigned long long>(cs.live_modules));
+    unsetenv("XLT_CHAIN_BUDGET");
 }
 
 void test_softtlb_invalidation_and_mmu_off()

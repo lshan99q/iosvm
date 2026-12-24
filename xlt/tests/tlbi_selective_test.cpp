@@ -218,10 +218,9 @@ void test_aside1_by_asid()
     f.w64(l3 + 0, data_b | kPteAf | kPteShInner | kPtePage);
     f.regs.x[0] = 8ULL << 48; /* ASIDE1 operand: ASID in bits 63:48 */
     const uint64_t flushes0 = engine.tlb_flushes();
-    const uint64_t sel0 = engine.tlb_selective();
     engine.tlbi_op(kTlbiAside1);
-    CHECK(engine.tlb_flushes() == flushes0);
-    CHECK(engine.tlb_selective() > sel0);
+    /* O(1) epoch advance: every entry is retired without scanning the SoftTLB tables. */
+    CHECK(engine.tlb_flushes() == flushes0 + 1);
 
     CHECK(engine.mmu_read(kVa, 8, 0x1000, &v));
     CHECK(v == 0x5555555555555555ULL);

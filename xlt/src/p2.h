@@ -15,7 +15,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,7 +34,7 @@ enum class JitExitReason : uint8_t {
 /* P3.3 3-table Inline SoftTLB (indexed by mmu_mode - 1: 0=El1Pan0, 1=El1Pan1, 2=El0).
  * Every entry is 32 bytes (2 entries per 64B cache line) and carries the tlb_epoch at fill time
  * so TLBI / SCTLR / TTBR / TCR / MAIR invalidation is O(1) (tlb_epoch++ with zero memset). */
-constexpr uint32_t kSoftTlbBits = 11;
+constexpr uint32_t kSoftTlbBits = 13;
 constexpr uint32_t kSoftTlbEntries = 1u << kSoftTlbBits;
 constexpr uint64_t kSoftTlbMask = kSoftTlbEntries - 1;
 constexpr uint64_t kSoftTlbInvalid = 1ULL; /* low bit 1 never matches a 4 KiB aligned va_page */
@@ -73,15 +76,22 @@ struct JitTlbState {
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 
-/* P3.4 direct block-chaining tail-call table.
- * Hot translated blocks probe slots[((next_pc >> 2) ^ (next_pc >> 16)) & kChainMask] and
- * match (key_va == next_pc && key_epoch == active_epoch_mode) before executing a `musttail`
- * indirect jump directly into the target block without returning to the C++ dispatcher.
+/* P3.4 direct block-chaining tail-call table (2-way set associative, same 512 KiB total).
+ * Hot translated blocks probe bucket slots[2*(((next_pc >> 2) ^ (next_pc >> 16)) &
+ * kChainBucketMask)] and match (key_va == next_pc && key_epoch == active_epoch_mode) in either
+ * way before executing a `musttail` indirect jump directly into the target block without
+ * returning to the C++ dispatcher.  Two ways keep both the kernel and user mappings of a hot
+ * PC in the same bucket instead of evicting each other on every mode switch.
  * Any epoch, TLB, IC, or privilege/mode change increments active_epoch_mode for O(1) flush. */
-constexpr uint32_t kChainBits = 14;
-constexpr uint32_t kChainEntries = 1u << kChainBits;
-constexpr uint64_t kChainMask = kChainEntries - 1;
+constexpr uint32_t kChainBucketBits = 13;
+constexpr uint32_t kChainBuckets = 1u << kChainBucketBits;
+constexpr uint64_t kChainBucketMask = kChainBuckets - 1;
+constexpr uint32_t kChainEntries = kChainBuckets * 2u;
 constexpr uint64_t kChainInvalidVa = 1ULL; /* odd sentinel never matches a 4-byte aligned PC */
+/* Non-zero sentinel stored into active_epoch_mode to force a chain miss on a remote vCPU.
+ * Must never equal 0 (the key_epoch of an unpatched direct edge / invalidated entry) nor
+ * any value produced by encode_chain_epoch(). */
+constexpr uint64_t kChainForceInvalidEpoch = 0x9E3779B97F4A7C15ULL;
 
 struct alignas(32) JitChainEntry {
     uint64_t key_va = kChainInvalidVa;
@@ -103,6 +113,27 @@ struct alignas(32) JitDirectEdge {
 static_assert(sizeof(JitDirectEdge) == 32, "JitDirectEdge must be 32 bytes");
 static_assert(std::is_standard_layout<JitDirectEdge>::value, "JIT computes offsets on JitDirectEdge");
 
+/* Registry of patched JitDirectEdge slots (one per engine, owned by LibXlt::Impl) so a
+ * selective TLBI can retire only the direct edges of the affected VA page instead of
+ * bumping the global chain epoch.  Key_epoch is the only field the chain probe reads
+ * before the hit path, so clearing it makes the edge miss and re-patch through the
+ * dispatcher; expected_va is immutable once the edge has been added. */
+struct JitDirectEdgeRegistry {
+    /* Sharded by page (page & (kShards - 1)): the dispatcher adds an edge on every
+     * direct-edge miss while peer vCPUs selectively retire ranges; a single global lock
+     * plus a global unordered_set made repeated add() calls the hottest registry cost.
+     * Duplicates are detected by a short linear scan of the page's own edge vector. */
+    static constexpr size_t kShards = 64;
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<uint64_t, std::vector<JitDirectEdge *>> by_page;
+    };
+    std::unique_ptr<Shard[]> shards{new Shard[kShards]};
+    void add(JitDirectEdge *edge);
+    void invalidate_range(uint64_t base, uint64_t end);
+    void clear();
+};
+
 struct alignas(64) JitChainState {
     uint64_t active_epoch_mode = 0;
     uint64_t budget = 0;
@@ -110,7 +141,8 @@ struct alignas(64) JitChainState {
     uint64_t chained_insns = 0;
     uint64_t chain_misses = 0;
     JitDirectEdge *pending_patch_edge = nullptr;
-    uint64_t pad[2] = {};
+    JitDirectEdgeRegistry *direct_edges = nullptr;
+    uint64_t pad = 0;
     JitChainEntry slots[kChainEntries];
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
@@ -170,6 +202,8 @@ class P2Engine
     bool mmu_fetch(uint64_t pc, uint32_t *word);
     uint64_t epoch() const;
     uint64_t chain_epoch() const;
+    /* Address-space generation token (TTBR0/TTBR1 ASID + per-space invalidation gen). */
+    uint64_t chain_space_token(uint64_t va) const;
 
     /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */

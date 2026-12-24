@@ -114,13 +114,15 @@ struct SharedGuest {
 struct Vcpu {
     CpuRegs regs{};
     JitTlbState soft_tlb{};
-    JitChainState chain_state{};
+    std::unique_ptr<JitChainState> chain_state = std::make_unique<JitChainState>();
+    JitDirectEdgeRegistry direct_edges;
     std::unique_ptr<P2Engine> p2;
 
     Vcpu(SharedGuest &g, unsigned idx, unsigned count)
     {
         p2 = std::make_unique<P2Engine>(&g.ops, &regs, &soft_tlb);
-        p2->set_chain_state(&chain_state);
+        chain_state->direct_edges = &direct_edges;
+        p2->set_chain_state(chain_state.get());
         p2->set_cpu(idx, count);
         /* T0SZ=25 (39-bit VA, 4K granule TG0=0), IPS=40-bit (2<<32), EPD1=1 (bit 23). */
         p2->sysreg_write(kTcrEl1, 25ULL | (2ULL << 32) | (1ULL << 23));
@@ -154,7 +156,7 @@ void test_isolated_tlbi_is_selective_and_full()
 
     const uint64_t ep_before = __atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE);
     const uint64_t cg_before = __atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&c1.chain_state.active_epoch_mode, 42ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&c1.chain_state->active_epoch_mode, 42ULL, __ATOMIC_RELEASE);
 
     /* 1. Non-IS local TLBI VAE1 on vCPU 0 must NOT touch vCPU 1 at all. */
     c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
@@ -162,7 +164,7 @@ void test_isolated_tlbi_is_selective_and_full()
     CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
     CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][test_slot].tag_r, __ATOMIC_ACQUIRE) !=
           kSoftTlbInvalid);
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
 
     /* 2. Data-page TLBI VAE1IS on vCPU 0: invalidates ONLY kTestVa slot on vCPU 1,
      * preserves kOtherVa SoftTLB entry, tlb_epoch, code_gen, and active_epoch_mode! */
@@ -175,7 +177,7 @@ void test_isolated_tlbi_is_selective_and_full()
           kSoftTlbInvalid);
     CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg_before);
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
     CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
     CHECK(val == 0xcafebabe22222222ULL);
 
@@ -188,23 +190,39 @@ void test_isolated_tlbi_is_selective_and_full()
     CHECK(__atomic_load_n(&c1.soft_tlb.tables[m1][other_slot].tag_r, __ATOMIC_ACQUIRE) !=
           kSoftTlbInvalid);
     CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
     CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
     CHECK(val == 0xdeadbeef11111111ULL);
 
     /* 4. Code-page TLBI VAE1IS: once vCPU 1 compiled code on kTestVa, vCPU 0's VAE1IS
-     * MUST break vCPU 1's chain and advance code_gen (while still keeping tlb_epoch!). */
+     * MUST break vCPU 1's chain entries for kTestVa and advance code_gen while keeping
+     * tlb_epoch, chain_epoch and the active chain epoch (selective invalidation). */
     c1.p2->register_compiled_page(kTestVa, kPageAPa);
+    const uint64_t c1_cep_before = c1.p2->chain_epoch();
+    const uint32_t c1_bucket =
+        static_cast<uint32_t>(((kTestVa >> 2) ^ (kTestVa >> 16)) & kChainBucketMask);
+    JitChainEntry &c1_slot = c1.chain_state->slots[c1_bucket * 2u];
+    JitDirectEdge c1_edge{};
+    c1_edge.expected_va = kTestVa;
+    c1.direct_edges.add(&c1_edge);
+    c1_slot.key_va = kTestVa;
+    __atomic_store_n(&c1_slot.key_epoch, 555ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&c1_edge.key_epoch, 555ULL, __ATOMIC_RELEASE);
     g.map_va(kPageBPa);
     c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
     c0.p2->tlbi_op(0xd5088320u); /* tlbi vae1is, x0 */
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > cg_before);
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(c1.p2->chain_epoch() == c1_cep_before);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
+    CHECK(__atomic_load_n(&c1_slot.key_epoch, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(__atomic_load_n(&c1_edge.key_epoch, __ATOMIC_ACQUIRE) == 0ULL);
     CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) == ep_before);
     CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
     CHECK(val == 0xcafebabe22222222ULL);
 
-    /* 5. TLBI ASIDE1IS and TLBI VMALLE1IS bump tlb_epoch, code_gen, and clear chain. */
+    /* 5. TLBI ASIDE1IS bumps tlb_epoch/code_gen and relies on the ASID space token
+     * (leaving active_epoch_mode alone); TLBI VMALLE1IS is a full flush and also
+     * clears active_epoch_mode. */
     const uint32_t full_ops[] = {
         0xd5088340u, /* tlbi aside1is, x0 */
         0xd5088300u, /* tlbi vmalle1is */
@@ -215,7 +233,7 @@ void test_isolated_tlbi_is_selective_and_full()
         const uint64_t expect_val = to_a ? 0xdeadbeef11111111ULL : 0xcafebabe22222222ULL;
         const uint64_t prev_ep = __atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE);
         const uint64_t prev_cg = __atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&c1.chain_state.active_epoch_mode, 100ULL + round, __ATOMIC_RELEASE);
+        __atomic_store_n(&c1.chain_state->active_epoch_mode, 100ULL + round, __ATOMIC_RELEASE);
 
         g.map_va(target_pa);
         c0.regs.x[0] = (7ULL << 48);
@@ -223,7 +241,9 @@ void test_isolated_tlbi_is_selective_and_full()
 
         CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) > prev_ep);
         CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > prev_cg);
-        CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
+        const uint64_t expect_ae = round == 0 ? 100ULL : kChainForceInvalidEpoch;
+        CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
+              expect_ae);
         CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
         CHECK(val == expect_val);
         CHECK((__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) >> 40) == 1ULL);
@@ -253,19 +273,20 @@ void test_isolated_ic_broadcast()
     const uint64_t c1_ce_before = c1.p2->code_epoch();
     const uint64_t c1_ig_before = c1.p2->ic_verify_gen();
     const uint64_t c1_cg_before = __atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&c1.chain_state.active_epoch_mode, 55ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&c1.chain_state->active_epoch_mode, 55ULL, __ATOMIC_RELEASE);
 
     /* IC IVAU on an unrelated VA from vCPU 0 must NOT flush vCPU 1 (bloom-filtered). */
     c0.p2->make_current();
     (void)p2_ic_ivau(0x0000000000099000ULL);
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == c1_cg_before);
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 55ULL);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 55ULL);
 
     /* IC IVAU on kTestVa from vCPU 0 MUST deliver a per-page invalidation to vCPU 1
      * without bumping code_epoch or ic_verify_gen (no full ORC JIT reclaim). */
     (void)p2_ic_ivau(kTestVa);
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > c1_cg_before);
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
+          kChainForceInvalidEpoch);
     c0.p2->clear_current();
 
     c1.p2->sync_remote_invalidations();
@@ -281,11 +302,12 @@ void test_isolated_ic_broadcast()
     c1.p2->register_compiled_page(kTestVa + 0x4000, kPageBPa);
     const uint64_t c1_ce2 = c1.p2->code_epoch();
     const uint64_t c1_ig2 = c1.p2->ic_verify_gen();
-    __atomic_store_n(&c1.chain_state.active_epoch_mode, 77ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&c1.chain_state->active_epoch_mode, 77ULL, __ATOMIC_RELEASE);
     c0.p2->make_current();
     p2_ic_invalidate();
     c0.p2->clear_current();
-    CHECK(__atomic_load_n(&c1.chain_state.active_epoch_mode, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
+          kChainForceInvalidEpoch);
     c1.p2->sync_remote_invalidations();
     CHECK(c1.p2->ic_verify_gen() == c1_ig2 + 1);
     CHECK(c1.p2->code_epoch() == c1_ce2);
@@ -457,17 +479,36 @@ void test_bloom_non_saturation_and_self_tlbi_chain_preservation()
     CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0);
     CHECK(c0.p2->chain_epoch() == cep0);
 
-    /* Register kTestVa as compiled on vCPU 0: now VAE1 and RVAE1 MUST advance both! */
+    /* Register kTestVa as compiled on vCPU 0: now VAE1 and RVAE1 MUST advance code_gen
+     * and selectively retire the chain slot / direct edge of kTestVa while leaving
+     * chain_epoch (the global chain generation) untouched. */
     c0.p2->register_compiled_page(kTestVa, kPageAPa);
+    const uint32_t chain_bucket =
+        static_cast<uint32_t>(((kTestVa >> 2) ^ (kTestVa >> 16)) & kChainBucketMask);
+    JitChainEntry &cslot = c0.chain_state->slots[chain_bucket * 2u];
+    JitDirectEdge edge{};
+    edge.expected_va = kTestVa;
+    c0.direct_edges.add(&edge);
+
+    cslot.key_va = kTestVa;
+    __atomic_store_n(&cslot.key_epoch, 1234ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&edge.key_epoch, 1234ULL, __ATOMIC_RELEASE);
     c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
     c0.p2->tlbi_op(0xd5088720u); /* tlbi vae1, x0 (code page) */
     CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0 + 1);
-    CHECK(c0.p2->chain_epoch() == cep0 + 1);
+    CHECK(c0.p2->chain_epoch() == cep0);
+    CHECK(__atomic_load_n(&cslot.key_epoch, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(__atomic_load_n(&edge.key_epoch, __ATOMIC_ACQUIRE) == 0ULL);
 
+    __atomic_store_n(&cslot.key_epoch, 1234ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&edge.key_epoch, 1234ULL, __ATOMIC_RELEASE);
+    c0.direct_edges.add(&edge); /* re-register: retired edges are re-added on next patch */
     c0.regs.x[0] = (1ULL << 46) | (kTestVa >> 12); /* TG=4K, 8 KiB range covering code page */
     c0.p2->tlbi_op(0xd5088620u);                   /* tlbi rvae1, x0 */
     CHECK(__atomic_load_n(&c0.soft_tlb.code_gen, __ATOMIC_ACQUIRE) == cg0 + 2);
-    CHECK(c0.p2->chain_epoch() == cep0 + 2);
+    CHECK(c0.p2->chain_epoch() == cep0);
+    CHECK(__atomic_load_n(&cslot.key_epoch, __ATOMIC_ACQUIRE) == 0ULL);
+    CHECK(__atomic_load_n(&edge.key_epoch, __ATOMIC_ACQUIRE) == 0ULL);
 
     /* 3. ASID-preserving TTBR0 switch: switching (ASID 7, root_a) -> (ASID 8, root_b) ->
      * (ASID 7, root_a) keeps ASID 7's P2 TLB & SoftTLB entries hot (0 re-walks), while

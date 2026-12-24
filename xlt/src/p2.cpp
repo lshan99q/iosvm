@@ -44,6 +44,61 @@ namespace
  * before the engine treats it as a faulting-vector cascade and parks the vCPU. */
 constexpr unsigned kNestedExceptionLimit = 8;
 
+/* XLT_TLBI_STATS: count the sources of chain-epoch invalidations and TLB flushes so a
+ * full boot can show which guest behaviour keeps resetting the chain tables. */
+struct P2InvDbg {
+    std::atomic<uint64_t> tlbi_va{0}, tlbi_asid{0}, tlbi_range{0}, tlbi_vmalle1{0},
+        tlbi_vmalle1is{0}, tlbi_default{0};
+    std::atomic<uint64_t> inv_sctlr{0}, inv_tcr{0}, inv_mair{0}, inv_vbar{0},
+        inv_hvc_asid{0}, inv_sprr{0}, inv_gxf{0}, inv_reset{0}, inv_tlbi_api{0};
+    std::atomic<uint64_t> remote_ovf{0}, bump_chain_epoch{0}, codehit_chain{0}, drop_half{0},
+        drop_asid{0}, drop_va{0}, drop_range{0};
+    std::atomic<uint64_t> rpush_full{0}, rpush_va{0}, rpush_asid{0}, rpush_range{0},
+        rdrain_ops{0}, asid_scans{0};
+    std::atomic<uint64_t> chain_va_inval{0}, chain_va_edges{0};
+};
+
+P2InvDbg &p2_inv_dbg()
+{
+    static P2InvDbg dbg;
+    static const bool once = []() {
+        const char *e = std::getenv("XLT_TLBI_STATS");
+        if (e != nullptr && e[0] != '\0' && e[0] != '0') {
+            std::atexit([]() {
+                P2InvDbg &d = p2_inv_dbg();
+                auto v = [&](const char *nm, const std::atomic<uint64_t> &c) {
+                    std::fprintf(stderr, " %s=%llu", nm,
+                                 (unsigned long long)c.load(std::memory_order_relaxed));
+                };
+                std::fprintf(stderr, "XLTTLBI");
+                v("tlbi_va", d.tlbi_va); v("tlbi_asid", d.tlbi_asid);
+                v("tlbi_range", d.tlbi_range); v("tlbi_vmalle1", d.tlbi_vmalle1);
+                v("tlbi_vmalle1is", d.tlbi_vmalle1is); v("tlbi_default", d.tlbi_default);
+                v("inv_sctlr", d.inv_sctlr); v("inv_tcr", d.inv_tcr); v("inv_mair", d.inv_mair);
+                v("inv_vbar", d.inv_vbar); v("inv_hvc_asid", d.inv_hvc_asid);
+                v("inv_sprr", d.inv_sprr); v("inv_gxf", d.inv_gxf); v("inv_reset", d.inv_reset);
+                v("inv_tlbi_api", d.inv_tlbi_api); v("remote_ovf", d.remote_ovf);
+                v("bump_chain_epoch", d.bump_chain_epoch); v("codehit_chain", d.codehit_chain);
+                v("drop_half", d.drop_half); v("drop_asid", d.drop_asid);
+                v("drop_va", d.drop_va); v("drop_range", d.drop_range);
+                v("rpush_full", d.rpush_full); v("rpush_va", d.rpush_va);
+                v("rpush_asid", d.rpush_asid); v("rpush_range", d.rpush_range);
+                v("rdrain_ops", d.rdrain_ops); v("asid_scans", d.asid_scans);
+                v("chain_va_inval", d.chain_va_inval); v("chain_va_edges", d.chain_va_edges);
+                std::fprintf(stderr, "\n");
+                std::fflush(stderr);
+            });
+            return true;
+        }
+        return false;
+    }();
+    (void)once;
+    return dbg;
+}
+
+#define P2DBG(field) p2_inv_dbg().field.fetch_add(1, std::memory_order_relaxed)
+#define P2DBG_ADD(field, n) p2_inv_dbg().field.fetch_add((n), std::memory_order_relaxed)
+
 constexpr uint64_t kRamBase = 0x40000000ULL;
 constexpr uint64_t kRamSize = 256ULL * 1024 * 1024;
 
@@ -87,7 +142,8 @@ constexpr uint64_t kDevVirtioSize = 32ull * 0x200ull;
 constexpr uint64_t kDevPayloadBase = 0xf0000000ull;
 constexpr uint64_t kDevPayloadSize = 256ull * 1024ull * 1024ull; /* 0xF0000000..4GiB */
 
-bool window_contains(uint64_t addr, unsigned size, uint64_t base, uint64_t len)
+__attribute__((always_inline)) inline bool window_contains(uint64_t addr, unsigned size,
+                                                   uint64_t base, uint64_t len)
 {
     return addr >= base && len >= size && addr - base <= len - size;
 }
@@ -155,7 +211,8 @@ bool xlt_device_window(uint64_t addr, unsigned size)
                     window_contains(addr, size, kDevVirtioBase, kDevVirtioSize) ||
                     window_contains(addr, size, kDevPayloadBase, kDevPayloadSize) ||
                     window_contains(addr, size, kGicrBase, kGicrFrame * kGicrFrames);
-    if (!ok && std::getenv("XLT_DEV_LOG") != nullptr) {
+    static const bool dev_log = std::getenv("XLT_DEV_LOG") != nullptr;
+    if (!ok && dev_log) {
         static unsigned rejected = 0;
         if (++rejected <= 48u || (rejected & 0xfffffu) == 0u)
             std::fprintf(stderr, "xlt: DEV-REJECT addr=%016llx size=%u n=%u\n",
@@ -263,7 +320,7 @@ uint64_t next_tlb_epoch()
  * invalidate blocks that any other CPU may execute.  Use separate 262,144-bit (32 KiB)
  * 2-hash VA/PA bloom filters so tens of thousands of 16 KiB shared-cache code pages never
  * saturate the filter and cause false-positive chain flushes on data-page TLBIs. */
-static constexpr size_t kCompiledBloomWords = 4096u;
+static constexpr size_t kCompiledBloomWords = 65536u;
 static constexpr uint64_t kCompiledBloomMask = (kCompiledBloomWords * 64ULL) - 1ULL;
 
 struct P2IcState {
@@ -339,6 +396,85 @@ uint64_t sext(uint64_t value, unsigned bits)
 }
 
 } // namespace
+
+void JitDirectEdgeRegistry::add(JitDirectEdge *edge)
+{
+    if (edge == nullptr)
+        return;
+    const uint64_t va = __atomic_load_n(&edge->expected_va, __ATOMIC_ACQUIRE);
+    const uint64_t page = va >> 12;
+    Shard &sh = shards[page & (kShards - 1)];
+    std::lock_guard<std::mutex> lock(sh.mu);
+    std::vector<JitDirectEdge *> &vec = sh.by_page[page];
+    for (JitDirectEdge *e : vec) {
+        if (e == edge)
+            return;
+    }
+    vec.push_back(edge);
+}
+
+void JitDirectEdgeRegistry::invalidate_range(uint64_t base, uint64_t end)
+{
+    if (end <= base)
+        return;
+    const uint64_t first_page = base >> 12;
+    const uint64_t last_page = (end - 1) >> 12;
+    /* Retire matching edges from the registry: they are re-added by the next patch,
+     * so stale edges from promoted/recompiled blocks do not accumulate and make every
+     * invalidation walk a huge list. */
+    auto scrub = [&](std::vector<JitDirectEdge *> &vec) {
+        size_t w = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            JitDirectEdge *e = vec[i];
+            const uint64_t va = __atomic_load_n(&e->expected_va, __ATOMIC_ACQUIRE);
+            if (va != kChainInvalidVa && va >= base && va < end) {
+                __atomic_store_n(&e->key_epoch, 0ULL, __ATOMIC_RELEASE);
+                P2DBG(chain_va_edges);
+            } else {
+                vec[w++] = e;
+            }
+        }
+        vec.resize(w);
+        return vec.empty();
+    };
+    for (size_t s = 0; s < kShards; ++s) {
+        Shard &sh = shards[s];
+        std::lock_guard<std::mutex> lock(sh.mu);
+        if (sh.by_page.empty())
+            continue;
+        if (last_page - first_page <= 4096) {
+            const uint64_t first = first_page + ((s - first_page) & (kShards - 1));
+            for (uint64_t p = first; p <= last_page; p += kShards) {
+                auto it = sh.by_page.find(p);
+                if (it == sh.by_page.end())
+                    continue;
+                if (scrub(it->second))
+                    sh.by_page.erase(it);
+            }
+        } else {
+            for (auto it = sh.by_page.begin(); it != sh.by_page.end();) {
+                if (it->first < first_page || it->first > last_page) {
+                    ++it;
+                    continue;
+                }
+                if (scrub(it->second))
+                    it = sh.by_page.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
+}
+
+void JitDirectEdgeRegistry::clear()
+{
+    for (size_t s = 0; s < kShards; ++s) {
+        Shard &sh = shards[s];
+        std::lock_guard<std::mutex> lock(sh.mu);
+        sh.by_page.clear();
+    }
+}
+
 
 static void excl_invalidate_peers(uint64_t addr, uint32_t size);
 
@@ -518,9 +654,8 @@ inline RegsTrace regs_trace_cfg()
 
 /* The window bounds are run through force_ret_va(), so XLT_REGS_TRACE accepts exactly the
  * same forms as XLT_FORCE_RET_PC (kernelcache file offset, low link VA or runtime VA). */
-inline bool in_regs_trace_window(uint64_t pc, uint64_t kernel_anchor)
+inline bool in_regs_trace_window(const RegsTrace &c, uint64_t pc, uint64_t kernel_anchor)
 {
-    const RegsTrace c = regs_trace_cfg();
     if (!c.on)
         return false;
     const uint64_t lo = force_ret_va(c.lo, kernel_anchor);
@@ -580,9 +715,8 @@ inline StoreTrace store_trace_cfg()
     return c;
 }
 
-inline bool in_store_trace_window(uint64_t addr, uint64_t kernel_anchor)
+inline bool in_store_trace_window(const StoreTrace &c, uint64_t addr, uint64_t kernel_anchor)
 {
-    const StoreTrace c = store_trace_cfg();
     if (!c.on)
         return false;
     const uint64_t lo = force_ret_va(c.lo, kernel_anchor);
@@ -712,10 +846,9 @@ inline DumpVaCfg dump_va_cfg()
     return c;
 }
 
-inline bool force_ret_take(CpuRegs *regs, uint64_t pc, uint64_t kernel_anchor = 0,
-                          const HostOps *host = nullptr)
+inline bool force_ret_take(const ForceRet &fr, CpuRegs *regs, uint64_t pc,
+                          uint64_t kernel_anchor = 0, const HostOps *host = nullptr)
 {
-    const ForceRet fr = force_ret_cfg();
     if (!fr.on)
         return false;
     for (const ForceRet::Entry &en : fr.entries) {
@@ -840,6 +973,33 @@ struct P2Engine::Impl {
      * current-engine slot (g_engine) to this vCPU without a scheduler call. */
     P2Engine *owner = nullptr;
     CpuRegs *regs = nullptr;
+    /* Environment knobs consulted on every interpreted instruction / block dispatch / eret /
+     * guest store.  They are parsed once per engine at construction: the 2026-12 ignition
+     * profile showed getenv+strncmp at ~25% of total boot CPU because these were re-read on
+     * every instruction.  The accelerator and the tests set the environment before
+     * constructing the engine, so per-engine caching preserves their semantics. */
+    bool call_trace_dbg_ = std::getenv("XLT_CALL_TRACE_DBG") != nullptr;
+    bool tramp_trace_ = std::getenv("XLT_TRAMP_TRACE") != nullptr;
+    bool dbg_pc_ = std::getenv("XLT_DBG_PC") != nullptr;
+    bool sev_trace_ = std::getenv("XLT_SEV_TRACE") != nullptr;
+    bool smp_trace_ = std::getenv("XLT_SMP_TRACE") != nullptr;
+    bool gl0_permissive_ = std::getenv("XLT_GL0_PERMISSIVE") != nullptr;
+    bool gl0_entry_log_ = std::getenv("XLT_GL0_ENTRY_LOG") != nullptr;
+    bool eret_log_ = std::getenv("XLT_ERET_LOG") != nullptr;
+    bool elr_trace_ = std::getenv("XLT_ELR_TRACE") != nullptr;
+    bool sctlr_trace_ = std::getenv("XLT_SCTLR_TRACE") != nullptr;
+    bool stop_dump_env_ = [] {
+        const char *e = std::getenv("XLT_STOP_DUMP_PC");
+        return e != nullptr && *e != '\0';
+    }();
+    bool dump_at_pc_env_ = [] {
+        const char *e = std::getenv("XLT_DUMP_AT_PC");
+        return e != nullptr && *e != '\0';
+    }();
+    ForceRet fr_cfg_ = force_ret_cfg();
+    RegsTrace regs_trace_cfg_ = regs_trace_cfg();
+    StoreTrace store_trace_cfg_ = store_trace_cfg();
+    DumpVaCfg dump_va_state_ = dump_va_cfg();
 
     /* M1.27: period-2 panic-loop detection for the per-vCPU LAST-PCS ring. */
     uint64_t last_pcs_hist[2] = {0, 0};
@@ -1074,13 +1234,13 @@ struct P2Engine::Impl {
         p.site = cur_pc;
         p.tgt = target;
         p.ret = cur_pc + 4;
-        if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
+        if (call_trace_dbg_)
             std::fprintf(stderr, "XLTC-ARM pc=0x%llx depth=%u\n", (unsigned long long)cur_pc,
                          pending_call_count_);
     }
     void call_trace_check(uint64_t pc)
     {
-        if (std::getenv("XLT_CALL_TRACE_DBG") != nullptr)
+        if (call_trace_dbg_)
             std::fprintf(stderr, "XLTC-CHK pc=0x%llx pending=%u\n", (unsigned long long)pc,
                          pending_call_count_);
         /* Pop every pending call whose return point this is (nested returns can coincide).
@@ -1102,8 +1262,9 @@ struct P2Engine::Impl {
     /* M1.29: XLT_STORE_TRACE — one XS line per guest store in the window. */
     void store_trace(uint64_t pc, uint64_t addr, unsigned size, uint64_t value)
     {
-        const StoreTrace c = store_trace_cfg();
-        if (!c.on || store_trace_count_ >= c.limit || !in_store_trace_window(addr, kernel_anchor_))
+        const StoreTrace &c = store_trace_cfg_;
+        if (!c.on || store_trace_count_ >= c.limit ||
+            !in_store_trace_window(c, addr, kernel_anchor_))
             return;
         ++store_trace_count_;
         print_store_trace(pc, addr, size, value);
@@ -1144,6 +1305,15 @@ struct P2Engine::Impl {
         bool valid = false;
     };
     TlbEntry tlb[512];
+    /* Last-hit caches for the host RAM/MMIO window tables.  A vCPU engine executes on one
+     * thread at a time and the host tables are immutable for the engine's lifetime, so a
+     * plain cached index is safe; every hit is re-validated against the region's range. */
+    mutable const void *ram_cache_tbl = nullptr;
+    mutable unsigned ram_cache_count = 0;
+    mutable int ram_cache_idx = -1;
+    mutable const void *mmio_cache_tbl = nullptr;
+    mutable unsigned mmio_cache_count = 0;
+    mutable int mmio_cache_idx = -1;
     uint32_t generation = 1;
     JitTlbState *soft_tlb = nullptr;
     std::unique_ptr<JitTlbState> owned_soft_tlb;
@@ -1441,13 +1611,79 @@ struct P2Engine::Impl {
 
     void bump_chain_epoch()
     {
+        P2DBG(bump_chain_epoch);
         epoch.fetch_add(1, std::memory_order_release);
         chain_ep.fetch_add(1, std::memory_order_release);
     }
 
+    /* Selective code-page TLBI: retire only the chain-table slots and patched direct
+     * edges whose target VA lies in [base, end) instead of invalidating every chain
+     * entry through bump_chain_epoch().  The table is a fixed 16K-entry scan, so the
+     * cost is independent of the range size. */
+    void invalidate_chain_va_range(uint64_t base, uint64_t end)
+    {
+        if (chain_state == nullptr || end <= base)
+            return;
+        /* A translated region may span a page boundary; its chain slot / direct
+         * edge is keyed by the region's start VA, so a code write to the second
+         * page must also retire regions starting in the preceding page. */
+        const uint64_t lo = base > 4096ULL ? base - 4096ULL : 0ULL;
+        P2DBG(chain_va_inval);
+        for (uint32_t i = 0; i < kChainEntries; ++i) {
+            JitChainEntry &e = chain_state->slots[i];
+            const uint64_t key = __atomic_load_n(&e.key_va, __ATOMIC_ACQUIRE);
+            if (key != kChainInvalidVa && key >= lo && key < end)
+                __atomic_store_n(&e.key_epoch, 0ULL, __ATOMIC_RELEASE);
+        }
+        if (chain_state->direct_edges != nullptr)
+            chain_state->direct_edges->invalidate_range(lo, end);
+    }
+
+    /* Per-ASID and per-half address-space generations folded into the JIT chain epoch
+     * tags by the dispatcher.  TTBR0 context switches, TLBI ASIDE1 and TTBR base changes
+     * only advance the affected generation, so chain entries of untouched spaces (notably
+     * the TTBR1 kernel space) stay valid instead of forcing a global chain flush. */
+    std::unique_ptr<uint16_t[]> asid_space_gen{new uint16_t[65536]()};
+    uint32_t space_low_gen = 1;
+    uint32_t space_high_gen = 1;
+
+    uint64_t chain_space_token(uint64_t va) const
+    {
+        const bool high = ((va >> 55) & 1ULL) != 0;
+        const uint64_t asid = asid_for_va(va) & 0xffffULL;
+        const uint64_t g = static_cast<uint64_t>(high ? space_high_gen : space_low_gen);
+        return (g << 33) | (static_cast<uint64_t>(high) << 32) | (asid << 16) |
+               asid_space_gen[asid];
+    }
+
+    void bump_half_space(bool high_half)
+    {
+        uint32_t &g = high_half ? space_high_gen : space_low_gen;
+        if (++g == 0) {
+            g = 1;
+            bump_chain_epoch();
+        }
+    }
+
+    void bump_asid_space(uint64_t asid)
+    {
+        uint16_t &g = asid_space_gen[asid & 0xffffULL];
+        if (++g == 0) {
+            g = 1;
+            bump_half_space(false);
+            bump_half_space(true);
+        }
+    }
+
+    void bump_all_space()
+    {
+        bump_half_space(false);
+        bump_half_space(true);
+    }
+
     /* Cross-vCPU lock-free coherence mailboxes for isolated multi-threaded engines
      * (TLBI *IS and IC IALLUIS/IC IVAU). */
-    enum class RemoteTlbiKind : uint8_t { kFull = 0, kVa = 1, kAsid = 2, kRange = 3 };
+    enum class RemoteTlbiKind : uint8_t { kFull = 0, kVa = 1, kAsid = 2, kRange = 3, kRangeBig = 4 };
     struct RemoteTlbiOp {
         RemoteTlbiKind kind = RemoteTlbiKind::kFull;
         bool all_asids = true;
@@ -2257,12 +2493,29 @@ struct P2Engine::Impl {
         if (host == nullptr)
             return false;
         if (host->ram_regions != nullptr) {
-            for (unsigned i = 0; i < host->ram_region_count; i++) {
+            if (ram_cache_tbl != static_cast<const void *>(host->ram_regions) ||
+                ram_cache_count != host->ram_region_count) {
+                ram_cache_tbl = host->ram_regions;
+                ram_cache_count = host->ram_region_count;
+                ram_cache_idx = -1;
+            }
+            const unsigned n = host->ram_region_count;
+            if (ram_cache_idx >= 0 && static_cast<unsigned>(ram_cache_idx) < n) {
+                const HostOps::RamRegion &r = host->ram_regions[ram_cache_idx];
+                if (r.host != nullptr && (!require_exec || r.exec) &&
+                    window_contains(addr, size, r.base, r.size)) {
+                    if (out != nullptr)
+                        *out = r.host + (addr - r.base);
+                    return true;
+                }
+            }
+            for (unsigned i = 0; i < n; i++) {
                 const HostOps::RamRegion &r = host->ram_regions[i];
                 if (r.host == nullptr || (require_exec && !r.exec))
                     continue;
                 if (!window_contains(addr, size, r.base, r.size))
                     continue;
+                ram_cache_idx = static_cast<int>(i);
                 if (out != nullptr)
                     *out = r.host + (addr - r.base);
                 return true;
@@ -2436,10 +2689,24 @@ struct P2Engine::Impl {
     bool is_device_window(uint64_t addr, unsigned size) const
     {
         if (host != nullptr && host->mmio_regions != nullptr) {
-            for (unsigned i = 0; i < host->mmio_region_count; i++) {
-                if (window_contains(addr, size, host->mmio_regions[i].base,
-                                    host->mmio_regions[i].size))
+            if (mmio_cache_tbl != static_cast<const void *>(host->mmio_regions) ||
+                mmio_cache_count != host->mmio_region_count) {
+                mmio_cache_tbl = host->mmio_regions;
+                mmio_cache_count = host->mmio_region_count;
+                mmio_cache_idx = -1;
+            }
+            const unsigned n = host->mmio_region_count;
+            if (mmio_cache_idx >= 0 && static_cast<unsigned>(mmio_cache_idx) < n) {
+                const HostOps::MmioRegion &r = host->mmio_regions[mmio_cache_idx];
+                if (window_contains(addr, size, r.base, r.size))
                     return true;
+            }
+            for (unsigned i = 0; i < n; i++) {
+                const HostOps::MmioRegion &r = host->mmio_regions[i];
+                if (window_contains(addr, size, r.base, r.size)) {
+                    mmio_cache_idx = static_cast<int>(i);
+                    return true;
+                }
             }
             return false;
         }
@@ -2461,7 +2728,8 @@ struct P2Engine::Impl {
     {
         bad_phys_events++;
         const bool first = bad_phys_events <= 8 || (bad_phys_events & 0xffffu) == 0;
-        if (!first && std::getenv("XLT_PHYS_LOG") == nullptr)
+        static const bool phys_log = std::getenv("XLT_PHYS_LOG") != nullptr;
+        if (!first && !phys_log)
             return;
         std::fprintf(stderr,
                      "xlt: BADPHYS cpu=%u %s addr=%016llx size=%u sp=%016llx elr=%016llx "
@@ -2788,7 +3056,7 @@ struct P2Engine::Impl {
         /* Temporary discriminator: with XLT_GL0_PERMISSIVE set, guarded EL0 skips the
          * AP/SPRR permission test (the walk still runs) so a run can tell a permission
          * semantics bug from a register/data divergence. */
-        if (el0 && current_guarded() && std::getenv("XLT_GL0_PERMISSIVE") != nullptr) {
+        if (el0 && current_guarded() && gl0_permissive_) {
             *read_ok = af;
             *write_ok = af;
             *exec_ok = af;
@@ -2955,13 +3223,15 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
+                             __ATOMIC_RELEASE);
     }
 
     void request_remote_tlbi()
     {
         RemoteTlbiOp op{};
         op.kind = RemoteTlbiKind::kFull;
+        P2DBG(rpush_full);
         enqueue_remote_tlbi_op(op);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (soft_tlb != nullptr) {
@@ -2982,6 +3252,7 @@ struct P2Engine::Impl {
         op.page_shift = static_cast<uint8_t>(page_shift);
         op.a = va_base;
         op.b = asid;
+        P2DBG(rpush_va);
         enqueue_remote_tlbi_op(op);
         /* Dekker pair with soft_tlb_fill(): publish remote_tlbi_seq before clearing slots. */
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3001,8 +3272,12 @@ struct P2Engine::Impl {
                 }
             }
         }
-        if (code_hit)
-            invalidate_remote_code_chain();
+        if (code_hit) {
+            if (soft_tlb != nullptr)
+                __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+            invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
 
     void request_remote_tlbi_asid(uint64_t asid)
@@ -3011,13 +3286,16 @@ struct P2Engine::Impl {
         op.kind = RemoteTlbiKind::kAsid;
         op.all_asids = false;
         op.b = asid;
+        P2DBG(rpush_asid);
         enqueue_remote_tlbi_op(op);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (soft_tlb != nullptr) {
             const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
             (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
         }
-        invalidate_remote_code_chain();
+        if (soft_tlb != nullptr)
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     void request_remote_tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
@@ -3047,6 +3325,7 @@ struct P2Engine::Impl {
             op.all_asids = all_asids;
             op.a = range_descriptor;
             op.b = asid;
+            P2DBG(rpush_range);
             enqueue_remote_tlbi_op(op);
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -3065,11 +3344,31 @@ struct P2Engine::Impl {
                 if (end - sub_va <= 4096ULL)
                     break;
             }
-            if (code_hit)
-                invalidate_remote_code_chain();
+            if (code_hit) {
+                if (soft_tlb != nullptr)
+                    __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+                invalidate_chain_va_range(base, end);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
             return;
         }
-        request_remote_tlbi();
+        /* Large range: keep the same eager code_gen/chain retirement as the local path
+         * instead of falling back to a full chain-epoch broadcast.  The peer bumps its
+         * SoftTLB epoch in drain_remote_tlbi(). */
+        {
+            RemoteTlbiOp op{};
+            op.kind = RemoteTlbiKind::kRangeBig;
+            op.all_asids = all_asids;
+            op.a = range_descriptor;
+            op.b = asid;
+            P2DBG(rpush_range);
+            enqueue_remote_tlbi_op(op);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (soft_tlb != nullptr)
+                __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+            invalidate_chain_va_range(base, end);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
     }
 
     void request_remote_ic()
@@ -3079,7 +3378,8 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
+                             __ATOMIC_RELEASE);
     }
 
     void request_remote_ic_va(uint64_t va_page, uint64_t pa_page)
@@ -3099,11 +3399,13 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
+                             __ATOMIC_RELEASE);
     }
 
     void drop_p2_tlb_va(uint64_t va_base, uint64_t asid, bool all_asids, unsigned page_shift)
     {
+        P2DBG(drop_va);
         for (auto &entry : tlb) {
             if (!entry.valid)
                 continue;
@@ -3121,7 +3423,10 @@ struct P2Engine::Impl {
         for (unsigned sub = 0; sub < subpages; ++sub) {
             if (is_compiled_va_page(va_base + (static_cast<uint64_t>(sub) << 12))) {
                 bump_code_gen();
-                bump_chain_epoch();
+                P2DBG(codehit_chain);
+                const unsigned pshift =
+                    (page_shift >= 12u && page_shift <= 16u) ? page_shift : 12u;
+                invalidate_chain_va_range(va_base, va_base + (1ULL << pshift));
                 break;
             }
         }
@@ -3129,6 +3434,8 @@ struct P2Engine::Impl {
 
     void drop_p2_tlb_asid(uint64_t asid)
     {
+        P2DBG(drop_asid);
+        bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
@@ -3138,6 +3445,7 @@ struct P2Engine::Impl {
 
     void drop_p2_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
+        P2DBG(drop_range);
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -3167,7 +3475,8 @@ struct P2Engine::Impl {
             for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
                 if (is_compiled_va_page(sub_va)) {
                     bump_code_gen();
-                    bump_chain_epoch();
+                    P2DBG(codehit_chain);
+                    invalidate_chain_va_range(base, end);
                     break;
                 }
                 if (end - sub_va <= 4096ULL)
@@ -3195,8 +3504,11 @@ struct P2Engine::Impl {
             new_seq = remote_tlbi_seq.load(std::memory_order_acquire);
         }
         applied_tlbi_seq = new_seq;
+        P2DBG_ADD(rdrain_ops, count);
         if (overflow) {
+            P2DBG(remote_ovf);
             generation++;
+            bump_all_space();
             clear_ttbr0_asid_base();
             if (soft_tlb != nullptr) {
                 const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
@@ -3224,9 +3536,13 @@ struct P2Engine::Impl {
                 if (soft_tlb != nullptr)
                     soft_tlb->tlb_selective++;
                 break;
+            case RemoteTlbiKind::kRangeBig:
+                drop_p2_tlb_range(op.a, op.b, op.all_asids);
+                break;
             case RemoteTlbiKind::kFull:
             default:
                 generation++;
+                bump_all_space();
                 clear_ttbr0_asid_base();
                 if (soft_tlb != nullptr) {
                     const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
@@ -3277,19 +3593,15 @@ struct P2Engine::Impl {
         drain_remote_ic();
     }
 
-    /* Rebuild the full VA a SoftTLB tag stands for: the bits above the 48-bit VA space are
-     * sign extension, so a tag whose bit 47 is set denotes a kernel (negative) address. */
-    static uint64_t soft_tlb_tag_va(uint64_t tag)
-    {
-        const uint64_t page = tag & kSoftTlbVaMask;
-        return (page & (1ULL << (kSoftTlbVaBits - 1))) != 0 ? (page | ~kSoftTlbVaMask) : page;
-    }
-
     /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
      * changes: the other half's translations (kernel text/data) stay cached. */
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
     {
-        bump_chain_epoch();
+        P2DBG(drop_half);
+        if (all_asids)
+            bump_half_space(high_half);
+        else
+            bump_asid_space(asid);
         if (!high_half) {
             if (all_asids)
                 clear_ttbr0_asid_base();
@@ -3302,26 +3614,10 @@ struct P2Engine::Impl {
             if (all_asids || entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
         }
-        if (soft_tlb == nullptr)
-            return;
-        for (unsigned m = 0; m < 3; m++) {
-            for (auto &e : soft_tlb->tables[m]) {
-                auto drop = [&](uint64_t &tag) {
-                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
-                    if (cur == kSoftTlbInvalid)
-                        return;
-                    const uint64_t va_page = soft_tlb_tag_va(cur);
-                    if (((va_page >> 63) != 0) != high_half)
-                        return;
-                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                        return;
-                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    soft_tlb->tlb_selective++;
-                };
-                drop(e.tag_r);
-                drop(e.tag_w);
-            }
-        }
+        /* O(1) invalidation: the soft TLB epoch advance retires every entry; the address
+         * space token bump above keeps chain tags of untouched spaces valid. */
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     /* Decode a TLBI VA operand per Arm ARM / QEMU tlb-insns.c:
@@ -3337,6 +3633,7 @@ struct P2Engine::Impl {
      * advance when an affected VA subpage actually holds compiled code (exact set check). */
     void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
     {
+        P2DBG(drop_va);
         epoch.fetch_add(1, std::memory_order_release);
         const bool use_ttbr1 = ((va >> 55) & 1ULL) != 0;
         const unsigned page_shift = granule_shift_for(use_ttbr1);
@@ -3364,16 +3661,18 @@ struct P2Engine::Impl {
             if (soft_tlb == nullptr)
                 continue;
             const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
-            const uint64_t expect_va = sub_va & kSoftTlbVaMask;
+            const uint64_t expect_va = sub_va & ~0xfffULL;
             for (unsigned m = 0; m < 3; m++) {
                 JitTlbEntry &e = soft_tlb->tables[m][slot];
                 auto drop = [&](uint64_t &tag) {
                     const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
                     if (cur == kSoftTlbInvalid)
                         return;
-                    if ((cur & kSoftTlbVaMask) != expect_va)
+                    const uint64_t gen = __atomic_load_n(&e.gen, __ATOMIC_ACQUIRE);
+                    if (cur != expect_va)
                         return;
-                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                    if (!all_asids &&
+                        (gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                         return;
                     __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     soft_tlb->tlb_selective++;
@@ -3384,34 +3683,22 @@ struct P2Engine::Impl {
         }
         if (code_hit) {
             bump_code_gen();
-            chain_ep.fetch_add(1, std::memory_order_release);
+            P2DBG(codehit_chain);
+            invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
         }
     }
 
     void invalidate_tlb_asid(uint64_t asid)
     {
-        bump_code_gen();
-        bump_chain_epoch();
+        P2DBG(drop_asid);
+        bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
         }
-        if (soft_tlb == nullptr)
-            return;
-        for (unsigned m = 0; m < 3; m++) {
-            for (auto &e : soft_tlb->tables[m]) {
-                auto drop = [&](uint64_t &tag) {
-                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
-                    if (cur == kSoftTlbInvalid || (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                        return;
-                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    soft_tlb->tlb_selective++;
-                };
-                drop(e.tag_r);
-                drop(e.tag_w);
-            }
-        }
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     /* FEAT_TLBIRANGE: invalidate the window carried by a TLBI range descriptor.
@@ -3422,6 +3709,7 @@ struct P2Engine::Impl {
      * (a safe upper bound, like the other unrecognised TLBI forms). */
     void invalidate_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
+        P2DBG(drop_range);
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -3457,16 +3745,18 @@ struct P2Engine::Impl {
                     code_hit = true;
                 if (soft_tlb != nullptr) {
                     const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
-                    const uint64_t expect_va = sub_va & kSoftTlbVaMask;
+                    const uint64_t expect_va = sub_va & ~0xfffULL;
                     for (unsigned m = 0; m < 3; m++) {
                         JitTlbEntry &e = soft_tlb->tables[m][slot];
                         auto drop = [&](uint64_t &tag) {
                             const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
                             if (cur == kSoftTlbInvalid)
                                 return;
-                            if ((cur & kSoftTlbVaMask) != expect_va)
+                            const uint64_t gen = __atomic_load_n(&e.gen, __ATOMIC_ACQUIRE);
+                            if (cur != expect_va)
                                 return;
-                            if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
+                            if (!all_asids &&
+                                (gen >> kSoftTlbAsidShift) != (asid & 0xffffULL))
                                 return;
                             __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
                             soft_tlb->tlb_selective++;
@@ -3480,32 +3770,16 @@ struct P2Engine::Impl {
             }
             if (code_hit) {
                 bump_code_gen();
-                chain_ep.fetch_add(1, std::memory_order_release);
+                P2DBG(codehit_chain);
+                invalidate_chain_va_range(base, end);
             }
             return;
         }
         bump_code_gen();
-        chain_ep.fetch_add(1, std::memory_order_release);
-        if (soft_tlb == nullptr)
-            return;
-        for (unsigned m = 0; m < 3; m++) {
-            for (auto &e : soft_tlb->tables[m]) {
-                auto drop = [&](uint64_t &tag) {
-                    const uint64_t cur = __atomic_load_n(&tag, __ATOMIC_ACQUIRE);
-                    if (cur == kSoftTlbInvalid)
-                        return;
-                    const uint64_t va_page = soft_tlb_tag_va(cur);
-                    if (va_page < base || va_page >= end)
-                        return;
-                    if (!all_asids && (cur >> kSoftTlbAsidShift) != (asid & 0xffffULL))
-                        return;
-                    __atomic_store_n(&tag, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    soft_tlb->tlb_selective++;
-                };
-                drop(e.tag_r);
-                drop(e.tag_w);
-            }
-        }
+        P2DBG(codehit_chain);
+        invalidate_chain_va_range(base, end);
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     /* Cross-vCPU TLBI-IS broadcast: in cooperative mode every vCPU lives in g_engines on
@@ -3585,17 +3859,21 @@ struct P2Engine::Impl {
         switch (op) {
         case 0xd5088720: /* tlbi vae1, Xt */
         case 0xd50887a0: /* tlbi vale1, Xt */
+            P2DBG(tlbi_va);
             invalidate_tlb_va(va, asid, false);
             return;
         case 0xd5088760: /* tlbi vaae1, Xt: every ASID */
         case 0xd50887e0: /* tlbi vaale1, Xt: every ASID */
+            P2DBG(tlbi_va);
             invalidate_tlb_va(va, 0, true);
             return;
         case 0xd5088740: /* tlbi aside1, Xt: ASID = Xt<63:48> */
+            P2DBG(tlbi_asid);
             invalidate_tlb_asid(asid);
             return;
         case 0xd5088320: /* tlbi vae1is */
         case 0xd50883a0: /* tlbi vale1is */
+            P2DBG(tlbi_va);
             if (g_isolated_engines) {
                 const unsigned ps = granule_shift_for(((va >> 55) & 1ULL) != 0);
                 invalidate_tlb_va(va, asid, false);
@@ -3606,6 +3884,7 @@ struct P2Engine::Impl {
             return;
         case 0xd5088360: /* tlbi vaae1is */
         case 0xd50883e0: /* tlbi vaale1is */
+            P2DBG(tlbi_va);
             if (g_isolated_engines) {
                 const unsigned ps = granule_shift_for(((va >> 55) & 1ULL) != 0);
                 invalidate_tlb_va(va, 0, true);
@@ -3615,6 +3894,7 @@ struct P2Engine::Impl {
             }
             return;
         case 0xd5088340: /* tlbi aside1is */
+            P2DBG(tlbi_asid);
             if (g_isolated_engines) {
                 invalidate_tlb_asid(asid);
                 broadcast_remote_tlbi_asid_peers(asid);
@@ -3630,12 +3910,14 @@ struct P2Engine::Impl {
         case 0xd5088660: /* tlbi rvaae1, Xt */
         case 0xd50886a0: /* tlbi rvale1, Xt */
         case 0xd50886e0: /* tlbi rvaale1, Xt */
+            P2DBG(tlbi_range);
             invalidate_tlb_range(operand, 0, true);
             return;
         case 0xd5088220: /* tlbi rvae1is, Xt */
         case 0xd5088260: /* tlbi rvaae1is, Xt */
         case 0xd50882a0: /* tlbi rvale1is, Xt */
         case 0xd50882e0: /* tlbi rvaale1is, Xt */
+            P2DBG(tlbi_range);
             if (g_isolated_engines) {
                 invalidate_tlb_range(operand, 0, true);
                 broadcast_remote_tlbi_range_peers(operand, 0, true);
@@ -3644,9 +3926,11 @@ struct P2Engine::Impl {
             }
             return;
         case 0xd5088700: /* tlbi vmalle1 */
+            P2DBG(tlbi_vmalle1);
             invalidate_tlb();
             return;
         case 0xd5088300: /* tlbi vmalle1is */
+            P2DBG(tlbi_vmalle1is);
             if (g_isolated_engines) {
                 invalidate_tlb();
                 broadcast_remote_tlbi_peers();
@@ -3656,6 +3940,7 @@ struct P2Engine::Impl {
             return;
         default:
             /* ALLE1/VAMALLE1/OS variants and anything the decoder cannot classify. */
+            P2DBG(tlbi_default);
             if (g_isolated_engines) {
                 invalidate_tlb();
                 broadcast_remote_tlbi_peers();
@@ -3674,6 +3959,16 @@ struct P2Engine::Impl {
     {
         if (soft_tlb != nullptr)
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+    }
+
+    /* SPRR permission words only change the permission view of existing translations; drop
+     * the TLB entries without touching code_gen or chain epochs so chained blocks stay hot. */
+    void invalidate_tlb_perms()
+    {
+        for (auto &entry : tlb)
+            entry.valid = false;
+        if (soft_tlb != nullptr)
+            bump_tlb_epoch();
     }
 
     void invalidate_tlb()
@@ -3719,7 +4014,7 @@ struct P2Engine::Impl {
         const intptr_t addend = reinterpret_cast<intptr_t>(pa_host) -
                                 static_cast<intptr_t>(va_page);
         JitTlbEntry &e = soft_tlb->tables[mode - 1][(va_page >> 12) & kSoftTlbMask];
-        const uint64_t va_tag = va_page & kSoftTlbVaMask;
+        const uint64_t va_tag = va_page;
         /* M1.17: a read-only window must never publish a writable SoftTLB entry, otherwise
          * the JIT's fast path would store straight into ROM bytes and bypass the device. */
         /* If a peer sent a remote TLBI while we were translating, drain and skip caching
@@ -3734,9 +4029,9 @@ struct P2Engine::Impl {
         __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
         __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
         e.addend = static_cast<int64_t>(addend);
-        e.gen = ep;
-        const uint64_t tr = can_r ? (va_tag | asid_bits) : kSoftTlbInvalid;
-        const uint64_t tw = writable ? (va_tag | asid_bits) : kSoftTlbInvalid;
+        e.gen = ep | asid_bits;
+        const uint64_t tr = can_r ? va_tag : kSoftTlbInvalid;
+        const uint64_t tw = writable ? va_tag : kSoftTlbInvalid;
         __atomic_store_n(&e.tag_r, tr, __ATOMIC_RELEASE);
         __atomic_store_n(&e.tag_w, tw, __ATOMIC_RELEASE);
         /* Dekker pair with request_remote_tlbi_*: if a peer broadcast arrived after
@@ -4422,22 +4717,7 @@ struct P2Engine::Impl {
     /* --- M1.30: XLT_DUMP_VA channel (see dump_va_cfg) --- */
     const DumpVaCfg &dump_va_config() const
     {
-        /* Re-parse when either knob's environment value changes (tests and the accelerator
-         * adjust the environment between runs); the cached form keeps the dispatch-time
-         * check cheap in the steady state. */
-        static thread_local std::string cached_env;
-        static thread_local std::string cached_at;
-        static thread_local DumpVaCfg cached;
-        const char *e = std::getenv("XLT_DUMP_VA");
-        const char *at = std::getenv("XLT_DUMP_VA_AT");
-        const std::string se = (e != nullptr) ? std::string(e) : std::string();
-        const std::string sa = (at != nullptr) ? std::string(at) : std::string();
-        if (cached_env != se || cached_at != sa) {
-            cached = dump_va_cfg();
-            cached_env = se;
-            cached_at = sa;
-        }
-        return cached;
+        return dump_va_state_;
     }
 
     /* One line per armed channel every time the anchor becomes known: the resolved runtime
@@ -4447,7 +4727,7 @@ struct P2Engine::Impl {
     {
         if (!dump_channel_active())
             return;
-        const ForceRet fr = force_ret_cfg();
+        const ForceRet &fr = fr_cfg_;
         for (const ForceRet::Entry &en : fr.entries) {
             if (!en.stop_dump || en.pc == 0)
                 continue;
@@ -4469,16 +4749,8 @@ struct P2Engine::Impl {
 
     bool dump_channel_active()
     {
-        if (const char *e = std::getenv("XLT_STOP_DUMP_PC")) {
-            if (e != nullptr && *e != '\0')
-                return true;
-        }
-        if (const char *e = std::getenv("XLT_DUMP_AT_PC")) {
-            if (e != nullptr && *e != '\0')
-                return true;
-        }
-        const DumpVaCfg &c = dump_va_config();
-        return c.on && c.at_pc != 0;
+        return stop_dump_env_ || dump_at_pc_env_ ||
+               (dump_va_state_.on && dump_va_state_.at_pc != 0);
     }
 
     void dump_guest_range(const DumpVaRange &r, uint64_t va)
@@ -4550,7 +4822,7 @@ struct P2Engine::Impl {
 
     bool dump_va_at_matches(uint64_t pc)
     {
-        const DumpVaCfg &c = dump_va_config();
+        const DumpVaCfg &c = dump_va_state_;
         if (!c.on || c.at_pc == 0 || kernel_anchor_ == 0)
             return false;
         return force_ret_va(c.at_pc, kernel_anchor_) == pc;
@@ -4582,7 +4854,7 @@ struct P2Engine::Impl {
         }
         /* A stop-dump pc must also become a block boundary, otherwise the JIT main loop's
          * per-block force-ret check never sees a pc in the middle of a block. */
-        const ForceRet fr = force_ret_cfg();
+        const ForceRet &fr = fr_cfg_;
         for (const ForceRet::Entry &en : fr.entries) {
             if (en.stop_dump) {
                 return force_ret_va(en.pc, kernel_anchor_);
@@ -4594,7 +4866,7 @@ struct P2Engine::Impl {
     /* XLT_REGS_TRACE window bounds as runtime VAs (~0 when unset/anchor unknown). */
     uint64_t regs_split_va(bool hi) const
     {
-        const RegsTrace c = regs_trace_cfg();
+        const RegsTrace &c = regs_trace_cfg_;
         if (!c.on || kernel_anchor_ == 0) {
             return ~0ULL;
         }
@@ -4813,7 +5085,7 @@ struct P2Engine::Impl {
 
     bool in_regs_trace(uint64_t pc) const
     {
-        return in_regs_trace_window(pc, kernel_anchor_);
+        return in_regs_trace_window(regs_trace_cfg_, pc, kernel_anchor_);
     }
 
     bool in_insn_trace_window(uint64_t pc) const
@@ -4911,7 +5183,7 @@ struct P2Engine::Impl {
     void note_dispatch(uint64_t pc, uint64_t next)
     {
         if (next != 0 && (next >= 0xfffffe0000000000ULL || pc == 0xaca000e4ULL) &&
-            std::getenv("XLT_TRAMP_TRACE") != nullptr) {
+            tramp_trace_) {
             std::fprintf(stderr, "xlt: TRAMP pc=%llx next=%llx x29=%llx x30=%llx sp=%llx win:",
                          (unsigned long long)pc, (unsigned long long)next,
                          (unsigned long long)regs->x[29], (unsigned long long)regs->x[30],
@@ -4967,7 +5239,11 @@ struct P2Engine::Impl {
             r.trap_pc = trap_pc;
             r.from_el = current_el();
         }
-        if (ec == 0x20u || trap_pc == 0 || std::getenv("XLT_PC_RING") != nullptr)
+        /* The PC ring is debug instrumentation: a normal EL0 page fault (EC=0x20) used to
+         * print 16 lines per exception, flooding stderr (111k lines in a single iOS boot).
+         * Off by default; set XLT_PC_RING=1 to bring it back. */
+        static const bool pc_ring_log = std::getenv("XLT_PC_RING") != nullptr;
+        if (pc_ring_log)
             dump_pc_ring("exc", ec, trap_pc);
         if (exc_trace())
             std::fprintf(stderr,
@@ -5160,7 +5436,9 @@ struct P2Engine::Impl {
         enter_exception_pstate(0x3c0u | 0x5u, sctlr);
         load_active_sp();
         const uint64_t vec = to_guarded ? gxf_regs[kVregVbarGl11] : vbar;
-        if (getenv("XLT_VEC_TRACE") != nullptr || nested_exceptions != 0)
+        /* Same story as the PC ring above: once a nested exception had happened this printed
+         * one synchronous stderr line for every later exception (83k lines in t178as). */
+        if (getenv("XLT_VEC_TRACE") != nullptr)
             std::fprintf(stderr,
                          "xlt: vec pc=%016llx base=%016llx off=%03llx guarded=%d gl=%d "
                          "vbar=%016llx vbar_gl1=%016llx\n",
@@ -5196,6 +5474,7 @@ struct P2Engine::Impl {
         guarded = true;
         regs->sp = gxf_regs[10 /* kVregSpGl11 */];
         regs->pc = gxf_regs[4 /* kVregGxfAbort */];
+        P2DBG(inv_gxf);
         invalidate_tlb();
         has_exception = true;
         in_exception = true;
@@ -6040,7 +6319,7 @@ struct P2Engine::Impl {
             static_cast<uint32_t>(from_guarded ? gxf_regs[kVregSpsrGl11] : spsr);
         const unsigned cur_el = current_el();
         const unsigned target_el = (saved >> 2) & 3u;
-        if (std::getenv("XLT_ERET_LOG") != nullptr || exc_trace()) {
+        if (eret_log_ || exc_trace()) {
             static unsigned long long eret_no = 0;
             std::fprintf(stderr,
                          "xlt: ERET #%llu elr=%016llx spsr=%08x cur_el=%u target_el=%u "
@@ -6091,7 +6370,7 @@ struct P2Engine::Impl {
          * gxf_status_el[0] (helper-a64.c:743-749). */
         if (target_el == 0)
             guarded_el0 = from_guarded;
-        if (target_el == 0 && from_guarded && std::getenv("XLT_GL0_ENTRY_LOG") != nullptr) {
+        if (target_el == 0 && from_guarded && gl0_entry_log_) {
             std::fprintf(stderr,
                          "xlt: GL0ENTRY elr=%016llx spsr=%08x x0=%016llx x1=%016llx "
                          "x2=%016llx x3=%016llx elr_gl1=%016llx sp_gl1=%016llx "
@@ -6166,7 +6445,7 @@ struct P2Engine::Impl {
 
     void note_block_pc(uint64_t pc)
     {
-        (void)force_ret_take(regs, pc, kernel_anchor_, host);
+        (void)force_ret_take(fr_cfg_, regs, pc, kernel_anchor_, host);
         block_pc_hint = pc;
         /* Keep the interpreter's PC slot coherent: a compiled block is the unit of
          * execution here, and faults/traces in that block should name its start. */
@@ -6558,7 +6837,7 @@ struct P2Engine::Impl {
             case 4u: gxf_regs[9 /* kVregAspsrGl11 */] = value; return true;
             case 5u: esr = value; return true;
             case 6u:
-                if (std::getenv("XLT_ELR_TRACE") != nullptr) {
+                if (elr_trace_) {
                     uint64_t wpa = 0;
                     const uint32_t word = fetch_word(regs->pc, &wpa);
                     std::fprintf(stderr,
@@ -6588,12 +6867,21 @@ struct P2Engine::Impl {
             const int vreg = gxf_msr_vreg(reg, &read_only);
             if (vreg >= 0) {
                 if (!read_only) {
+                    const uint64_t sprr_old = gxf_regs[static_cast<unsigned>(vreg)];
                     gxf_regs[static_cast<unsigned>(vreg)] = value;
-                    /* The TLB caches the permissions SPRR derives, so a word change
-                     * (or the config that enables the whole mechanism) drops it. */
-                    if (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
-                        vreg == kVregSprrMask || vreg == kVregSprrConfigEl1) {
-                        invalidate_tlb();
+                    /* The TLB caches the permissions SPRR derives, so a change to a
+                     * permission word (or the enable bit) drops it.  Screen kernels rewrite
+                     * the same SPRR words constantly; only a real change can alter a
+                     * translation, and kVregSprrMask is not consulted by the walker. */
+                    bool sprr_changed = sprr_old != value;
+                    if (vreg == kVregSprrConfigEl1)
+                        sprr_changed = ((sprr_old ^ value) & 1ULL) != 0;
+                    else if (vreg == kVregSprrMask)
+                        sprr_changed = false;
+                    if (sprr_changed && (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
+                                         vreg == kVregSprrConfigEl1)) {
+                        P2DBG(inv_sprr);
+                        invalidate_tlb_perms();
                         if (std::getenv("XLT_GXF_FAULT") != nullptr)
                             std::fprintf(stderr, "xlt: SPRR vreg=%d val=%016llx c1_5=%016llx "
                                                  "c1_6=%016llx c1_0=%016llx\n",
@@ -6629,7 +6917,7 @@ struct P2Engine::Impl {
             par_el1 = value;
             return true;
         case 0xc080:
-            if (((sctlr ^ value) & 1u) != 0 && std::getenv("XLT_SCTLR_TRACE") != nullptr) {
+            if (((sctlr ^ value) & 1u) != 0 && sctlr_trace_) {
                 uint64_t wpa = 0;
                 const uint32_t word = fetch_word(regs->pc, &wpa);
                 std::fprintf(stderr,
@@ -6640,8 +6928,17 @@ struct P2Engine::Impl {
                              current_el(), (unsigned long long)regs->x[29],
                              (unsigned long long)regs->x[30], (unsigned long long)regs->sp);
             }
-            sctlr = value;
-            invalidate_tlb();
+            {
+                const uint64_t old_sctlr = sctlr;
+                sctlr = value;
+                /* Cached SoftTLB/P2-TLB entries hold page-table-derived mappings, so only
+                 * toggling M changes what they mean.  OSes rewrite SCTLR (e.g. restoring
+                 * the same value across context switches) far more often than M flips. */
+                if (((old_sctlr ^ value) & 1ULL) != 0) {
+                    P2DBG(inv_sctlr);
+                    invalidate_tlb();
+                }
+            }
             return true;
         case 0xc100: {
             /* Entries in SoftTLB and P2 TLB are tagged with their 16-bit ASID, so switching
@@ -6659,14 +6956,13 @@ struct P2Engine::Impl {
                 const uint16_t new_asid = static_cast<uint16_t>((value >> 48) & 0xffffULL);
                 AsidBaseSlot &slot = ttbr0_asid_base[new_asid & kAsidBaseMask];
                 if (slot.valid && slot.asid == new_asid && slot.base == new_base) {
-                    if (changed)
-                        bump_chain_epoch();
+                    /* Same address space: nothing about the translations or code changed. */
                 } else if (!slot.valid) {
                     slot.base = new_base;
                     slot.asid = new_asid;
                     slot.valid = true;
                     if (changed)
-                        bump_chain_epoch();
+                        bump_asid_space(new_asid);
                 } else if (slot.asid == new_asid) {
                     invalidate_tlb_half(false, false, new_asid);
                     slot.base = new_base;
@@ -6681,7 +6977,7 @@ struct P2Engine::Impl {
             } else if (base_changed) {
                 invalidate_tlb_half(false, true, 0);
             } else if (changed) {
-                bump_chain_epoch();
+                bump_half_space(false);
             }
             publish_tlb_epoch();
             return true;
@@ -6693,23 +6989,27 @@ struct P2Engine::Impl {
             ttbr1 = value;
             if (base_changed)
                 invalidate_tlb_half(true, true, 0);
-            else if (changed)
-                bump_chain_epoch();
+            /* An ASID-only change is reflected by chain_space_token() itself. */
             publish_tlb_epoch();
             return true;
         }
         case 0xc102:
-            tcr = value;
-            invalidate_tlb();
+            if (tcr != value) {
+                tcr = value;
+                P2DBG(inv_tcr);
+                invalidate_tlb();
+            }
             return true;
         case 0xc510:
-            mair = value;
-            invalidate_tlb();
+            if (mair != value) {
+                mair = value;
+                P2DBG(inv_mair);
+                invalidate_tlb();
+            }
             return true;
         case 0xc600:
             vbar = value;
             note_kernel_vbar(value);
-            invalidate_tlb();
             return true;
         case 0xc290:
             esr = value;
@@ -6718,7 +7018,7 @@ struct P2Engine::Impl {
             far = value;
             return true;
         case 0xc201:
-            if (std::getenv("XLT_ELR_TRACE") != nullptr) {
+            if (elr_trace_) {
                 uint64_t wpa = 0;
                 const uint32_t word = fetch_word(regs->pc, &wpa);
                 std::fprintf(stderr, "xlt: ELRTRACE cpu=%u pc=%llx val=%llx insn=%08x pa=%llx\n",
@@ -6979,7 +7279,7 @@ struct P2Engine::Impl {
         while (regs->halted == 0 && enabled()) {
             cur_pc = regs->pc;
             call_trace_check(cur_pc);
-            if (force_ret_take(regs, cur_pc, kernel_anchor_, host))
+            if (force_ret_take(fr_cfg_, regs, cur_pc, kernel_anchor_, host))
                 continue;
             if (p2_br_trace && cur_pc < 0x10000ULL) {
                 std::fprintf(stderr,
@@ -7511,12 +7811,13 @@ struct P2Engine::Impl {
                 if (m >= 1 && m <= 3) {
                     const uint64_t cva = untag_va(address, false);
                     const uint64_t vp = cva & ~0xfffULL;
-                    const uint64_t want =
-                        (vp & kSoftTlbVaMask) | ((asid_for_va(vp) & 0xffffULL) << kSoftTlbAsidShift);
+                    const uint64_t asid_bits =
+                        (asid_for_va(vp) & 0xffffULL) << kSoftTlbAsidShift;
                     const JitTlbEntry &e = soft_tlb->tables[m - 1][(vp >> 12) & kSoftTlbMask];
                     stlb_valid =
-                        __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == want &&
-                        e.gen == __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+                        __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == vp &&
+                        e.gen == (__atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE) |
+                                  asid_bits);
                 }
             }
             if (!stlb_valid)
@@ -7840,7 +8141,7 @@ struct P2Engine::Impl {
         publish_tlb_epoch();
         cur_pc = regs->pc;
         call_trace_check(cur_pc);
-        if (force_ret_take(regs, cur_pc, kernel_anchor_, host))
+        if (force_ret_take(fr_cfg_, regs, cur_pc, kernel_anchor_, host))
             return 0;
         if ((pstate & (1u << 20)) != 0) {
             deliver_illegal_state(cur_pc);
@@ -8117,7 +8418,7 @@ struct P2Engine::Impl {
     {
         g_dump_impl_void = this;
         g_dump_cb = stop_dump_thunk;
-        if (force_ret_take(regs, regs->pc, kernel_anchor_, host)) {
+        if (force_ret_take(fr_cfg_, regs, regs->pc, kernel_anchor_, host)) {
             if (executed != nullptr)
                 *executed = 1;
             return 0;
@@ -8424,7 +8725,7 @@ void P2Engine::make_current()
     /* Trace one line per vCPU switch: enough to prove every vCPU runs its own slice without
      * perturbing the schedule. */
     thread_local unsigned trace_cpu = ~0u;
-    if (std::getenv("XLT_SMP_TRACE") != nullptr && impl_->cpu_index != trace_cpu) {
+    if (impl_->smp_trace_ && impl_->cpu_index != trace_cpu) {
         trace_cpu = impl_->cpu_index;
         std::fprintf(stderr, "XLTSMP cpu=%u tlb_epoch=%llx excl=%d event=%d\n", impl_->cpu_index,
                      static_cast<unsigned long long>(impl_->tlb_epoch_local),
@@ -8495,7 +8796,8 @@ void P2Engine::broadcast_event()
     /* SEV is local-only for an isolated engine: the registry snapshot is empty in that mode, so
      * the flag below never leaves this vCPU.  Trace it when asked so bring-up can prove the
      * guest never relies on a cross-CPU SEV (XLT_SEV_TRACE=1). */
-    if (std::getenv("XLT_SEV_TRACE") != nullptr) {
+    static const bool sev_trace = std::getenv("XLT_SEV_TRACE") != nullptr;
+    if (sev_trace) {
         std::lock_guard<std::mutex> lock(g_engines_mutex);
         std::fprintf(stderr, "xlt: SEV isolated=%d peers=%zu\n", g_isolated_engines ? 1 : 0,
                      g_engines.size());
@@ -8509,6 +8811,7 @@ void P2Engine::broadcast_event()
 void P2Engine::set_cpu(unsigned index, unsigned count)
 {
     impl_->cpu_index = index;
+    impl_->excl.set_watch_hint(static_cast<int8_t>(index & 7u));
     impl_->cpu_index_atomic.store(index, std::memory_order_release);
     impl_->cpu_count = count == 0 ? 1 : count;
     impl_->publish_tlb_epoch();
@@ -8800,6 +9103,7 @@ bool P2Engine::Impl::apple_hvc(uint32_t imm)
     if ((imm & kAppleHvcGxfMask) == kAppleHvcTlbiAsid) {
         /* TLBI ASIDE1: the engine has one TLB per vCPU, so an ASID-wide flush is the
          * conservative correct answer (and always at least as strong as the request). */
+        P2DBG(inv_hvc_asid);
         invalidate_tlb();
         return true;
     }
@@ -9133,6 +9437,7 @@ void P2Engine::reset_for_cpu_on()
     std::memset(s.active_priority, 0, sizeof(s.active_priority));
     s.off_requested = false;
     s.bump_chain_epoch();
+    P2DBG(inv_reset);
     s.invalidate_tlb();
     s.pending_invalid_pages.clear();
     s.exit_reason = JitExitReason::kNormal;
@@ -9246,6 +9551,11 @@ uint64_t P2Engine::chain_epoch() const
     return impl_->chain_ep.load(std::memory_order_acquire);
 }
 
+uint64_t P2Engine::chain_space_token(uint64_t va) const
+{
+    return impl_->chain_space_token(va);
+}
+
 bool P2Engine::jit_mmu_enabled() const
 {
     return impl_->jit_mmu;
@@ -9300,6 +9610,7 @@ void P2Engine::take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64
 
 void P2Engine::tlbi()
 {
+    P2DBG(inv_tlbi_api);
     impl_->invalidate_tlb();
 }
 
@@ -9447,7 +9758,7 @@ void P2Engine::note_block_pc(uint64_t pc)
     {
         static int dbg_pc_n = 0;
         static int dbg_high_n = 0;
-        if (std::getenv("XLT_DBG_PC") != nullptr) {
+        if (impl_->dbg_pc_) {
             if (dbg_pc_n < 5) {
                 std::fprintf(stderr, "xlt: DISP pc=%llx\n", (unsigned long long)pc);
                 ++dbg_pc_n;
@@ -9587,8 +9898,8 @@ int P2Engine::step_one(std::string *error)
 
 int P2Engine::step_block(uint64_t max_steps, uint64_t *executed, std::string *error)
 {
-    if (impl_->regs != nullptr && force_ret_take(impl_->regs, impl_->regs->pc,
-                                                 impl_->kernel_anchor_)) {
+    if (impl_->regs != nullptr &&
+        force_ret_take(impl_->fr_cfg_, impl_->regs, impl_->regs->pc, impl_->kernel_anchor_)) {
         if (executed != nullptr)
             *executed = 1;
         return 0;
@@ -12211,7 +12522,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
     case Opcode::kHvc:
     case Opcode::kSmc: {
         const uint32_t hv_imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0);
-        if (std::getenv("XLT_HVC_LOG") != nullptr) {
+        static const bool hvc_log = std::getenv("XLT_HVC_LOG") != nullptr;
+        if (hvc_log) {
             static unsigned long long hvc_no = 0;
             std::fprintf(stderr,
                          "xlt: HVC #%llu %s imm=0x%04x pc=%016llx el=%u pstate=%08x "
@@ -12344,7 +12656,8 @@ bool P2Engine::Impl::execute(const Insn &insn, bool *pc_written)
         return true;
     case Opcode::kSvc: {
         const uint32_t imm = static_cast<uint32_t>(is_imm(insn, 0) ? op(insn, 0).imm : 0) & 0xffffu;
-        if (std::getenv("XLT_SVC_TRACE") != nullptr && current_el() == 0) {
+        static const bool svc_trace_enabled = std::getenv("XLT_SVC_TRACE") != nullptr;
+        if (svc_trace_enabled && current_el() == 0) {
             const uint64_t scno = regs->x[16];
             if (scno == 294u || scno == 536u) {
                 svc_trace = true;

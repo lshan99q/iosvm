@@ -9,10 +9,10 @@ index 0000000..e3d2d20
 +specific_ss.add_all(xlt_ss)
 diff --git a/accel/xlt/xlt-accel-ops.c b/accel/xlt/xlt-accel-ops.c
 new file mode 100644
-index 0000000..10428f0
+index 0000000..c5e6df7
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2683 @@
+@@ -0,0 +1,2751 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -206,6 +206,14 @@ index 0000000..10428f0
 +    } dbg_ring[24];
 +    unsigned dbg_ring_head;
 +    uint64_t dbg_reads, dbg_writes;
++    /* Cached sysreg trap decisions: cp_access_ok() only depends on static cpreg access
++     * bits and (reg, is_write, el), yet the check used to take the BQL on every MRS/MSR.
++     * MRS/MSR in userland (TPIDR, counter, flags) are frequent and contended on the BQL. */
++    struct {
++        uint32_t key;
++        uint8_t trap;
++        uint8_t valid;
++    } sysreg_trap_cache[256];
 +} XltVcpuState;
 +
 +struct XltAccelState {
@@ -669,6 +677,14 @@ index 0000000..10428f0
 +    if (cs == NULL) {
 +        return 1;
 +    }
++    {
++        const uint32_t cache_key = (uint32_t)reg | ((uint32_t)(is_write ? 1 : 0) << 16) |
++                                   ((uint32_t)(el & 3) << 17);
++        const unsigned ci = (cache_key * 2654435761u) >> 24;
++        if (vc->sysreg_trap_cache[ci].valid && vc->sysreg_trap_cache[ci].key == cache_key) {
++            return vc->sysreg_trap_cache[ci].trap;
++        }
++    }
 +    env = cpu_env(cs);
 +    ri = ARMCPRegTable_cget(ARM_CPU(cs)->cp_regs, xlt_sysreg_key(reg));
 +
@@ -701,6 +717,15 @@ index 0000000..10428f0
 +    }
 +    env->pstate = saved_pstate;
 +    xlt_bql_unlock_if_needed(took);
++
++    {
++        const uint32_t cache_key = (uint32_t)reg | ((uint32_t)(is_write ? 1 : 0) << 16) |
++                                   ((uint32_t)(el & 3) << 17);
++        const unsigned ci = (cache_key * 2654435761u) >> 24;
++        vc->sysreg_trap_cache[ci].key = cache_key;
++        vc->sysreg_trap_cache[ci].trap = trap ? 1 : 0;
++        vc->sysreg_trap_cache[ci].valid = 1;
++    }
 +
 +    if (trap) {
 +        static unsigned long long traps;
@@ -766,8 +791,11 @@ index 0000000..10428f0
 + */
 +static int xlt_accel_timer_read(void *opaque, uint32_t reg, uint64_t *value)
 +{
++    static int timer_trace = -1;
++    if (timer_trace < 0)
++        timer_trace = getenv("XLT_TIMER_TRACE") != NULL;
 +    *value = xlt_accel_read_sysreg(opaque, reg);
-+    if (getenv("XLT_TIMER_TRACE")) {
++    if (timer_trace) {
 +        XltVcpuState *vc = opaque;
 +
 +        fprintf(stderr, "xlt: TIMER vCPU %u read  reg=0x%04x value=0x%llx\n",
@@ -778,9 +806,12 @@ index 0000000..10428f0
 +
 +static int xlt_accel_timer_write(void *opaque, uint32_t reg, uint64_t value)
 +{
++    static int timer_trace = -1;
++    if (timer_trace < 0)
++        timer_trace = getenv("XLT_TIMER_TRACE") != NULL;
 +    XltVcpuState *vc = opaque;
 +
-+    if (getenv("XLT_TIMER_TRACE")) {
++    if (timer_trace) {
 +        fprintf(stderr, "xlt: TIMER vCPU %u write reg=0x%04x value=0x%llx\n",
 +                vc->index, reg, (unsigned long long)value);
 +    }
@@ -1586,6 +1617,28 @@ index 0000000..10428f0
 +        return false;
 +    }
 +
++    /* QEMU default: tiered translation (cold blocks start in the fast LLVM pipeline and
++     * are promoted after XLT_HOT_THRESHOLD runs).  The xlt library itself keeps tiering
++     * opt-in (XLT_TIER) so unit tests keep their deterministic non-tiered behaviour; only
++     * the accelerator turns it on by default.  Background compilation (XLT_ASYNC_JIT) is
++     * experimental and stays opt-in. */
++    {
++        static gsize defaults_once = 0;
++        if (g_once_init_enter(&defaults_once)) {
++            if (getenv("XLT_TIER") == NULL) {
++                setenv("XLT_TIER", "1", 0);
++            }
++            /* The mini-JIT backend compiles cold/tier-1 blocks ~50x faster than
++             * LLVM's FastISel pipeline; hot-tier promotions still go through LLVM.
++             * Keep it env-overridable (XLT_MINIJIT=0 disables, =1 forces) for the
++             * same reason as XLT_TIER. */
++            if (getenv("XLT_MINIJIT") == NULL) {
++                setenv("XLT_MINIJIT", "1", 0);
++            }
++            g_once_init_leave(&defaults_once, 1);
++        }
++    }
++
 +    env = getenv("XLT_QEMU_SLICE");
 +    s->slice_budget = env && g_ascii_strtoull(env, NULL, 0)
 +                          ? g_ascii_strtoull(env, NULL, 0) : XLT_DEFAULT_SLICE;
@@ -2090,12 +2143,27 @@ index 0000000..10428f0
 +         * lock and the BQL, gives the waiting SEP thread the CPU it needs to take the doorbell
 +         * interrupt; the slice budgets keep the cost to one sched_yield per slice.
 +         */
-+        g_thread_yield();
++        /*
++         * Kept behind XLT_SLICE_YIELD for experiments: with isolated per-vCPU
++         * engines and thread-local host state the engine lock no longer
++         * serialises vCPUs, so the yield is only scheduling noise.  Set
++         * XLT_SLICE_YIELD=0 to skip it; default 1 preserves old behaviour.
++         */
++        {
++            static int slice_yield = -1;
++            if (slice_yield < 0) {
++                const char *e = getenv("XLT_SLICE_YIELD");
++                slice_yield = (!e || g_ascii_strtoull(e, NULL, 0) != 0);
++            }
++            if (slice_yield) {
++                g_thread_yield();
++            }
++        }
 +        bql_lock();
 +        if (forensic_hit) {
 +            xlt_forensics_print(vc, &forensic);
 +        }
-+        if (getenv("XLT_QEMU_DEBUG") != NULL) {
++        if (xlt_debug_level() != 0) {
 +            fprintf(stderr, "xlt-debug: vCPU %u slice rc=%d reason=%d pc=0x%" PRIx64
 +                    " pstate=0x%x x0=0x%" PRIx64 " disp=%" PRIu64 "\n",
 +                    vc->index, rc, reason, vc->regs.pc, cpu_env(cs)->pstate,
@@ -2108,7 +2176,7 @@ index 0000000..10428f0
 +         * other vCPUs, which already have the per-slice debug line above.
 +         */
 +        if (!vc->slice_logged &&
-+            (vc->index == 1 || getenv("XLT_QEMU_DEBUG") != NULL)) {
++            (vc->index == 1 || xlt_debug_level() != 0)) {
 +            vc->slice_logged = true;
 +            info_report("xlt: vCPU %u first slice return (rc=%d reason=%d pc=0x%" PRIx64
 +                        " pstate=0x%x)", vc->index, rc, reason, vc->regs.pc,
