@@ -29,7 +29,8 @@ namespace xlt
  * pointer to the emitted function (same ABI as the LLVM-compiled block). */
 bool mini_compile(llvm::Module &module, llvm::Function *entry,
                   const std::function<bool(const std::string &, uint64_t *)> &resolve,
-                  void **code, std::string *error, const char **unsupported_reason);
+                  void **code, std::string *error, const char **unsupported_reason,
+                  size_t *code_size = nullptr);
 
 /* Stats for diagnostics. */
 struct MiniStats

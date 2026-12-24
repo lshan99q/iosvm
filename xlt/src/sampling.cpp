@@ -23,6 +23,8 @@
 namespace xlt
 {
 
+extern "C" void xlt_jitmap_dump_hot(const uintptr_t *pcs, size_t n) __attribute__((weak));
+
 bool sampling_enabled = false;
 bool sampling_pc_enabled = false;
 
@@ -197,6 +199,8 @@ bool host_prof_write_files()
                              "XLTHOSTPROF raw_pcs=%zu file=%s base=0x%lx epoch=%llu\n", n, pcs_file,
                              static_cast<unsigned long>(base),
                              static_cast<unsigned long long>(wall.tv_sec));
+                if (xlt_jitmap_dump_hot != nullptr)
+                    xlt_jitmap_dump_hot(g_prof_pcs.data(), n);
             }
         }
         std::fflush(stderr);

@@ -452,7 +452,89 @@ size_t slab_allocator_bytes(size_t page_size)
 }
 #endif
 
+/* XLT_JITMAP: optional guest-PC -> machine-code map for profiling.  Records every block
+ * compiled by the mini backend; when the host profiler writes its raw PC samples at exit,
+ * xlt_jitmap_dump_hot() attributes them to blocks and dumps the hottest blocks' code. */
+struct JitMapEntry {
+    uint64_t pc;
+    uintptr_t base;
+    uint32_t size;
+    uint32_t kind; /* 0 = mini */
+};
+std::mutex g_jmap_mu;
+std::vector<JitMapEntry> g_jmap;
+std::string g_jmap_file;
+std::once_flag g_jmap_once;
+
+void jmap_record(uint64_t pc, const void *code, size_t size, uint32_t kind)
+{
+    std::call_once(g_jmap_once, []() {
+        const char *f = std::getenv("XLT_JITMAP");
+        if (f != nullptr && f[0] != '\0') g_jmap_file = f;
+    });
+    if (g_jmap_file.empty()) return;
+    std::lock_guard<std::mutex> lk(g_jmap_mu);
+    g_jmap.push_back({pc, reinterpret_cast<uintptr_t>(code), static_cast<uint32_t>(size), kind});
+}
+
 } // namespace
+
+extern "C" void xlt_jitmap_dump_hot(const uintptr_t *pcs, size_t n)
+{
+    if (g_jmap_file.empty()) return;
+    std::vector<JitMapEntry> ents;
+    {
+        std::lock_guard<std::mutex> lk(g_jmap_mu);
+        ents = g_jmap;
+    }
+    if (ents.empty()) return;
+    std::sort(ents.begin(), ents.end(), [](const JitMapEntry &a, const JitMapEntry &b) {
+        return a.base < b.base;
+    });
+    std::vector<uint64_t> counts(ents.size(), 0);
+    for (size_t i = 0; i < n; i++) {
+        const uintptr_t pc = pcs[i];
+        size_t lo = 0, hi = ents.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (ents[mid].base <= pc)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo == 0) continue;
+        const JitMapEntry &e = ents[lo - 1];
+        if (pc >= e.base && pc < e.base + e.size) counts[lo - 1]++;
+    }
+    std::vector<size_t> order(ents.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return counts[a] > counts[b]; });
+    FILE *f = std::fopen(g_jmap_file.c_str(), "w");
+    if (f == nullptr) return;
+    size_t written = 0;
+    for (size_t oi = 0; oi < order.size(); oi++) {
+        const size_t i = order[oi];
+        if (counts[i] == 0) break;
+        std::fprintf(f, "BLOCK %zu pc=%llx base=%llx size=%u kind=%u samples=%llu\n", oi,
+                     (unsigned long long)ents[i].pc, (unsigned long long)ents[i].base,
+                     ents[i].size, ents[i].kind, (unsigned long long)counts[i]);
+        if (oi < 128) {
+            const uint8_t *p = reinterpret_cast<const uint8_t *>(ents[i].base);
+            const size_t lim = std::min<size_t>(ents[i].size, 65536);
+            for (size_t off = 0; off < lim; off += 32) {
+                std::fprintf(f, "B ");
+                const size_t end = std::min<size_t>(off + 32, lim);
+                for (size_t k = off; k < end; k++) std::fprintf(f, "%02x", p[k]);
+                std::fprintf(f, "\n");
+            }
+        }
+        written++;
+    }
+    std::fprintf(f, "TOTAL samples=%zu blocks_with_samples=%zu blocks=%zu\n", n, written,
+                 ents.size());
+    std::fclose(f);
+}
 
 /* M1.32bu: one Jit (and with it one LLVMContext, LLJIT, two TargetMachines and their
  * SimpleCompilers) belongs to a single LibXlt / engine and is shared by all of that
@@ -1126,6 +1208,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         }
         if (entry != nullptr && !multi) {
             void *mcode = nullptr;
+            size_t mcode_size = 0;
             std::string merr;
             const char *mreason = nullptr;
             auto resolve = [&](const std::string &nm, uint64_t *out) -> bool {
@@ -1155,7 +1238,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 *out = it->second;
                 return true;
             };
-            if (mini_compile(*module, entry, resolve, &mcode, &merr, &mreason)) {
+            if (mini_compile(*module, entry, resolve, &mcode, &merr, &mreason, &mcode_size)) {
+                jmap_record(pc, mcode, mcode_size, 0);
                 if (std::getenv("XLT_MINIJIT_LOG") != nullptr)
                     std::fprintf(stderr, "xlt: minijit ok pc=%llx fn=%s\n",
                                  (unsigned long long)pc, entry->getName().str().c_str());

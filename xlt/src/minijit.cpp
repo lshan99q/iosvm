@@ -660,6 +660,7 @@ class MiniCompiler
     DenseMap<const Instruction *, char> fusedSkip;
     DenseMap<const Value *, const Value *> aliasOf;
     DenseMap<const Value *, unsigned> resolvedUses;
+    DenseMap<const Value *, char> crossBlockUse;
 
     const Value *resolveAlias(const Value *v) const
     {
@@ -858,6 +859,24 @@ class MiniCompiler
                 for (Value *op : I.operands()) {
                     const Value *r = resolveAlias(op);
                     if (isa<Instruction>(r)) resolvedUses[r]++;
+                }
+            }
+        }
+        /* Values whose uses all stay inside their defining block never need
+         * their frame slot after the block ends, so a block-ending cache flush
+         * can drop them instead of spilling.  PHI operands are edge copies in
+         * a successor block and always count as cross-block uses. */
+        for (BasicBlock &BB : *F) {
+            for (Instruction &I : BB) {
+                for (Value *op : I.operands()) {
+                    const Value *r = resolveAlias(op);
+                    auto *RI = dyn_cast<Instruction>(r);
+                    if (RI == nullptr || slotIdx.find(r) == slotIdx.end()) continue;
+                    if (I.getParent() != RI->getParent() || isa<PHINode>(&I))
+                        crossBlockUse[r] = 1;
+                    if (auto *OI = dyn_cast<Instruction>(op))
+                        if (OI != r && OI->getParent() != RI->getParent())
+                            crossBlockUse[r] = 1;
                 }
             }
         }
@@ -1317,6 +1336,17 @@ class MiniCompiler
     {
         for (int i = 0; i < kCacheN; i++)
             evictCacheSlot(i);
+        cacheNext = 0;
+    }
+    void flushCacheBlockEnd()
+    {
+        for (int i = 0; i < kCacheN; i++) {
+            if (cache[i].v != nullptr && cache[i].dirty &&
+                crossBlockUse.find(cache[i].v) != crossBlockUse.end())
+                evictCacheSlot(i);
+            else
+                cache[i] = CacheEnt{};
+        }
         cacheNext = 0;
     }
     void clearCache()
@@ -1870,14 +1900,13 @@ class MiniCompiler
             if (callee != nullptr) {
                 uint64_t addr = 0;
                 if (!resolve(callee->getName().str(), &addr)) { fail("unresolved callee"); return; }
-                mov_imm(RAX, addr);
+                mov_imm(R11, addr);
             } else {
                 if (!emitValue(C.getCalledOperand())) return;
+                mov_rr64(R11, RAX);
             }
-            storeTmp(1);
             loadCallArgs(C);
             if (failed) return;
-            loadTmp(1, R11);
             restore_saved();
             jmp_r11();
             return;
@@ -1885,11 +1914,11 @@ class MiniCompiler
         if (callee != nullptr) {
             uint64_t addr = 0;
             if (!resolve(callee->getName().str(), &addr)) { fail("unresolved callee"); return; }
-            mov_imm(RAX, addr);
+            mov_imm(R11, addr);
         } else {
             if (!emitValue(C.getCalledOperand())) return;
+            mov_rr64(R11, RAX);
         }
-        storeTmp(1);
         loadCallArgs(C);
         if (failed) return;
         const unsigned argc = C.arg_size();
@@ -1901,7 +1930,6 @@ class MiniCompiler
                 push_rax();
             }
         }
-        loadTmp(1, R11);
         call_r11();
         if (nstack != 0) add_rsp_imm32(8u * (nstack + (nstack & 1u)));
         if (!ret->isVoidTy()) {
@@ -2555,7 +2583,7 @@ class MiniCompiler
     void emitBranch(BranchInst &B)
     {
         if (B.isUnconditional()) {
-            flushCache();
+            flushCacheBlockEnd();
             BasicBlock *T = B.getSuccessor(0);
             emitEdgeCopies(B.getParent(), T);
             fixupJmp(T);
@@ -2571,7 +2599,7 @@ class MiniCompiler
             if (!emitValue(C)) return;
             test_rax();
         }
-        flushCache();
+        flushCacheBlockEnd();
         const size_t j_else = jcc(4); /* je -> false edge */
         emitEdgeCopies(B.getParent(), T);
         fixupJmp(T);
@@ -2582,9 +2610,9 @@ class MiniCompiler
 
     void emitSwitch(SwitchInst &S)
     {
-        flushCache();
         BasicBlock *from = S.getParent();
         if (!emitValue(S.getCondition())) return;
+        flushCacheBlockEnd();
         std::vector<size_t> patches;
         std::vector<BasicBlock *> dests;
         for (auto &c : S.cases()) {
@@ -2828,7 +2856,8 @@ void *alloc_exec(size_t n, size_t align)
 
 bool mini_compile(Module &module, Function *entry,
                   const std::function<bool(const std::string &, uint64_t *)> &resolve,
-                  void **code, std::string *error, const char **unsupported_reason)
+                  void **code, std::string *error, const char **unsupported_reason,
+                  size_t *code_size)
 {
     if (entry == nullptr || entry->isDeclaration()) {
         if (unsupported_reason) *unsupported_reason = "no entry";
@@ -2875,6 +2904,7 @@ bool mini_compile(Module &module, Function *entry,
     }
     std::memcpy(mem, mc.code.data(), mc.code.size());
     *code = mem;
+    if (code_size != nullptr) *code_size = mc.code.size();
     {
         std::lock_guard<std::mutex> lk(g_stats_mu);
         g_stats.compiled++;
