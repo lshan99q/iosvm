@@ -1192,7 +1192,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     /* Wave3: direct AArch64 -> x86-64 Tier-1 emitter (opt-in while being validated). */
     {
         const char *direct_env = std::getenv("XLT_DIRECT_JIT");
-        const bool direct_enabled = direct_env != nullptr && std::atoi(direct_env) != 0;
+        const bool direct_off = direct_env != nullptr && std::atoi(direct_env) == 0;
+        const bool direct_enabled =
+            !direct_off && (direct_env != nullptr || impl_->minijit_enabled);
         const bool direct_mode = (mmu_on && soft_tlb && opts.tlb_state != nullptr && opts.tlb_table != nullptr) ||
                                  (!mmu_on && ram != nullptr && ram_region_index < 0);
         const bool debug_split = opts.stop_split_pc != ~0ULL || opts.dump_split_pc != ~0ULL ||
