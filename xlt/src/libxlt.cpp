@@ -643,19 +643,37 @@ uint64_t code_page_fingerprint(const P2Engine *p2, uint64_t pa)
     const uint8_t *code = nullptr;
     if (!p2->ram_window_ptr(pa, len, &code) || code == nullptr)
         return 0;
-    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    /* Four independent FNV lanes: the serial 16-word chain was a measurable share of
+     * dispatcher time (one multiply-latency per 8 bytes).  The result still covers every
+     * byte of the window; only the exact hash value changes. */
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h2 = 0x94d049bb133111ebULL;
+    uint64_t h3 = 0x2545f4914f6cdd1dULL;
     unsigned i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, code + i + 0, 8);
+        std::memcpy(&w1, code + i + 8, 8);
+        std::memcpy(&w2, code + i + 16, 8);
+        std::memcpy(&w3, code + i + 24, 8);
+        h0 = (h0 ^ w0) * 0x100000001b3ULL;
+        h1 = (h1 ^ w1) * 0x100000001b3ULL;
+        h2 = (h2 ^ w2) * 0x100000001b3ULL;
+        h3 = (h3 ^ w3) * 0x100000001b3ULL;
+    }
     for (; i + 8 <= len; i += 8) {
         uint64_t w = 0;
         std::memcpy(&w, code + i, sizeof(w));
-        h ^= w;
-        h *= 0x100000001b3ULL;
-        h ^= h >> 29;
+        h0 = (h0 ^ w) * 0x100000001b3ULL;
     }
     for (; i < len; i++) {
-        h ^= code[i];
-        h *= 0x100000001b3ULL;
+        h0 = (h0 ^ code[i]) * 0x100000001b3ULL;
     }
+    uint64_t h = h0 ^ (h1 * 0x9e3779b97f4a7c15ULL) ^ (h2 >> 17) ^ (h3 << 13);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
     return h == 0 ? 1 : h;
 }
 

@@ -119,9 +119,16 @@ static_assert(std::is_standard_layout<JitDirectEdge>::value, "JIT computes offse
  * before the hit path, so clearing it makes the edge miss and re-patch through the
  * dispatcher; expected_va is immutable once the edge has been added. */
 struct JitDirectEdgeRegistry {
-    std::mutex mu;
-    std::unordered_map<uint64_t, std::vector<JitDirectEdge *>> by_page;
-    std::unordered_set<JitDirectEdge *> seen;
+    /* Sharded by page (page & (kShards - 1)): the dispatcher adds an edge on every
+     * direct-edge miss while peer vCPUs selectively retire ranges; a single global lock
+     * plus a global unordered_set made repeated add() calls the hottest registry cost.
+     * Duplicates are detected by a short linear scan of the page's own edge vector. */
+    static constexpr size_t kShards = 64;
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<uint64_t, std::vector<JitDirectEdge *>> by_page;
+    };
+    std::unique_ptr<Shard[]> shards{new Shard[kShards]};
     void add(JitDirectEdge *edge);
     void invalidate_range(uint64_t base, uint64_t end);
     void clear();

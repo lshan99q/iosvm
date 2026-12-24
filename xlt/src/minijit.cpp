@@ -661,6 +661,13 @@ class MiniCompiler
     DenseMap<const Value *, const Value *> aliasOf;
     DenseMap<const Value *, unsigned> resolvedUses;
     DenseMap<const Value *, char> crossBlockUse;
+    /* Per-value sorted use positions (instruction sequence numbers in
+       emission order) for next-use (Belady) register-cache eviction. */
+    DenseMap<const Value *, uint32_t> useOff;
+    DenseMap<const Value *, uint32_t> useCnt;
+    std::vector<uint32_t> useSeqs;
+    uint32_t curSeq = 0;
+    bool haveUseInfo = false;
 
     const Value *resolveAlias(const Value *v) const
     {
@@ -879,6 +886,43 @@ class MiniCompiler
                             crossBlockUse[r] = 1;
                 }
             }
+        }
+        /* Use positions for next-use eviction (same instruction order as
+         * emit()).  Only instruction values can enter the register cache. */
+        {
+            uint32_t seq = 0;
+            for (BasicBlock *BB : blocks) {
+                for (Instruction &I : *BB) {
+                    ++seq;
+                    for (Value *op : I.operands()) {
+                        const Value *r = resolveAlias(op);
+                        if (isa<Instruction>(r) && slotIdx.find(r) != slotIdx.end())
+                            useCnt[r]++;
+                    }
+                }
+            }
+            uint32_t total = 0;
+            for (auto &kv : useCnt) {
+                useOff[kv.first] = total;
+                total += kv.second;
+            }
+            useSeqs.assign(total, 0);
+            DenseMap<const Value *, uint32_t> fill;
+            fill.reserve(useOff.size());
+            for (auto &kv : useOff) fill[kv.first] = kv.second;
+            seq = 0;
+            for (BasicBlock *BB : blocks) {
+                for (Instruction &I : *BB) {
+                    ++seq;
+                    for (Value *op : I.operands()) {
+                        const Value *r = resolveAlias(op);
+                        auto it = fill.find(r);
+                        if (it == fill.end()) continue;
+                        useSeqs[it->second++] = seq;
+                    }
+                }
+            }
+            haveUseInfo = true;
         }
         /* Keep the CPU state pointer (arg0) in a callee-saved register for the
          * whole block and fold constant-offset GEPs off it into memory
@@ -1278,7 +1322,7 @@ class MiniCompiler
         int32_t bytes = 8;
         int64_t lastUsed = 0;
     };
-    static constexpr int kCacheN = 9;
+    static constexpr int kCacheN = 10;
     CacheEnt cache[kCacheN];
     int cacheNext = 0;
     int64_t useClock = 0;
@@ -1294,8 +1338,28 @@ class MiniCompiler
             case 6: return R12;
             case 7: return R13;
             case 8: return R14;
+            case 9: return R11;
             default: return R14;
         }
+    }
+    uint32_t nextUse(const Value *v, uint32_t seq) const
+    {
+        v = resolveAlias(v);
+        auto it = useOff.find(v);
+        if (it == useOff.end()) return UINT32_MAX;
+        auto cit = useCnt.find(v);
+        if (cit == useCnt.end()) return UINT32_MAX;
+        const uint32_t *b = useSeqs.data() + it->second;
+        const uint32_t *e = b + cit->second;
+        const uint32_t *p = std::lower_bound(b, e, seq);
+        return p == e ? UINT32_MAX : *p;
+    }
+    bool deadDrop(const Value *v) const
+    {
+        if (!haveUseInfo) return false;
+        const Value *cv = resolveAlias(v);
+        return nextUse(cv, curSeq) == UINT32_MAX &&
+               crossBlockUse.find(cv) == crossBlockUse.end();
     }
     bool cacheable(const Value *v) const
     {
@@ -1332,10 +1396,42 @@ class MiniCompiler
         }
         cache[i] = CacheEnt{};
     }
+    void releaseCacheSlot(int slot)
+    {
+        if (slot < 0) return;
+        if (deadDrop(cache[slot].v)) cache[slot] = CacheEnt{};
+        else evictCacheSlot(slot);
+    }
+    /* Evict the cache entry whose next use is farthest away; entries that are
+       dead and not needed across blocks are preferred (no spill at all). */
+    int chooseCacheVictim(int avoid1, int avoid2)
+    {
+        int best = -1;
+        uint32_t bestNext = 0;
+        bool bestDrop = false;
+        for (int i = 0; i < kCacheN; i++) {
+            if (cache[i].v == nullptr) continue;
+            const int r = cacheRegAt(i);
+            if (r == avoid1 || r == avoid2) continue;
+            const Value *cv = resolveAlias(cache[i].v);
+            const uint32_t nx = haveUseInfo ? nextUse(cv, curSeq) : curSeq + 1;
+            const bool drop = haveUseInfo && nx == UINT32_MAX &&
+                              crossBlockUse.find(cv) == crossBlockUse.end();
+            bool better = false;
+            if (best < 0) better = true;
+            else if (drop != bestDrop) better = drop;
+            else if (nx != bestNext) better = nx > bestNext;
+            else better = cache[i].lastUsed < cache[best].lastUsed;
+            if (better) { best = i; bestNext = nx; bestDrop = drop; }
+        }
+        return best;
+    }
     void flushCache()
     {
-        for (int i = 0; i < kCacheN; i++)
-            evictCacheSlot(i);
+        for (int i = 0; i < kCacheN; i++) {
+            if (cache[i].v != nullptr && cache[i].dirty) releaseCacheSlot(i);
+            else cache[i] = CacheEnt{};
+        }
         cacheNext = 0;
     }
     void flushCacheBlockEnd()
@@ -1361,10 +1457,9 @@ class MiniCompiler
         for (int i = 0; i < kCacheN; i++)
             if (cache[i].v == nullptr) { slot = i; break; }
         if (slot < 0) {
-            slot = 0;
-            for (int i = 1; i < kCacheN; i++)
-                if (cache[i].lastUsed < cache[slot].lastUsed) slot = i;
-            evictCacheSlot(slot);
+            slot = chooseCacheVictim(-1, -1);
+            if (slot < 0) slot = 0;
+            releaseCacheSlot(slot);
         }
         return slot;
     }
@@ -1383,6 +1478,7 @@ class MiniCompiler
     void defineCached(const Value *v)
     {
         if (!cacheable(v)) { store_slot_reg(slotDisp(v), RAX); return; }
+        if (deadDrop(v)) return;
         const int cr = cachedReg(v);
         if (cr >= 0) {
             if (cr != RAX) mov_rr64(cr, RAX);
@@ -1402,14 +1498,9 @@ class MiniCompiler
         for (int i = 0; i < kCacheN; i++)
             if (cache[i].v == nullptr) { slot = i; break; }
         if (slot < 0) {
-            slot = -1;
-            for (int i = 0; i < kCacheN; i++) {
-                const int r = cacheRegAt(i);
-                if (r == avoid1 || r == avoid2) continue;
-                if (slot < 0 || cache[i].lastUsed < cache[slot].lastUsed) slot = i;
-            }
+            slot = chooseCacheVictim(avoid1, avoid2);
             if (slot < 0) return -1;
-            evictCacheSlot(slot);
+            releaseCacheSlot(slot);
         }
         CacheEnt &e = cache[slot];
         e.v = v;
@@ -2805,6 +2896,7 @@ class MiniCompiler
         for (size_t bi = 0; bi < blocks.size(); bi++) {
             bbStart[bi] = code.size();
             for (Instruction &I : *blocks[bi]) {
+                ++curSeq;
                 emitInst(I);
                 if (failed) return false;
             }

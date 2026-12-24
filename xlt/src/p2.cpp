@@ -320,7 +320,7 @@ uint64_t next_tlb_epoch()
  * invalidate blocks that any other CPU may execute.  Use separate 262,144-bit (32 KiB)
  * 2-hash VA/PA bloom filters so tens of thousands of 16 KiB shared-cache code pages never
  * saturate the filter and cause false-positive chain flushes on data-page TLBIs. */
-static constexpr size_t kCompiledBloomWords = 4096u;
+static constexpr size_t kCompiledBloomWords = 65536u;
 static constexpr uint64_t kCompiledBloomMask = (kCompiledBloomWords * 64ULL) - 1ULL;
 
 struct P2IcState {
@@ -401,18 +401,22 @@ void JitDirectEdgeRegistry::add(JitDirectEdge *edge)
 {
     if (edge == nullptr)
         return;
-    std::lock_guard<std::mutex> lock(mu);
-    if (!seen.insert(edge).second)
-        return;
     const uint64_t va = __atomic_load_n(&edge->expected_va, __ATOMIC_ACQUIRE);
-    by_page[va >> 12].push_back(edge);
+    const uint64_t page = va >> 12;
+    Shard &sh = shards[page & (kShards - 1)];
+    std::lock_guard<std::mutex> lock(sh.mu);
+    std::vector<JitDirectEdge *> &vec = sh.by_page[page];
+    for (JitDirectEdge *e : vec) {
+        if (e == edge)
+            return;
+    }
+    vec.push_back(edge);
 }
 
 void JitDirectEdgeRegistry::invalidate_range(uint64_t base, uint64_t end)
 {
     if (end <= base)
         return;
-    std::lock_guard<std::mutex> lock(mu);
     const uint64_t first_page = base >> 12;
     const uint64_t last_page = (end - 1) >> 12;
     /* Retire matching edges from the registry: they are re-added by the next patch,
@@ -426,7 +430,6 @@ void JitDirectEdgeRegistry::invalidate_range(uint64_t base, uint64_t end)
             if (va != kChainInvalidVa && va >= base && va < end) {
                 __atomic_store_n(&e->key_epoch, 0ULL, __ATOMIC_RELEASE);
                 P2DBG(chain_va_edges);
-                seen.erase(e);
             } else {
                 vec[w++] = e;
             }
@@ -434,33 +437,42 @@ void JitDirectEdgeRegistry::invalidate_range(uint64_t base, uint64_t end)
         vec.resize(w);
         return vec.empty();
     };
-    if (last_page - first_page <= 4096) {
-        for (uint64_t p = first_page; p <= last_page; ++p) {
-            auto it = by_page.find(p);
-            if (it == by_page.end())
-                continue;
-            if (scrub(it->second))
-                by_page.erase(it);
-        }
-    } else {
-        for (auto it = by_page.begin(); it != by_page.end();) {
-            if (it->first < first_page || it->first > last_page) {
-                ++it;
-                continue;
+    for (size_t s = 0; s < kShards; ++s) {
+        Shard &sh = shards[s];
+        std::lock_guard<std::mutex> lock(sh.mu);
+        if (sh.by_page.empty())
+            continue;
+        if (last_page - first_page <= 4096) {
+            const uint64_t first = first_page + ((s - first_page) & (kShards - 1));
+            for (uint64_t p = first; p <= last_page; p += kShards) {
+                auto it = sh.by_page.find(p);
+                if (it == sh.by_page.end())
+                    continue;
+                if (scrub(it->second))
+                    sh.by_page.erase(it);
             }
-            if (scrub(it->second))
-                it = by_page.erase(it);
-            else
-                ++it;
+        } else {
+            for (auto it = sh.by_page.begin(); it != sh.by_page.end();) {
+                if (it->first < first_page || it->first > last_page) {
+                    ++it;
+                    continue;
+                }
+                if (scrub(it->second))
+                    it = sh.by_page.erase(it);
+                else
+                    ++it;
+            }
         }
     }
 }
 
 void JitDirectEdgeRegistry::clear()
 {
-    std::lock_guard<std::mutex> lock(mu);
-    by_page.clear();
-    seen.clear();
+    for (size_t s = 0; s < kShards; ++s) {
+        Shard &sh = shards[s];
+        std::lock_guard<std::mutex> lock(sh.mu);
+        sh.by_page.clear();
+    }
 }
 
 
@@ -8799,6 +8811,7 @@ void P2Engine::broadcast_event()
 void P2Engine::set_cpu(unsigned index, unsigned count)
 {
     impl_->cpu_index = index;
+    impl_->excl.set_watch_hint(static_cast<int8_t>(index & 7u));
     impl_->cpu_index_atomic.store(index, std::memory_order_release);
     impl_->cpu_count = count == 0 ? 1 : count;
     impl_->publish_tlb_epoch();
