@@ -12,7 +12,7 @@ new file mode 100644
 index 0000000..c5e6df7
 --- /dev/null
 +++ b/accel/xlt/xlt-accel-ops.c
-@@ -0,0 +1,2726 @@
+@@ -0,0 +1,2751 @@
 +/*
 + * xlt accelerator for QEMU (vphone / vresearch101 bring-up)
 + *
@@ -206,6 +206,14 @@ index 0000000..c5e6df7
 +    } dbg_ring[24];
 +    unsigned dbg_ring_head;
 +    uint64_t dbg_reads, dbg_writes;
++    /* Cached sysreg trap decisions: cp_access_ok() only depends on static cpreg access
++     * bits and (reg, is_write, el), yet the check used to take the BQL on every MRS/MSR.
++     * MRS/MSR in userland (TPIDR, counter, flags) are frequent and contended on the BQL. */
++    struct {
++        uint32_t key;
++        uint8_t trap;
++        uint8_t valid;
++    } sysreg_trap_cache[256];
 +} XltVcpuState;
 +
 +struct XltAccelState {
@@ -669,6 +677,14 @@ index 0000000..c5e6df7
 +    if (cs == NULL) {
 +        return 1;
 +    }
++    {
++        const uint32_t cache_key = (uint32_t)reg | ((uint32_t)(is_write ? 1 : 0) << 16) |
++                                   ((uint32_t)(el & 3) << 17);
++        const unsigned ci = (cache_key * 2654435761u) >> 24;
++        if (vc->sysreg_trap_cache[ci].valid && vc->sysreg_trap_cache[ci].key == cache_key) {
++            return vc->sysreg_trap_cache[ci].trap;
++        }
++    }
 +    env = cpu_env(cs);
 +    ri = ARMCPRegTable_cget(ARM_CPU(cs)->cp_regs, xlt_sysreg_key(reg));
 +
@@ -701,6 +717,15 @@ index 0000000..c5e6df7
 +    }
 +    env->pstate = saved_pstate;
 +    xlt_bql_unlock_if_needed(took);
++
++    {
++        const uint32_t cache_key = (uint32_t)reg | ((uint32_t)(is_write ? 1 : 0) << 16) |
++                                   ((uint32_t)(el & 3) << 17);
++        const unsigned ci = (cache_key * 2654435761u) >> 24;
++        vc->sysreg_trap_cache[ci].key = cache_key;
++        vc->sysreg_trap_cache[ci].trap = trap ? 1 : 0;
++        vc->sysreg_trap_cache[ci].valid = 1;
++    }
 +
 +    if (trap) {
 +        static unsigned long long traps;
