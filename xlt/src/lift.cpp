@@ -5039,6 +5039,13 @@ void finalizeRegion(Region &r)
         Align(8));
     Value *fn_ptr =
         r.B.CreateAlignedLoad(ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, fn_off)), Align(8));
+    if (r.sp_written && r.a_sp != nullptr) {
+        /* A block that wrote SP must publish it to the active P2 SP bank even when
+         * chaining straight into the next region; otherwise a later ERET (which does
+         * not save the active SP) leaves the bank stale for the next exception. */
+        Function *sf = declFn(r, "xlt_sp_write", r.B.getVoidTy(), {i64T(r)});
+        r.B.CreateCall(sf, {cur_sp});
+    }
     FunctionType *block_ft = FunctionType::get(
         i64T(r), {ptrT(r), i64T(r), i64T(r), i64T(r), i64T(r), i64T(r)}, false);
     CallInst *tc = r.B.CreateCall(

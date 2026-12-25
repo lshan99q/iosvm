@@ -895,7 +895,7 @@ static RunEnvSnapshot parse_run_env()
     e.hot_threshold = v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 256u;
     v = std::getenv("XLT_JIT_THRESHOLD");
     e.jit_threshold =
-        v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 16u;
+        v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 4u;
     if (e.jit_threshold == 0)
         e.jit_threshold = 1u;
     v = std::getenv("XLT_CHAIN_BUDGET");

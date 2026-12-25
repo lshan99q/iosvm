@@ -277,6 +277,40 @@ uint32_t g_dp1(GenCtx &c)
     uint32_t base = (sf ? 0xdac00000u : 0x5ac00000u) | (op << 10);
     return base | (rn << 5) | rd;
 }
+uint32_t g_rbit(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t sf = static_cast<uint32_t>(r.next() & 1);
+    uint32_t rd = reg(r), rn = reg(r);
+    return (sf ? 0xdac00000u : 0x5ac00000u) | (rn << 5) | rd;
+}
+uint32_t g_movi(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t rd = reg(r);
+    uint32_t imm8 = static_cast<uint32_t>(r.next() & 0xffu);
+    uint32_t kind = static_cast<uint32_t>(r.range(10));
+    uint32_t q = static_cast<uint32_t>(r.next() & 1), op = 0, cmode = 0, o2 = 0;
+    if (kind < 5) {
+        static const uint32_t cm[8] = {0, 2, 4, 6, 8, 10, 12, 13};
+        cmode = cm[r.range(7)];
+        op = static_cast<uint32_t>(r.next() & 1);
+    } else if (kind < 7) {
+        cmode = 15; op = 0; /* FMOV 32-bit */
+    } else if (kind < 9) {
+        cmode = 15; op = 1; q = 1; /* FMOV 64-bit */
+    } else {
+        cmode = 15; op = 0; o2 = 1; /* FMOV half */
+    }
+    return (q << 30) | (op << 29) | 0x0f000400u | (((imm8 >> 5) & 7u) << 16) |
+           (cmode << 12) | (o2 << 11) | ((imm8 & 31u) << 5) | rd;
+}
+uint32_t g_pacga(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t rd = reg(r), rn = reg(r), rm = reg(r);
+    return 0x9ac03000u | (rm << 16) | (rn << 5) | rd;
+}
 uint32_t g_shift_reg(GenCtx &c)
 {
     Rng &r = c.r;
@@ -665,7 +699,8 @@ const Tmpl kTemplates[] = {
     {"add_ext", g_add_ext},    {"add_shift", g_add_shift}, {"adc", g_adc},
     {"condsel", g_condsel},    {"ccmp_reg", g_ccmp_reg},  {"ccmp_imm", g_ccmp_imm},
     {"madd", g_madd},          {"mulh", g_mulh},          {"div", g_div},
-    {"dp1", g_dp1},            {"shift_reg", g_shift_reg}, {"shift_imm", g_shift_imm},
+    {"dp1", g_dp1},            {"rbit", g_rbit},          {"shift_reg", g_shift_reg}, {"shift_imm", g_shift_imm},
+    {"movi", g_movi},          {"pacga", g_pacga},
     {"vlogic", g_vlogic},      {"addp", g_addp},          {"zipuzptrn", g_zipuzptrn},
     {"ushl", g_ushl},          {"ext", g_ext},            {"dup_elem", g_dup_elem},
     {"dup_gen", g_dup_gen},    {"tbl", g_tbl},            {"aes", g_aes},
