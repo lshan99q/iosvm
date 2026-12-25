@@ -3956,12 +3956,15 @@ bool Builder::compile()
     }
     entry_page = P.entry_pc & ~0xfffULL;
     has_chain = P.chain_state != nullptr;
-    const char *rc = getenv("XLT_RUN_CAP");
-    uint64_t cap_insns = (P.mmu_on ? 96ull : 256ull);
-    if (rc != nullptr && *rc) {
-        const unsigned long long v = strtoull(rc, nullptr, 10);
-        if (v != 0) cap_insns = v;
-    }
+    static const uint64_t env_cap_insns = []() -> uint64_t {
+        const char *rc = getenv("XLT_RUN_CAP");
+        if (rc != nullptr && *rc) {
+            const unsigned long long v = strtoull(rc, nullptr, 10);
+            if (v != 0) return static_cast<uint64_t>(v);
+        }
+        return 0;
+    }();
+    const uint64_t cap_insns = env_cap_insns != 0 ? env_cap_insns : (P.mmu_on ? 96ull : 256ull);
     run_cap_bytes = cap_insns * 4;
     lab_chain = E.label();
     lab_ret = E.label();

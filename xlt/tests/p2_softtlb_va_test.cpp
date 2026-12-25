@@ -412,11 +412,12 @@ static void test_region_table_kernel_va()
     CHECK(got == value);
     CHECK(st.tlb_fills == 1);
     const JitTlbEntry first = st.tables[0][(kKernelVa >> 12) & kSoftTlbMask];
-    /* The interpreter's data path warms the SoftTLB after every translation (idempotent), so a
-     * second access to the same page re-fills the same entry instead of counting as a miss. */
+    /* A second access to the same page hits the already-published SoftTLB slot, so
+     * soft_tlb_fill() skips the redundant invalidate/write/seq_cst fence and does not
+     * count a second fill. */
     CHECK(engine.mmu_read(kKernelVa + 8, 8, kKernelVa + 8, &got));
     CHECK(got == tail);
-    CHECK(st.tlb_fills == 2);
+    CHECK(st.tlb_fills == 1);
     const JitTlbEntry again = st.tables[0][(kKernelVa >> 12) & kSoftTlbMask];
     CHECK(again.tag_r == first.tag_r);
     CHECK(again.gen == first.gen);

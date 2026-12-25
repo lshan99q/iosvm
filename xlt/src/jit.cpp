@@ -1061,16 +1061,18 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         return sym->toPtr<BlockFn>();
     };
 
+    static const bool env_dump_ir = std::getenv("XLT_DUMP_IR") != nullptr;
+    static const bool env_verify_ir = std::getenv("XLT_VERIFY_IR") != nullptr;
+    static const bool env_call_trace = std::getenv("XLT_CALL_TRACE") != nullptr;
+    static const bool env_store_trace = std::getenv("XLT_STORE_TRACE") != nullptr;
     const bool cache_active =
         impl_->disk_cache != nullptr && impl_->disk_cache->is_open() &&
-        std::getenv("XLT_DUMP_IR") == nullptr &&
-        std::getenv("XLT_VERIFY_IR") == nullptr &&
+        !env_dump_ir && !env_verify_ir &&
         opts.stop_split_pc == ~static_cast<uint64_t>(0) &&
         opts.regs_split_lo == ~static_cast<uint64_t>(0) &&
         opts.regs_split_hi == ~static_cast<uint64_t>(0) &&
         opts.dump_split_pc == ~static_cast<uint64_t>(0) &&
-        std::getenv("XLT_CALL_TRACE") == nullptr &&
-        std::getenv("XLT_STORE_TRACE") == nullptr;
+        !env_call_trace && !env_store_trace;
     Sha256Digest page_digest{};
     Sha256Digest req_key{};
     bool can_cache = false;
@@ -1199,10 +1201,11 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                                  (!mmu_on && ram != nullptr && ram_region_index < 0);
         const bool debug_split = opts.stop_split_pc != ~0ULL || opts.dump_split_pc != ~0ULL ||
                                  opts.regs_split_lo != ~0ULL || opts.regs_split_hi != ~0ULL;
-        const bool trace_env = std::getenv("XLT_BLOCK_TRACE") != nullptr ||
-                                std::getenv("XLT_CALL_TRACE") != nullptr ||
-                                std::getenv("XLT_STORE_TRACE") != nullptr ||
-                                std::getenv("XLT_LAST_PCS") != nullptr;
+        static const bool trace_env = std::getenv("XLT_BLOCK_TRACE") != nullptr ||
+                                      std::getenv("XLT_CALL_TRACE") != nullptr ||
+                                      std::getenv("XLT_STORE_TRACE") != nullptr ||
+                                      std::getenv("XLT_LAST_PCS") != nullptr;
+        static const bool direct_log = std::getenv("XLT_DIRECT_JIT_LOG") != nullptr;
         if (direct_enabled && !(opts.opt_tier == 2u && opts.out_tier == nullptr) && direct_mode &&
             !debug_split && !trace_env) {
             DirectJitParams dp;
@@ -1266,13 +1269,13 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 p2_register_compiled_page(pc & ~0xfffULL,
                                           mmu_on ? (opts.pa_page & ~0xfffULL) : (pc & ~0xfffULL));
                 jmap_record_direct(pc, dres.code, dres.size);
-                if (std::getenv("XLT_DIRECT_JIT_LOG") != nullptr)
+                if (direct_log)
                     std::fprintf(stderr, "xlt: direct_jit ok pc=%llx size=%zu insns=%llu\n",
                                  (unsigned long long)pc, dres.size,
                                  (unsigned long long)dres.instruction_count);
                 return reinterpret_cast<BlockFn>(dres.code);
             }
-            if (std::getenv("XLT_DIRECT_JIT_LOG") != nullptr)
+            if (direct_log)
                 std::fprintf(stderr, "xlt: direct_jit fallback pc=%llx err=%s\n",
                              (unsigned long long)pc, derr.c_str());
         }

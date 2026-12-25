@@ -4026,12 +4026,16 @@ struct P2Engine::Impl {
         }
         const uint64_t ep = __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
         const bool writable = can_w && !ram_readonly(pa_page, static_cast<unsigned>(kPageSize));
+        const uint64_t tr = can_r ? va_tag : kSoftTlbInvalid;
+        const uint64_t tw = writable ? va_tag : kSoftTlbInvalid;
+        const uint64_t new_gen = ep | asid_bits;
+        if (e.tag_r == tr && e.tag_w == tw &&
+            e.addend == static_cast<int64_t>(addend) && e.gen == new_gen)
+            return;
         __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
         __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
         e.addend = static_cast<int64_t>(addend);
-        e.gen = ep | asid_bits;
-        const uint64_t tr = can_r ? va_tag : kSoftTlbInvalid;
-        const uint64_t tw = writable ? va_tag : kSoftTlbInvalid;
+        e.gen = new_gen;
         __atomic_store_n(&e.tag_r, tr, __ATOMIC_RELEASE);
         __atomic_store_n(&e.tag_w, tw, __ATOMIC_RELEASE);
         /* Dekker pair with request_remote_tlbi_*: if a peer broadcast arrived after
