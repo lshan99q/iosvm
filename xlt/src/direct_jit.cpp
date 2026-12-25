@@ -513,6 +513,7 @@ private:
     bool has_backedge = false;
     bool sp_written = false;
     bool fp_used = false;
+    bool suppress_flags = false;
     int cur_bb = -1;
     uint64_t first_fp_pc = 0;
     bool failed = false;
@@ -1426,6 +1427,7 @@ private:
     /* ---- NZCV materialisation ---- */
     void saveFlags(bool invertCarry)
     {
+        if (suppress_flags) return;
         if (invertCarry) E.cmc();
         E.setcc(0, RAX);  // OF
         E.setcc(2, RCX);  // CF
@@ -3668,9 +3670,27 @@ void Builder::emitCondBranch(const Insn &in, const BB &bb)
     }
     const int lFalse = E.label();
     if (in.opcode == Opcode::kBCond) {
-        evalCondTo(cc, R9);
-        E.test_rr(false, R9, R9);
-        E.jcc(4, lFalse);
+        int bit = -1;
+        bool jnc_false = true;
+        switch (cc) {
+        case Cond::kEq: bit = 30; jnc_false = true;  break;
+        case Cond::kNe: bit = 30; jnc_false = false; break;
+        case Cond::kHs: bit = 29; jnc_false = true;  break;
+        case Cond::kLo: bit = 29; jnc_false = false; break;
+        case Cond::kMi: bit = 31; jnc_false = true;  break;
+        case Cond::kPl: bit = 31; jnc_false = false; break;
+        case Cond::kVs: bit = 28; jnc_false = true;  break;
+        case Cond::kVc: bit = 28; jnc_false = false; break;
+        default: break;
+        }
+        if (bit >= 0) {
+            E.bt_ri(false, R14, static_cast<uint8_t>(bit));
+            E.jcc(jnc_false ? 3 /* jnc */ : 2 /* jc */, lFalse);
+        } else {
+            evalCondTo(cc, R9);
+            E.test_rr(false, R9, R9);
+            E.jcc(4, lFalse);
+        }
     } else if (in.opcode == Opcode::kCbz || in.opcode == Opcode::kCbnz) {
         const bool w = in.operands[0].reg.width == 32;
         readRegRef(in.operands[0].reg, R9);
@@ -3746,7 +3766,73 @@ void Builder::emitBB(int idx)
     const bool has_term = (bb.term != TermKind::kExit);
     const size_t n = bb.insns.size();
     const size_t limit = (has_term && n > 0) ? (n - 1) : n;
-    for (size_t i = 0; i < limit && !failed; ++i) emitInst(bb.insns[i]);
+    /* Conservative intra-BB dead-flag elimination: skip 16-insn saveFlags() when a pure
+     * flag-setting ALU op is strictly overwritten before any flag reader, faulting op,
+     * or BB exit. */
+    std::vector<uint8_t> skip_flags(limit, 0);
+    auto writesAllFlags = [](const Insn &x) {
+        if (x.opcode == Opcode::kCmp || x.opcode == Opcode::kCmn || x.opcode == Opcode::kTst)
+            return true;
+        return x.sets_flags && (x.opcode == Opcode::kAdd || x.opcode == Opcode::kSub ||
+                                x.opcode == Opcode::kNeg || x.opcode == Opcode::kAnd ||
+                                x.opcode == Opcode::kBic);
+    };
+    auto mayReadOrFaultFlags = [](const Insn &x) {
+        switch (x.opcode) {
+        case Opcode::kMov:
+        case Opcode::kMovz:
+        case Opcode::kMovn:
+        case Opcode::kMovk:
+        case Opcode::kAdd:
+        case Opcode::kSub:
+        case Opcode::kNeg:
+        case Opcode::kAnd:
+        case Opcode::kOrr:
+        case Opcode::kEor:
+        case Opcode::kBic:
+        case Opcode::kOrn:
+        case Opcode::kEon:
+        case Opcode::kCmp:
+        case Opcode::kCmn:
+        case Opcode::kTst:
+        case Opcode::kLsl:
+        case Opcode::kLsr:
+        case Opcode::kAsr:
+        case Opcode::kRor:
+        case Opcode::kAdr:
+        case Opcode::kAdrp:
+        case Opcode::kNop:
+            return false;
+        default:
+            return true;
+        }
+    };
+    bool live_flags = true;
+    if (has_term && n > 0) {
+        const Insn &t = bb.insns.back();
+        if (t.opcode == Opcode::kCbz || t.opcode == Opcode::kCbnz ||
+            t.opcode == Opcode::kTbz || t.opcode == Opcode::kTbnz ||
+            t.opcode == Opcode::kB || t.opcode == Opcode::kBl ||
+            t.opcode == Opcode::kRet || t.opcode == Opcode::kBr ||
+            t.opcode == Opcode::kBlr) {
+            live_flags = true;
+        }
+    }
+    for (size_t i = limit; i-- > 0;) {
+        const Insn &in = bb.insns[i];
+        const bool wr = writesAllFlags(in);
+        if (wr && !live_flags)
+            skip_flags[i] = 1;
+        if (mayReadOrFaultFlags(in))
+            live_flags = true;
+        else if (wr)
+            live_flags = false;
+    }
+    for (size_t i = 0; i < limit && !failed; ++i) {
+        suppress_flags = (skip_flags[i] != 0);
+        emitInst(bb.insns[i]);
+    }
+    suppress_flags = false;
     if (failed) return;
     if (has_term && n > 0) emitTerm(bb.insns.back(), bb);
     else emitExitTo(bb.exit_pc, bb.exit_chainable);
