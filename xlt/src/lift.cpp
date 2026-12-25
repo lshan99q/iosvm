@@ -5109,12 +5109,15 @@ void buildEntry(Region &r, uint64_t entry_pc)
         auto *ep_ld = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
         ep_ld->setOrdering(AtomicOrdering::Acquire);
         r.tlb_epoch = ep_ld;
+        Value *ephi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_epoch_hi)));
+        auto *ephi_ld = r.B.CreateAlignedLoad(i64T(r), ephi_ptr, Align(8));
+        ephi_ld->setOrdering(AtomicOrdering::Acquire);
         Value *ap_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift)));
         Value *aphi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift_hi)));
         r.asid_lo = r.B.CreateAlignedLoad(i64T(r), ap_ptr, Align(8));
         r.asid_hi = r.B.CreateAlignedLoad(i64T(r), aphi_ptr, Align(8));
         r.tlb_gen_lo = r.B.CreateOr(r.tlb_epoch, r.asid_lo);
-        r.tlb_gen_hi = r.B.CreateOr(r.tlb_epoch, r.asid_hi);
+        r.tlb_gen_hi = r.B.CreateOr(ephi_ld, r.asid_hi);
         if (r.tlb_hits_addr != nullptr) {
             r.tlb_hits_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_hits)));
         }

@@ -57,6 +57,7 @@ constexpr uint64_t kCpuVecOff = 280;
 constexpr uint64_t kTlbEpochOff = 786432;
 constexpr uint64_t kTlbAsidLoOff = 786480;
 constexpr uint64_t kTlbAsidHiOff = 786488;
+constexpr uint64_t kTlbEpochHiOff = offsetof(JitTlbState, tlb_epoch_hi);
 constexpr uint64_t kTlbEntryAddendOff = 16;
 constexpr uint64_t kTlbEntryGenOff = 24;
 
@@ -3775,6 +3776,7 @@ void Builder::emitPrologue()
         E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
         E.mov_rr(true, R12, RAX);
         E.alu_rr(1, true, R12, RCX);
+        E.mov_rmem(true, RAX, R10, static_cast<int>(kTlbEpochHiOff));
         E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidHiOff));
         E.mov_rr(true, R13, RAX);
         E.alu_rr(1, true, R13, RCX);

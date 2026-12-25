@@ -73,6 +73,9 @@ struct JitTlbState {
      * be reached through the chain fast path.  (The block cache itself is keyed by the
      * dispatcher's code fingerprint, which detects the content change directly.) */
     uint64_t code_gen = 0;
+    /* Split epoch for TTBR1 (high-half kernel VA) so TTBR0 ASID base collisions and
+     * TLBI ASIDE1 on user ASIDs only retire TTBR0 entries while keeping kernel SoftTLB hot. */
+    uint64_t tlb_epoch_hi = 1;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 

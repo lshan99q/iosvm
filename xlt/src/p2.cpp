@@ -1727,6 +1727,7 @@ struct P2Engine::Impl {
     ExclusiveMonitor excl;
     bool event_flag = false;
     uint64_t tlb_epoch_local = 0;
+    uint64_t tlb_epoch_hi_local = 0;
     bool wfi_stalled = false;
     bool wfe_stalled = false;
     /* Consecutive WFE yields across slices (M1.22 follow-up): the accel re-submits the SEP
@@ -3157,14 +3158,19 @@ struct P2Engine::Impl {
     {
         const uint64_t prefix = static_cast<uint64_t>(cpu_idx & 0xffu) << 40;
         const uint64_t fresh = prefix | (next_tlb_epoch() & 0xffffffffffULL);
-        uint64_t cur = __atomic_load_n(&stlb->tlb_epoch, __ATOMIC_ACQUIRE);
-        for (;;) {
-            if ((cur & (0xffULL << 40)) == prefix && cur >= fresh)
-                return cur;
-            if (__atomic_compare_exchange_n(&stlb->tlb_epoch, &cur, fresh, false,
-                                            __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
-                return fresh;
-        }
+        auto bump_one = [&](uint64_t &field) -> uint64_t {
+            uint64_t cur = __atomic_load_n(&field, __ATOMIC_ACQUIRE);
+            for (;;) {
+                if ((cur & (0xffULL << 40)) == prefix && cur >= fresh)
+                    return cur;
+                if (__atomic_compare_exchange_n(&field, &cur, fresh, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+                    return fresh;
+            }
+        };
+        const uint64_t lo = bump_one(stlb->tlb_epoch);
+        (void)bump_one(stlb->tlb_epoch_hi);
+        return lo;
     }
 
     void publish_tlb_epoch()
@@ -3174,30 +3180,54 @@ struct P2Engine::Impl {
         const uint64_t prefix = static_cast<uint64_t>(cpu_index & 0xffu) << 40;
         if (tlb_epoch_local == 0)
             tlb_epoch_local = next_tlb_epoch();
-        const uint64_t desired = prefix | (tlb_epoch_local & 0xffffffffffULL);
-        if (g_isolated_engines) {
-            uint64_t cur = __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
-            for (;;) {
-                if ((cur & (0xffULL << 40)) == prefix && cur >= desired) {
-                    tlb_epoch_local = cur & 0xffffffffffULL;
-                    break;
+        if (tlb_epoch_hi_local == 0)
+            tlb_epoch_hi_local = tlb_epoch_local;
+        auto pub_one = [&](uint64_t &field, uint64_t &local) {
+            const uint64_t desired = prefix | (local & 0xffffffffffULL);
+            if (g_isolated_engines) {
+                uint64_t cur = __atomic_load_n(&field, __ATOMIC_ACQUIRE);
+                for (;;) {
+                    if ((cur & (0xffULL << 40)) == prefix && cur >= desired) {
+                        local = cur & 0xffffffffffULL;
+                        break;
+                    }
+                    if (__atomic_compare_exchange_n(&field, &cur, desired, false,
+                                                    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+                        break;
                 }
-                if (__atomic_compare_exchange_n(&soft_tlb->tlb_epoch, &cur, desired, false,
-                                                __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
-                    break;
+            } else {
+                __atomic_store_n(&field, desired, __ATOMIC_RELEASE);
             }
-        } else {
-            __atomic_store_n(&soft_tlb->tlb_epoch, desired, __ATOMIC_RELEASE);
-        }
+        };
+        pub_one(soft_tlb->tlb_epoch, tlb_epoch_local);
+        pub_one(soft_tlb->tlb_epoch_hi, tlb_epoch_hi_local);
         /* Entries are tagged with their ASID so an address-space switch only has to
          * change this word instead of flushing the whole table. */
         soft_tlb->asid_shift = ((asid_for_va(0) & 0xffffULL) << kSoftTlbAsidShift);
         soft_tlb->asid_shift_hi = ((asid_for_va(~0ULL) & 0xffffULL) << kSoftTlbAsidShift);
     }
 
-    void bump_tlb_epoch()
+    void bump_tlb_epoch_lo()
     {
         tlb_epoch_local = next_tlb_epoch();
+        publish_tlb_epoch();
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_flushes++;
+    }
+
+    void bump_tlb_epoch_hi()
+    {
+        tlb_epoch_hi_local = next_tlb_epoch();
+        publish_tlb_epoch();
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_flushes++;
+    }
+
+    void bump_tlb_epoch()
+    {
+        const uint64_t ep = next_tlb_epoch();
+        tlb_epoch_local = ep;
+        tlb_epoch_hi_local = ep;
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
@@ -3614,10 +3644,14 @@ struct P2Engine::Impl {
             if (all_asids || entry.asid == static_cast<uint16_t>(asid))
                 entry.valid = false;
         }
-        /* O(1) invalidation: the soft TLB epoch advance retires every entry; the address
-         * space token bump above keeps chain tags of untouched spaces valid. */
-        if (soft_tlb != nullptr)
-            bump_tlb_epoch();
+        /* O(1) invalidation: only bump the affected half's epoch so TTBR0 churn keeps
+         * TTBR1 kernel SoftTLB entries hot. */
+        if (soft_tlb != nullptr) {
+            if (high_half)
+                bump_tlb_epoch_hi();
+            else
+                bump_tlb_epoch_lo();
+        }
     }
 
     /* Decode a TLBI VA operand per Arm ARM / QEMU tlb-insns.c:
@@ -3693,12 +3727,19 @@ struct P2Engine::Impl {
         P2DBG(drop_asid);
         bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
+        bool hit_hi = false;
         for (auto &entry : tlb) {
-            if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
+            if (entry.valid && entry.asid == static_cast<uint16_t>(asid)) {
+                if ((entry.va_page >> 63) != 0)
+                    hit_hi = true;
                 entry.valid = false;
+            }
         }
-        if (soft_tlb != nullptr)
-            bump_tlb_epoch();
+        if (soft_tlb != nullptr) {
+            bump_tlb_epoch_lo();
+            if (hit_hi || (asid_for_va(~0ULL) & 0xffffULL) == (asid & 0xffffULL))
+                bump_tlb_epoch_hi();
+        }
     }
 
     /* FEAT_TLBIRANGE: invalidate the window carried by a TLBI range descriptor.
@@ -4024,7 +4065,9 @@ struct P2Engine::Impl {
             drain_remote_tlbi();
             return;
         }
-        const uint64_t ep = __atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+        const bool use_ttbr1 = ((canon_va >> 55) & 1u) != 0;
+        const uint64_t ep = __atomic_load_n(
+            use_ttbr1 ? &soft_tlb->tlb_epoch_hi : &soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
         const bool writable = can_w && !ram_readonly(pa_page, static_cast<unsigned>(kPageSize));
         const uint64_t tr = can_r ? va_tag : kSoftTlbInvalid;
         const uint64_t tw = writable ? va_tag : kSoftTlbInvalid;
@@ -6886,7 +6929,8 @@ struct P2Engine::Impl {
                                          vreg == kVregSprrConfigEl1)) {
                         P2DBG(inv_sprr);
                         invalidate_tlb_perms();
-                        if (std::getenv("XLT_GXF_FAULT") != nullptr)
+                        static const bool gxf_fault_log = std::getenv("XLT_GXF_FAULT") != nullptr;
+                        if (gxf_fault_log)
                             std::fprintf(stderr, "xlt: SPRR vreg=%d val=%016llx c1_5=%016llx "
                                                  "c1_6=%016llx c1_0=%016llx\n",
                                          vreg, (unsigned long long)value,
@@ -7820,7 +7864,10 @@ struct P2Engine::Impl {
                     const JitTlbEntry &e = soft_tlb->tables[m - 1][(vp >> 12) & kSoftTlbMask];
                     stlb_valid =
                         __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == vp &&
-                        e.gen == (__atomic_load_n(&soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE) |
+                        e.gen == (__atomic_load_n(
+                                      ((vp >> 55) & 1u) != 0 ? &soft_tlb->tlb_epoch_hi
+                                                             : &soft_tlb->tlb_epoch,
+                                      __ATOMIC_ACQUIRE) |
                                   asid_bits);
                 }
             }
