@@ -1540,9 +1540,8 @@ private:
         E.mov_rmem(true, RCX, RAX, isWrite ? 8 : 0);
         E.mov_rmem(true, RDX, RAX, static_cast<int64_t>(kTlbEntryGenOff));
         E.mov_rr(true, RSI, R12);
-        E.mov_rr(true, R9, R13);
         E.bt_ri(true, RDI, 55);
-        E.cmovcc(true, 2, RSI, R9);
+        E.cmovcc(true, 2, RSI, R13);
         E.alu_rr(6, true, RDX, RSI);
         if (span <= 1) {
             E.mov_rr(true, RSI, RDI);
@@ -1555,7 +1554,6 @@ private:
         }
         E.alu_rr(6, true, RCX, RSI);
         E.alu_rr(1, true, RDX, RCX);
-        E.test_rr(true, RDX, RDX);
         E.jcc(5, slowLbl);
         if (isWrite && notifyExcl) {
             uint64_t mask_addr = 0;
@@ -1680,11 +1678,9 @@ void Builder::emitMemLoad(uint64_t pc, unsigned size, bool sext, unsigned span)
         E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
         E.alu_rr(0, true, RDI, R10);
         emitFastLoad(RDI, 0, size, sext, R8);
-        E.jmp(done);
     } else {
         emitFlatProbe(false, false, size, slow);
         emitFastLoad(R10, 0, size, sext, R8);
-        E.jmp(done);
     }
     slow_ops.push_back(SlowOp{slow, done, pc, size, sext, false});
     E.bind(done);
@@ -1699,11 +1695,9 @@ void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notif
         E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
         E.alu_rr(0, true, RDI, R10);
         E.store_mreg(size, RDI, 0, R8);
-        E.jmp(done);
     } else {
         emitFlatProbe(true, notifyExcl, size, slow);
         E.store_mreg(size, R10, 0, R8);
-        E.jmp(done);
     }
     slow_ops.push_back(SlowOp{slow, done, pc, size, false, true});
     E.bind(done);
@@ -2694,7 +2688,6 @@ void Builder::emitVec(const Insn &in)
                 }
             }
         }
-        E.jmp(done);
         vec_slow_ops.push_back(VecSlowOp{slow, done, pc, width, pair, store,
                                          in.operands[0].vec,
                                          pair ? in.operands[1].vec : 0u});
