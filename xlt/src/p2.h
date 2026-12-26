@@ -81,6 +81,9 @@ struct JitTlbState {
      * carry the active per-EL SPRR permission slot (0..14; 15 reserved for remote bump). */
     uint64_t tlb_epoch_el0 = 1;
     uint64_t tlb_epoch_el0_hi = 1;
+    /* Pointer to the active banked SP mirror (sp_el0 / sp_el1 / gxf SP_GL11) in P2Engine::Impl
+     * so direct_jit can mirror SP writes inline in 4 instructions instead of calling p2_sp_write(). */
+    uint64_t *active_sp_slot = nullptr;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 
@@ -152,6 +155,11 @@ struct alignas(64) JitChainState {
     JitDirectEdgeRegistry *direct_edges = nullptr;
     uint64_t pad = 0;
     JitChainEntry slots[kChainEntries];
+    /* Parallel direct-to-direct fast chain entry pointers (non-null only for direct_jit
+     * MMU-on blocks; nullptr for LLVM/MiniJIT blocks).  Allows chained direct_jit blocks
+     * to jump directly into the target body without spilling/reloading frame, ABI regs,
+     * NZCV, or SoftTLB epochs. */
+    void *fast_slots[kChainEntries] = {};
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
 

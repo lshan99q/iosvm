@@ -484,6 +484,13 @@ struct VecSlowOp {
     unsigned v1 = 0;
 };
 
+struct ExclSlowOp {
+    int cold_lbl = 0;
+    int cont_lbl = 0;
+    int slow_lbl = 0;
+    unsigned span = 1;
+};
+
 class Builder {
 public:
     Builder(const DirectJitParams &p, DirectJitResult *out, std::string *err)
@@ -506,6 +513,8 @@ private:
     std::unordered_map<std::string, uint64_t> symcache;
     std::vector<SlowOp> slow_ops;
     std::vector<VecSlowOp> vec_slow_ops;
+    std::vector<ExclSlowOp> excl_slow_ops;
+    size_t fast_entry_off = 0;
 
     uint64_t total_decoded = 0;
     uint64_t page_splits = 0;
@@ -1050,6 +1059,7 @@ private:
         }
         const int ni = static_cast<int>(bbs.size());
         bbs.push_back(BB{});
+        bbs.back().insns.reserve(32);
         bbs.back().start = target;
         bb_label.push_back(E.label());
         bbmap[target] = ni;
@@ -1064,7 +1074,9 @@ private:
 
     bool discover()
     {
+        bbs.reserve(16);
         bbs.push_back(BB{});
+        bbs[0].insns.reserve(32);
         bbs[0].start = P.entry_pc;
         bb_label.push_back(E.label());
         bbmap[P.entry_pc] = 0;
@@ -1536,42 +1548,28 @@ private:
             E.mov_rr(true, RSI, RDI);
             E.alu_ri(4, true, RSI, -4096);
         } else {
-            E.mov_rr(true, RSI, RDI);
-            E.alu_ri(4, false, RSI, 0xfff);
-            E.alu_ri(0, true, RSI, static_cast<int32_t>(span - 1));
-            E.shift_ri(5, true, RSI, 12);
-            E.mov_rr(true, R9, RDI);
-            E.alu_ri(4, true, R9, -4096);
-            E.alu_rr(1, true, RSI, R9);
+            /* Page of last byte: if [RDI, RDI+span-1] crosses a 4 KiB page boundary,
+             * its page number differs from RDI's slot index and can never equal tag_r/tag_w. */
+            E.lea(RSI, RDI, static_cast<int64_t>(span - 1));
+            E.alu_ri(4, true, RSI, -4096);
         }
         E.alu_rr(6, true, RCX, RSI);
         E.alu_rr(1, true, RDX, RCX);
+        E.test_rr(true, RDX, RDX);
+        E.jcc(5, slowLbl);
         if (isWrite && notifyExcl) {
             uint64_t mask_addr = 0;
             if (helper("xlt_excl_line_mask", mask_addr)) {
+                const int coldLbl = E.label();
+                const int contLbl = E.label();
                 E.mov_ri(true, R11, mask_addr);
                 E.mov_rmem(true, R11, R11, 0);
-                E.mov_rr(true, R10, RDI);
-                E.shift_ri(5, true, R10, 7);
-                E.alu_ri(4, false, R10, 31);
-                E.bt_rr(true, R11, R10);
-                E.setcc(2, R10);
-                E.movzx8_r32(R10, R10);
-                E.alu_rr(1, true, RDX, R10);
-                if (span > 1) {
-                    E.mov_rr(true, R10, RDI);
-                    E.alu_ri(0, true, R10, static_cast<int32_t>(span - 1));
-                    E.shift_ri(5, true, R10, 7);
-                    E.alu_ri(4, false, R10, 31);
-                    E.bt_rr(true, R11, R10);
-                    E.setcc(2, R10);
-                    E.movzx8_r32(R10, R10);
-                    E.alu_rr(1, true, RDX, R10);
-                }
+                E.test_rr(true, R11, R11);
+                E.jcc(5, coldLbl);
+                E.bind(contLbl);
+                excl_slow_ops.push_back(ExclSlowOp{coldLbl, contLbl, slowLbl, span});
             }
         }
-        E.test_rr(true, RDX, RDX);
-        E.jcc(5, slowLbl);
     }
     void emitFlatProbe(bool isWrite, bool notifyExcl, unsigned size, int slowLbl)
     {
@@ -1608,6 +1606,7 @@ private:
 
     void emitMemLoad(uint64_t pc, unsigned size, bool sext, unsigned span);
     void emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl);
+    void emitReloadTlbEpochs();
     void emitSlowStubs();
     void emitVecSlowStubs();
     void emitExitStubs();
@@ -1710,12 +1709,45 @@ void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notif
     E.bind(done);
 }
 
+void Builder::emitReloadTlbEpochs()
+{
+    if (!P.mmu_on) return;
+    E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
+    const uint64_t ep_lo_off = (P.mmu_mode == 3) ? kTlbEpochEl0Off : kTlbEpochOff;
+    const uint64_t ep_hi_off = (P.mmu_mode == 3) ? kTlbEpochEl0HiOff : kTlbEpochHiOff;
+    E.mov_rmem(true, RAX, R10, static_cast<int>(ep_lo_off));
+    E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
+    E.mov_rr(true, R12, RAX);
+    E.alu_rr(1, true, R12, RCX);
+    E.mov_rmem(true, RAX, R10, static_cast<int>(ep_hi_off));
+    E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidHiOff));
+    E.mov_rr(true, R13, RAX);
+    E.alu_rr(1, true, R13, RCX);
+}
+
 void Builder::emitSlowStubs()
 {
+    for (const ExclSlowOp &eo : excl_slow_ops) {
+        E.bind(eo.cold_lbl);
+        E.mov_rr(true, R10, RDI);
+        E.shift_ri(5, true, R10, 7);
+        E.alu_ri(4, false, R10, 31);
+        E.bt_rr(true, R11, R10);
+        E.jcc(2, eo.slow_lbl);
+        if (eo.span > 1) {
+            E.lea(R10, RDI, static_cast<int64_t>(eo.span - 1));
+            E.shift_ri(5, true, R10, 7);
+            E.alu_ri(4, false, R10, 31);
+            E.bt_rr(true, R11, R10);
+            E.jcc(2, eo.slow_lbl);
+        }
+        E.jmp(eo.cont_lbl);
+    }
     for (const SlowOp &so : slow_ops) {
         E.bind(so.slow_lbl);
         const int lOk = E.label();
         if (P.mmu_on) {
+            E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
             if (!so.store) {
                 E.mov_ri(false, RSI, so.size);
                 E.mov_ri(true, RDX, so.pc);
@@ -1728,6 +1760,7 @@ void Builder::emitSlowStubs()
                 E.mov_ri(true, RAX, so.pc);
                 E.jmp(lab_ret);
                 E.bind(lOk);
+                emitReloadTlbEpochs();
                 E.mov_rmem(true, R8, RBP, SLOT_SLOW);
                 extendLoadedReg(R8, so.size, so.sext);
                 E.jmp(so.done_lbl);
@@ -1743,6 +1776,7 @@ void Builder::emitSlowStubs()
                 E.mov_ri(true, RAX, so.pc);
                 E.jmp(lab_ret);
                 E.bind(lOk);
+                emitReloadTlbEpochs();
                 E.jmp(so.done_lbl);
             }
         } else if (!so.store) {
@@ -1787,6 +1821,8 @@ void Builder::emitVecSlowStubs()
 {
     for (const VecSlowOp &op : vec_slow_ops) {
         E.bind(op.slow_lbl);
+        if (P.mmu_on)
+            E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
         auto vOff = [](unsigned v) { return static_cast<int>(kCpuVecOff) + 16 * static_cast<int>(v); };
         auto emitFault = [&]() {
             E.mov_ri(true, RAX, op.pc);
@@ -1911,6 +1947,7 @@ void Builder::emitVecSlowStubs()
                 if (!storePart(static_cast<int64_t>(op.width), op.width, op.v1, false)) return;
             }
         }
+        emitReloadTlbEpochs();
         E.jmp(op.done_lbl);
     }
 }
@@ -2709,6 +2746,7 @@ void Builder::emitSystem(const Insn &in)
         E.mov_ri(false, RDI, dst.pstate);
         E.mov_ri(true, RSI, val);
         callHelperName("xlt_pstate_write");
+        emitReloadTlbEpochs();
         return;
     }
     const uint32_t sr = static_cast<uint32_t>(dst.sysreg);
@@ -2726,6 +2764,9 @@ void Builder::emitSystem(const Insn &in)
     E.jmp(lab_ret);
     E.bind(cont);
     if (sr == 0xda10) E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
+    /* xlt_sysreg_write may switch SPRR permission slots, ASID, or TLB epochs; refresh
+     * R12/R13 immediately so subsequent loads/stores and fast-chained blocks stay hot. */
+    emitReloadTlbEpochs();
     if (!msrEndsBlock(in) && fp_used) {
         E.mov_ri(false, RDI, 0xda20);
         E.mov_ri(true, RSI, in.pc);
@@ -2985,6 +3026,7 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kTlbi:
         E.mov_ri(false, RDI, static_cast<uint32_t>(in.raw));
         callHelperName("xlt_tlbi_op");
+        emitReloadTlbEpochs();
         return;
     case Opcode::kIc:
         if ((in.raw & 0xffffffe0u) == 0xd50b7520u) {
@@ -3871,6 +3913,7 @@ void Builder::emitPrologue()
         E.mov_rr(true, R13, RAX);
         E.alu_rr(1, true, R13, RCX);
         E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
+        fast_entry_off = E.buf.size();
     } else {
         if (P.ram_host_const != nullptr) {
             E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
@@ -3915,6 +3958,19 @@ void Builder::emitExitStubs()
     if (failed) return;
     auto emitSpSync = [&]() {
         if (!sp_written) return;
+        if (P.tlb_state != nullptr) {
+            const auto *st = static_cast<const JitTlbState *>(P.tlb_state);
+            const uint64_t slot_addr = reinterpret_cast<uint64_t>(&st->active_sp_slot);
+            const int lSkip = E.label();
+            E.mov_ri(true, R11, slot_addr);
+            E.mov_rmem(true, R11, R11, 0);
+            E.test_rr(true, R11, R11);
+            E.jcc(4, lSkip);
+            E.mov_rmem(true, R10, R15, static_cast<int>(kCpuSpOff));
+            E.mov_mreg(true, R11, 0, R10);
+            E.bind(lSkip);
+            return;
+        }
         uint64_t spw = 0;
         if (helper("xlt_sp_write", spw)) {
             E.mov_mreg(true, RBP, SLOT_WB, RAX);
@@ -3939,9 +3995,9 @@ void Builder::emitExitStubs()
     };
     if (has_chain) {
         const uint64_t cs = reinterpret_cast<uint64_t>(P.chain_state);
+        const int64_t fast_slots_off = static_cast<int64_t>(offsetof(JitChainState, fast_slots));
         E.bind(lab_chain);
         emitDynFlush();
-        E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
         if (fp_used) {
             E.mov_mreg(true, RBP, SLOT_WB, RAX);
             emitFpFlushNow();
@@ -3960,6 +4016,7 @@ void Builder::emitExitStubs()
         E.alu_rr(6, true, R10, R11);
         E.alu_ri(4, false, R10, 8191);
         E.shift_ri(4, true, R10, 6);
+        E.mov_rr(true, RCX, R10);
         E.alu_ri(0, true, R10, 64);
         E.alu_rr(0, true, R10, RSI);
         const int lHit = E.label();
@@ -3972,6 +4029,7 @@ void Builder::emitExitStubs()
         E.test_rr(true, R11, R11);
         E.jcc(4, lHit);
         E.alu_ri(0, true, R10, 32);
+        E.alu_ri(0, true, RCX, 32);
         E.mov_rmem(true, R11, R10, 0);
         E.alu_rr(6, true, R11, RAX);
         E.mov_rmem(true, RDX, R10, 8);
@@ -3987,6 +4045,17 @@ void Builder::emitExitStubs()
         E.alu_rr(0, true, R11, RAX);
         E.mov_mreg(true, RSI, 24, R11);
         E.mov_rmem(true, R11, R10, 16);
+        if (P.mmu_on) {
+            const int lStdTail = E.label();
+            E.shift_ri(5, true, RCX, 2);
+            E.alu_rr(0, true, RCX, RSI);
+            E.mov_rmem(true, RDX, RCX, fast_slots_off);
+            E.test_rr(true, RDX, RDX);
+            E.jcc(4, lStdTail);
+            E.jmp_reg(RDX);
+            E.bind(lStdTail);
+        }
+        E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
         E.mov_rr(true, RDI, R15);
         E.mov_rmem(true, RSI, R15, static_cast<int>(kCpuSpOff));
         E.mov_rmem(true, RDX, R15, 0);
@@ -4009,7 +4078,6 @@ void Builder::emitExitStubs()
     }
     E.bind(lab_ret);
     emitDynFlush();
-    E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
     if (fp_used) {
         E.mov_mreg(true, RBP, SLOT_WB, RAX);
         emitFpFlushNow();
@@ -4017,6 +4085,7 @@ void Builder::emitExitStubs()
     }
     emitSpSync();
     E.bind(lab_after);
+    E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
     E.alu_ri(0, true, RSP, kFrameSize);
     E.pop_r(R15);
     E.pop_r(R14);
@@ -4093,6 +4162,9 @@ bool Builder::compile()
     memcpy(mem, E.buf.data(), E.buf.size());
     if (out_ != nullptr) {
         out_->code = mem;
+        out_->fast_code = (P.mmu_on && fast_entry_off > 0)
+            ? static_cast<void *>(static_cast<uint8_t *>(mem) + fast_entry_off)
+            : nullptr;
         out_->size = E.buf.size();
         out_->instruction_count = total_decoded;
         out_->page_splits = page_splits;

@@ -711,6 +711,7 @@ uint64_t code_full_page_hash(const P2Engine *p2, uint64_t pa_page)
 }
 struct CachedBlock {
     BlockFn fn = nullptr;
+    void *fast_fn = nullptr;
     uint64_t insns = 0;
     uint32_t exec_count = 0;
     uint8_t tier = 0;
@@ -723,6 +724,7 @@ struct CachedBlock {
 struct L1Slot {
     BlockKey key{};
     BlockFn fn = nullptr;
+    void *fast_fn = nullptr;
     uint64_t insns = 0;
     uint32_t exec_count = 0;
     uint8_t tier = 0;
@@ -936,6 +938,7 @@ static RunEnvSnapshot parse_run_env()
 struct AsyncCompileState {
     std::atomic<bool> done{false};
     BlockFn fn = nullptr;
+    void *fast_fn = nullptr;
     uint64_t insns = 0;
     uint8_t tier = 0;
     uint64_t extra_pa[4] = {};
@@ -2103,6 +2106,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             st->tier = job_tier;
             TranslateOptions opts = make_opts(job_mmu_now, job_pa, job_cepoch, job_mode, job_tier);
             opts.out_tier = &st->tier;
+            opts.out_fast_code = &st->fast_fn;
             opts.out_extra_pages = st->extra_pa;
             opts.out_extra_page_count = &st->extra_pa_count;
             /* The worker must not touch the vCPU's statistics counters. */
@@ -2130,7 +2134,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             return true;
         };
-        auto poll_promotion = [&](const BlockKey &key, BlockFn &fn_ref, uint64_t &insns_ref,
+        auto poll_promotion = [&](const BlockKey &key, BlockFn &fn_ref, void *&fast_fn_ref,
+                                  uint64_t &insns_ref,
                                   uint8_t &tier_ref, uint64_t &active_chain_ep) -> bool {
             auto pit = impl_->async_promotes.find(key);
             if (pit == impl_->async_promotes.end())
@@ -2144,6 +2149,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (st->fn == nullptr)
                 return false;
             fn_ref = st->fn;
+            fast_fn_ref = st->fast_fn;
             insns_ref = st->insns;
             tier_ref = 2;
             impl_->cache_stats.tier_promotions++;
@@ -2193,13 +2199,15 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             return true;
         };
-        auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, uint64_t cb_insns,
+        auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, void *cb_fast_fn,
+                                       uint64_t cb_insns,
                                        uint8_t cb_tier, const uint64_t *extra_pa_pages,
                                        uint8_t extra_pa_count, uint64_t cb_ic_gen, L1Slot &cb_slot,
                                        uint64_t cb_pa) {
             const uint64_t pa_pg = cb_pa & ~0xfffULL;
             CachedBlock cb{};
             cb.fn = cb_fn;
+            cb.fast_fn = cb_fast_fn;
             cb.insns = cb_insns;
             cb.exec_count = 1u;
             cb.tier = cb_tier;
@@ -2224,6 +2232,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 impl_->p2->register_compiled_page(extra_pa_pages[i], extra_pa_pages[i]);
             cb_slot.key = cb_key;
             cb_slot.fn = cb_fn;
+            cb_slot.fast_fn = cb_fast_fn;
             cb_slot.insns = cb_insns;
             cb_slot.exec_count = 1u;
             cb_slot.tier = cb_tier;
@@ -2591,6 +2600,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             L1Slot &slot = *slotp;
             impl_->cache_stats.lookups++;
             BlockFn fn = nullptr;
+            void *fast_fn = nullptr;
             uint64_t insns = 0;
             const bool log_dispatch =
                 debug_dispatches < debug_miss_limit && pc >= dbg_pc_start && pc < dbg_pc_end;
@@ -2604,10 +2614,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 impl_->cache_stats.l1_hits++;
                 if (async_promote && slot.tier == 0 &&
                     impl_->async_promote_pending.load(std::memory_order_relaxed) != 0 &&
-                    poll_promotion(key, slot.fn, slot.insns, slot.tier, active_chain_ep)) {
+                    poll_promotion(key, slot.fn, slot.fast_fn, slot.insns, slot.tier, active_chain_ep)) {
                     auto it = l2.find(key);
                     if (it != l2.end()) {
                         it->second.fn = slot.fn;
+                        it->second.fast_fn = slot.fast_fn;
                         it->second.insns = slot.insns;
                         it->second.tier = 2;
                         it->second.exec_count = slot.exec_count;
@@ -2637,11 +2648,13 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
                     if (hot_fn != nullptr) {
                         slot.fn = hot_fn;
+                        slot.fast_fn = nullptr;
                         slot.insns = hot_insns;
                         slot.tier = 2;
                         auto it = l2.find(key);
                         if (it != l2.end()) {
                             it->second.fn = hot_fn;
+                            it->second.fast_fn = nullptr;
                             it->second.insns = hot_insns;
                             it->second.tier = 2;
                             it->second.exec_count = slot.exec_count;
@@ -2660,6 +2673,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                 }
                 fn = slot.fn;
+                fast_fn = slot.fast_fn;
                 insns = slot.insns;
             } else {
                 auto it = l2.find(key);
@@ -2683,7 +2697,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     impl_->cache_stats.l2_hits++;
                     if (async_promote && it->second.tier == 0 &&
                         impl_->async_promote_pending.load(std::memory_order_relaxed) != 0) {
-                        poll_promotion(key, it->second.fn, it->second.insns, it->second.tier,
+                        poll_promotion(key, it->second.fn, it->second.fast_fn, it->second.insns, it->second.tier,
                                        active_chain_ep);
                     }
                     if (tiered && it->second.tier == 0 && hot_threshold != 0 &&
@@ -2704,6 +2718,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
                         if (hot_fn != nullptr) {
                             it->second.fn = hot_fn;
+                            it->second.fast_fn = nullptr;
                             it->second.insns = hot_insns;
                             it->second.tier = 2;
                             impl_->cache_stats.tier_promotions++;
@@ -2720,9 +2735,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         }
                     }
                     fn = it->second.fn;
+                    fast_fn = it->second.fast_fn;
                     insns = it->second.insns;
                     slot.key = key;
                     slot.fn = fn;
+                    slot.fast_fn = fast_fn;
                     slot.insns = insns;
                     slot.exec_count = it->second.exec_count;
                     slot.tier = it->second.tier;
@@ -2770,9 +2787,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 patch_edge = nullptr;
                                 continue;
                             }
-                            install_compiled_cb(key, afn, ainsns, atier, aextra, aextra_count,
+                            install_compiled_cb(key, afn, st->fast_fn, ainsns, atier, aextra, aextra_count,
                                                 cur_ic_gen, slot, pa);
                             fn = afn;
+                            fast_fn = st->fast_fn;
                             insns = ainsns;
                             async_handled = true;
                         }
@@ -2829,6 +2847,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     const Impl::RamMap map = impl_->ram_map_for(pc);
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;
+                    opts.out_fast_code = &fast_fn;
                     opts.out_extra_pages = extra_pa_pages;
                     opts.out_extra_page_count = &extra_pa_count;
                     fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
@@ -2856,7 +2875,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         close_stats();
                         return -1;
                     }
-                    install_compiled_cb(key, fn, insns, actual_tier, extra_pa_pages,
+                    install_compiled_cb(key, fn, fast_fn, insns, actual_tier, extra_pa_pages,
                                         extra_pa_count, cur_ic_gen, slot, pa);
                 }
             }
@@ -2865,22 +2884,26 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & kChainBucketMask);
                 JitChainEntry *ways = &impl_->chain_state->slots[chain_idx * 2u];
                 JitChainEntry *ce_p = nullptr;
+                uint32_t way_sel = 0u;
                 if (ways[0].key_va == pc && ways[0].key_epoch == active_chain_ep)
-                    ce_p = &ways[0];
+                    way_sel = 0u;
                 else if (ways[1].key_va == pc && ways[1].key_epoch == active_chain_ep)
-                    ce_p = &ways[1];
+                    way_sel = 1u;
                 else if (ways[0].key_epoch != active_chain_ep)
-                    ce_p = &ways[0];
+                    way_sel = 0u;
                 else if (ways[1].key_epoch != active_chain_ep)
-                    ce_p = &ways[1];
+                    way_sel = 1u;
                 else
-                    ce_p = &ways[0];
+                    way_sel = 0u;
+                ce_p = &ways[way_sel];
+                const uint32_t flat_slot = chain_idx * 2u + way_sel;
                 JitChainEntry &ce = *ce_p;
                 if (__atomic_load_n(&ce.key_va, __ATOMIC_ACQUIRE) != pc ||
                     __atomic_load_n(&ce.key_epoch, __ATOMIC_ACQUIRE) != active_chain_ep ||
                     ce.fn != fn) {
                     __atomic_store_n(&ce.key_va, pc, __ATOMIC_RELAXED);
                     __atomic_store_n(&ce.fn, fn, __ATOMIC_RELAXED);
+                    __atomic_store_n(&impl_->chain_state->fast_slots[flat_slot], fast_fn, __ATOMIC_RELAXED);
                     __atomic_store_n(&ce.insns, insns, __ATOMIC_RELAXED);
                     __atomic_store_n(&ce.key_epoch, active_chain_ep, __ATOMIC_RELEASE);
                 }

@@ -456,7 +456,7 @@ constexpr unsigned vec_elem_size(uint8_t vas)
     }
 }
 
-constexpr uint8_t kMaxOperands = 8;
+constexpr uint8_t kMaxOperands = 6;
 
 /* One decoded instruction. */
 struct Insn {

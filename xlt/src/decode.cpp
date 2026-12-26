@@ -34,7 +34,7 @@ struct DecoderState {
         bool pc_rel = false;
         Insn insn;
     };
-    static constexpr unsigned kCacheBits = 12;
+    static constexpr unsigned kCacheBits = 14;
     static constexpr unsigned kCacheSize = 1u << kCacheBits;
     /* Kept off the thread's static TLS block: every host thread reserves the
      * executable's whole PT_TLS area inside its stack mapping, and a 500 KiB
@@ -144,7 +144,7 @@ bool decode_insn_equal(const Insn &a, const Insn &b)
         a.undefined_encoding != b.undefined_encoding || a.unsupported != b.unsupported ||
         a.lse_op != b.lse_op || a.lse_order != b.lse_order || a.at_op != b.at_op)
         return false;
-    for (unsigned i = 0; i < a.operand_count && i < 8; ++i) {
+    for (unsigned i = 0; i < a.operand_count && i < kMaxOperands; ++i) {
         const Operand &x = a.operands[i];
         const Operand &y = b.operands[i];
         if (x.kind != y.kind || x.reg.gpr != y.reg.gpr || x.reg.width != y.reg.width ||
@@ -1857,6 +1857,497 @@ bool decode_vec_imm(uint32_t word, Insn *out)
 
 /* AT address-translation selector from the SYS encoding (op1, CRn=7, CRm=8, op2).
  * Encodings verified against clang/llvm-objdump for all non-PAN variants. */
+/* Fast native AArch64 bit-decoder for the dominant instruction classes (~80% of iOS code),
+ * bypassing both Capstone and the per-thread decode cache.  Every emitted Insn must match
+ * Capstone's decoded representation field-for-field (verified by XLT_DECODE_VERIFY=1). */
+static bool fast_decode_aarch64(uint64_t pc, uint32_t word, Insn *out)
+{
+    auto mk_reg_zr = [](unsigned n, unsigned w) -> Operand {
+        Operand op;
+        op.kind = OperandKind::kReg;
+        op.reg.gpr = (n == 31u) ? Gpr::kZr : static_cast<Gpr>(n);
+        op.reg.width = static_cast<uint8_t>(w);
+        return op;
+    };
+    auto mk_reg_sp = [](unsigned n, unsigned w) -> Operand {
+        Operand op;
+        op.kind = OperandKind::kReg;
+        op.reg.gpr = (n == 31u) ? Gpr::kSp : static_cast<Gpr>(n);
+        op.reg.width = static_cast<uint8_t>(w);
+        return op;
+    };
+    auto mk_imm = [](uint64_t imm) -> Operand {
+        Operand op;
+        op.kind = OperandKind::kImm;
+        op.imm = imm;
+        return op;
+    };
+    auto mk_mem = [](unsigned base, int64_t disp) -> Operand {
+        Operand op;
+        op.kind = OperandKind::kMem;
+        op.base.gpr = (base == 31u) ? Gpr::kSp : static_cast<Gpr>(base);
+        op.base.width = 64;
+        op.disp = disp;
+        return op;
+    };
+    auto sext = [](uint32_t v, unsigned bits) -> int64_t {
+        const unsigned sh = 64u - bits;
+        return static_cast<int64_t>(static_cast<uint64_t>(v) << sh) >> sh;
+    };
+
+    /* 1. NOP */
+    if (word == 0xd503201fu) {
+        out->opcode = Opcode::kNop;
+        out->mnemonic = "nop";
+        out->operand_count = 0;
+        return true;
+    }
+
+    /* 2. B / BL */
+    if ((word & 0x7c000000u) == 0x14000000u) {
+        const bool is_bl = (word >> 31) != 0;
+        const int64_t off = sext(word & 0x03ffffffu, 26) * 4;
+        const uint64_t tgt = pc + static_cast<uint64_t>(off);
+        out->opcode = is_bl ? Opcode::kBl : Opcode::kB;
+        out->mnemonic = is_bl ? "bl" : "b";
+        out->operand_count = 1;
+        out->operands[0] = mk_imm(tgt);
+        out->is_branch = true;
+        out->is_call = is_bl;
+        out->has_target = true;
+        out->target = tgt;
+        return true;
+    }
+
+    /* 3. B.cond (excluding c==15 NV) */
+    if ((word & 0xff000010u) == 0x54000000u) {
+        const unsigned c = word & 0xfu;
+        if (c == 15u)
+            return false;
+        const int64_t off = sext((word >> 5) & 0x7ffffu, 19) * 4;
+        const uint64_t tgt = pc + static_cast<uint64_t>(off);
+        out->opcode = Opcode::kBCond;
+        out->mnemonic = "b.cond";
+        out->cond = static_cast<Cond>(c);
+        out->operand_count = 2;
+        out->operands[0] = mk_imm(tgt);
+        out->operands[1].kind = OperandKind::kCond;
+        out->operands[1].cond = static_cast<Cond>(c);
+        out->is_branch = true;
+        out->reads_flags = true;
+        out->has_target = true;
+        out->target = tgt;
+        return true;
+    }
+
+    /* 4. CBZ / CBNZ */
+    if ((word & 0x7e000000u) == 0x34000000u) {
+        const unsigned sf = word >> 31;
+        const bool nz = ((word >> 24) & 1u) != 0;
+        const int64_t off = sext((word >> 5) & 0x7ffffu, 19) * 4;
+        const uint64_t tgt = pc + static_cast<uint64_t>(off);
+        out->opcode = nz ? Opcode::kCbnz : Opcode::kCbz;
+        out->mnemonic = nz ? "cbnz" : "cbz";
+        out->operand_count = 2;
+        out->operands[0] = mk_reg_zr(word & 0x1fu, sf ? 64u : 32u);
+        out->operands[1] = mk_imm(tgt);
+        out->is_branch = true;
+        out->has_target = true;
+        out->target = tgt;
+        return true;
+    }
+
+    /* 5. TBZ / TBNZ */
+    if ((word & 0x7e000000u) == 0x36000000u) {
+        const unsigned b5 = word >> 31;
+        const bool nz = ((word >> 24) & 1u) != 0;
+        const unsigned bit = (b5 << 5) | ((word >> 19) & 0x1fu);
+        const int64_t off = sext((word >> 5) & 0x3fffu, 14) * 4;
+        const uint64_t tgt = pc + static_cast<uint64_t>(off);
+        out->opcode = nz ? Opcode::kTbnz : Opcode::kTbz;
+        out->mnemonic = nz ? "tbnz" : "tbz";
+        out->operand_count = 3;
+        out->operands[0] = mk_reg_zr(word & 0x1fu, b5 ? 64u : 32u);
+        out->operands[1] = mk_imm(bit);
+        out->operands[2] = mk_imm(tgt);
+        out->is_branch = true;
+        out->has_target = true;
+        out->target = tgt;
+        return true;
+    }
+
+    /* 6. BR / BLR / RET (non-PAC) */
+    if ((word & 0xff9ffc1fu) == 0xd61f0000u) {
+        const unsigned opc = (word >> 21) & 3u;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        if (opc == 0u) {
+            out->opcode = Opcode::kBr;
+            out->mnemonic = "br";
+            out->operand_count = 1;
+            out->operands[0] = mk_reg_zr(rn, 64u);
+            out->is_branch = true;
+            return true;
+        }
+        if (opc == 1u) {
+            out->opcode = Opcode::kBlr;
+            out->mnemonic = "blr";
+            out->operand_count = 1;
+            out->operands[0] = mk_reg_zr(rn, 64u);
+            out->is_branch = true;
+            out->is_call = true;
+            return true;
+        }
+        if (opc == 2u) {
+            out->opcode = Opcode::kRet;
+            out->mnemonic = "ret";
+            out->is_branch = true;
+            out->is_return = true;
+            if (rn == 30u) {
+                out->operand_count = 0;
+            } else {
+                out->operand_count = 1;
+                out->operands[0] = mk_reg_zr(rn, 64u);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /* 7. ADR / ADRP */
+    if ((word & 0x1f000000u) == 0x10000000u) {
+        const bool is_adrp = (word >> 31) != 0;
+        const uint32_t imm21_u = (((word >> 5) & 0x7ffffu) << 2) | ((word >> 29) & 3u);
+        const int64_t imm21 = sext(imm21_u, 21);
+        const uint64_t val = is_adrp
+            ? ((pc & ~0xfffULL) + (static_cast<uint64_t>(imm21) << 12))
+            : (pc + static_cast<uint64_t>(imm21));
+        out->opcode = is_adrp ? Opcode::kAdrp : Opcode::kAdr;
+        out->mnemonic = is_adrp ? "adrp" : "adr";
+        out->operand_count = 2;
+        out->operands[0] = mk_reg_zr(word & 0x1fu, 64u);
+        out->operands[1] = mk_imm(val);
+        return true;
+    }
+
+    /* 8. ADD / ADDS / SUB / SUBS (immediate) */
+    if ((word & 0x1f800000u) == 0x11000000u) {
+        const unsigned sh = (word >> 22) & 3u;
+        if (sh > 1u)
+            return false;
+        const unsigned sf = word >> 31;
+        const bool is_sub = ((word >> 30) & 1u) != 0;
+        const bool set_fl = ((word >> 29) & 1u) != 0;
+        const unsigned imm12 = (word >> 10) & 0xfffu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rd = word & 0x1fu;
+        const unsigned w = sf ? 64u : 32u;
+        if (set_fl && rd == 31u) {
+            out->opcode = is_sub ? Opcode::kCmp : Opcode::kCmn;
+            out->mnemonic = is_sub ? "cmp" : "cmn";
+            out->sets_flags = true;
+            out->operand_count = 2;
+            out->operands[0] = mk_reg_sp(rn, w);
+            out->operands[1] = mk_imm(imm12);
+            if (sh == 1u) {
+                out->operands[1].shift = ShiftType::kLsl;
+                out->operands[1].shift_amount = 12;
+            }
+            return true;
+        }
+        if (!set_fl && !is_sub && sh == 0u && imm12 == 0u && (rd == 31u || rn == 31u)) {
+            out->opcode = Opcode::kMov;
+            out->mnemonic = "mov";
+            out->operand_count = 2;
+            out->operands[0] = mk_reg_sp(rd, w);
+            out->operands[1] = mk_reg_sp(rn, w);
+            return true;
+        }
+        out->opcode = is_sub ? Opcode::kSub : Opcode::kAdd;
+        out->mnemonic = is_sub ? "sub" : "add";
+        out->sets_flags = set_fl;
+        out->operand_count = 3;
+        out->operands[0] = set_fl ? mk_reg_zr(rd, w) : mk_reg_sp(rd, w);
+        out->operands[1] = mk_reg_sp(rn, w);
+        out->operands[2] = mk_imm(imm12);
+        if (sh == 1u) {
+            out->operands[2].shift = ShiftType::kLsl;
+            out->operands[2].shift_amount = 12;
+        }
+        return true;
+    }
+
+    /* 9. LDR/STR/LDRB/STRB/LDRH/STRH/LDRSW/LDRSB/LDRSH unsigned offset (GPR, V==0) */
+    if ((word & 0x3f200000u) == 0x39000000u) {
+        const unsigned size = word >> 30;
+        const unsigned opc = (word >> 22) & 3u;
+        if ((size == 3u && opc >= 2u) || (size == 2u && opc == 3u))
+            return false;
+        const unsigned imm12 = (word >> 10) & 0xfffu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rt = word & 0x1fu;
+        Opcode op = Opcode::kUnsupported;
+        unsigned rw = 32u;
+        if (size == 0u) {
+            if (opc == 0u) { op = Opcode::kStrb; rw = 32u; }
+            else if (opc == 1u) { op = Opcode::kLdrb; rw = 32u; }
+            else if (opc == 2u) { op = Opcode::kLdrsb; rw = 64u; }
+            else { op = Opcode::kLdrsb; rw = 32u; }
+        } else if (size == 1u) {
+            if (opc == 0u) { op = Opcode::kStrh; rw = 32u; }
+            else if (opc == 1u) { op = Opcode::kLdrh; rw = 32u; }
+            else if (opc == 2u) { op = Opcode::kLdrsh; rw = 64u; }
+            else { op = Opcode::kLdrsh; rw = 32u; }
+        } else if (size == 2u) {
+            if (opc == 0u) { op = Opcode::kStr; rw = 32u; }
+            else if (opc == 1u) { op = Opcode::kLdr; rw = 32u; }
+            else { op = Opcode::kLdrsw; rw = 64u; }
+        } else {
+            op = (opc == 0u) ? Opcode::kStr : Opcode::kLdr;
+            rw = 64u;
+        }
+        out->opcode = op;
+        out->mnemonic = opcode_name(op);
+        out->access_width = static_cast<uint8_t>(1u << size);
+        out->access_count = 1;
+        out->operand_count = 2;
+        out->operands[0] = mk_reg_zr(rt, rw);
+        out->operands[1] = mk_mem(rn, static_cast<int64_t>(imm12) << size);
+        return true;
+    }
+
+    /* 10. LDUR/STUR + pre-index / post-index LDR/STR (GPR, V==0) */
+    if ((word & 0x3f200000u) == 0x38000000u) {
+        const unsigned op2 = (word >> 10) & 3u;
+        if (op2 == 2u)
+            return false;
+        const unsigned size = word >> 30;
+        const unsigned opc = (word >> 22) & 3u;
+        if ((size == 3u && opc >= 2u) || (size == 2u && opc == 3u))
+            return false;
+        const int64_t imm9 = sext((word >> 12) & 0x1ffu, 9);
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rt = word & 0x1fu;
+        if (op2 != 0u && rn != 31u && rn == rt)
+            return false;
+        const bool unscaled = (op2 == 0u);
+        Opcode op = Opcode::kUnsupported;
+        unsigned rw = 32u;
+        if (size == 0u) {
+            if (opc == 0u) { op = unscaled ? Opcode::kSturb : Opcode::kStrb; rw = 32u; }
+            else if (opc == 1u) { op = unscaled ? Opcode::kLdurb : Opcode::kLdrb; rw = 32u; }
+            else if (opc == 2u) { op = unscaled ? Opcode::kLdursb : Opcode::kLdrsb; rw = 64u; }
+            else { op = unscaled ? Opcode::kLdursb : Opcode::kLdrsb; rw = 32u; }
+        } else if (size == 1u) {
+            if (opc == 0u) { op = unscaled ? Opcode::kSturh : Opcode::kStrh; rw = 32u; }
+            else if (opc == 1u) { op = unscaled ? Opcode::kLdurh : Opcode::kLdrh; rw = 32u; }
+            else if (opc == 2u) { op = unscaled ? Opcode::kLdursh : Opcode::kLdrsh; rw = 64u; }
+            else { op = unscaled ? Opcode::kLdursh : Opcode::kLdrsh; rw = 32u; }
+        } else if (size == 2u) {
+            if (opc == 0u) { op = unscaled ? Opcode::kStur : Opcode::kStr; rw = 32u; }
+            else if (opc == 1u) { op = unscaled ? Opcode::kLdur : Opcode::kLdr; rw = 32u; }
+            else { op = unscaled ? Opcode::kLdursw : Opcode::kLdrsw; rw = 64u; }
+        } else {
+            op = (opc == 0u) ? (unscaled ? Opcode::kStur : Opcode::kStr)
+                             : (unscaled ? Opcode::kLdur : Opcode::kLdr);
+            rw = 64u;
+        }
+        out->opcode = op;
+        out->mnemonic = opcode_name(op);
+        out->access_width = static_cast<uint8_t>(1u << size);
+        out->access_count = 1;
+        out->operands[0] = mk_reg_zr(rt, rw);
+        if (op2 == 0u) {
+            out->operand_count = 2;
+            out->operands[1] = mk_mem(rn, imm9);
+        } else if (op2 == 3u) {
+            out->operand_count = 2;
+            out->operands[1] = mk_mem(rn, imm9);
+            out->writeback = true;
+            out->writeback_disp = imm9;
+        } else {
+            out->operand_count = 3;
+            out->operands[1] = mk_mem(rn, 0);
+            out->operands[2] = mk_imm(static_cast<uint64_t>(imm9));
+            out->writeback = true;
+            out->post_index = true;
+            out->writeback_disp = imm9;
+        }
+        return true;
+    }
+
+    /* 11. LDP / STP / LDPSW (GPR, V==0) */
+    if ((word & 0x3e000000u) == 0x28000000u) {
+        const unsigned op2 = (word >> 23) & 3u;
+        if (op2 == 0u)
+            return false;
+        const unsigned opc = word >> 30;
+        const bool is_ld = ((word >> 22) & 1u) != 0;
+        if (opc == 3u || (opc == 1u && !is_ld))
+            return false;
+        const unsigned scale = (opc == 2u) ? 3u : 2u;
+        const int64_t disp = sext((word >> 15) & 0x7fu, 7) << scale;
+        const unsigned rt2 = (word >> 10) & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rt = word & 0x1fu;
+        if (is_ld && rt == rt2)
+            return false;
+        if (op2 != 2u && rn != 31u && (rn == rt || rn == rt2))
+            return false;
+        const unsigned rw = (opc == 0u) ? 32u : 64u;
+        const Opcode op = (opc == 1u) ? Opcode::kLdpsw : (is_ld ? Opcode::kLdp : Opcode::kStp);
+        out->opcode = op;
+        out->mnemonic = opcode_name(op);
+        out->access_width = static_cast<uint8_t>(1u << scale);
+        out->access_count = 2;
+        out->operands[0] = mk_reg_zr(rt, rw);
+        out->operands[1] = mk_reg_zr(rt2, rw);
+        if (op2 == 2u) {
+            out->operand_count = 3;
+            out->operands[2] = mk_mem(rn, disp);
+        } else if (op2 == 3u) {
+            out->operand_count = 3;
+            out->operands[2] = mk_mem(rn, disp);
+            out->writeback = true;
+            out->writeback_disp = disp;
+        } else {
+            out->operand_count = 4;
+            out->operands[2] = mk_mem(rn, 0);
+            out->operands[3] = mk_imm(static_cast<uint64_t>(disp));
+            out->writeback = true;
+            out->post_index = true;
+            out->writeback_disp = disp;
+        }
+        return true;
+    }
+
+    /* 12. ADD/ADDS/SUB/SUBS shifted register */
+    if ((word & 0x1f200000u) == 0x0b000000u) {
+        const unsigned shift = (word >> 22) & 3u;
+        if (shift == 3u)
+            return false;
+        const unsigned sf = word >> 31;
+        const unsigned imm6 = (word >> 10) & 0x3fu;
+        if (!sf && imm6 >= 32u)
+            return false;
+        if (shift != 0u && imm6 == 0u)
+            return false;
+        const bool is_sub = ((word >> 30) & 1u) != 0;
+        const bool set_fl = ((word >> 29) & 1u) != 0;
+        const unsigned rm = (word >> 16) & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rd = word & 0x1fu;
+        const unsigned w = sf ? 64u : 32u;
+        if (is_sub && rn == 31u && !(set_fl && rd == 31u))
+            return false;
+        auto apply_shift = [&](Operand &o) {
+            if (imm6 != 0u) {
+                o.shift = static_cast<ShiftType>(shift + 1u);
+                o.shift_amount = static_cast<uint8_t>(imm6);
+            }
+        };
+        if (set_fl && rd == 31u) {
+            out->opcode = is_sub ? Opcode::kCmp : Opcode::kCmn;
+            out->mnemonic = is_sub ? "cmp" : "cmn";
+            out->sets_flags = true;
+            out->operand_count = 2;
+            out->operands[0] = mk_reg_zr(rn, w);
+            out->operands[1] = mk_reg_zr(rm, w);
+            apply_shift(out->operands[1]);
+            return true;
+        }
+        out->opcode = is_sub ? Opcode::kSub : Opcode::kAdd;
+        out->mnemonic = is_sub ? "sub" : "add";
+        out->sets_flags = set_fl;
+        out->operand_count = 3;
+        out->operands[0] = mk_reg_zr(rd, w);
+        out->operands[1] = mk_reg_zr(rn, w);
+        out->operands[2] = mk_reg_zr(rm, w);
+        apply_shift(out->operands[2]);
+        return true;
+    }
+
+    /* 13. AND/ORR/EOR/ANDS/BIC/ORN/EON/BICS shifted register */
+    if ((word & 0x1f000000u) == 0x0a000000u) {
+        const unsigned sf = word >> 31;
+        const unsigned imm6 = (word >> 10) & 0x3fu;
+        if (!sf && imm6 >= 32u)
+            return false;
+        const unsigned opc = (word >> 29) & 3u;
+        const unsigned shift = (word >> 22) & 3u;
+        const unsigned N = (word >> 21) & 1u;
+        if (shift != 0u && imm6 == 0u)
+            return false;
+        if (opc == 2u && N == 1u)
+            return false; /* EON handled by dedicated decoder */
+        const unsigned rm = (word >> 16) & 0x1fu;
+        const unsigned rn = (word >> 5) & 0x1fu;
+        const unsigned rd = word & 0x1fu;
+        const unsigned w = sf ? 64u : 32u;
+        auto apply_shift = [&](Operand &o) {
+            if (imm6 != 0u) {
+                o.shift = static_cast<ShiftType>(shift + 1u);
+                o.shift_amount = static_cast<uint8_t>(imm6);
+            }
+        };
+        if (opc == 1u && N == 0u && rn == 31u && shift == 0u && imm6 == 0u) {
+            out->opcode = Opcode::kMov;
+            out->mnemonic = "mov";
+            out->operand_count = 2;
+            out->operands[0] = mk_reg_zr(rd, w);
+            out->operands[1] = mk_reg_zr(rm, w);
+            return true;
+        }
+        if (opc == 1u && N == 1u && rn == 31u)
+            return false;
+        if (opc == 3u && N == 0u && rd == 31u) {
+            out->opcode = Opcode::kTst;
+            out->mnemonic = "tst";
+            out->sets_flags = true;
+            out->operand_count = 2;
+            out->operands[0] = mk_reg_zr(rn, w);
+            out->operands[1] = mk_reg_zr(rm, w);
+            apply_shift(out->operands[1]);
+            return true;
+        }
+        static constexpr Opcode kLogOps[8] = {
+            Opcode::kAnd, Opcode::kBic, Opcode::kOrr, Opcode::kOrn,
+            Opcode::kEor, Opcode::kEon, Opcode::kAnd, Opcode::kBic,
+        };
+        const Opcode op = kLogOps[(opc << 1) | N];
+        out->opcode = op;
+        out->mnemonic = opcode_name(op);
+        out->sets_flags = (opc == 3u);
+        out->operand_count = 3;
+        out->operands[0] = mk_reg_zr(rd, w);
+        out->operands[1] = mk_reg_zr(rn, w);
+        out->operands[2] = mk_reg_zr(rm, w);
+        apply_shift(out->operands[2]);
+        return true;
+    }
+
+    /* 14. MOVK */
+    if ((word & 0x7f800000u) == 0x72800000u) {
+        const unsigned sf = word >> 31;
+        const unsigned hw = (word >> 21) & 3u;
+        if (!sf && hw >= 2u)
+            return false;
+        out->opcode = Opcode::kMovk;
+        out->mnemonic = "movk";
+        out->operand_count = 2;
+        out->operands[0] = mk_reg_zr(word & 0x1fu, sf ? 64u : 32u);
+        out->operands[1] = mk_imm((word >> 5) & 0xffffu);
+        if (hw != 0u) {
+            out->operands[1].shift = ShiftType::kLsl;
+            out->operands[1].shift_amount = static_cast<uint8_t>(hw * 16u);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+/* AT address-translation selector from the SYS encoding (op1, CRn=7, CRm=8, op2).
+ * Encodings verified against clang/llvm-objdump for all non-PAN variants. */
 unsigned at_selector(uint32_t word)
 {
     const unsigned op1 = (word >> 16) & 7u;
@@ -1879,11 +2370,83 @@ Insn decode(uint64_t pc, uint32_t word)
     out.pc = pc;
     out.raw = word;
 
+    if (g_decode_verify_bypass == 0 && fast_decode_aarch64(pc, word, &out)) {
+        static const bool verify_decode = std::getenv("XLT_DECODE_VERIFY") != nullptr;
+        if (verify_decode) {
+            g_decode_verify_bypass = 1;
+            Insn slow = decode(pc, word);
+            g_decode_verify_bypass = 0;
+            if (!decode_insn_equal(out, slow)) {
+                std::fprintf(stderr, "XTLDECODE FAST-MISMATCH pc=%llx word=%08x op=%d/%d\n",
+                             (unsigned long long)pc, word, (int)out.opcode, (int)slow.opcode);
+                std::fflush(stderr);
+                return slow;
+            }
+        }
+        return out;
+    }
+
     DecoderState &state = decoder_state();
     if (!state.ok()) {
         out.unsupported = true;
         return out;
     }
+
+    /* Check the per-thread decode cache BEFORE the manual rare-encoding decoders
+     * (FP16/SHA512/PAC/LSE/sysreg) so repeated non-fast-path instructions skip all
+     * ~1500 lines of bitmask checks and Capstone. */
+    DecoderState::CacheEntry *cep = state.cache != nullptr
+        ? &state.cache[DecoderState::cache_index(word)] : nullptr;
+    if (cep != nullptr && cep->valid && cep->word == word && g_decode_verify_bypass == 0) {
+        DecoderState::CacheEntry &ce = *cep;
+        const int64_t delta = static_cast<int64_t>(pc) - static_cast<int64_t>(ce.insn.pc);
+        out = ce.insn;
+        out.pc = pc;
+        if (delta != 0 && ce.pc_rel) {
+            const uint64_t patch_delta = out.opcode == Opcode::kAdrp
+                ? ((pc & ~0xfffULL) - (ce.insn.pc & ~0xfffULL))
+                : static_cast<uint64_t>(delta);
+            for (int i = static_cast<int>(out.operand_count) - 1; i >= 0; --i) {
+                if (out.operands[i].kind == OperandKind::kImm) {
+                    out.operands[i].imm += patch_delta;
+                    break;
+                }
+            }
+            if (out.has_target)
+                out.target += patch_delta;
+        }
+        static const bool verify_decode = std::getenv("XLT_DECODE_VERIFY") != nullptr;
+        if (verify_decode) {
+            g_decode_verify_bypass = 1;
+            Insn slow = decode(pc, word);
+            g_decode_verify_bypass = 0;
+            if (!decode_insn_equal(out, slow)) {
+                std::fprintf(stderr, "XTLDECODE MISMATCH pc=%llx word=%08x cached_pc=%llx op=%d/%d\n",
+                             (unsigned long long)pc, word,
+                             (unsigned long long)ce.insn.pc, (int)out.opcode, (int)slow.opcode);
+                std::fflush(stderr);
+            }
+        }
+        state.cache_hits++;
+        return out;
+    }
+    state.cache_misses++;
+    struct CacheSaver {
+        DecoderState *state;
+        uint32_t word;
+        Insn *out;
+        ~CacheSaver()
+        {
+            if (out->unsupported || state->cache == nullptr)
+                return;
+            DecoderState::CacheEntry &e =
+                state->cache[DecoderState::cache_index(word)];
+            e.word = word;
+            e.valid = true;
+            e.pc_rel = decode_is_pc_relative(*out);
+            e.insn = *out;
+        }
+    } cache_saver{&state, word, &out};
     /* AdvSIMD modified-immediate class (MOVI/MVNI/ORR/BIC/FMOV vector).  Decoded
      * from the raw word because capstone 4.0.2 mislabels the odd-cmode forms. */
     if (decode_vec_imm(word, &out))
@@ -3366,61 +3929,6 @@ Insn decode(uint64_t pc, uint32_t word)
             return out;
         }
     }
-
-    DecoderState::CacheEntry *cep = state.cache != nullptr
-        ? &state.cache[DecoderState::cache_index(word)] : nullptr;
-    if (cep != nullptr && cep->valid && cep->word == word && g_decode_verify_bypass == 0) {
-        DecoderState::CacheEntry &ce = *cep;
-        const int64_t delta = static_cast<int64_t>(pc) - static_cast<int64_t>(ce.insn.pc);
-        out = ce.insn;
-        out.pc = pc;
-        if (delta != 0 && ce.pc_rel) {
-            /* ADRP encodes a page base plus a fixed page offset, so only the
-             * pc page difference may be added, not the full byte delta. */
-            const uint64_t patch_delta = out.opcode == Opcode::kAdrp
-                ? ((pc & ~0xfffULL) - (ce.insn.pc & ~0xfffULL))
-                : static_cast<uint64_t>(delta);
-            for (int i = static_cast<int>(out.operand_count) - 1; i >= 0; --i) {
-                if (out.operands[i].kind == OperandKind::kImm) {
-                    out.operands[i].imm += patch_delta;
-                    break;
-                }
-            }
-            if (out.has_target)
-                out.target += patch_delta;
-        }
-        static const bool verify_decode = std::getenv("XLT_DECODE_VERIFY") != nullptr;
-        if (verify_decode) {
-            g_decode_verify_bypass = 1;
-            Insn slow = decode(pc, word);
-            g_decode_verify_bypass = 0;
-            if (!decode_insn_equal(out, slow)) {
-                std::fprintf(stderr, "XTLDECODE MISMATCH pc=%llx word=%08x cached_pc=%llx op=%d/%d\n",
-                             (unsigned long long)pc, word,
-                             (unsigned long long)ce.insn.pc, (int)out.opcode, (int)slow.opcode);
-                std::fflush(stderr);
-            }
-        }
-        state.cache_hits++;
-        return out;
-    }
-    state.cache_misses++;
-    struct CacheSaver {
-        DecoderState *state;
-        uint32_t word;
-        Insn *out;
-        ~CacheSaver()
-        {
-            if (out->unsupported || state->cache == nullptr)
-                return;
-            DecoderState::CacheEntry &e =
-                state->cache[DecoderState::cache_index(word)];
-            e.word = word;
-            e.valid = true;
-            e.pc_rel = decode_is_pc_relative(*out);
-            e.insn = *out;
-        }
-    } cache_saver{&state, word, &out};
 
     if (cs_disasm_iter(state.handle, &code, &size, &address, state.insn) == 0 ||
         state.insn->size != 4) {

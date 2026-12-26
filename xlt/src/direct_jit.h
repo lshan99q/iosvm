@@ -9,6 +9,7 @@ namespace xlt {
 
 struct DirectJitResult {
     void *code = nullptr;
+    void *fast_code = nullptr;
     size_t size = 0;
     uint64_t instruction_count = 0;
     uint64_t page_splits = 0;

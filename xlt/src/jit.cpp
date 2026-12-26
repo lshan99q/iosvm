@@ -1263,6 +1263,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 impl_->timing.diskput_ns = 0;
                 impl_->timing.opt_jit_ns = total;
                 if (opts.out_tier != nullptr) *opts.out_tier = req_tier;
+                if (opts.out_fast_code != nullptr) *opts.out_fast_code = dres.fast_code;
                 if (opts.out_extra_page_count != nullptr) *opts.out_extra_page_count = 0;
                 if (instruction_count != nullptr) *instruction_count = dres.instruction_count;
                 if (can_cache && opts.page_splits != nullptr) *opts.page_splits += dres.page_splits;
@@ -1283,6 +1284,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     auto module = translate_region(*impl_->ctx, pc, ram, ram_base, ram_size, instruction_count,
                                    error, local_opts);
+    if (opts.out_fast_code != nullptr) *opts.out_fast_code = nullptr;
     uint64_t t1 = nowNs();
     if (!module)
         return nullptr;

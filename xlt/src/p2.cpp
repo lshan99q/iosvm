@@ -28,6 +28,7 @@
 #include <ctime>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 
@@ -266,7 +267,7 @@ std::atomic<P2Engine *> g_boot_engine{nullptr};
  * the cooperative scheduler runs on one host thread, the accel path may not, so the registry is
  * guarded by a mutex and every broadcast iterates over a snapshot taken under that lock. */
 std::vector<P2Engine *> g_engines;
-std::mutex g_engines_mutex;
+std::shared_mutex g_engines_mutex;
 
 /* M1.6 opt-in: an isolated engine is not put into g_engines at all, so SEV/TLBI-IS/IC IALLU stay
  * private to it.  That is what lets an accel host run every vCPU on its own thread without a
@@ -282,7 +283,7 @@ std::vector<P2Engine *> g_excl_engines;
 
 std::vector<P2Engine *> snapshot_engines()
 {
-    std::lock_guard<std::mutex> lock(g_engines_mutex);
+    std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
     return g_engines;
 }
 
@@ -293,7 +294,7 @@ std::vector<P2Engine *> snapshot_engines()
  * cannot deadlock; the lock is not held on the normal execution path. */
 template <typename Fn> void for_each_engine(Fn fn)
 {
-    std::lock_guard<std::mutex> lock(g_engines_mutex);
+    std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
     const std::vector<P2Engine *> snapshot = g_engines;
     for (P2Engine *engine : snapshot)
         fn(engine);
@@ -1581,6 +1582,11 @@ struct P2Engine::Impl {
     uint64_t (&compiled_pa_bloom)[kCompiledBloomWords] = ic_state.pa_bloom;
     std::atomic<uint64_t> remote_va_bloom[kCompiledBloomWords] = {};
     std::atomic<uint64_t> remote_pa_bloom[kCompiledBloomWords] = {};
+    /* Coarse 256 KiB-region (va >> 18) compiled-code bloom (4 KiB, 32768 bits) so large
+     * data-only range TLBIs (kRangeBig) skip the 512 KiB chain-table scan across all peers. */
+    static constexpr size_t kRegionBloomWords = 512u;
+    static constexpr uint64_t kRegionBloomMask = (kRegionBloomWords * 64ULL) - 1ULL;
+    std::atomic<uint64_t> remote_region_bloom[kRegionBloomWords] = {};
     std::unordered_set<uint64_t> &compiled_va_pages = ic_state.va_pages;
     std::unordered_set<uint64_t> &compiled_pa_pages = ic_state.pa_pages;
     std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = ic_state.pending;
@@ -1629,11 +1635,26 @@ struct P2Engine::Impl {
          * page must also retire regions starting in the preceding page. */
         const uint64_t lo = base > 4096ULL ? base - 4096ULL : 0ULL;
         P2DBG(chain_va_inval);
-        for (uint32_t i = 0; i < kChainEntries; ++i) {
-            JitChainEntry &e = chain_state->slots[i];
-            const uint64_t key = __atomic_load_n(&e.key_va, __ATOMIC_ACQUIRE);
-            if (key != kChainInvalidVa && key >= lo && key < end)
-                __atomic_store_n(&e.key_epoch, 0ULL, __ATOMIC_RELEASE);
+        /* Small range (<= 2 pages = <= 2048 4-byte PCs): probe only the exact 2-way buckets
+         * instead of scanning all 16,384 entries (512 KiB). */
+        if (end > lo && (end - lo) <= 8192ULL) {
+            for (uint64_t va = lo & ~3ULL; va < end; va += 4ULL) {
+                const uint32_t b = static_cast<uint32_t>(((va >> 2) ^ (va >> 16)) & kChainBucketMask);
+                for (uint32_t w = 0; w < 2u; ++w) {
+                    JitChainEntry &e = chain_state->slots[b * 2u + w];
+                    const uint64_t key = __atomic_load_n(&e.key_va, __ATOMIC_ACQUIRE);
+                    if (key == va && __atomic_load_n(&e.key_epoch, __ATOMIC_RELAXED) != 0ULL)
+                        __atomic_store_n(&e.key_epoch, 0ULL, __ATOMIC_RELEASE);
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < kChainEntries; ++i) {
+                JitChainEntry &e = chain_state->slots[i];
+                const uint64_t key = __atomic_load_n(&e.key_va, __ATOMIC_ACQUIRE);
+                if (key != kChainInvalidVa && key >= lo && key < end &&
+                    __atomic_load_n(&e.key_epoch, __ATOMIC_RELAXED) != 0ULL)
+                    __atomic_store_n(&e.key_epoch, 0ULL, __ATOMIC_RELEASE);
+            }
         }
         if (chain_state->direct_edges != nullptr)
             chain_state->direct_edges->invalidate_range(lo, end);
@@ -1812,6 +1833,42 @@ struct P2Engine::Impl {
         return (x >> 46) & kCompiledBloomMask;
     }
 
+    static uint64_t region_bloom_h1(uint64_t region)
+    {
+        const uint64_t x = region * 0xbf58476d1ce4e5b9ULL;
+        return (x ^ (x >> 29)) & kRegionBloomMask;
+    }
+
+    static uint64_t region_bloom_h2(uint64_t region)
+    {
+        const uint64_t x = region * 0x94d049bb133111ebULL;
+        return (x ^ (x >> 31)) & kRegionBloomMask;
+    }
+
+    bool remote_region_bloom_range_hit(uint64_t base, uint64_t end) const
+    {
+        if (end <= base)
+            return false;
+        if ((end - base) > (128ULL << 20))
+            return true;
+        const uint64_t lo = base > 4096ULL ? base - 4096ULL : 0ULL;
+        const uint64_t r0 = lo >> 18;
+        const uint64_t r1 = (end - 1ULL) >> 18;
+        for (uint64_t r = r0; r <= r1; ++r) {
+            const uint64_t h1 = region_bloom_h1(r);
+            if ((remote_region_bloom[h1 >> 6].load(std::memory_order_acquire) &
+                 (1ULL << (h1 & 63ULL))) == 0)
+                continue;
+            const uint64_t h2 = region_bloom_h2(r);
+            if ((remote_region_bloom[h2 >> 6].load(std::memory_order_acquire) &
+                 (1ULL << (h2 & 63ULL))) != 0)
+                return true;
+            if (r == ~0ULL)
+                break;
+        }
+        return false;
+    }
+
     void register_compiled_page(uint64_t va_page, uint64_t pa_page)
     {
         va_page &= ~0xfffULL;
@@ -1826,6 +1883,11 @@ struct P2Engine::Impl {
         compiled_pa_bloom[ph2 >> 6] |= (1ULL << (ph2 & 63ULL));
         remote_va_bloom[vh1 >> 6].fetch_or(1ULL << (vh1 & 63ULL), std::memory_order_release);
         remote_va_bloom[vh2 >> 6].fetch_or(1ULL << (vh2 & 63ULL), std::memory_order_release);
+        const uint64_t reg = va_page >> 18;
+        const uint64_t rh1 = region_bloom_h1(reg);
+        const uint64_t rh2 = region_bloom_h2(reg);
+        remote_region_bloom[rh1 >> 6].fetch_or(1ULL << (rh1 & 63ULL), std::memory_order_release);
+        remote_region_bloom[rh2 >> 6].fetch_or(1ULL << (rh2 & 63ULL), std::memory_order_release);
         remote_pa_bloom[ph1 >> 6].fetch_or(1ULL << (ph1 & 63ULL), std::memory_order_release);
         remote_pa_bloom[ph2 >> 6].fetch_or(1ULL << (ph2 & 63ULL), std::memory_order_release);
         compiled_va_pages.insert(va_page);
@@ -1837,6 +1899,8 @@ struct P2Engine::Impl {
         std::memset(compiled_va_bloom, 0, sizeof(compiled_va_bloom));
         std::memset(compiled_pa_bloom, 0, sizeof(compiled_pa_bloom));
         for (auto &w : remote_va_bloom)
+            w.store(0, std::memory_order_release);
+        for (auto &w : remote_region_bloom)
             w.store(0, std::memory_order_release);
         for (auto &w : remote_pa_bloom)
             w.store(0, std::memory_order_release);
@@ -3249,6 +3313,7 @@ struct P2Engine::Impl {
     {
         if (soft_tlb == nullptr)
             return;
+        sync_active_sp_slot();
         const uint64_t prefix = static_cast<uint64_t>(cpu_index & 0xffu) << 40;
         if (tlb_epoch_local == 0)
             tlb_epoch_local = next_tlb_epoch() & kTlbBaseMask;
@@ -3393,10 +3458,13 @@ struct P2Engine::Impl {
                 code_hit = true;
             if (soft_tlb != nullptr) {
                 const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
-                for (unsigned m = 0; m < 3; ++m) {
+                const uint64_t va_mask = sub_va & kSoftTlbVaMask;
+                for (unsigned m = 0; m < 3u; ++m) {
                     JitTlbEntry &e = soft_tlb->tables[m][slot];
-                    __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                    __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                    if ((__atomic_load_n(&e.tag_r, __ATOMIC_RELAXED) & kSoftTlbVaMask) == va_mask)
+                        __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                    if ((__atomic_load_n(&e.tag_w, __ATOMIC_RELAXED) & kSoftTlbVaMask) == va_mask)
+                        __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
                 }
             }
         }
@@ -3463,10 +3531,13 @@ struct P2Engine::Impl {
                     code_hit = true;
                 if (soft_tlb != nullptr) {
                     const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
-                    for (unsigned m = 0; m < 3; ++m) {
+                    const uint64_t va_mask = sub_va & kSoftTlbVaMask;
+                    for (unsigned m = 0; m < 3u; ++m) {
                         JitTlbEntry &e = soft_tlb->tables[m][slot];
-                        __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
-                        __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                        if ((__atomic_load_n(&e.tag_r, __ATOMIC_RELAXED) & kSoftTlbVaMask) == va_mask)
+                            __atomic_store_n(&e.tag_r, kSoftTlbInvalid, __ATOMIC_RELEASE);
+                        if ((__atomic_load_n(&e.tag_w, __ATOMIC_RELAXED) & kSoftTlbVaMask) == va_mask)
+                            __atomic_store_n(&e.tag_w, kSoftTlbInvalid, __ATOMIC_RELEASE);
                     }
                 }
                 if (end - sub_va <= 4096ULL)
@@ -3496,10 +3567,12 @@ struct P2Engine::Impl {
                 const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
                 (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
             }
-            if (soft_tlb != nullptr)
-                __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
-            invalidate_chain_va_range(base, end);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (remote_region_bloom_range_hit(base, end)) {
+                if (soft_tlb != nullptr)
+                    __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
+                invalidate_chain_va_range(base, end);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
         }
     }
 
@@ -3934,9 +4007,11 @@ struct P2Engine::Impl {
             }
             return;
         }
-        bump_code_gen();
-        P2DBG(codehit_chain);
-        invalidate_chain_va_range(base, end);
+        if (remote_region_bloom_range_hit(base, end)) {
+            bump_code_gen();
+            P2DBG(codehit_chain);
+            invalidate_chain_va_range(base, end);
+        }
         if (soft_tlb != nullptr)
             bump_tlb_epoch();
     }
@@ -3947,7 +4022,7 @@ struct P2Engine::Impl {
      * P2 TLB, and direct-chain entries can never survive a peer's pmap_remove/madvise/CoW. */
     void broadcast_remote_tlbi_peers()
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
             if (peer != owner)
                 peer->request_remote_tlbi();
@@ -3957,7 +4032,7 @@ struct P2Engine::Impl {
     void broadcast_remote_tlbi_va_peers(uint64_t va, uint64_t asid, bool all_asids,
                                         unsigned page_shift)
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
             if (peer != owner)
                 peer->request_remote_tlbi_va(va, asid, all_asids, page_shift);
@@ -3966,7 +4041,7 @@ struct P2Engine::Impl {
 
     void broadcast_remote_tlbi_asid_peers(uint64_t asid)
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
             if (peer != owner)
                 peer->request_remote_tlbi_asid(asid);
@@ -3976,7 +4051,7 @@ struct P2Engine::Impl {
     void broadcast_remote_tlbi_range_peers(uint64_t range_descriptor, uint64_t asid,
                                            bool all_asids)
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
             if (peer != owner)
                 peer->request_remote_tlbi_range(range_descriptor, asid, all_asids);
@@ -3985,7 +4060,7 @@ struct P2Engine::Impl {
 
     void broadcast_remote_ic_peers()
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
             if (peer != owner)
                 peer->request_remote_ic();
@@ -3994,7 +4069,7 @@ struct P2Engine::Impl {
 
     void broadcast_remote_ic_va_peers(uint64_t va_page, uint64_t pa_page)
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
             if (peer == owner)
                 continue;
@@ -4552,12 +4627,21 @@ struct P2Engine::Impl {
         }
     }
 
+    void sync_active_sp_slot()
+    {
+        if (soft_tlb != nullptr) {
+            soft_tlb->active_sp_slot =
+                uses_sp_elx() ? (guarded ? &gxf_regs[kVregSpGl11] : &sp_el1) : &sp_el0;
+        }
+    }
+
     void load_active_sp()
     {
         if (uses_sp_elx() && guarded)
             regs->sp = gxf_regs[kVregSpGl11];
         else
             regs->sp = uses_sp_elx() ? sp_el1 : sp_el0;
+        sync_active_sp_slot();
     }
 
     /* Fault-site forensics: replay the page-table walk for a faulting VA and print
@@ -8716,6 +8800,7 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
         impl_->owned_soft_tlb = std::make_unique<JitTlbState>();
         impl_->soft_tlb = impl_->owned_soft_tlb.get();
     }
+    impl_->sync_active_sp_slot();
     const char *jm = std::getenv("XLT_JIT_MMU");
     const char *legacy = std::getenv("XLT_MMU_JIT");
     if (jm != nullptr) {
@@ -8741,7 +8826,7 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
      * not have to reach a vCPU that another host thread is executing right now.  The default
      * (cooperative) mode registers every engine, as before. */
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::unique_lock<std::shared_mutex> lock(g_engines_mutex);
         g_excl_engines.push_back(this);
         if (!g_isolated_engines)
             g_engines.push_back(this);
@@ -8758,7 +8843,7 @@ P2Engine::~P2Engine()
 {
     impl_->excl.clear();
     {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::unique_lock<std::shared_mutex> lock(g_engines_mutex);
         for (auto it = g_engines.begin(); it != g_engines.end(); ++it) {
             if (*it == this) {
                 g_engines.erase(it);
@@ -8958,7 +9043,7 @@ static void excl_invalidate_peers(uint64_t addr, uint32_t size)
      * conflicting store (ticket locks then hand out the same ticket twice).  The registry
      * lock is held while the snapshot is used, like for_each_engine, so an engine cannot be
      * destroyed under the call; the callback only takes the target monitor's spinlock. */
-    std::lock_guard<std::mutex> lock(g_engines_mutex);
+    std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
     for (P2Engine *engine : g_excl_engines)
         engine->excl().invalidate(addr, size);
 }
@@ -8989,7 +9074,7 @@ void P2Engine::broadcast_event()
      * guest never relies on a cross-CPU SEV (XLT_SEV_TRACE=1). */
     static const bool sev_trace = std::getenv("XLT_SEV_TRACE") != nullptr;
     if (sev_trace) {
-        std::lock_guard<std::mutex> lock(g_engines_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         std::fprintf(stderr, "xlt: SEV isolated=%d peers=%zu\n", g_isolated_engines ? 1 : 0,
                      g_engines.size());
     }
@@ -10504,7 +10589,7 @@ void p2_tlbi()
     if (g_isolated_engines) {
         if (g_engine != nullptr) {
             g_engine->tlbi();
-            std::lock_guard<std::mutex> lock(g_engines_mutex);
+            std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
             for (P2Engine *peer : g_excl_engines) {
                 if (peer != g_engine)
                     peer->request_remote_tlbi();
@@ -10523,7 +10608,7 @@ void p2_ic_invalidate()
     if (g_isolated_engines) {
         if (g_engine != nullptr) {
             (void)g_engine->ic_iallu();
-            std::lock_guard<std::mutex> lock(g_engines_mutex);
+            std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
             for (P2Engine *peer : g_excl_engines) {
                 if (peer != g_engine)
                     peer->request_remote_ic();

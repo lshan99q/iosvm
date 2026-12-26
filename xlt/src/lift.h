@@ -51,6 +51,7 @@ struct TranslateOptions {
     void *chain_state = nullptr;       /* optional JitChainState* (symbolized as xlt_sym_chain_state) */
     std::string sym_name;              /* optional deterministic symbol name for persistent cache */
     uint8_t *out_tier = nullptr;       /* optional actual tier loaded (e.g. 2 on hot disk-cache hit) */
+    void **out_fast_code = nullptr;    /* optional direct-to-direct fast chain entry point */
     uint64_t *out_extra_pages = nullptr;     /* optional caller array[4] of extra 4 KiB PA pages */
     uint8_t *out_extra_page_count = nullptr; /* optional count (0..4, or 0xff if >4 extra pages) */
     std::vector<uint64_t> *touched_pages = nullptr; /* optional extra 4 KiB VA pages read (!mmu_on) */

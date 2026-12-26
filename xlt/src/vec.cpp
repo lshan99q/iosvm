@@ -7,20 +7,28 @@
 
 #include <cstring>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define XLT_HAS_X86_SIMD 1
+#endif
+
 namespace {
 struct V {
     uint64_t lo;
     uint64_t hi;
 };
-V get(uint64_t lo, uint64_t hi) { return {lo, hi}; }
-uint64_t lane_mask(unsigned eb) { return eb == 8 ? ~0ull : ((1ull << (eb * 8)) - 1ull); }
-uint64_t lane(V v, unsigned idx, unsigned eb)
+static inline __attribute__((always_inline)) V get(uint64_t lo, uint64_t hi) { return {lo, hi}; }
+static inline __attribute__((always_inline)) uint64_t lane_mask(unsigned eb)
+{
+    return eb == 8 ? ~0ull : ((1ull << (eb * 8)) - 1ull);
+}
+static inline __attribute__((always_inline)) uint64_t lane(V v, unsigned idx, unsigned eb)
 {
     if (idx < 8 / eb)
         return (v.lo >> (idx * eb * 8)) & lane_mask(eb);
     return (v.hi >> ((idx - 8 / eb) * eb * 8)) & lane_mask(eb);
 }
-void put_lane(V &v, unsigned idx, unsigned eb, uint64_t x)
+static inline __attribute__((always_inline)) void put_lane(V &v, unsigned idx, unsigned eb, uint64_t x)
 {
     x &= lane_mask(eb);
     if (idx < 8 / eb) {
@@ -31,7 +39,7 @@ void put_lane(V &v, unsigned idx, unsigned eb, uint64_t x)
         v.hi = (v.hi & ~(lane_mask(eb) << sh)) | (x << sh);
     }
 }
-int64_t sext(uint64_t x, unsigned eb)
+static inline __attribute__((always_inline)) int64_t sext(uint64_t x, unsigned eb)
 {
     const unsigned bits = eb * 8;
     if (bits == 64)
@@ -39,6 +47,216 @@ int64_t sext(uint64_t x, unsigned eb)
     const uint64_t m = 1ull << (bits - 1);
     return static_cast<int64_t>((x ^ m) - m);
 }
+
+#ifdef XLT_HAS_X86_SIMD
+static inline bool cpu_has_ssse3()
+{
+    static const bool ok = __builtin_cpu_supports("ssse3");
+    return ok;
+}
+static inline bool cpu_has_sse42()
+{
+    static const bool ok = __builtin_cpu_supports("sse4.2");
+    return ok;
+}
+static inline bool cpu_has_aes()
+{
+    static const bool ok = __builtin_cpu_supports("aes");
+    return ok;
+}
+static inline bool cpu_has_pclmul()
+{
+    static const bool ok = __builtin_cpu_supports("pclmul");
+    return ok;
+}
+static inline __attribute__((always_inline)) __m128i load_m128(uint64_t lo, uint64_t hi)
+{
+    return _mm_set_epi64x(static_cast<long long>(hi), static_cast<long long>(lo));
+}
+static inline __attribute__((always_inline)) void store_m128(__m128i v, uint64_t *lo, uint64_t *hi)
+{
+    *lo = static_cast<uint64_t>(_mm_cvtsi128_si64(v));
+    *hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(v, 8)));
+}
+
+__attribute__((target("ssse3,sse4.1,sse4.2")))
+static void vec_cmp_sse42(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
+                          uint64_t blo, uint64_t bhi, unsigned eb, int zero)
+{
+    const __m128i a = load_m128(alo, ahi);
+    const __m128i z = _mm_setzero_si128();
+    const __m128i b = zero ? z : load_m128(blo, bhi);
+    const __m128i ones = _mm_set1_epi32(-1);
+    __m128i r = z;
+#define XLT_CMP_EQ(x, y) (eb == 1 ? _mm_cmpeq_epi8((x), (y)) : eb == 2 ? _mm_cmpeq_epi16((x), (y)) : eb == 4 ? _mm_cmpeq_epi32((x), (y)) : _mm_cmpeq_epi64((x), (y)))
+#define XLT_CMP_GT(x, y) (eb == 1 ? _mm_cmpgt_epi8((x), (y)) : eb == 2 ? _mm_cmpgt_epi16((x), (y)) : eb == 4 ? _mm_cmpgt_epi32((x), (y)) : _mm_cmpgt_epi64((x), (y)))
+    switch (op) {
+    case 0: r = XLT_CMP_EQ(a, b); break;
+    case 1: r = _mm_xor_si128(XLT_CMP_GT(b, a), ones); break;
+    case 2: r = XLT_CMP_GT(a, b); break;
+    case 3: {
+        const __m128i s = eb == 1 ? _mm_set1_epi8(static_cast<char>(0x80u))
+                        : eb == 2 ? _mm_set1_epi16(static_cast<short>(0x8000u))
+                        : eb == 4 ? _mm_set1_epi32(static_cast<int>(0x80000000u))
+                                  : _mm_set1_epi64x(static_cast<long long>(0x8000000000000000ULL));
+        r = XLT_CMP_GT(_mm_xor_si128(a, s), _mm_xor_si128(b, s));
+        break;
+    }
+    case 4: {
+        const __m128i s = eb == 1 ? _mm_set1_epi8(static_cast<char>(0x80u))
+                        : eb == 2 ? _mm_set1_epi16(static_cast<short>(0x8000u))
+                        : eb == 4 ? _mm_set1_epi32(static_cast<int>(0x80000000u))
+                                  : _mm_set1_epi64x(static_cast<long long>(0x8000000000000000ULL));
+        r = _mm_xor_si128(XLT_CMP_GT(_mm_xor_si128(b, s), _mm_xor_si128(a, s)), ones);
+        break;
+    }
+    case 5: r = _mm_xor_si128(XLT_CMP_EQ(_mm_and_si128(a, b), z), ones); break;
+    case 6: r = _mm_xor_si128(XLT_CMP_GT(a, z), ones); break;
+    case 7: r = XLT_CMP_GT(z, a); break;
+    default: r = z; break;
+    }
+#undef XLT_CMP_EQ
+#undef XLT_CMP_GT
+    store_m128(r, dlo, dhi);
+}
+
+__attribute__((target("ssse3")))
+static void vec_rev_ssse3(int op, unsigned eb, unsigned width, uint64_t alo, uint64_t ahi,
+                          uint64_t *dlo, uint64_t *dhi)
+{
+    struct RevMasks {
+        alignas(16) uint8_t m[3][3][2][16];
+        RevMasks()
+        {
+            for (unsigned o = 0; o < 3; ++o) {
+                const unsigned group = o == 0 ? 2u : o == 1 ? 4u : 8u;
+                for (unsigned ei = 0; ei < 3; ++ei) {
+                    const unsigned ebytes = 1u << ei;
+                    const unsigned per_group = ebytes <= group ? group / ebytes : 1u;
+                    for (unsigned wi = 0; wi < 2; ++wi) {
+                        const unsigned w = wi == 0 ? 8u : 16u;
+                        uint8_t *dst = m[o][ei][wi];
+                        std::memset(dst, 0x80, 16);
+                        const unsigned lanes = w / ebytes;
+                        for (unsigned e = 0; e < lanes; ++e) {
+                            const unsigned d = (e / per_group) * group +
+                                               (per_group - 1u - e % per_group) * ebytes;
+                            for (unsigned k = 0; k < ebytes; ++k)
+                                dst[d + k] = static_cast<uint8_t>(e * ebytes + k);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    static const RevMasks masks;
+    const unsigned oi = op == 0 ? 0u : op == 1 ? 1u : 2u;
+    const unsigned ei = eb == 1 ? 0u : eb == 2 ? 1u : 2u;
+    const unsigned wi = width == 8 ? 0u : 1u;
+    const __m128i shuf = _mm_load_si128(reinterpret_cast<const __m128i *>(masks.m[oi][ei][wi]));
+    const __m128i res = _mm_shuffle_epi8(load_m128(alo, ahi), shuf);
+    store_m128(res, dlo, dhi);
+}
+
+__attribute__((target("ssse3,sse4.1")))
+static void vec_reduce_sse41(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
+                             uint64_t *dlo, uint64_t *dhi)
+{
+    __m128i a = load_m128(alo, ahi);
+    const unsigned bytes = eb * lanes;
+    if (op == 0 || op == 6) { /* addv / uaddlv */
+        const unsigned dw = (op == 6) ? eb * 2 : eb;
+        const uint64_t mask = dw == 8 ? ~0ull : ((1ull << (dw * 8)) - 1ull);
+        if (eb == 1) {
+            if (bytes == 8)
+                a = _mm_cvtsi64_si128(static_cast<long long>(alo));
+            const __m128i s = _mm_sad_epu8(a, _mm_setzero_si128());
+            const uint64_t lo = static_cast<uint64_t>(_mm_cvtsi128_si64(s));
+            const uint64_t hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(s, 8)));
+            *dlo = (lo + hi) & mask;
+            *dhi = 0;
+            return;
+        }
+        if (op == 0) {
+            if (eb == 2) {
+                if (bytes == 16) a = _mm_add_epi16(a, _mm_srli_si128(a, 8));
+                a = _mm_add_epi16(a, _mm_srli_si128(a, 4));
+                a = _mm_add_epi16(a, _mm_srli_si128(a, 2));
+                *dlo = static_cast<uint64_t>(_mm_cvtsi128_si32(a)) & 0xffffull;
+                *dhi = 0;
+                return;
+            }
+            if (eb == 4) {
+                if (bytes == 16) a = _mm_add_epi32(a, _mm_srli_si128(a, 8));
+                a = _mm_add_epi32(a, _mm_srli_si128(a, 4));
+                *dlo = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(a)));
+                *dhi = 0;
+                return;
+            }
+        }
+    }
+    if (op >= 1 && op <= 4 && (bytes == 8 || bytes == 16) && (eb == 1 || eb == 2 || eb == 4)) {
+#define XLT_REDUCE_COMB(x, y) \
+    (op == 1 ? (eb == 1 ? _mm_max_epi8((x), (y)) : eb == 2 ? _mm_max_epi16((x), (y)) : _mm_max_epi32((x), (y))) : \
+     op == 2 ? (eb == 1 ? _mm_max_epu8((x), (y)) : eb == 2 ? _mm_max_epu16((x), (y)) : _mm_max_epu32((x), (y))) : \
+     op == 3 ? (eb == 1 ? _mm_min_epi8((x), (y)) : eb == 2 ? _mm_min_epi16((x), (y)) : _mm_min_epi32((x), (y))) : \
+               (eb == 1 ? _mm_min_epu8((x), (y)) : eb == 2 ? _mm_min_epu16((x), (y)) : _mm_min_epu32((x), (y))))
+        if (bytes == 16) a = XLT_REDUCE_COMB(a, _mm_srli_si128(a, 8));
+        a = XLT_REDUCE_COMB(a, _mm_srli_si128(a, 4));
+        if (eb <= 2) a = XLT_REDUCE_COMB(a, _mm_srli_si128(a, 2));
+        if (eb == 1) a = XLT_REDUCE_COMB(a, _mm_srli_si128(a, 1));
+#undef XLT_REDUCE_COMB
+        *dlo = static_cast<uint64_t>(_mm_cvtsi128_si32(a)) & lane_mask(eb);
+        *dhi = 0;
+        return;
+    }
+    V v = get(alo, ahi);
+    const bool widen = op >= 5;
+    const unsigned dw = widen ? eb * 2 : eb;
+    const uint64_t mask = dw == 8 ? ~0ull : ((1ull << (dw * 8)) - 1ull);
+    uint64_t acc = 0;
+    if (op == 5 || op == 6) {
+        const bool sgn = op == 5;
+        for (unsigned i = 0; i < lanes; ++i) {
+            const uint64_t x = lane(v, i, eb);
+            acc += sgn ? static_cast<uint64_t>(sext(x, eb)) : x;
+        }
+    } else {
+        for (unsigned i = 0; i < lanes; ++i)
+            acc += lane(v, i, eb);
+    }
+    *dlo = acc & mask;
+    *dhi = 0;
+}
+
+__attribute__((target("aes")))
+static void vec_aes_hw(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi)
+{
+    const __m128i z = _mm_setzero_si128();
+    const __m128i n = load_m128(nlo, nhi);
+    __m128i r;
+    if (vec_op == 10) {
+        const __m128i d = load_m128(*dlo, *dhi);
+        r = _mm_aesenclast_si128(_mm_xor_si128(d, n), z);
+    } else if (vec_op == 11) {
+        const __m128i d = load_m128(*dlo, *dhi);
+        r = _mm_aesdeclast_si128(_mm_xor_si128(d, n), z);
+    } else if (vec_op == 12) {
+        r = _mm_aesenc_si128(_mm_aesdeclast_si128(n, z), z);
+    } else {
+        r = _mm_aesimc_si128(n);
+    }
+    store_m128(r, dlo, dhi);
+}
+
+__attribute__((target("pclmul")))
+static void clmul64_hw(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi)
+{
+    const __m128i r = _mm_clmulepi64_si128(_mm_cvtsi64_si128(static_cast<long long>(a)),
+                                           _mm_cvtsi64_si128(static_cast<long long>(b)), 0x00);
+    store_m128(r, lo, hi);
+}
+#endif /* XLT_HAS_X86_SIMD */
 } // namespace
 
 void xlt_vec_logic(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
@@ -59,6 +277,27 @@ void xlt_vec_logic(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t 
 void xlt_vec_arith(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                    uint64_t blo, uint64_t bhi, unsigned eb)
 {
+#ifdef XLT_HAS_X86_SIMD
+    const __m128i a = load_m128(alo, ahi);
+    const __m128i b = load_m128(blo, bhi);
+    __m128i r;
+    if (op == 0) {
+        switch (eb) {
+        case 1: r = _mm_add_epi8(a, b); break;
+        case 2: r = _mm_add_epi16(a, b); break;
+        case 4: r = _mm_add_epi32(a, b); break;
+        default: r = _mm_add_epi64(a, b); break;
+        }
+    } else {
+        switch (eb) {
+        case 1: r = _mm_sub_epi8(a, b); break;
+        case 2: r = _mm_sub_epi16(a, b); break;
+        case 4: r = _mm_sub_epi32(a, b); break;
+        default: r = _mm_sub_epi64(a, b); break;
+        }
+    }
+    store_m128(r, dlo, dhi);
+#else
     V a = get(alo, ahi), b = get(blo, bhi), d{};
     const unsigned lanes = 16 / eb;
     for (unsigned i = 0; i < lanes; ++i) {
@@ -67,6 +306,7 @@ void xlt_vec_arith(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t 
     }
     *dlo = d.lo;
     *dhi = d.hi;
+#endif
 }
 
 void xlt_vec_unary(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
@@ -89,6 +329,12 @@ void xlt_vec_unary(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t 
 void xlt_vec_cmp(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi,
                  uint64_t blo, uint64_t bhi, unsigned eb, int zero)
 {
+#ifdef XLT_HAS_X86_SIMD
+    if (cpu_has_sse42()) {
+        vec_cmp_sse42(op, dlo, dhi, alo, ahi, blo, bhi, eb, zero);
+        return;
+    }
+#endif
     V a = get(alo, ahi), b = get(blo, bhi), d{};
     const unsigned lanes = 16 / eb;
     for (unsigned i = 0; i < lanes; ++i) {
@@ -133,21 +379,62 @@ void xlt_vec_bsl(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ah
 void xlt_vec_ext(uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64_t ahi, uint64_t blo,
                  uint64_t bhi, unsigned off, unsigned width)
 {
-    unsigned char in[32], out[16] = {};
     if (width == 8) {
-        /* 64-bit EXT vD.8b, vN.8b, vM.8b, #imm concatenates vM.8b:vN.8b (16 bytes). */
-        std::memcpy(in, &alo, 8);
-        std::memcpy(in + 8, &blo, 8);
-        for (unsigned i = 0; i < 8; ++i)
-            out[i] = in[(off + i) & 15u];
-    } else {
-        std::memcpy(in, &alo, 8);
-        std::memcpy(in + 8, &ahi, 8);
-        std::memcpy(in + 16, &blo, 8);
-        std::memcpy(in + 24, &bhi, 8);
-        for (unsigned i = 0; i < width; ++i)
-            out[i] = in[(off + i) & 31u];
+        const unsigned o = off & 15u;
+        if (o == 0) {
+            *dlo = alo;
+        } else if (o < 8) {
+            const unsigned s = o * 8;
+            *dlo = (alo >> s) | (blo << (64 - s));
+        } else if (o == 8) {
+            *dlo = blo;
+        } else {
+            const unsigned s = (o - 8) * 8;
+            *dlo = (blo >> s) | (alo << (64 - s));
+        }
+        *dhi = 0;
+        return;
     }
+    if (width == 16) {
+        const unsigned o = off & 31u;
+        if (o == 0) {
+            *dlo = alo;
+            *dhi = ahi;
+        } else if (o < 8) {
+            const unsigned s = o * 8;
+            *dlo = (alo >> s) | (ahi << (64 - s));
+            *dhi = (ahi >> s) | (blo << (64 - s));
+        } else if (o == 8) {
+            *dlo = ahi;
+            *dhi = blo;
+        } else if (o < 16) {
+            const unsigned s = (o - 8) * 8;
+            *dlo = (ahi >> s) | (blo << (64 - s));
+            *dhi = (blo >> s) | (bhi << (64 - s));
+        } else if (o == 16) {
+            *dlo = blo;
+            *dhi = bhi;
+        } else if (o < 24) {
+            const unsigned s = (o - 16) * 8;
+            *dlo = (blo >> s) | (bhi << (64 - s));
+            *dhi = (bhi >> s) | (alo << (64 - s));
+        } else if (o == 24) {
+            *dlo = bhi;
+            *dhi = alo;
+        } else {
+            const unsigned s = (o - 24) * 8;
+            *dlo = (bhi >> s) | (alo << (64 - s));
+            *dhi = (alo >> s) | (ahi << (64 - s));
+        }
+        return;
+    }
+    unsigned char in[32], out[16] = {};
+    std::memcpy(in, &alo, 8);
+    std::memcpy(in + 8, &ahi, 8);
+    std::memcpy(in + 16, &blo, 8);
+    std::memcpy(in + 24, &bhi, 8);
+    for (unsigned i = 0; i < width; ++i)
+        out[i] = in[(off + i) & 31u];
     std::memcpy(dlo, out, 8);
     std::memcpy(dhi, out + 8, 8);
 }
@@ -417,6 +704,166 @@ void xlt_vec_shift_imm(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint6
                        uint64_t oldlo, uint64_t oldhi, unsigned dst_eb, unsigned src_eb,
                        unsigned lanes, unsigned dst_off, unsigned shift)
 {
+#ifdef XLT_HAS_X86_SIMD
+    const unsigned out_bytes = lanes * dst_eb;
+    if (dst_off == 0 && dst_eb == src_eb && (out_bytes == 8 || out_bytes == 16)) {
+        const __m128i a = load_m128(alo, ahi);
+        const auto finish = [&](__m128i r) {
+            if (out_bytes == 16) {
+                store_m128(r, dlo, dhi);
+            } else {
+                *dlo = static_cast<uint64_t>(_mm_cvtsi128_si64(r));
+                *dhi = 0;
+            }
+        };
+        const auto do_shl = [&]() -> __m128i {
+            if (dst_eb == 8)
+                return shift >= 64 ? _mm_setzero_si128() : _mm_slli_epi64(a, static_cast<int>(shift));
+            if (dst_eb == 4)
+                return shift >= 32 ? _mm_setzero_si128() : _mm_slli_epi32(a, static_cast<int>(shift));
+            if (dst_eb == 2)
+                return shift >= 16 ? _mm_setzero_si128() : _mm_slli_epi16(a, static_cast<int>(shift));
+            if (shift >= 8)
+                return _mm_setzero_si128();
+            const __m128i m = _mm_set1_epi8(static_cast<char>(0xffu << shift));
+            return _mm_and_si128(_mm_slli_epi16(a, static_cast<int>(shift)), m);
+        };
+        const auto do_ushr = [&]() -> __m128i {
+            if (dst_eb == 8)
+                return shift >= 64 ? _mm_setzero_si128() : _mm_srli_epi64(a, static_cast<int>(shift));
+            if (dst_eb == 4)
+                return shift >= 32 ? _mm_setzero_si128() : _mm_srli_epi32(a, static_cast<int>(shift));
+            if (dst_eb == 2)
+                return shift >= 16 ? _mm_setzero_si128() : _mm_srli_epi16(a, static_cast<int>(shift));
+            if (shift >= 8)
+                return _mm_setzero_si128();
+            const __m128i m = _mm_set1_epi8(static_cast<char>(0xffu >> shift));
+            return _mm_and_si128(_mm_srli_epi16(a, static_cast<int>(shift)), m);
+        };
+        const auto do_sshr = [&]() -> __m128i {
+            if (dst_eb == 8) {
+                const int64_t s0 = static_cast<int64_t>(alo);
+                const int64_t s1 = static_cast<int64_t>(ahi);
+                const uint64_t r0 = shift >= 64 ? (s0 < 0 ? ~0ull : 0ull) : static_cast<uint64_t>(s0 >> shift);
+                const uint64_t r1 = shift >= 64 ? (s1 < 0 ? ~0ull : 0ull) : static_cast<uint64_t>(s1 >> shift);
+                return load_m128(r0, r1);
+            }
+            if (dst_eb == 4)
+                return _mm_srai_epi32(a, static_cast<int>(shift >= 32 ? 31 : shift));
+            if (dst_eb == 2)
+                return _mm_srai_epi16(a, static_cast<int>(shift >= 16 ? 15 : shift));
+            const int sh = static_cast<int>(shift >= 8 ? 7 : shift);
+            const __m128i z = _mm_setzero_si128();
+            const __m128i lo16 = _mm_srai_epi16(_mm_unpacklo_epi8(z, a), 8 + sh);
+            const __m128i hi16 = _mm_srai_epi16(_mm_unpackhi_epi8(z, a), 8 + sh);
+            return _mm_packs_epi16(lo16, hi16);
+        };
+        if (op == 0) { finish(do_shl()); return; }
+        if (op == 1) { finish(do_ushr()); return; }
+        if (op == 2) { finish(do_sshr()); return; }
+        if (op == 8 || op == 9) {
+            const __m128i sh = (op == 8) ? do_sshr() : do_ushr();
+            const __m128i ov = load_m128(oldlo, oldhi);
+            __m128i r;
+            switch (dst_eb) {
+            case 1: r = _mm_add_epi8(ov, sh); break;
+            case 2: r = _mm_add_epi16(ov, sh); break;
+            case 4: r = _mm_add_epi32(ov, sh); break;
+            default: r = _mm_add_epi64(ov, sh); break;
+            }
+            finish(r);
+            return;
+        }
+        if (op == 10 && shift < dst_eb * 8) {
+            const __m128i ov = load_m128(oldlo, oldhi);
+            const uint64_t lmask = (1ull << shift) - 1ull;
+            __m128i m;
+            switch (dst_eb) {
+            case 1: m = _mm_set1_epi8(static_cast<char>(lmask)); break;
+            case 2: m = _mm_set1_epi16(static_cast<short>(lmask)); break;
+            case 4: m = _mm_set1_epi32(static_cast<int>(lmask)); break;
+            default: m = _mm_set1_epi64x(static_cast<long long>(lmask)); break;
+            }
+            finish(_mm_or_si128(_mm_and_si128(ov, m), do_shl()));
+            return;
+        }
+        if (op == 11) {
+            const __m128i ov = load_m128(oldlo, oldhi);
+            const unsigned db = dst_eb * 8;
+            const uint64_t lmask = db > shift ? ((1ull << (db - shift)) - 1ull) : 0ull;
+            __m128i m;
+            switch (dst_eb) {
+            case 1: m = _mm_set1_epi8(static_cast<char>(lmask)); break;
+            case 2: m = _mm_set1_epi16(static_cast<short>(lmask)); break;
+            case 4: m = _mm_set1_epi32(static_cast<int>(lmask)); break;
+            default: m = _mm_set1_epi64x(static_cast<long long>(lmask)); break;
+            }
+            finish(_mm_or_si128(_mm_andnot_si128(m, ov), _mm_and_si128(do_ushr(), m)));
+            return;
+        }
+    }
+    /* Fast paths for narrowing unsigned shift right (op == 3: shrn/shrn2) and widening
+     * shift left (op == 0 with dst_eb == 2*src_eb: shll/ushll). */
+    if (op == 3 && src_eb == dst_eb * 2u && out_bytes == 8u) {
+        const __m128i a = load_m128(alo, ahi);
+        uint64_t res = 0;
+        if (dst_eb == 1u) {
+            const __m128i s = shift >= 16u ? _mm_setzero_si128()
+                                           : _mm_and_si128(_mm_srli_epi16(a, static_cast<int>(shift)), _mm_set1_epi16(0x00ff));
+            res = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_packus_epi16(s, s)));
+        } else if (dst_eb == 2u) {
+            const __m128i s = shift >= 32u ? _mm_setzero_si128()
+                                           : _mm_srli_epi32(a, static_cast<int>(shift));
+            const __m128i shuf = _mm_shufflelo_epi16(_mm_shufflehi_epi16(s, 0x08), 0x08);
+            const uint64_t l0 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(shuf)));
+            const uint64_t l1 = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(shuf, 8))));
+            res = l0 | (l1 << 32);
+        } else if (dst_eb == 4u) {
+            const uint32_t r0 = shift >= 64u ? 0u : static_cast<uint32_t>(alo >> shift);
+            const uint32_t r1 = shift >= 64u ? 0u : static_cast<uint32_t>(ahi >> shift);
+            res = static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 32);
+        }
+        if (dst_off == 0) {
+            *dlo = res;
+            *dhi = 0;
+        } else {
+            *dlo = oldlo;
+            *dhi = res;
+        }
+        return;
+    }
+    if (op == 0 && dst_off == 0 && dst_eb == src_eb * 2u && out_bytes == 16u) {
+        const __m128i a = load_m128(alo, ahi);
+        const __m128i z = _mm_setzero_si128();
+        __m128i r;
+        if (dst_eb == 2u) {
+            const __m128i w = _mm_unpacklo_epi8(a, z);
+            r = shift >= 16u ? z : _mm_slli_epi16(w, static_cast<int>(shift));
+        } else if (dst_eb == 4u) {
+            const __m128i w = _mm_unpacklo_epi16(a, z);
+            r = shift >= 32u ? z : _mm_slli_epi32(w, static_cast<int>(shift));
+        } else {
+            const __m128i w = _mm_unpacklo_epi32(a, z);
+            r = shift >= 64u ? z : _mm_slli_epi64(w, static_cast<int>(shift));
+        }
+        store_m128(r, dlo, dhi);
+        return;
+    }
+    if (dst_off == 0 && lanes == 1u && (op == 0 || op == 1 || op == 2)) {
+        const uint64_t dm = lane_mask(dst_eb);
+        const uint64_t x = alo & lane_mask(src_eb);
+        uint64_t v = 0;
+        if (op == 0) v = (x << shift) & dm;
+        else if (op == 1) v = (shift >= 64u ? 0ull : (x >> shift)) & dm;
+        else {
+            const int64_t sx = sext(x, src_eb);
+            v = (shift >= 64u ? (sx < 0 ? ~0ull : 0ull) : static_cast<uint64_t>(sx >> shift)) & dm;
+        }
+        *dlo = v;
+        *dhi = 0;
+        return;
+    }
+#endif
     /* Narrowing *2 forms (dst_off != 0: shrn2/rshrn2/sqshrn2/uqshrn2/sqrshrn2/uqrshrn2)
      * write only the upper 64 bits and MUST preserve the lower 64 bits of Vd. */
     V a = get(alo, ahi), old = get(oldlo, oldhi), d = dst_off != 0 ? old : V{};
@@ -720,6 +1167,12 @@ void xlt_vec_zip(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi
 void xlt_vec_rev(int op, unsigned eb, unsigned width, uint64_t alo, uint64_t ahi,
                  uint64_t *dlo, uint64_t *dhi)
 {
+#ifdef XLT_HAS_X86_SIMD
+    if (cpu_has_ssse3() && (width == 8 || width == 16) && (eb == 1 || eb == 2 || eb == 4)) {
+        vec_rev_ssse3(op, eb, width, alo, ahi, dlo, dhi);
+        return;
+    }
+#endif
     uint8_t in[16], out[16];
     bytes_of(alo, ahi, in);
     const unsigned group = op == 0 ? 2u : op == 1 ? 4u : 8u;
@@ -739,6 +1192,12 @@ void xlt_vec_rev(int op, unsigned eb, unsigned width, uint64_t alo, uint64_t ahi
 void xlt_vec_reduce(int op, unsigned eb, unsigned lanes, uint64_t alo, uint64_t ahi,
                     uint64_t *dlo, uint64_t *dhi)
 {
+#ifdef XLT_HAS_X86_SIMD
+    if (cpu_has_sse42() && (eb == 1 || eb == 2 || eb == 4) && (eb * lanes == 8 || eb * lanes == 16)) {
+        vec_reduce_sse41(op, eb, lanes, alo, ahi, dlo, dhi);
+        return;
+    }
+#endif
     V a = get(alo, ahi);
     const bool widen = op >= 5;
     const unsigned dw = widen ? eb * 2 : eb;
@@ -1260,6 +1719,14 @@ void xlt_vec_pmull(unsigned op, unsigned width, uint64_t nlo, uint64_t nhi, uint
 {
     if (width == 8) {
         uint64_t lo = 0, hi = 0;
+#ifdef XLT_HAS_X86_SIMD
+        if (cpu_has_pclmul()) {
+            clmul64_hw(op ? nhi : nlo, op ? mhi : mlo, &lo, &hi);
+            *rlo = lo;
+            *rhi = hi;
+            return;
+        }
+#endif
         clmul64(op ? nhi : nlo, op ? mhi : mlo, &lo, &hi);
         *rlo = lo;
         *rhi = hi;
@@ -1302,6 +1769,100 @@ inline uint64_t sha512_s1(uint64_t x) { return sha_ror64(x, 19) ^ sha_ror64(x, 6
 void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo, uint64_t nhi,
                     uint64_t mlo, uint64_t mhi)
 {
+    /* Fast paths BEFORE sha_words() unpacking: AES-NI (10..13), SHA-512/RAX1 (14..18),
+     * and register-only unrolled SHA-256 (0..3). */
+    if (vec_op >= 10u && vec_op <= 13u) {
+#ifdef XLT_HAS_X86_SIMD
+        if (cpu_has_aes()) {
+            vec_aes_hw(vec_op, dlo, dhi, nlo, nhi);
+            return;
+        }
+#endif
+        uint8_t st[16], out[16];
+        if (vec_op == 10u || vec_op == 11u) {
+            uint8_t rk[16];
+            std::memcpy(st, dlo, 8);
+            std::memcpy(st + 8, dhi, 8);
+            std::memcpy(rk, &nlo, 8);
+            std::memcpy(rk + 8, &nhi, 8);
+            for (unsigned i = 0; i < 16; ++i)
+                st[i] = static_cast<uint8_t>(st[i] ^ rk[i]);
+            aes_sb_sr(st, out, vec_op == 11u);
+        } else {
+            std::memcpy(st, &nlo, 8);
+            std::memcpy(st + 8, &nhi, 8);
+            aes_mc(st, out, vec_op == 13u);
+        }
+        std::memcpy(dlo, out, 8);
+        std::memcpy(dhi, out + 8, 8);
+        return;
+    }
+    if (vec_op <= 3u) {
+        const uint64_t dl = *dlo, dh = *dhi;
+        uint32_t d0 = static_cast<uint32_t>(dl), d1 = static_cast<uint32_t>(dl >> 32);
+        uint32_t d2 = static_cast<uint32_t>(dh), d3 = static_cast<uint32_t>(dh >> 32);
+        const uint32_t n0 = static_cast<uint32_t>(nlo), n1 = static_cast<uint32_t>(nlo >> 32);
+        const uint32_t n2 = static_cast<uint32_t>(nhi), n3 = static_cast<uint32_t>(nhi >> 32);
+        if (vec_op == 0u) {
+            d0 += sha256_l0(d1);
+            d1 += sha256_l0(d2);
+            d2 += sha256_l0(d3);
+            d3 += sha256_l0(n0);
+        } else {
+            const uint32_t m0 = static_cast<uint32_t>(mlo), m1 = static_cast<uint32_t>(mlo >> 32);
+            const uint32_t m2 = static_cast<uint32_t>(mhi), m3 = static_cast<uint32_t>(mhi >> 32);
+            if (vec_op == 1u) {
+                d0 += sha256_l1(m2) + n1;
+                d1 += sha256_l1(m3) + n2;
+                d2 += sha256_l1(d0) + n3;
+                d3 += sha256_l1(d1) + m0;
+            } else if (vec_op == 2u) {
+                uint32_t a0 = d0, a1 = d1, a2 = d2, a3 = d3;
+                uint32_t e0 = n0, e1 = n1, e2 = n2, e3 = n3;
+                auto rnd = [&](uint32_t mw) {
+                    uint32_t t = sha_cho(e0, e1, e2) + e3 + sha256_s1(e0) + mw;
+                    e3 = e2; e2 = e1; e1 = e0; e0 = a3 + t;
+                    t += sha_maj(a0, a1, a2) + sha256_s0(a0);
+                    a3 = a2; a2 = a1; a1 = a0; a0 = t;
+                };
+                rnd(m0); rnd(m1); rnd(m2); rnd(m3);
+                d0 = a0; d1 = a1; d2 = a2; d3 = a3;
+            } else {
+                uint32_t e0 = d0, e1 = d1, e2 = d2, e3 = d3;
+                auto rnd2 = [&](uint32_t mw, uint32_t nw) {
+                    const uint32_t t = sha_cho(e0, e1, e2) + e3 + sha256_s1(e0) + mw;
+                    e3 = e2; e2 = e1; e1 = e0; e0 = nw + t;
+                };
+                rnd2(m0, n3); rnd2(m1, n2); rnd2(m2, n1); rnd2(m3, n0);
+                d0 = e0; d1 = e1; d2 = e2; d3 = e3;
+            }
+        }
+        *dlo = static_cast<uint64_t>(d0) | (static_cast<uint64_t>(d1) << 32);
+        *dhi = static_cast<uint64_t>(d2) | (static_cast<uint64_t>(d3) << 32);
+        return;
+    }
+    if (vec_op >= 14u && vec_op <= 18u) {
+        if (vec_op == 14u) {
+            const uint64_t d0 = *dlo, d1 = *dhi;
+            const uint64_t nd1 = d1 + sha512_S1(mhi) + sha512_cho(mhi, nlo, nhi);
+            const uint64_t nd0 = d0 + sha512_S1(nd1 + mlo) + sha512_cho(nd1 + mlo, mhi, nlo);
+            *dlo = nd0; *dhi = nd1;
+        } else if (vec_op == 15u) {
+            const uint64_t d0 = *dlo, d1 = *dhi;
+            const uint64_t nd1 = d1 + sha512_S0(mlo) + sha512_maj(nlo, mhi, mlo);
+            const uint64_t nd0 = d0 + sha512_S0(nd1) + sha512_maj(nd1, mlo, mhi);
+            *dlo = nd0; *dhi = nd1;
+        } else if (vec_op == 16u) {
+            const uint64_t d0 = *dlo, d1 = *dhi;
+            *dlo = d0 + sha512_s0(d1); *dhi = d1 + sha512_s0(nlo);
+        } else if (vec_op == 17u) {
+            *dlo = *dlo + sha512_s1(nlo) + mlo; *dhi = *dhi + sha512_s1(nhi) + mhi;
+        } else {
+            *dlo = nlo ^ ((mlo << 1) | (mlo >> 63));
+            *dhi = nhi ^ ((mhi << 1) | (mhi >> 63));
+        }
+        return;
+    }
     uint32_t d[4], n[4], m[4];
     sha_words(*dlo, *dhi, d);
     sha_words(nlo, nhi, n);
@@ -1389,6 +1950,12 @@ void xlt_vec_crypto(unsigned vec_op, uint64_t *dlo, uint64_t *dhi, uint64_t nlo,
     case 11: /* aesd: InvSubBytes+InvShiftRows(Vn) ^ Vm. */
     case 12: /* aesmc: MixColumns(Vn). */
     case 13: { /* aesimc: InvMixColumns(Vn). */
+#ifdef XLT_HAS_X86_SIMD
+        if (cpu_has_aes()) {
+            vec_aes_hw(vec_op, dlo, dhi, nlo, nhi);
+            return;
+        }
+#endif
         uint8_t st[16], out[16];
         if (vec_op == 10 || vec_op == 11) {
             /* aese/aesd: Vd is the state and Vn the round key — Vd = SB_SR(Vd ^ Vn). */
