@@ -3913,7 +3913,6 @@ void Builder::emitPrologue()
         E.mov_rr(true, R13, RAX);
         E.alu_rr(1, true, R13, RCX);
         E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
-        fast_entry_off = E.buf.size();
     } else {
         if (P.ram_host_const != nullptr) {
             E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
@@ -3950,6 +3949,9 @@ void Builder::emitPrologue()
         E.mov_mreg(false, RBP, SLOT_DYN, R10);
         E.mov_ri(false, RAX, loop_budget);
         E.mov_mreg(false, RBP, SLOT_LOOP, RAX);
+    }
+    if (P.mmu_on) {
+        fast_entry_off = E.buf.size();
     }
 }
 
