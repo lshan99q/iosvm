@@ -2579,9 +2579,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & 0x7fffu);
             L1Set &set = l1[slot_idx];
             L1Slot *slotp = nullptr;
+            bool l1_hit = false;
             for (unsigned w = 0; w < 4; ++w) {
                 if (set.way[w].fn != nullptr && set.way[w].key == key) {
                     slotp = &set.way[w];
+                    l1_hit = true;
                     break;
                 }
             }
@@ -2610,7 +2612,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const BlockKey evicted_key = had_evict ? slot.key : BlockKey{};
             bool was_miss = false;
 
-            if (slot.fn != nullptr && slot.key == key) {
+            if (l1_hit) {
                 impl_->cache_stats.l1_hits++;
                 if (async_promote && slot.tier == 0 &&
                     impl_->async_promote_pending.load(std::memory_order_relaxed) != 0 &&
