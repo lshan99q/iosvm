@@ -1482,8 +1482,10 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     } else if (top_level) {
         /* Reset counters and bump tlb_epoch so prior run's entries are O(1) invalidated
          * while keeping the JitTlbState address stable for the lifetime of LibXlt. */
-        impl_->soft_tlb->tlb_epoch++;
-        impl_->soft_tlb->tlb_epoch_hi++;
+        impl_->soft_tlb->tlb_epoch += 16ULL;
+        impl_->soft_tlb->tlb_epoch_hi += 16ULL;
+        impl_->soft_tlb->tlb_epoch_el0 += 16ULL;
+        impl_->soft_tlb->tlb_epoch_el0_hi += 16ULL;
         impl_->soft_tlb->tlb_hits = 0;
         impl_->soft_tlb->tlb_misses = 0;
         impl_->soft_tlb->tlb_fills = 0;

@@ -76,6 +76,11 @@ struct JitTlbState {
     /* Split epoch for TTBR1 (high-half kernel VA) so TTBR0 ASID base collisions and
      * TLBI ASIDE1 on user ASIDs only retire TTBR0 entries while keeping kernel SoftTLB hot. */
     uint64_t tlb_epoch_hi = 1;
+    /* Separate EL0 SoftTLB epochs (tables[2], mmu_mode==3) so EL1 SPRR_PERM toggles
+     * never invalidate EL0 SoftTLB entries and vice versa. Low 4 bits of each epoch
+     * carry the active per-EL SPRR permission slot (0..14; 15 reserved for remote bump). */
+    uint64_t tlb_epoch_el0 = 1;
+    uint64_t tlb_epoch_el0_hi = 1;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 

@@ -58,6 +58,8 @@ constexpr uint64_t kTlbEpochOff = 786432;
 constexpr uint64_t kTlbAsidLoOff = 786480;
 constexpr uint64_t kTlbAsidHiOff = 786488;
 constexpr uint64_t kTlbEpochHiOff = offsetof(JitTlbState, tlb_epoch_hi);
+constexpr uint64_t kTlbEpochEl0Off = offsetof(JitTlbState, tlb_epoch_el0);
+constexpr uint64_t kTlbEpochEl0HiOff = offsetof(JitTlbState, tlb_epoch_el0_hi);
 constexpr uint64_t kTlbEntryAddendOff = 16;
 constexpr uint64_t kTlbEntryGenOff = 24;
 
@@ -3858,11 +3860,13 @@ void Builder::emitPrologue()
     E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
     if (P.mmu_on) {
         E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
-        E.mov_rmem(true, RAX, R10, static_cast<int>(kTlbEpochOff));
+        const uint64_t ep_lo_off = (P.mmu_mode == 3) ? kTlbEpochEl0Off : kTlbEpochOff;
+        const uint64_t ep_hi_off = (P.mmu_mode == 3) ? kTlbEpochEl0HiOff : kTlbEpochHiOff;
+        E.mov_rmem(true, RAX, R10, static_cast<int>(ep_lo_off));
         E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
         E.mov_rr(true, R12, RAX);
         E.alu_rr(1, true, R12, RCX);
-        E.mov_rmem(true, RAX, R10, static_cast<int>(kTlbEpochHiOff));
+        E.mov_rmem(true, RAX, R10, static_cast<int>(ep_hi_off));
         E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidHiOff));
         E.mov_rr(true, R13, RAX);
         E.alu_rr(1, true, R13, RCX);

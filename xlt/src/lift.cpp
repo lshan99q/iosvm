@@ -5105,11 +5105,15 @@ void buildEntry(Region &r, uint64_t entry_pc)
                                static_cast<size_t>(r.mmu_mode - 1) * sizeof(JitTlbEntry) *
                                    kSoftTlbEntries;
         r.tlb_base = tbl_off == 0 ? ts : r.B.CreateGEP(i8T(r), ts, c64(r, tbl_off));
-        Value *ep_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_epoch)));
+        const size_t ep_lo_off = (r.mmu_mode == 3) ? offsetof(JitTlbState, tlb_epoch_el0)
+                                                   : offsetof(JitTlbState, tlb_epoch);
+        const size_t ep_hi_off = (r.mmu_mode == 3) ? offsetof(JitTlbState, tlb_epoch_el0_hi)
+                                                   : offsetof(JitTlbState, tlb_epoch_hi);
+        Value *ep_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, ep_lo_off));
         auto *ep_ld = r.B.CreateAlignedLoad(i64T(r), ep_ptr, Align(8));
         ep_ld->setOrdering(AtomicOrdering::Acquire);
         r.tlb_epoch = ep_ld;
-        Value *ephi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, tlb_epoch_hi)));
+        Value *ephi_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, ep_hi_off));
         auto *ephi_ld = r.B.CreateAlignedLoad(i64T(r), ephi_ptr, Align(8));
         ephi_ld->setOrdering(AtomicOrdering::Acquire);
         Value *ap_ptr = r.B.CreateGEP(i8T(r), ts, c64(r, offsetof(JitTlbState, asid_shift)));

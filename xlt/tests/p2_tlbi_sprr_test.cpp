@@ -897,6 +897,79 @@ void test_gxf_abort_delivery_interp_and_jit()
     }
 }
 
+/* --------------------------------------------------------------------------
+ * 7. Per-EL SPRR SoftTLB epoch slots: ping-ponging EL1 SPRR_PERM_EL1 reuses
+ *    its SoftTLB slot with zero flushes/PTWs, keeps EL0 epochs untouched,
+ *    enforces permission isolation between slots, and real TLBI resets all.
+ * -------------------------------------------------------------------------- */
+void test_sprr_epoch_slots_and_el_isolation()
+{
+    Fixture f;
+    JitTlbState st{};
+    const uint64_t l1 = kRamBase + 0x10000;
+    const uint64_t l2 = kRamBase + 0x14000;
+    const uint64_t l3 = kRamBase + 0x18000;
+    const uint64_t pa_data = kRamBase + 0x20000;
+    const uint64_t va_data = 0xfffffe001a004000ULL;
+    const uint64_t scratch_pc = kRamBase + 0x1000;
+
+    /* idx 2: permA = 0x...a.. (RO for EL1), permB = 0x...b.. (RW for EL1). */
+    const uint64_t kEl1PermA = 0x2020a52a302abae6ULL;
+    const uint64_t kEl1PermB = 0x2020a52a302abbe6ULL;
+    const uint64_t kEl0PermA = 0x2010002030100000ULL;
+    const uint64_t kEl0PermB = 0x2010003030100000ULL;
+
+    f.map16k(l1, l2, l3, va_data, make_sprr_pte(pa_data, 2));
+    f.w64(pa_data, 0x123456789abcdef0ULL);
+
+    P2Engine engine(&f.ops, &f.regs, &st);
+    setup_sprr(f, engine, scratch_pc, kEl0PermA, kEl1PermA, 0ULL, 0ULL);
+    CHECK(engine.sysreg_write(0xc102, kTcr16K47));
+    CHECK(engine.sysreg_write(0xc101, l1));
+    CHECK(engine.sysreg_write(0xc080, 1ULL));
+
+    uint64_t v = 0;
+    CHECK(engine.mmu_read(va_data, 8, va_data, &v));
+    CHECK(v == 0x123456789abcdef0ULL);
+    CHECK(!engine.mmu_write(va_data, 8, va_data, 0x55ULL)); /* RO under permA */
+
+    const uint64_t ep_el1_a = st.tlb_epoch_hi;
+    const uint64_t ep_el0_a = st.tlb_epoch_el0;
+    const uint64_t flushes0 = st.tlb_flushes;
+    const uint64_t ptw0 = st.ptw_walks;
+
+    /* Switch EL1 SPRR A -> B via MSR S3_6_C15_C1_6 (enc 0xf78e). */
+    CHECK(engine.sysreg_write(0xf78e, kEl1PermB));
+    const uint64_t ep_el1_b = st.tlb_epoch_hi;
+    CHECK(ep_el1_b != ep_el1_a);           /* distinct slot prevents stale permA hit */
+    CHECK(st.tlb_epoch_el0 == ep_el0_a);   /* EL0 completely unaffected */
+    CHECK(st.tlb_flushes == flushes0);     /* zero SoftTLB epoch flush */
+    CHECK(engine.mmu_write(va_data, 8, va_data, 0xfeedfaceULL)); /* RW under permB */
+    CHECK(st.ptw_walks == ptw0);           /* P2 raw-PTE tlb[] hit: zero PTW! */
+
+    /* Switch EL1 SPRR B -> A: restores exact slot A with zero flushes and zero PTW. */
+    CHECK(engine.sysreg_write(0xf78e, kEl1PermA));
+    CHECK(st.tlb_epoch_hi == ep_el1_a);
+    CHECK(st.tlb_flushes == flushes0);
+    CHECK(!engine.mmu_write(va_data, 8, va_data, 0xdeadbeefULL)); /* RO enforced again */
+    CHECK(engine.mmu_read(va_data, 8, va_data, &v));
+    CHECK(v == 0xfeedfaceULL);
+
+    /* Switch EL0 SPRR via MSR S3_6_C15_C1_5 (enc 0xf78d): EL1 epoch untouched! */
+    CHECK(engine.sysreg_write(0xf78d, kEl0PermB));
+    CHECK(st.tlb_epoch_hi == ep_el1_a);
+    CHECK(st.tlb_epoch_el0 != ep_el0_a);
+    CHECK(engine.sysreg_write(0xf78d, kEl0PermA));
+    CHECK(st.tlb_epoch_el0 == ep_el0_a);
+
+    /* Real TLBI VMALLE1 advances base epoch so neither old slot A nor B can match. */
+    engine.tlbi_op(0xd508871fu); /* TLBI VMALLE1 */
+    CHECK(st.tlb_epoch_hi != ep_el1_a);
+    CHECK(st.tlb_epoch_hi != ep_el1_b);
+    CHECK(engine.sysreg_write(0xf78e, kEl1PermB));
+    CHECK(st.tlb_epoch_hi != ep_el1_b);
+}
+
 } // namespace
 
 int main()
@@ -907,6 +980,7 @@ int main()
     test_sprr_el1_and_gl1_permissions();
     test_sprr_el0_table();
     test_gxf_abort_delivery_interp_and_jit();
+    test_sprr_epoch_slots_and_el_isolation();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "p2_tlbi_sprr_test: %d/%d checks failed\n", g_failures, g_checks);

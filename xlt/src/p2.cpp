@@ -1728,6 +1728,24 @@ struct P2Engine::Impl {
     bool event_flag = false;
     uint64_t tlb_epoch_local = 0;
     uint64_t tlb_epoch_hi_local = 0;
+    uint64_t tlb_epoch_el0_local = 0;
+    uint64_t tlb_epoch_el0_hi_local = 0;
+    struct SprrEpochSlot {
+        uint64_t perm = 0;
+        uint8_t flags = 0; /* bit0=sprr_enabled, bit1=guarded */
+    };
+    /* Low 4 bits of each SoftTLB epoch encode the active SPRR permission slot (0..14);
+     * slot 15 (0xf) is reserved for remote atomic epoch bumps so fills between a remote
+     * TLBI and the next publish_tlb_epoch() never alias any cached SPRR slot. */
+    static constexpr unsigned kSprrSlotCap = 15;
+    static constexpr uint64_t kSprrSlotRemote = 15ULL;
+    static constexpr uint64_t kTlbBaseMask = 0xfffffffffULL; /* 36-bit base in bits [39:4] */
+    SprrEpochSlot sprr_slots_el1[kSprrSlotCap] = {};
+    unsigned sprr_slots_el1_count = 0;
+    unsigned sprr_slot_el1 = 0;
+    SprrEpochSlot sprr_slots_el0[kSprrSlotCap] = {};
+    unsigned sprr_slots_el0_count = 0;
+    unsigned sprr_slot_el0 = 0;
     bool wfi_stalled = false;
     bool wfe_stalled = false;
     /* Consecutive WFE yields across slices (M1.22 follow-up): the accel re-submits the SEP
@@ -3157,11 +3175,12 @@ struct P2Engine::Impl {
     static uint64_t advance_soft_tlb_epoch_atomic(JitTlbState *stlb, unsigned cpu_idx)
     {
         const uint64_t prefix = static_cast<uint64_t>(cpu_idx & 0xffu) << 40;
-        const uint64_t fresh = prefix | (next_tlb_epoch() & 0xffffffffffULL);
+        const uint64_t fresh_base = next_tlb_epoch() & kTlbBaseMask;
+        const uint64_t fresh = prefix | (fresh_base << 4) | kSprrSlotRemote;
         auto bump_one = [&](uint64_t &field) -> uint64_t {
             uint64_t cur = __atomic_load_n(&field, __ATOMIC_ACQUIRE);
             for (;;) {
-                if ((cur & (0xffULL << 40)) == prefix && cur >= fresh)
+                if ((cur & (0xffULL << 40)) == prefix && ((cur >> 4) & kTlbBaseMask) >= fresh_base)
                     return cur;
                 if (__atomic_compare_exchange_n(&field, &cur, fresh, false,
                                                 __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
@@ -3170,7 +3189,60 @@ struct P2Engine::Impl {
         };
         const uint64_t lo = bump_one(stlb->tlb_epoch);
         (void)bump_one(stlb->tlb_epoch_hi);
+        (void)bump_one(stlb->tlb_epoch_el0);
+        (void)bump_one(stlb->tlb_epoch_el0_hi);
         return lo;
+    }
+
+    void reset_sprr_slots(bool for_el0)
+    {
+        SprrEpochSlot *slots = for_el0 ? sprr_slots_el0 : sprr_slots_el1;
+        unsigned &count = for_el0 ? sprr_slots_el0_count : sprr_slots_el1_count;
+        unsigned &cur_slot = for_el0 ? sprr_slot_el0 : sprr_slot_el1;
+        const uint8_t flags = (sprr_enabled() ? 1u : 0u) |
+                              ((for_el0 ? guarded_el0 : guarded) ? 2u : 0u);
+        slots[0] = {sprr_perm_table(for_el0), flags};
+        count = 1;
+        cur_slot = 0;
+    }
+
+    void sync_sprr_slot(bool for_el0)
+    {
+        SprrEpochSlot *slots = for_el0 ? sprr_slots_el0 : sprr_slots_el1;
+        unsigned &count = for_el0 ? sprr_slots_el0_count : sprr_slots_el1_count;
+        unsigned &cur_slot = for_el0 ? sprr_slot_el0 : sprr_slot_el1;
+        const uint64_t perm = sprr_perm_table(for_el0);
+        const uint8_t flags = (sprr_enabled() ? 1u : 0u) |
+                              ((for_el0 ? guarded_el0 : guarded) ? 2u : 0u);
+        for (unsigned i = 0; i < count; ++i) {
+            if (slots[i].perm == perm && slots[i].flags == flags) {
+                if (cur_slot != i) {
+                    cur_slot = i;
+                    publish_tlb_epoch();
+                }
+                return;
+            }
+        }
+        if (count < kSprrSlotCap) {
+            const unsigned idx = count++;
+            slots[idx] = {perm, flags};
+            cur_slot = idx;
+            publish_tlb_epoch();
+            return;
+        }
+        /* >15 distinct SPRR views since last real TLBI: advance this EL's base epochs. */
+        const uint64_t ep = next_tlb_epoch() & kTlbBaseMask;
+        if (for_el0) {
+            tlb_epoch_el0_local = ep;
+            tlb_epoch_el0_hi_local = ep;
+        } else {
+            tlb_epoch_local = ep;
+            tlb_epoch_hi_local = ep;
+        }
+        reset_sprr_slots(for_el0);
+        publish_tlb_epoch();
+        if (soft_tlb != nullptr)
+            soft_tlb->tlb_flushes++;
     }
 
     void publish_tlb_epoch()
@@ -3179,17 +3251,33 @@ struct P2Engine::Impl {
             return;
         const uint64_t prefix = static_cast<uint64_t>(cpu_index & 0xffu) << 40;
         if (tlb_epoch_local == 0)
-            tlb_epoch_local = next_tlb_epoch();
+            tlb_epoch_local = next_tlb_epoch() & kTlbBaseMask;
         if (tlb_epoch_hi_local == 0)
             tlb_epoch_hi_local = tlb_epoch_local;
-        auto pub_one = [&](uint64_t &field, uint64_t &local) {
-            const uint64_t desired = prefix | (local & 0xffffffffffULL);
+        if (tlb_epoch_el0_local == 0)
+            tlb_epoch_el0_local = tlb_epoch_local;
+        if (tlb_epoch_el0_hi_local == 0)
+            tlb_epoch_el0_hi_local = tlb_epoch_el0_local;
+        if (sprr_slots_el1_count == 0)
+            reset_sprr_slots(false);
+        if (sprr_slots_el0_count == 0)
+            reset_sprr_slots(true);
+        auto pub_one = [&](uint64_t &field, uint64_t &local, unsigned slot) {
+            const uint64_t slot_bits = static_cast<uint64_t>(slot) & 0xfULL;
+            const uint64_t desired = prefix | ((local & kTlbBaseMask) << 4) | slot_bits;
             if (g_isolated_engines) {
                 uint64_t cur = __atomic_load_n(&field, __ATOMIC_ACQUIRE);
                 for (;;) {
-                    if ((cur & (0xffULL << 40)) == prefix && cur >= desired) {
-                        local = cur & 0xffffffffffULL;
-                        break;
+                    if ((cur & (0xffULL << 40)) == prefix) {
+                        const uint64_t cur_base = (cur >> 4) & kTlbBaseMask;
+                        if (cur_base > (local & kTlbBaseMask)) {
+                            local = cur_base;
+                            const uint64_t adopted = prefix | (cur_base << 4) | slot_bits;
+                            if (__atomic_compare_exchange_n(&field, &cur, adopted, false,
+                                                            __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+                                break;
+                            continue;
+                        }
                     }
                     if (__atomic_compare_exchange_n(&field, &cur, desired, false,
                                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
@@ -3199,8 +3287,10 @@ struct P2Engine::Impl {
                 __atomic_store_n(&field, desired, __ATOMIC_RELEASE);
             }
         };
-        pub_one(soft_tlb->tlb_epoch, tlb_epoch_local);
-        pub_one(soft_tlb->tlb_epoch_hi, tlb_epoch_hi_local);
+        pub_one(soft_tlb->tlb_epoch, tlb_epoch_local, sprr_slot_el1);
+        pub_one(soft_tlb->tlb_epoch_hi, tlb_epoch_hi_local, sprr_slot_el1);
+        pub_one(soft_tlb->tlb_epoch_el0, tlb_epoch_el0_local, sprr_slot_el0);
+        pub_one(soft_tlb->tlb_epoch_el0_hi, tlb_epoch_el0_hi_local, sprr_slot_el0);
         /* Entries are tagged with their ASID so an address-space switch only has to
          * change this word instead of flushing the whole table. */
         soft_tlb->asid_shift = ((asid_for_va(0) & 0xffffULL) << kSoftTlbAsidShift);
@@ -3209,7 +3299,9 @@ struct P2Engine::Impl {
 
     void bump_tlb_epoch_lo()
     {
-        tlb_epoch_local = next_tlb_epoch();
+        const uint64_t ep = next_tlb_epoch() & kTlbBaseMask;
+        tlb_epoch_local = ep;
+        tlb_epoch_el0_local = ep;
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
@@ -3217,7 +3309,9 @@ struct P2Engine::Impl {
 
     void bump_tlb_epoch_hi()
     {
-        tlb_epoch_hi_local = next_tlb_epoch();
+        const uint64_t ep = next_tlb_epoch() & kTlbBaseMask;
+        tlb_epoch_hi_local = ep;
+        tlb_epoch_el0_hi_local = ep;
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
@@ -3225,9 +3319,13 @@ struct P2Engine::Impl {
 
     void bump_tlb_epoch()
     {
-        const uint64_t ep = next_tlb_epoch();
+        const uint64_t ep = next_tlb_epoch() & kTlbBaseMask;
         tlb_epoch_local = ep;
         tlb_epoch_hi_local = ep;
+        tlb_epoch_el0_local = ep;
+        tlb_epoch_el0_hi_local = ep;
+        reset_sprr_slots(false);
+        reset_sprr_slots(true);
         publish_tlb_epoch();
         if (soft_tlb != nullptr)
             soft_tlb->tlb_flushes++;
@@ -3394,6 +3492,10 @@ struct P2Engine::Impl {
             P2DBG(rpush_range);
             enqueue_remote_tlbi_op(op);
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (soft_tlb != nullptr) {
+                const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
+                (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+            }
             if (soft_tlb != nullptr)
                 __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
             invalidate_chain_va_range(base, end);
@@ -3543,7 +3645,14 @@ struct P2Engine::Impl {
             if (soft_tlb != nullptr) {
                 const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
                 const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
-                tlb_epoch_local = ep & 0xffffffffffULL;
+                const uint64_t base = (ep >> 4) & kTlbBaseMask;
+                tlb_epoch_local = base;
+                tlb_epoch_hi_local = base;
+                tlb_epoch_el0_local = base;
+                tlb_epoch_el0_hi_local = base;
+                reset_sprr_slots(false);
+                reset_sprr_slots(true);
+                publish_tlb_epoch();
                 soft_tlb->tlb_flushes++;
             }
             return;
@@ -3568,6 +3677,8 @@ struct P2Engine::Impl {
                 break;
             case RemoteTlbiKind::kRangeBig:
                 drop_p2_tlb_range(op.a, op.b, op.all_asids);
+                if (soft_tlb != nullptr)
+                    bump_tlb_epoch();
                 break;
             case RemoteTlbiKind::kFull:
             default:
@@ -3577,7 +3688,14 @@ struct P2Engine::Impl {
                 if (soft_tlb != nullptr) {
                     const unsigned cidx = cpu_index_atomic.load(std::memory_order_relaxed);
                     const uint64_t ep = advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
-                    tlb_epoch_local = ep & 0xffffffffffULL;
+                    const uint64_t base = (ep >> 4) & kTlbBaseMask;
+                    tlb_epoch_local = base;
+                    tlb_epoch_hi_local = base;
+                    tlb_epoch_el0_local = base;
+                    tlb_epoch_el0_hi_local = base;
+                    reset_sprr_slots(false);
+                    reset_sprr_slots(true);
+                    publish_tlb_epoch();
                     soft_tlb->tlb_flushes++;
                 }
                 break;
@@ -4002,14 +4120,21 @@ struct P2Engine::Impl {
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
     }
 
-    /* SPRR permission words only change the permission view of existing translations; drop
-     * the TLB entries without touching code_gen or chain epochs so chained blocks stay hot. */
-    void invalidate_tlb_perms()
+    /* SPRR permission words only change the permission view of existing translations.
+     * P2's internal 512-entry tlb[] stores raw PTE bits and re-evaluates eval_stage1_perms()
+     * dynamically on every lookup, so it stays completely valid. For SoftTLB, select the
+     * per-EL SPRR slot (0..14) so ping-ponging between the 3 XNU SPRR permission tables
+     * keeps all cached SoftTLB entries hot without epoch flushes or PTWs. */
+    void invalidate_tlb_perms(int vreg = -1)
     {
-        for (auto &entry : tlb)
-            entry.valid = false;
-        if (soft_tlb != nullptr)
-            bump_tlb_epoch();
+        if (vreg == kVregSprrConfig) {
+            sync_sprr_slot(true);
+        } else if (vreg == kVregSprrStatus) {
+            sync_sprr_slot(false);
+        } else {
+            sync_sprr_slot(false);
+            sync_sprr_slot(true);
+        }
     }
 
     void invalidate_tlb()
@@ -4066,8 +4191,10 @@ struct P2Engine::Impl {
             return;
         }
         const bool use_ttbr1 = ((canon_va >> 55) & 1u) != 0;
-        const uint64_t ep = __atomic_load_n(
-            use_ttbr1 ? &soft_tlb->tlb_epoch_hi : &soft_tlb->tlb_epoch, __ATOMIC_ACQUIRE);
+        const uint64_t *ep_field =
+            (mode == 3) ? (use_ttbr1 ? &soft_tlb->tlb_epoch_el0_hi : &soft_tlb->tlb_epoch_el0)
+                        : (use_ttbr1 ? &soft_tlb->tlb_epoch_hi : &soft_tlb->tlb_epoch);
+        const uint64_t ep = __atomic_load_n(ep_field, __ATOMIC_ACQUIRE);
         const bool writable = can_w && !ram_readonly(pa_page, static_cast<unsigned>(kPageSize));
         const uint64_t tr = can_r ? va_tag : kSoftTlbInvalid;
         const uint64_t tw = writable ? va_tag : kSoftTlbInvalid;
@@ -5470,8 +5597,10 @@ struct P2Engine::Impl {
             guarded = false;
             gxf_regs[kVregGxfStatus] &= ~1ull;
         }
+        sync_sprr_slot(false);
         const uint64_t offset = from_el == 0 ? 0x400 : (from_spx ? 0x200 : 0x000);
-        if (getenv("XLT_P2_EXC"))
+        static const bool p2_exc_log = std::getenv("XLT_P2_EXC") != nullptr;
+        if (p2_exc_log)
             fprintf(
                 stderr,
                 "P2EXC ec=%x pc=%llx el=%u spx=%u sp=%llx sp1=%llx sp0=%llx pstate=%x far=%llx\n",
@@ -5485,7 +5614,8 @@ struct P2Engine::Impl {
         const uint64_t vec = to_guarded ? gxf_regs[kVregVbarGl11] : vbar;
         /* Same story as the PC ring above: once a nested exception had happened this printed
          * one synchronous stderr line for every later exception (83k lines in t178as). */
-        if (getenv("XLT_VEC_TRACE") != nullptr)
+        static const bool vec_trace_log = std::getenv("XLT_VEC_TRACE") != nullptr;
+        if (vec_trace_log)
             std::fprintf(stderr,
                          "xlt: vec pc=%016llx base=%016llx off=%03llx guarded=%d gl=%d "
                          "vbar=%016llx vbar_gl1=%016llx\n",
@@ -5532,7 +5662,8 @@ struct P2Engine::Impl {
                        uint32_t fsc)
     {
         if (instruction && (fsc & kFscGxfAbortFlag) != 0) {
-            if (getenv("XLT_P2_FAULT") != nullptr) {
+            static const bool p2_fault_log = std::getenv("XLT_P2_FAULT") != nullptr;
+            if (p2_fault_log) {
                 fprintf(stderr,
                         "P2FAULT gxf_abort pc=%llx far=%llx fsc=%x el=%u abort_vec=%llx\n",
                         (unsigned long long)fault_pc, (unsigned long long)address, fsc & 0x3fu,
@@ -5543,7 +5674,8 @@ struct P2Engine::Impl {
         }
         const bool from_el0 = current_el() == 0;
         const uint32_t ec = instruction ? (from_el0 ? 0x20 : 0x21) : (from_el0 ? 0x24 : 0x25);
-        if (getenv("XLT_P2_FAULT") != nullptr) {
+        static const bool p2_fault_log2 = std::getenv("XLT_P2_FAULT") != nullptr;
+        if (p2_fault_log2) {
             fprintf(stderr,
                     "P2FAULT ec=%x pc=%llx far=%llx fsc=%x el=%u sctlr=%llx ttbr0=%llx "
                     "ttbr1=%llx tcr=%llx vbar=%llx sp=%llx\n",
@@ -5552,7 +5684,8 @@ struct P2Engine::Impl {
                     (unsigned long long)ttbr1, (unsigned long long)tcr, (unsigned long long)vbar,
                     (unsigned long long)regs->sp);
         }
-        if (std::getenv("XLT_GXF_FAULT") != nullptr) {
+        static const bool gxf_fault_log2 = std::getenv("XLT_GXF_FAULT") != nullptr;
+        if (gxf_fault_log2) {
             /* Guarded-world fault diagnosis: which vector base takes it, the S1 walk of the
              * faulting address, and the instruction that faulted. */
             const bool g = current_guarded();
@@ -5656,6 +5789,7 @@ struct P2Engine::Impl {
             guarded = false;
             gxf_regs[kVregGxfStatus] &= ~1ull;
         }
+        sync_sprr_slot(false);
         if (from_el == 0) {
             save_active_sp();
             enter_exception_pstate(0x3c0u | 0x5u, sctlr);
@@ -6415,8 +6549,10 @@ struct P2Engine::Impl {
         regs->nzcv = saved & 0xf0000000u;
         /* ERET from GL1 to EL0 enters GL0 and ERET from GL0 leaves it; TCG tracks this in
          * gxf_status_el[0] (helper-a64.c:743-749). */
-        if (target_el == 0)
+        if (target_el == 0) {
             guarded_el0 = from_guarded;
+            sync_sprr_slot(true);
+        }
         if (target_el == 0 && from_guarded && gl0_entry_log_) {
             std::fprintf(stderr,
                          "xlt: GL0ENTRY elr=%016llx spsr=%08x x0=%016llx x1=%016llx "
@@ -6928,7 +7064,7 @@ struct P2Engine::Impl {
                     if (sprr_changed && (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
                                          vreg == kVregSprrConfigEl1)) {
                         P2DBG(inv_sprr);
-                        invalidate_tlb_perms();
+                        invalidate_tlb_perms(vreg);
                         static const bool gxf_fault_log = std::getenv("XLT_GXF_FAULT") != nullptr;
                         if (gxf_fault_log)
                             std::fprintf(stderr, "xlt: SPRR vreg=%d val=%016llx c1_5=%016llx "
@@ -7865,8 +8001,12 @@ struct P2Engine::Impl {
                     stlb_valid =
                         __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE) == vp &&
                         e.gen == (__atomic_load_n(
-                                      ((vp >> 55) & 1u) != 0 ? &soft_tlb->tlb_epoch_hi
-                                                             : &soft_tlb->tlb_epoch,
+                                      (m == 3) ? (((vp >> 55) & 1u) != 0
+                                                      ? &soft_tlb->tlb_epoch_el0_hi
+                                                      : &soft_tlb->tlb_epoch_el0)
+                                               : (((vp >> 55) & 1u) != 0
+                                                      ? &soft_tlb->tlb_epoch_hi
+                                                      : &soft_tlb->tlb_epoch),
                                       __ATOMIC_ACQUIRE) |
                                   asid_bits);
                 }
@@ -9118,7 +9258,13 @@ bool P2Engine::Impl::apple_hvc(uint32_t imm)
             if (rt != 31)
                 regs->x[rt] = gxf_regs[vreg];
         } else {
-            gxf_regs[vreg] = rt == 31 ? 0 : regs->x[rt];
+            const uint64_t oldv = gxf_regs[vreg];
+            const uint64_t newv = rt == 31 ? 0 : regs->x[rt];
+            gxf_regs[vreg] = newv;
+            if (oldv != newv && (vreg == kVregSprrConfig || vreg == kVregSprrStatus ||
+                                 (vreg == kVregSprrConfigEl1 && ((oldv ^ newv) & 1ULL) != 0))) {
+                invalidate_tlb_perms(static_cast<int>(vreg));
+            }
         }
         return true;
     }
@@ -9208,6 +9354,7 @@ void P2Engine::Impl::gxf_enter(unsigned syndrome)
     guarded = true;
     pc_override = true;
     generation++;
+    sync_sprr_slot(false);
     regs->pc = gxf_regs[kVregGxfEnter];
     if (gxf_regs[kVregGxfEnter] == 0)
         report_hypercall(genter_imm, "GENTER with GXF_ENTER_EL1==0");
@@ -9239,6 +9386,7 @@ bool P2Engine::Impl::gxf_genter_inband(uint32_t tag)
      * permissions dynamically from live `guarded`, so P2 TLB stays valid. */
     enter_exception_pstate(0x3c5u, sctlr);
     guarded = true;
+    sync_sprr_slot(false);
     load_active_sp();                   /* GL1 runs on SP_GL1 (zero until the guest sets it) */
     regs->pc = gxf_regs[kVregGxfEnter]; /* TCG does not check for zero: PC becomes 0 */
     return true;
@@ -9256,6 +9404,7 @@ bool P2Engine::Impl::gxf_gexit_inband()
     regs->nzcv = saved & 0xf0000000u;
     regs->pc = gxf_regs[kVregElrGl11];
     guarded = (gxf_regs[kVregGxfStatus] & 1ull) != 0;
+    sync_sprr_slot(false);
     in_exception = gxf_inband_saved_in_exception;
     nested_exceptions = 0;
     load_active_sp();                    /* back on SP_EL1/SP_EL0 */
@@ -9271,6 +9420,7 @@ void P2Engine::Impl::gxf_exit()
     guarded = false;
     pc_override = true;
     gxf_regs[kVregGxfStatus] &= ~1ull;
+    sync_sprr_slot(false);
     sctlr = gxf_saved.sctlr;
     tcr = gxf_saved.tcr;
     ttbr0 = gxf_saved.ttbr0;
@@ -9332,6 +9482,7 @@ bool P2Engine::Impl::gxf_eret(uint32_t imm, bool require_el0)
     elr = target_pc;
     pc_override = true;
     generation++;
+    bump_tlb_epoch();
     regs->pc = target_pc;
     /* This HVC is the guarded world's exception return (QEMU virt_eret_fast): the
      * handler is done, so the nested-exception bookkeeping must clear exactly like
@@ -9451,6 +9602,10 @@ void P2Engine::reset_for_cpu_on()
     s.sp_el1 = 0;
     s.guarded = false;
     s.guarded_el0 = false;
+    s.sprr_slots_el0_count = 0;
+    s.sprr_slots_el1_count = 0;
+    s.sprr_slot_el0 = 0;
+    s.sprr_slot_el1 = 0;
     s.tpidr_el0 = 0;
     s.tpidrro_el0 = 0;
     s.tpidr_el1 = 0;
