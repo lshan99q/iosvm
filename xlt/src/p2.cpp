@@ -5243,6 +5243,8 @@ struct P2Engine::Impl {
 
     void maybe_dump(uint64_t pc)
     {
+        if (__builtin_expect(dump_parsed_ && dump_at_pc_ == 0 && !dump_va_config().on, 1))
+            return;
         parse_dump_knob();
         const bool va_at = dump_va_at_matches(pc);
         if (va_at)
@@ -5348,6 +5350,15 @@ struct P2Engine::Impl {
 
     bool in_insn_trace_window(uint64_t pc) const
     {
+        static const bool any_insn_trace = [] {
+            const char *a = std::getenv("XLT_INSN_TRACE_LINK");
+            const char *b = std::getenv("XLT_INSN_TRACE_RELVBAR");
+            const char *c = std::getenv("XLT_INSN_TRACE_PC_OFF");
+            return (a != nullptr && a[0] != '\0') || (b != nullptr && b[0] != '\0') ||
+                   (c != nullptr && c[0] != '\0');
+        }();
+        if (__builtin_expect(!any_insn_trace, 1))
+            return false;
         static const uint64_t link_lo = [] {
             const char *e = std::getenv("XLT_INSN_TRACE_LINK");
             if (e == nullptr) return 0ull;

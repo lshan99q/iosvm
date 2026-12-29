@@ -12,6 +12,7 @@
 #include "sampling.h"
 
 #include "crash_diag.h"
+#include "flat_map.h"
 #include "jit.h"
 #include "p2.h"
 
@@ -745,13 +746,19 @@ struct L1Set {
     uint8_t next = 0;
 };
 
+struct PaSweepState {
+    uint64_t hash = 0;
+    uint64_t ic_gen = 0;
+};
+
 struct MmuCache {
     std::vector<L1Set> l1;
-    std::unordered_map<BlockKey, CachedBlock, BlockKeyHash> l2;
+    FlatMap<BlockKey, CachedBlock, BlockKeyHash> l2;
     std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_va_page;
     std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_pa_page;
-    std::unordered_map<uint64_t, uint64_t> verified_page_hashes;
-    std::unordered_map<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
+    FlatMap<uint64_t, uint64_t> verified_page_hashes;
+    FlatMap<uint64_t, PaSweepState> pa_sweep_state;
+    FlatMap<BlockKey, uint32_t, BlockKeyHash> tier0_hits;
     std::unordered_set<uint64_t> seen_vas;
     std::vector<std::pair<uint64_t, uint64_t>> invalid_pages;
     uint64_t orphan_evictions = 0;
@@ -1871,6 +1878,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.l2_by_va_page.clear();
             mc.l2_by_pa_page.clear();
             mc.verified_page_hashes.clear();
+            mc.pa_sweep_state.clear();
             for (auto &slot : mc.l1) {
                 for (unsigned w = 0; w < 4; ++w) {
                     slot.way[w].fn = nullptr;
@@ -1900,6 +1908,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         auto &l2_by_va_page = mc.l2_by_va_page;
         auto &l2_by_pa_page = mc.l2_by_pa_page;
         auto &verified_page_hashes = mc.verified_page_hashes;
+        auto &pa_sweep_state = mc.pa_sweep_state;
         auto &tier0_hits = mc.tier0_hits;
         auto &seen_vas = mc.seen_vas;
         auto &invalid_pages = mc.invalid_pages;
@@ -1965,6 +1974,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             l2_by_va_page.clear();
             l2_by_pa_page.clear();
             verified_page_hashes.clear();
+            pa_sweep_state.clear();
             for (auto &slot : l1) {
                 for (unsigned w = 0; w < 4; ++w)
                     slot.way[w].fn = nullptr;
@@ -2222,17 +2232,25 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (pit == l2_by_pa_page.end())
                 return true;
             const uint64_t cur_pg_hash = full_page_hash_cached(pa_pg);
+            if (cur_pg_hash != 0) {
+                auto sit = pa_sweep_state.find(pa_pg);
+                if (sit != pa_sweep_state.end() && sit->second.hash == cur_pg_hash &&
+                    sit->second.ic_gen == sweep_ic_gen)
+                    return true;
+            }
             auto &vec = pit->second;
             size_t write_idx = 0;
             for (size_t i = 0; i < vec.size(); ++i) {
                 auto lit = l2.find(vec[i]);
                 if (lit == l2.end())
                     continue;
-                if (lit->second.verified_ic_gen != sweep_ic_gen &&
-                    !verify_cached_block(lit->second, lit->first.pa & ~0xfffULL)) {
-                    l2.erase(lit);
-                    orphan_evictions++;
-                    continue;
+                if (lit->second.verified_ic_gen != sweep_ic_gen) {
+                    if (!verify_cached_block(lit->second, lit->first.pa & ~0xfffULL)) {
+                        l2.erase(lit);
+                        orphan_evictions++;
+                        continue;
+                    }
+                    lit->second.verified_ic_gen = sweep_ic_gen;
                 }
                 if (cur_pg_hash != 0 && (lit->first.pa & ~0xfffULL) == pa_pg &&
                     lit->second.pa_page_hash != 0 &&
@@ -2249,6 +2267,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 orphan_evictions = 0;
                 return false;
             }
+            if (cur_pg_hash != 0)
+                pa_sweep_state[pa_pg] = PaSweepState{cur_pg_hash, sweep_ic_gen};
             return true;
         };
         auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, void *cb_fast_fn,
@@ -2504,6 +2524,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     if (inv_pa != kNoInvalidPage) {
                         verified_page_hashes.erase(inv_pa);
+                        pa_sweep_state.erase(inv_pa);
                         auto pit = l2_by_pa_page.find(inv_pa);
                         if (pit != l2_by_pa_page.end()) {
                             evict_l2_keys(pit->second);
@@ -2523,6 +2544,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 if (cache_stats_en) impl_->cache_stats.ic_iallu_bumps++;
                 last_ic_verify_gen = cur_ic_gen;
                 verified_page_hashes.clear();
+                pa_sweep_state.clear();
                 for (auto &set : l1) {
                     for (unsigned w = 0; w < 4; ++w)
                         set.way[w].fn = nullptr;
