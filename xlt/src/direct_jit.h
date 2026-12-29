@@ -13,6 +13,7 @@ struct DirectJitResult {
     size_t size = 0;
     uint64_t instruction_count = 0;
     uint64_t page_splits = 0;
+    bool fail_vecld = false;
 };
 
 using DirectSymbolResolver = std::function<bool(const char *name, uint64_t *addr)>;

@@ -192,6 +192,8 @@ void xlt_at_unsupported(uint64_t pc, uint64_t at_op);
 void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_lse_align_fault(uint64_t pc, uint64_t addr, uint32_t size);
 uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, uint64_t *out_val);
+void xlt_vecld_shadow_check(CpuRegs *regs, uint64_t pc, uint64_t addr, uint64_t meta,
+                            uint64_t r12, uint64_t r13);
 uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc);
 /* M1.32cg (t171): host-atomic guest LSE read-modify-write; returns 1 on a guest fault. */
 uint32_t xlt_lse_atomic_rmw(uint64_t addr, uint32_t size, uint32_t op, uint32_t order,
@@ -241,6 +243,20 @@ struct CodeCacheStats {
     uint64_t tier0_blocks = 0;
     uint64_t disk_cache_hits = 0;
     uint64_t disk_cache_writes = 0;
+    /* WP0 P3 diagnostics (populated only when XLT_CACHE_STATS=1). */
+    uint64_t ic_iallu_bumps = 0;
+    uint64_t verify_calls = 0;
+    uint64_t verify_fails = 0;
+    uint64_t full_page_hashes = 0;
+    uint64_t code_fp_calls = 0;
+    uint64_t compiled_direct = 0;
+    uint64_t compiled_vecld_mini = 0;
+    uint64_t compiled_vecld_llvm = 0;
+    uint64_t compiled_other_mini = 0;
+    uint64_t compiled_other_llvm = 0;
+    uint64_t exec_direct = 0;
+    uint64_t exec_vecld_fb = 0;
+    uint64_t exec_other_fb = 0;
 };
 
 /* Cooperative SMP scheduling: one host thread round-robins N guest CPUs. */

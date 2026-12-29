@@ -48,6 +48,7 @@ constexpr int64_t SLOT_INV_A = -88;
 constexpr int64_t SLOT_INV_V = -96;
 constexpr int64_t SLOT_FPCR = -104;
 constexpr int64_t SLOT_DYN = -112;
+constexpr int64_t SLOT_MISS_KIND = -120;
 constexpr int kFrameSize = 136;
 
 constexpr uint64_t kCpuSpOff = 248;
@@ -521,6 +522,9 @@ private:
     uint64_t entry_page = 0;
     uint64_t run_cap_bytes = 0;
     bool has_chain = false;
+    bool chain_miss_stats = false;
+    bool direct_vecld = false;
+    bool vecld_shadow = false;
     bool has_backedge = false;
     bool sp_written = false;
     bool fp_used = false;
@@ -866,12 +870,19 @@ private:
         case Opcode::kLdpsw:
             return opReg(in, 0) && opReg(in, 1) && in.operand_count >= 3 &&
                    in.operands[2].kind == OperandKind::kMem;
-        case Opcode::kVecLd:
-            /* Temporarily fall back kVecLd to lift+minijit/LLVM: w56-w58 bisection
-             * isolated iOS lock-screen black screen (stuck at colors=121) solely to
-             * direct kVecLd under mmu_on (with kVecLd off, lock_screen hits 475.8s).
-             * Re-enable once an mmu_on diff test isolates the exact kVecLd case. */
-            return false;
+        case Opcode::kVecLd: {
+            if (!direct_vecld) return false;
+            if (in.operand_count < 2 || !opVec(in, 0)) return false;
+            const bool pair = in.access_count == 2;
+            if (pair) {
+                if (!opVec(in, 1)) return false;
+                if (in.operand_count < 3 || in.operands[2].kind != OperandKind::kMem) return false;
+                return in.access_width == 4 || in.access_width == 8 || in.access_width == 16;
+            }
+            if (in.operands[1].kind != OperandKind::kMem) return false;
+            const unsigned w = in.access_width ? in.access_width : 16;
+            return w == 1 || w == 2 || w == 4 || w == 8 || w == 16;
+        }
         case Opcode::kVecSt: {
             if (in.operand_count < 2 || !opVec(in, 0)) return false;
             const bool pair = in.access_count == 2;
@@ -1111,6 +1122,7 @@ private:
                 const Insn in = decode(p, word);
                 if (!supported(in)) {
                     if (bb.insns.empty() && bi == 0) {
+                        if (out_ != nullptr) out_->fail_vecld = (in.opcode == Opcode::kVecLd);
                         fail(std::string("unsupported entry instruction: ") + in.mnemonic);
                         return false;
                     }
@@ -2193,19 +2205,20 @@ void Builder::emitFp(const Insn &in)
         const uint64_t fbits = (in.operand_count == 3 && in.operands[2].kind == OperandKind::kImm)
                                    ? in.operands[2].imm
                                    : 0;
-        uint32_t bytes = 0;
+        uint32_t srcBits = 0;
         uint32_t toDouble = 0;
         if (s.kind == OperandKind::kVec) {
-            bytes = in.access_width ? in.access_width : s.vec_width;
+            const uint32_t bytes = in.access_width ? in.access_width : s.vec_width;
+            srcBits = bytes * 8u;
             toDouble = fpPrecWidth(bytes);
             readFp(s, RDI);
         } else {
             readRegRef(s.reg, RDI);
-            bytes = s.reg.width;
+            srcBits = s.reg.width;
             toDouble = fpPrecWidth(d.vec_width);
         }
         E.mov_ri(false, RSI, static_cast<uint64_t>(in.opcode == Opcode::kScvtf ? 1 : 0));
-        E.mov_ri(false, RDX, static_cast<uint64_t>(bytes * 8));
+        E.mov_ri(false, RDX, static_cast<uint64_t>(srcBits));
         E.mov_ri(false, RCX, toDouble);
         E.mov_ri(false, R8, fbits);
         callHelperName("xlt_fp_from_fixed");
@@ -2695,6 +2708,19 @@ void Builder::emitVec(const Insn &in)
         if (wb) {
             E.mov_rmem(true, RAX, RBP, SLOT_WB);
             writeRegRef(wbreg, RAX);
+        }
+        if (!store && P.mmu_on && vecld_shadow) {
+            const uint64_t meta = static_cast<uint64_t>(width) |
+                                  (pair ? (1ULL << 8) : 0ULL) |
+                                  (static_cast<uint64_t>(in.operands[0].vec) << 16) |
+                                  (static_cast<uint64_t>(pair ? in.operands[1].vec : 0u) << 24);
+            E.mov_rr(true, RDI, R15);
+            E.mov_ri(true, RSI, pc);
+            E.mov_rmem(true, RDX, RBP, SLOT_ADDR);
+            E.mov_ri(true, RCX, meta);
+            E.mov_rr(true, R8, R12);
+            E.mov_rr(true, R9, R13);
+            callHelperName("xlt_vecld_shadow_check");
         }
         return;
     }
@@ -3695,6 +3721,11 @@ void Builder::emitGoEdge(const Edge &e, uint64_t from_pc)
 
 void Builder::emitExitTo(uint64_t target, bool chainable)
 {
+    if (chainable && has_chain && chain_miss_stats) {
+        const uint32_t kind = ((target & ~0xfffULL) != entry_page) ? 3u : 4u;
+        E.mov_ri(false, R10, kind);
+        E.mov_mreg(false, RBP, SLOT_MISS_KIND, R10);
+    }
     E.mov_ri(true, RAX, target);
     E.jmp((chainable && has_chain) ? lab_chain : lab_ret);
 }
@@ -3763,6 +3794,11 @@ void Builder::emitDynamicBranch(const Insn &in)
     if (in.opcode == Opcode::kBlr) {
         E.mov_ri(true, R9, in.pc + 4);
         writeRegRef(RegRef{Gpr::k30, 64}, R9);
+    }
+    if (has_chain && chain_miss_stats) {
+        const uint32_t kind = (in.opcode == Opcode::kRet) ? 0u : (in.opcode == Opcode::kBr ? 1u : 2u);
+        E.mov_ri(false, R10, kind);
+        E.mov_mreg(false, RBP, SLOT_MISS_KIND, R10);
     }
     E.jmp(has_chain ? lab_chain : lab_ret);
 }
@@ -3894,18 +3930,9 @@ void Builder::emitPrologue()
     E.mov_mreg(true, R15, 24, R9);
     E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
     if (P.mmu_on) {
-        E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
-        const uint64_t ep_lo_off = (P.mmu_mode == 3) ? kTlbEpochEl0Off : kTlbEpochOff;
-        const uint64_t ep_hi_off = (P.mmu_mode == 3) ? kTlbEpochEl0HiOff : kTlbEpochHiOff;
-        E.mov_rmem(true, RAX, R10, static_cast<int>(ep_lo_off));
-        E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
-        E.mov_rr(true, R12, RAX);
-        E.alu_rr(1, true, R12, RCX);
-        E.mov_rmem(true, RAX, R10, static_cast<int>(ep_hi_off));
-        E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidHiOff));
-        E.mov_rr(true, R13, RAX);
-        E.alu_rr(1, true, R13, RCX);
+        emitReloadTlbEpochs();
         E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
+        fast_entry_off = E.buf.size();
     } else {
         if (P.ram_host_const != nullptr) {
             E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
@@ -3942,9 +3969,6 @@ void Builder::emitPrologue()
         E.mov_mreg(false, RBP, SLOT_DYN, R10);
         E.mov_ri(false, RAX, loop_budget);
         E.mov_mreg(false, RBP, SLOT_LOOP, RAX);
-    }
-    if (P.mmu_on) {
-        fast_entry_off = E.buf.size();
     }
 }
 
@@ -4067,6 +4091,14 @@ void Builder::emitExitStubs()
         E.jmp_reg(R11);
         E.bind(lMiss);
         E.alu_rmem_imm8(0, false, RSI, 32, 1);
+        if (chain_miss_stats) {
+            E.mov_rmem(false, RDX, RBP, SLOT_MISS_KIND);
+            E.shift_ri(4, true, RDX, 3);
+            E.alu_rr(0, true, RDX, RSI);
+            E.mov_ri(true, R10, static_cast<uint64_t>(offsetof(JitChainState, chain_miss_kind)));
+            E.alu_rr(0, true, RDX, R10);
+            E.alu_rmem_imm8(0, true, RDX, 0, 1);
+        }
         E.jmp(lab_after);
     } else {
         E.bind(lab_chain);
@@ -4112,6 +4144,21 @@ bool Builder::compile()
     }
     entry_page = P.entry_pc & ~0xfffULL;
     has_chain = P.chain_state != nullptr;
+    static const bool env_cm_stats = []() -> bool {
+        const char *v = getenv("XLT_CHAIN_MISS_STATS");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    chain_miss_stats = env_cm_stats;
+    static const bool env_vecld_shadow = []() -> bool {
+        const char *v = getenv("XLT_VECLD_SHADOW");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    static const bool env_direct_vecld_off = []() -> bool {
+        const char *v = getenv("XLT_DIRECT_VECLD");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
+    }();
+    vecld_shadow = env_vecld_shadow;
+    direct_vecld = !env_direct_vecld_off || env_vecld_shadow;
     static const uint64_t env_cap_insns = []() -> uint64_t {
         const char *rc = getenv("XLT_RUN_CAP");
         if (rc != nullptr && *rc) {

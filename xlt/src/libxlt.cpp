@@ -468,6 +468,12 @@ extern "C" uint32_t xlt_mmu_slow_ld(uint64_t addr, uint32_t size, uint64_t pc, u
     return 0u;
 }
 
+extern "C" void xlt_vecld_shadow_check(xlt::CpuRegs *regs, uint64_t pc, uint64_t addr,
+                                       uint64_t meta, uint64_t r12, uint64_t r13)
+{
+    xlt::p2_shadow_check_vecld(regs, pc, addr, meta, r12, r13);
+}
+
 extern "C" uint32_t xlt_mmu_slow_st(uint64_t addr, uint64_t val, uint32_t size, uint64_t pc)
 {
     return xlt::p2_mmu_slow_st(addr, size, pc, val) ? 0u : 1u;
@@ -715,6 +721,7 @@ struct CachedBlock {
     uint64_t insns = 0;
     uint32_t exec_count = 0;
     uint8_t tier = 0;
+    uint8_t backend = 0;
     uint8_t extra_pa_count = 0;
     uint64_t verified_ic_gen = 0;
     uint64_t pa_page_hash = 0;
@@ -728,6 +735,7 @@ struct L1Slot {
     uint64_t insns = 0;
     uint32_t exec_count = 0;
     uint8_t tier = 0;
+    uint8_t backend = 0;
 };
 /* Two-way set-associative first-level block cache: a direct-mapped table with ~1.4k live
  * blocks collides hot pairs (two blocks alternating into the same slot), which showed up as
@@ -941,6 +949,7 @@ struct AsyncCompileState {
     void *fast_fn = nullptr;
     uint64_t insns = 0;
     uint8_t tier = 0;
+    uint8_t backend = 0;
     uint64_t extra_pa[4] = {};
     uint8_t extra_pa_count = 0;
     Jit::Timing timing{};
@@ -1256,6 +1265,13 @@ struct LibXlt::Impl {
         impl->prev_emit_lookups = cs.lookups;
         impl->prev_emit_chains = chains;
         impl->prev_emit_opt_ns = impl->opt_jit_ns_value;
+        const uint64_t cm_ret = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[0] : 0;
+        const uint64_t cm_br = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[1] : 0;
+        const uint64_t cm_blr = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[2] : 0;
+        const uint64_t cm_sx = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[3] : 0;
+        const uint64_t cm_ss = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[4] : 0;
+        const uint64_t cm_lde = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[5] : 0;
+        const uint64_t cm_lind = impl->chain_state != nullptr ? impl->chain_state->chain_miss_kind[6] : 0;
         std::fprintf(
             impl->stats_fp,
             "XLTCACHE t=%.3f pc=%016llx lookups=%llu l1_hits=%llu l2_hits=%llu misses=%llu "
@@ -1263,7 +1279,11 @@ struct LibXlt::Impl {
             "translate_ns=%llu pass_ns=%llu codegen_ns=%llu obj_ns=%llu load_ns=%llu diskput_ns=%llu opt_jit_ns=%llu softtlb_hits=%llu softtlb_misses=%llu fills=%llu "
             "flushes=%llu sel_flushes=%llu ptw=%llu p2_steps=%llu sync_faults=%llu chains=%llu chain_misses=%llu "
             "chain_gen=%llu chain_flushes=%llu bump_page=%llu bump_cep=%llu bump_tlbep=%llu bump_mode=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
-            "d_chains=%llu d_opt_ms=%.1f%s\n",
+            "d_chains=%llu d_opt_ms=%.1f "
+            "ic_gen=%llu ic_bumps=%llu ver_calls=%llu ver_fails=%llu full_hashes=%llu fp_calls=%llu "
+            "c_dir=%llu c_vld_m=%llu c_vld_l=%llu c_oth_m=%llu c_oth_l=%llu "
+            "e_dir=%llu e_vld=%llu e_oth=%llu "
+            "cm_ret=%llu cm_br=%llu cm_blr=%llu cm_sx=%llu cm_ss=%llu cm_lde=%llu cm_lind=%llu%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
             static_cast<unsigned long long>(cs.lookups),
             static_cast<unsigned long long>(cs.l1_hits),
@@ -1302,7 +1322,29 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(disk_hits),
             static_cast<unsigned long long>(disk_writes),
             static_cast<unsigned long long>(d_lookups), static_cast<unsigned long long>(d_chains),
-            d_opt_ms, is_final ? " final=1" : "");
+            d_opt_ms,
+            static_cast<unsigned long long>(impl->p2 != nullptr ? impl->p2->ic_verify_gen() : 0),
+            static_cast<unsigned long long>(cs.ic_iallu_bumps),
+            static_cast<unsigned long long>(cs.verify_calls),
+            static_cast<unsigned long long>(cs.verify_fails),
+            static_cast<unsigned long long>(cs.full_page_hashes),
+            static_cast<unsigned long long>(cs.code_fp_calls),
+            static_cast<unsigned long long>(cs.compiled_direct),
+            static_cast<unsigned long long>(cs.compiled_vecld_mini),
+            static_cast<unsigned long long>(cs.compiled_vecld_llvm),
+            static_cast<unsigned long long>(cs.compiled_other_mini),
+            static_cast<unsigned long long>(cs.compiled_other_llvm),
+            static_cast<unsigned long long>(cs.exec_direct),
+            static_cast<unsigned long long>(cs.exec_vecld_fb),
+            static_cast<unsigned long long>(cs.exec_other_fb),
+            static_cast<unsigned long long>(cm_ret),
+            static_cast<unsigned long long>(cm_br),
+            static_cast<unsigned long long>(cm_blr),
+            static_cast<unsigned long long>(cm_sx),
+            static_cast<unsigned long long>(cm_ss),
+            static_cast<unsigned long long>(cm_lde),
+            static_cast<unsigned long long>(cm_lind),
+            is_final ? " final=1" : "");
         std::fflush(impl->stats_fp);
     }
 
@@ -1508,6 +1550,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         impl_->chain_state->chained_hops = 0;
         impl_->chain_state->chained_insns = 0;
         impl_->chain_state->chain_misses = 0;
+        for (auto &k : impl_->chain_state->chain_miss_kind) k = 0;
     }
     if (vc.p2 == nullptr) {
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
@@ -1942,19 +1985,27 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             if (it != verified_page_hashes.end())
                 return it->second;
             const uint64_t h = code_full_page_hash(impl_->p2, pa_pg);
+            if (cache_stats_en) impl_->cache_stats.full_page_hashes++;
             verified_page_hashes.emplace(pa_pg, h);
             return h;
         };
 
         auto verify_cached_block = [&](const CachedBlock &cb, uint64_t pa_pg) -> bool {
-            if (cb.extra_pa_count == 0xffu || cb.pa_page_hash == 0)
+            if (cache_stats_en) impl_->cache_stats.verify_calls++;
+            if (cb.extra_pa_count == 0xffu || cb.pa_page_hash == 0) {
+                if (cache_stats_en) impl_->cache_stats.verify_fails++;
                 return false;
-            if (full_page_hash_cached(pa_pg) != cb.pa_page_hash)
+            }
+            if (full_page_hash_cached(pa_pg) != cb.pa_page_hash) {
+                if (cache_stats_en) impl_->cache_stats.verify_fails++;
                 return false;
+            }
             for (uint8_t i = 0; i < cb.extra_pa_count; ++i) {
                 if (cb.extra_hash[i] == 0 ||
-                    full_page_hash_cached(cb.extra_pa[i]) != cb.extra_hash[i])
+                    full_page_hash_cached(cb.extra_pa[i]) != cb.extra_hash[i]) {
+                    if (cache_stats_en) impl_->cache_stats.verify_fails++;
                     return false;
+                }
             }
             return true;
         };
@@ -2106,6 +2157,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             st->tier = job_tier;
             TranslateOptions opts = make_opts(job_mmu_now, job_pa, job_cepoch, job_mode, job_tier);
             opts.out_tier = &st->tier;
+            opts.out_backend = &st->backend;
             opts.out_fast_code = &st->fast_fn;
             opts.out_extra_pages = st->extra_pa;
             opts.out_extra_page_count = &st->extra_pa_count;
@@ -2201,7 +2253,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         };
         auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, void *cb_fast_fn,
                                        uint64_t cb_insns,
-                                       uint8_t cb_tier, const uint64_t *extra_pa_pages,
+                                       uint8_t cb_tier, uint8_t cb_backend,
+                                       const uint64_t *extra_pa_pages,
                                        uint8_t extra_pa_count, uint64_t cb_ic_gen, L1Slot &cb_slot,
                                        uint64_t cb_pa) {
             const uint64_t pa_pg = cb_pa & ~0xfffULL;
@@ -2211,6 +2264,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             cb.insns = cb_insns;
             cb.exec_count = 1u;
             cb.tier = cb_tier;
+            cb.backend = cb_backend;
             cb.extra_pa_count = extra_pa_count;
             cb.verified_ic_gen = cb_ic_gen;
             cb.pa_page_hash = full_page_hash_cached(pa_pg);
@@ -2236,6 +2290,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             cb_slot.insns = cb_insns;
             cb_slot.exec_count = 1u;
             cb_slot.tier = cb_tier;
+            cb_slot.backend = cb_backend;
+            if (cache_stats_en) {
+                if (cb_backend == 0u) impl_->cache_stats.compiled_direct++;
+                else if (cb_backend == 1u) impl_->cache_stats.compiled_vecld_mini++;
+                else if (cb_backend == 2u) impl_->cache_stats.compiled_vecld_llvm++;
+                else if (cb_backend == 3u) impl_->cache_stats.compiled_other_mini++;
+                else impl_->cache_stats.compiled_other_llvm++;
+            }
             impl_->stats.blocks_translated++;
             impl_->stats.instructions_translated += cb_insns;
             impl_->cache_stats.live_modules = impl_->jit->live_modules();
@@ -2421,6 +2483,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
              * (iBoot/iLLB zero a page and issue TLBI).  Fold the current content into the
              * block key so the stale translation is a different key and is never executed. */
             cur_code_fp = code_page_fingerprint(impl_->p2, pa);
+            if (cache_stats_en) impl_->cache_stats.code_fp_calls++;
 
             bool had_page_invalidation = false;
             impl_->p2->sync_remote_invalidations();
@@ -2457,6 +2520,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             bool had_ic_verify_bump = false;
             if (cur_ic_gen != last_ic_verify_gen) {
                 had_ic_verify_bump = true;
+                if (cache_stats_en) impl_->cache_stats.ic_iallu_bumps++;
                 last_ic_verify_gen = cur_ic_gen;
                 verified_page_hashes.clear();
                 for (auto &set : l1) {
@@ -2745,6 +2809,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     slot.insns = insns;
                     slot.exec_count = it->second.exec_count;
                     slot.tier = it->second.tier;
+                    slot.backend = it->second.backend;
                 } else {
                     bool async_handled = false;
                     if (async_jit) {
@@ -2789,8 +2854,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 patch_edge = nullptr;
                                 continue;
                             }
-                            install_compiled_cb(key, afn, st->fast_fn, ainsns, atier, aextra, aextra_count,
-                                                cur_ic_gen, slot, pa);
+                            install_compiled_cb(key, afn, st->fast_fn, ainsns, atier, st->backend,
+                                                aextra, aextra_count, cur_ic_gen, slot, pa);
                             fn = afn;
                             fast_fn = st->fast_fn;
                             insns = ainsns;
@@ -2837,6 +2902,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     const uint8_t init_tier = tiered ? 0 : 2;
                     uint8_t actual_tier = init_tier;
+                    uint8_t actual_backend = 0;
                     uint64_t extra_pa_pages[4] = {};
                     uint8_t extra_pa_count = 0;
                     const uint64_t pa_pg = pa & ~0xfffULL;
@@ -2849,6 +2915,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     const Impl::RamMap map = impl_->ram_map_for(pc);
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
                     opts.out_tier = &actual_tier;
+                    opts.out_backend = &actual_backend;
                     opts.out_fast_code = &fast_fn;
                     opts.out_extra_pages = extra_pa_pages;
                     opts.out_extra_page_count = &extra_pa_count;
@@ -2877,9 +2944,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         close_stats();
                         return -1;
                     }
-                    install_compiled_cb(key, fn, fast_fn, insns, actual_tier, extra_pa_pages,
-                                        extra_pa_count, cur_ic_gen, slot, pa);
+                    install_compiled_cb(key, fn, fast_fn, insns, actual_tier, actual_backend,
+                                        extra_pa_pages, extra_pa_count, cur_ic_gen, slot, pa);
                 }
+            }
+            if (cache_stats_en) {
+                if (slot.backend == 0u) impl_->cache_stats.exec_direct++;
+                else if (slot.backend == 1u || slot.backend == 2u) impl_->cache_stats.exec_vecld_fb++;
+                else impl_->cache_stats.exec_other_fb++;
             }
             if (chain_enabled) {
                 const uint32_t chain_idx =

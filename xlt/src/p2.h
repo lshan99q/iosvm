@@ -160,6 +160,10 @@ struct alignas(64) JitChainState {
      * to jump directly into the target body without spilling/reloading frame, ABI regs,
      * NZCV, or SoftTLB epochs. */
     void *fast_slots[kChainEntries] = {};
+    /* WP0 diagnostic counters (populated only when XLT_CHAIN_MISS_STATS=1):
+     * 0=direct_RET, 1=direct_BR, 2=direct_BLR, 3=direct_static_xpage,
+     * 4=direct_static_same, 5=lift_direct_edge, 6=lift_indirect. */
+    uint64_t chain_miss_kind[7] = {};
 };
 static_assert(std::is_standard_layout<JitChainState>::value, "JIT computes offsets on JitChainState");
 
@@ -275,6 +279,8 @@ class P2Engine
     bool insn_trace_off_active() const;
     bool insn_trace_off_in_window(uint64_t pc) const;
     void request_p2_step();
+    void shadow_check_vecld(CpuRegs *regs, uint64_t pc, uint64_t addr, uint64_t meta,
+                            uint64_t r12, uint64_t r13);
     void record_sync_fault(uint32_t ec, uint32_t iss, uint64_t elr, uint64_t far, bool set_far);
     void record_align_fault(uint64_t pc, uint64_t addr, bool is_write);
     void commit_pending_fault();
@@ -475,6 +481,8 @@ bool p2_set_irq(unsigned intid, bool level);
 /* External GIC line injection (M1.2) on the current engine: fiq=1 drives the FIQ line. */
 bool p2_set_irq_level(bool fiq, bool level);
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value);
+void p2_shadow_check_vecld(CpuRegs *regs, uint64_t pc, uint64_t addr, uint64_t meta,
+                           uint64_t r12, uint64_t r13);
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value);
 bool p2_lse_atomic_rmw(uint64_t addr, unsigned size, unsigned op, unsigned order, uint64_t src,
                        uint64_t pc, uint64_t *old_out);

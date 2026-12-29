@@ -688,6 +688,43 @@ uint32_t g_ldar_stlr(GenCtx &c)
     c.base_value = data_base(r);
     return (size << 30) | (store ? 0x089ffc00u : 0x08dffc00u) | (rn << 5) | rt;
 }
+uint32_t g_scvtf_ucvtf(GenCtx &c)
+{
+    Rng &r = c.r;
+    uint32_t sf = static_cast<uint32_t>(r.next() & 1);
+    uint32_t u = static_cast<uint32_t>(r.next() & 1); /* 0=scvtf, 1=ucvtf */
+    uint32_t ftype = static_cast<uint32_t>(r.range(2)); /* 0=S, 1=D */
+    uint32_t rd = static_cast<uint32_t>(r.range(32));
+    uint32_t rn = reg(r);
+    /* Force negative 32-bit sign bit frequently to cover SCVTF Dd/Sd, Wn sign-extension */
+    if (!sf && (r.next() & 1)) {
+        c.base_reg = static_cast<int>(rn);
+        c.base_value = 0x80000000ULL | (r.next() & 0x7fffffffULL);
+    }
+    return (sf << 31) | 0x1e220000u | (ftype << 22) | (u << 16) | (rn << 5) | rd;
+}
+uint32_t g_vldr_reg(GenCtx &c)
+{
+    Rng &r = c.r;
+    /* LDR Bt/Ht/St/Dt/Qt, [Xn, Xm/Wm, UXTW/SXTW/LSL] */
+    static const uint32_t kSizeOpc[5][2] = {
+        {0, 1}, {1, 1}, {2, 1}, {3, 1}, {0, 3}
+    };
+    const unsigned pick = static_cast<unsigned>(r.range(5));
+    const uint32_t sz = kSizeOpc[pick][0];
+    const uint32_t opc = kSizeOpc[pick][1];
+    uint32_t vt = static_cast<uint32_t>(r.range(32));
+    uint32_t rn = reg(r);
+    uint32_t rm = reg_not(r, rn);
+    uint32_t opt = (r.next() & 1) ? 3u : 2u; /* 3=LSL, 2=UXTW */
+    uint32_t s = static_cast<uint32_t>(r.next() & 1);
+    c.base_reg = static_cast<int>(rn);
+    c.base_value = data_base(r);
+    /* Keep index small via rm = rn? No, use xzr (31) or small index: set rn=data_base and rm=31 */
+    rm = 31;
+    return (sz << 30) | 0x3c200800u | (opc << 22) | (rm << 16) | (opt << 13) | (s << 12) |
+           (rn << 5) | vt;
+}
 
 struct Tmpl {
     const char *name;
@@ -708,7 +745,8 @@ const Tmpl kTemplates[] = {
     {"ldr_unscaled", g_ldr_unscaled}, {"ldr_pre", g_ldr_pre},
     {"ldr_post", g_ldr_post},  {"ldp", g_ldp},            {"vldr_imm", g_vldr_imm},
     {"vldr_unscaled", g_vldr_unscaled}, {"vldr_pre", g_vldr_pre},
-    {"vldr_post", g_vldr_post}, {"vpair", g_vpair},
+    {"vldr_post", g_vldr_post}, {"vpair", g_vpair}, {"vldr_reg", g_vldr_reg},
+    {"scvtf_ucvtf", g_scvtf_ucvtf},
     {"lse_at", g_lse_at}, {"lse_cas", g_lse_cas}, {"lse_casp", g_lse_casp},
     {"excl_ld", g_excl_ld}, {"excl_st", g_excl_st}, {"ldar_stlr", g_ldar_stlr},
 };

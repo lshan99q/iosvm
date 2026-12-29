@@ -5064,6 +5064,19 @@ void finalizeRegion(Region &r)
     r.B.CreateAlignedStore(
         r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), cmiss_p, Align(8)), c64(r, 1)), cmiss_p,
         Align(8));
+    static const bool env_cm_stats = []() -> bool {
+        const char *v = std::getenv("XLT_CHAIN_MISS_STATS");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    if (env_cm_stats) {
+        const size_t kidx = use_direct_edge ? 5u : 6u;
+        Value *km_p = r.B.CreateGEP(
+            i8T(r), cs,
+            c64(r, offsetof(JitChainState, chain_miss_kind) + kidx * sizeof(uint64_t)));
+        r.B.CreateAlignedStore(
+            r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), km_p, Align(8)), c64(r, 1)), km_p,
+            Align(8));
+    }
     r.B.CreateRet(phi);
 
     r.B.SetInsertPoint(ret_bb);

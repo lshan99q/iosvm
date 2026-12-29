@@ -833,6 +833,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_lse_unsupported", &xlt_lse_unsupported);
         add_symbol("xlt_lse_align_fault", &xlt_lse_align_fault);
         add_symbol("xlt_mmu_slow_ld", &xlt_mmu_slow_ld);
+        add_symbol("xlt_vecld_shadow_check", &xlt_vecld_shadow_check);
         add_symbol("xlt_lse_atomic_rmw", &xlt_lse_atomic_rmw);
         add_symbol("xlt_lse_atomic_cas", &xlt_lse_atomic_cas);
         add_symbol("xlt_lse_atomic_casp", &xlt_lse_atomic_casp);
@@ -1192,6 +1193,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     }
 
     /* Wave3: direct AArch64 -> x86-64 Tier-1 emitter (opt-in while being validated). */
+    bool direct_fail_vecld = false;
     {
         const char *direct_env = std::getenv("XLT_DIRECT_JIT");
         const bool direct_off = direct_env != nullptr && std::atoi(direct_env) == 0;
@@ -1263,6 +1265,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 impl_->timing.diskput_ns = 0;
                 impl_->timing.opt_jit_ns = total;
                 if (opts.out_tier != nullptr) *opts.out_tier = req_tier;
+                if (opts.out_backend != nullptr) *opts.out_backend = 0u;
                 if (opts.out_fast_code != nullptr) *opts.out_fast_code = dres.fast_code;
                 if (opts.out_extra_page_count != nullptr) *opts.out_extra_page_count = 0;
                 if (instruction_count != nullptr) *instruction_count = dres.instruction_count;
@@ -1276,6 +1279,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                                  (unsigned long long)dres.instruction_count);
                 return reinterpret_cast<BlockFn>(dres.code);
             }
+            direct_fail_vecld = dres.fail_vecld;
             if (direct_log)
                 std::fprintf(stderr, "xlt: direct_jit fallback pc=%llx err=%s\n",
                              (unsigned long long)pc, derr.c_str());
@@ -1339,7 +1343,9 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 return true;
             };
             if (mini_compile(*module, entry, resolve, &mcode, &merr, &mreason, &mcode_size)) {
-                jmap_record(pc, mcode, mcode_size, 0);
+                jmap_record(pc, mcode, mcode_size, direct_fail_vecld ? 2u : 0u);
+                if (opts.out_backend != nullptr)
+                    *opts.out_backend = direct_fail_vecld ? 1u : 3u;
                 if (std::getenv("XLT_MINIJIT_LOG") != nullptr)
                     std::fprintf(stderr, "xlt: minijit ok pc=%llx fn=%s\n",
                                  (unsigned long long)pc, entry->getName().str().c_str());
@@ -1376,8 +1382,11 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
 
     if (impl_->minijit_enabled) {
         /* Mini-JIT failed for this block: use the normal disk-cache/LLVM path. */
-        if (BlockFn hit = disk_lookup())
+        if (BlockFn hit = disk_lookup()) {
+            if (opts.out_backend != nullptr)
+                *opts.out_backend = direct_fail_vecld ? 2u : 4u;
             return hit;
+        }
         if (can_cache) {
             const std::string cname = "xlt_b_" + req_key.hex(12);
             local_opts.sym_name = cname;
@@ -1513,6 +1522,8 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
         return nullptr;
     if (opts.out_tier != nullptr)
         *opts.out_tier = req_tier;
+    if (opts.out_backend != nullptr)
+        *opts.out_backend = direct_fail_vecld ? 2u : 4u;
     if (opts.out_extra_page_count != nullptr) {
         if (extra_pages.size() <= 4u) {
             *opts.out_extra_page_count = static_cast<uint8_t>(extra_pages.size());

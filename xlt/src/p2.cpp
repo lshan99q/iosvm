@@ -7989,6 +7989,137 @@ struct P2Engine::Impl {
         take_exception(ec, iss, trap_pc, fault_addr, set_far_flag);
     }
 
+    bool shadow_read_bytes(uint64_t addr, unsigned len, uint8_t *out, uint32_t *fail_fsc)
+    {
+        for (unsigned i = 0; i < len; ++i) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if (!translate(addr + i, false, false, &pa, &fsc, -1, nullptr, true)) {
+                if (fail_fsc) *fail_fsc = fsc;
+                return false;
+            }
+            if (!phys_ok(pa, 1)) {
+                if (fail_fsc) *fail_fsc = 0x06;
+                return false;
+            }
+            read_phys(pa, 1, &out[i]);
+        }
+        return true;
+    }
+
+    void shadow_check_vecld(CpuRegs *cregs, uint64_t pc, uint64_t addr, uint64_t meta,
+                            uint64_t r12, uint64_t r13)
+    {
+        static std::atomic<uint64_t> total_checks{0};
+        static std::atomic<uint64_t> mismatches{0};
+        const uint64_t cnt = total_checks.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((cnt & 0x3fffffULL) == 0) {
+            std::fprintf(stderr, "VECLD-SHADOW heartbeat checks=%llu mismatches=%llu\n",
+                         (unsigned long long)cnt,
+                         (unsigned long long)mismatches.load(std::memory_order_relaxed));
+            std::fflush(stderr);
+        }
+        const unsigned width = static_cast<unsigned>(meta & 0xffu);
+        const bool pair = ((meta >> 8) & 1u) != 0;
+        const unsigned v0 = static_cast<unsigned>((meta >> 16) & 0x1fu);
+        const unsigned v1 = static_cast<unsigned>((meta >> 24) & 0x1fu);
+        const unsigned total = pair ? width * 2u : width;
+        uint8_t buf[32] = {};
+        uint32_t fsc = 0;
+        if (!shadow_read_bytes(addr, total, buf, &fsc)) {
+            const uint64_t m = mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (m <= 40) {
+                uint32_t word = 0;
+                fetch(pc, &word);
+                uint64_t exp_r12 = 0, exp_r13 = 0, stag = 0, sgen = 0;
+                if (soft_tlb != nullptr) {
+                    const uint8_t mode = mmu_mode();
+                    const uint64_t ep_lo = (mode == 3) ? soft_tlb->tlb_epoch_el0 : soft_tlb->tlb_epoch;
+                    const uint64_t ep_hi = (mode == 3) ? soft_tlb->tlb_epoch_el0_hi : soft_tlb->tlb_epoch_hi;
+                    exp_r12 = ep_lo | soft_tlb->asid_shift;
+                    exp_r13 = ep_hi | soft_tlb->asid_shift_hi;
+                    if (mode >= 1 && mode <= 3) {
+                        const JitTlbEntry &te = soft_tlb->tables[mode - 1][(addr >> 12) & kSoftTlbMask];
+                        stag = te.tag_r;
+                        sgen = te.gen;
+                    }
+                }
+                std::fprintf(stderr,
+                             "VECLD-SHADOW-FAULT #%llu cpu=%u el=%u mode=%u pc=%016llx insn=%08x "
+                             "addr=%016llx w=%u pair=%u fsc=0x%x r12=%016llx/%016llx r13=%016llx/%016llx "
+                             "slot=(tag=%016llx gen=%016llx)\n",
+                             (unsigned long long)m, cpu_index, current_el(), mmu_mode(),
+                             (unsigned long long)pc, word, (unsigned long long)addr, width,
+                             pair ? 1u : 0u, fsc,
+                             (unsigned long long)r12, (unsigned long long)exp_r12,
+                             (unsigned long long)r13, (unsigned long long)exp_r13,
+                             (unsigned long long)stag, (unsigned long long)sgen);
+                std::fflush(stderr);
+            }
+            return;
+        }
+        auto load_u64 = [&](unsigned off, unsigned sz) -> uint64_t {
+            uint64_t v = 0;
+            for (unsigned i = 0; i < sz; ++i)
+                v |= static_cast<uint64_t>(buf[off + i]) << (8u * i);
+            return v;
+        };
+        uint64_t exp_lo0 = 0, exp_hi0 = 0, exp_lo1 = 0, exp_hi1 = 0;
+        if (width == 16) {
+            exp_lo0 = load_u64(0, 8);
+            exp_hi0 = load_u64(8, 8);
+            if (pair) {
+                exp_lo1 = load_u64(16, 8);
+                exp_hi1 = load_u64(24, 8);
+            }
+        } else {
+            exp_lo0 = load_u64(0, width);
+            if (pair) exp_lo1 = load_u64(width, width);
+        }
+        bool bad = false;
+        if (pair && v0 == v1) {
+            if (cregs->v[v1].lo != exp_lo1 || cregs->v[v1].hi != exp_hi1) bad = true;
+        } else {
+            if (cregs->v[v0].lo != exp_lo0 || cregs->v[v0].hi != exp_hi0) bad = true;
+            if (pair && (cregs->v[v1].lo != exp_lo1 || cregs->v[v1].hi != exp_hi1)) bad = true;
+        }
+        /* Also check R12/R13 SoftTLB epoch registers against live JitTlbState. */
+        bool bad_ep = false;
+        uint64_t exp_r12 = r12, exp_r13 = r13;
+        if (soft_tlb != nullptr) {
+            const uint8_t mode = mmu_mode();
+            const uint64_t ep_lo = (mode == 3) ? soft_tlb->tlb_epoch_el0 : soft_tlb->tlb_epoch;
+            const uint64_t ep_hi = (mode == 3) ? soft_tlb->tlb_epoch_el0_hi : soft_tlb->tlb_epoch_hi;
+            exp_r12 = ep_lo | soft_tlb->asid_shift;
+            exp_r13 = ep_hi | soft_tlb->asid_shift_hi;
+            if (r12 != exp_r12 || r13 != exp_r13) bad_ep = true;
+        }
+        if (bad) {
+            const uint64_t m = mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (m <= 40) {
+                uint32_t word = 0;
+                fetch(pc, &word);
+                std::fprintf(stderr,
+                             "VECLD-SHADOW-MISMATCH #%llu cpu=%u el=%u mode=%u pc=%016llx insn=%08x "
+                             "addr=%016llx w=%u pair=%u v0=%u v1=%u "
+                             "got0=%016llx:%016llx exp0=%016llx:%016llx "
+                             "got1=%016llx:%016llx exp1=%016llx:%016llx "
+                             "bad_val=%d bad_ep=%d r12=%016llx/%016llx r13=%016llx/%016llx\n",
+                             (unsigned long long)m, cpu_index, current_el(), mmu_mode(),
+                             (unsigned long long)pc, word, (unsigned long long)addr, width,
+                             pair ? 1u : 0u, v0, v1,
+                             (unsigned long long)cregs->v[v0].hi, (unsigned long long)cregs->v[v0].lo,
+                             (unsigned long long)exp_hi0, (unsigned long long)exp_lo0,
+                             (unsigned long long)cregs->v[v1].hi, (unsigned long long)cregs->v[v1].lo,
+                             (unsigned long long)exp_hi1, (unsigned long long)exp_lo1,
+                             bad ? 1 : 0, bad_ep ? 1 : 0,
+                             (unsigned long long)r12, (unsigned long long)exp_r12,
+                             (unsigned long long)r13, (unsigned long long)exp_r13);
+                std::fflush(stderr);
+            }
+        }
+    }
+
     bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
     {
         if (soft_tlb != nullptr)
@@ -9991,6 +10122,12 @@ bool P2Engine::mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint6
     return impl_->mmu_slow_read(address, size, pc, value);
 }
 
+void P2Engine::shadow_check_vecld(CpuRegs *regs, uint64_t pc, uint64_t addr, uint64_t meta,
+                                  uint64_t r12, uint64_t r13)
+{
+    impl_->shadow_check_vecld(regs, pc, addr, meta, r12, r13);
+}
+
 bool P2Engine::mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
 {
     return impl_->mmu_slow_write(address, size, pc, value);
@@ -10413,6 +10550,13 @@ bool p2_has_pending_fault()
 bool p2_mmu_slow_ld(uint64_t addr, unsigned size, uint64_t pc, uint64_t *value)
 {
     return g_engine != nullptr && g_engine->mmu_slow_read(addr, size, pc, value);
+}
+
+void p2_shadow_check_vecld(CpuRegs *regs, uint64_t pc, uint64_t addr, uint64_t meta,
+                           uint64_t r12, uint64_t r13)
+{
+    if (g_engine != nullptr)
+        g_engine->shadow_check_vecld(regs, pc, addr, meta, r12, r13);
 }
 
 bool p2_mmu_slow_st(uint64_t addr, unsigned size, uint64_t pc, uint64_t value)
