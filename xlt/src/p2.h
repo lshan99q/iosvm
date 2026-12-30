@@ -88,6 +88,8 @@ struct JitTlbState {
     uint64_t *active_sp_slot = nullptr;
     /* B1: per-vCPU chain state pointer accessed via [RBX + disp32] in PIC direct_jit code. */
     JitChainState *chain_state = nullptr;
+    /* A1: pointer to global xlt_excl_line_mask accessed via [RBX + disp32] to save 10B movabs/store. */
+    const uint64_t *excl_line_mask_ptr = nullptr;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 static_assert(offsetof(JitTlbState, tables) == 0, "JitTlbState::tables must be at offset 0 for RBX PIC addressing");

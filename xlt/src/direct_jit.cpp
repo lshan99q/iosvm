@@ -39,16 +39,21 @@ enum Reg : int {
     R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15
 };
 
-constexpr int64_t SLOT_WB = -48;
-constexpr int64_t SLOT_SLOW = -56;
-constexpr int64_t SLOT_LOOP = -64;
-constexpr int64_t SLOT_ADDR = -72;
-constexpr int64_t SLOT_TMP = -80;
-constexpr int64_t SLOT_INV_A = -88;
-constexpr int64_t SLOT_INV_V = -96;
-constexpr int64_t SLOT_FPCR = -104;
-constexpr int64_t SLOT_DYN = -112;
-constexpr int64_t SLOT_MISS_KIND = -120;
+/* A1: fixed [RSP + disp8] frame layout — [RSP+0..31] reserved for outgoing stack args
+ * (xlt_lse_atomic_casp, xlt_vec_ld/st_struct); [RSP+32..120] hold local slots (all disp8).
+ * Frees RBP, R12, and R13 as callee-saved RegCache registers in MMU-on mode. */
+constexpr int64_t SLOT_WB = 32;
+constexpr int64_t SLOT_SLOW = 40;
+constexpr int64_t SLOT_LOOP = 48;
+constexpr int64_t SLOT_ADDR = 56;
+constexpr int64_t SLOT_TMP = 64;
+constexpr int64_t SLOT_INV_A = 72;
+constexpr int64_t SLOT_INV_V = 80;
+constexpr int64_t SLOT_FPCR = 88;
+constexpr int64_t SLOT_DYN = 96;
+constexpr int64_t SLOT_MISS_KIND = 104;
+constexpr int64_t SLOT_EP_LO = 112;
+constexpr int64_t SLOT_EP_HI = 120;
 constexpr int kFrameSize = 136;
 
 constexpr uint64_t kCpuSpOff = 248;
@@ -63,6 +68,7 @@ constexpr uint64_t kTlbEpochEl0Off = offsetof(JitTlbState, tlb_epoch_el0);
 constexpr uint64_t kTlbEpochEl0HiOff = offsetof(JitTlbState, tlb_epoch_el0_hi);
 constexpr uint64_t kTlbActiveSpSlotOff = offsetof(JitTlbState, active_sp_slot);
 constexpr uint64_t kTlbChainStateOff = offsetof(JitTlbState, chain_state);
+constexpr uint64_t kTlbExclMaskPtrOff = offsetof(JitTlbState, excl_line_mask_ptr);
 constexpr uint64_t kTlbTableStride = sizeof(JitTlbEntry) * kSoftTlbEntries;
 constexpr uint64_t kTlbEntryAddendOff = 16;
 constexpr uint64_t kTlbEntryGenOff = 24;
@@ -289,6 +295,13 @@ public:
         u8(0x0F);
         u8(static_cast<uint8_t>(0x40 + cc));
         modrm_rr(dst, src);
+    }
+    void cmovcc_mem(bool q, uint8_t cc, int dst, int base, int64_t disp)
+    {
+        rex2(q, dst, base);
+        u8(0x0F);
+        u8(static_cast<uint8_t>(0x40 + cc));
+        modrm_mem(dst, base, disp);
     }
     void bt_ri(bool q, int reg, uint8_t bit)
     {
@@ -1564,9 +1577,9 @@ private:
         E.alu_rr(0, true, RAX, RBX);
         E.mov_rmem(true, RCX, RAX, isWrite ? 8 : 0);
         E.mov_rmem(true, RDX, RAX, static_cast<int64_t>(kTlbEntryGenOff));
-        E.mov_rr(true, RSI, R12);
+        E.mov_rmem(true, RSI, RSP, SLOT_EP_LO);
         E.bt_ri(true, RDI, 55);
-        E.cmovcc(true, 2, RSI, R13);
+        E.cmovcc_mem(true, 2, RSI, RSP, SLOT_EP_HI);
         E.alu_rr(6, true, RDX, RSI);
         if (span <= 1) {
             E.mov_rr(true, RSI, RDI);
@@ -1581,16 +1594,29 @@ private:
         E.alu_rr(1, true, RDX, RCX);
         E.jcc(5, slowLbl);
         if (isWrite && notifyExcl) {
-            uint64_t mask_addr = 0;
-            if (helper("xlt_excl_line_mask", mask_addr)) {
+            if (P.pic_mode) {
                 const int coldLbl = E.label();
                 const int contLbl = E.label();
-                E.mov_ri(true, R11, mask_addr);
+                E.mov_rmem(true, R11, RBX, tlbStateDisp(kTlbExclMaskPtrOff));
+                E.test_rr(true, R11, R11);
+                E.jcc(4, contLbl);
                 E.mov_rmem(true, R11, R11, 0);
                 E.test_rr(true, R11, R11);
                 E.jcc(5, coldLbl);
                 E.bind(contLbl);
                 excl_slow_ops.push_back(ExclSlowOp{coldLbl, contLbl, slowLbl, span});
+            } else {
+                uint64_t mask_addr = 0;
+                if (helper("xlt_excl_line_mask", mask_addr)) {
+                    const int coldLbl = E.label();
+                    const int contLbl = E.label();
+                    E.mov_ri(true, R11, mask_addr);
+                    E.mov_rmem(true, R11, R11, 0);
+                    E.test_rr(true, R11, R11);
+                    E.jcc(5, coldLbl);
+                    E.bind(contLbl);
+                    excl_slow_ops.push_back(ExclSlowOp{coldLbl, contLbl, slowLbl, span});
+                }
             }
         }
     }
@@ -1604,13 +1630,13 @@ private:
                 E.mov_ri(true, R11, active_addr);
                 E.alu_rmem_imm8(7, false, R11, 0, 0);  // cmp dword [r11],0
                 E.jcc(4, skip);
-                E.mov_mreg(true, RBP, SLOT_INV_A, RDI);
-                E.mov_mreg(true, RBP, SLOT_INV_V, R8);
+                E.mov_mreg(true, RSP, SLOT_INV_A, RDI);
+                E.mov_mreg(true, RSP, SLOT_INV_V, R8);
                 E.mov_ri(false, RSI, size);
                 E.mov_ri(true, R11, inval_addr);
                 E.call_reg(R11);
-                E.mov_rmem(true, RDI, RBP, SLOT_INV_A);
-                E.mov_rmem(true, R8, RBP, SLOT_INV_V);
+                E.mov_rmem(true, RDI, RSP, SLOT_INV_A);
+                E.mov_rmem(true, R8, RSP, SLOT_INV_V);
                 E.bind(skip);
             }
         }
@@ -1736,23 +1762,23 @@ void Builder::emitReloadTlbEpochs()
     if (P.pic_mode) {
         E.mov_rmem(true, RAX, RBX, tlbStateDisp(ep_lo_off));
         E.mov_rmem(true, RCX, RBX, tlbStateDisp(kTlbAsidLoOff));
-        E.mov_rr(true, R12, RAX);
-        E.alu_rr(1, true, R12, RCX);
+        E.alu_rr(1, true, RAX, RCX);
+        E.mov_mreg(true, RSP, SLOT_EP_LO, RAX);
         E.mov_rmem(true, RAX, RBX, tlbStateDisp(ep_hi_off));
         E.mov_rmem(true, RCX, RBX, tlbStateDisp(kTlbAsidHiOff));
-        E.mov_rr(true, R13, RAX);
-        E.alu_rr(1, true, R13, RCX);
+        E.alu_rr(1, true, RAX, RCX);
+        E.mov_mreg(true, RSP, SLOT_EP_HI, RAX);
         return;
     }
     E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
     E.mov_rmem(true, RAX, R10, static_cast<int>(ep_lo_off));
     E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
-    E.mov_rr(true, R12, RAX);
-    E.alu_rr(1, true, R12, RCX);
+    E.alu_rr(1, true, RAX, RCX);
+    E.mov_mreg(true, RSP, SLOT_EP_LO, RAX);
     E.mov_rmem(true, RAX, R10, static_cast<int>(ep_hi_off));
     E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidHiOff));
-    E.mov_rr(true, R13, RAX);
-    E.alu_rr(1, true, R13, RCX);
+    E.alu_rr(1, true, RAX, RCX);
+    E.mov_mreg(true, RSP, SLOT_EP_HI, RAX);
 }
 
 void Builder::emitSlowStubs()
@@ -1781,7 +1807,7 @@ void Builder::emitSlowStubs()
             if (!so.store) {
                 E.mov_ri(false, RSI, so.size);
                 E.mov_ri(true, RDX, so.pc);
-                E.lea(RCX, RBP, SLOT_SLOW);
+                E.lea(RCX, RSP, SLOT_SLOW);
                 uint64_t fn = 0;
                 if (!helper("xlt_mmu_slow_ld", fn)) return;
                 callHelper(fn);
@@ -1791,7 +1817,7 @@ void Builder::emitSlowStubs()
                 E.jmp(lab_ret);
                 E.bind(lOk);
                 emitReloadTlbEpochs();
-                E.mov_rmem(true, R8, RBP, SLOT_SLOW);
+                E.mov_rmem(true, R8, RSP, SLOT_SLOW);
                 extendLoadedReg(R8, so.size, so.sext);
                 E.jmp(so.done_lbl);
             } else {
@@ -1815,7 +1841,7 @@ void Builder::emitSlowStubs()
             uint64_t fn = 0;
             if (!helper("xlt_host_read", fn)) return;
             callHelper(fn);
-            E.mov_mreg(true, RBP, SLOT_SLOW, RAX);
+            E.mov_mreg(true, RSP, SLOT_SLOW, RAX);
             uint64_t ff = 0;
             if (!helper("xlt_flat_faulted", ff)) return;
             callHelper(ff);
@@ -1824,7 +1850,7 @@ void Builder::emitSlowStubs()
             E.mov_ri(true, RAX, so.pc);
             E.jmp(lab_ret);
             E.bind(lOk);
-            E.mov_rmem(true, R8, RBP, SLOT_SLOW);
+            E.mov_rmem(true, R8, RSP, SLOT_SLOW);
             extendLoadedReg(R8, so.size, so.sext);
             E.jmp(so.done_lbl);
         } else {
@@ -1859,13 +1885,13 @@ void Builder::emitVecSlowStubs()
             E.jmp(lab_ret);
         };
         auto loadPart = [&](int64_t off, unsigned size, int64_t slot) -> bool {
-            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
             if (off != 0) addImmReg(RDI, off);
             const int ok = E.label();
             if (P.mmu_on) {
                 E.mov_ri(false, RSI, size);
                 E.mov_ri(true, RDX, op.pc);
-                E.lea(RCX, RBP, slot);
+                E.lea(RCX, RSP, slot);
                 uint64_t fn = 0;
                 if (!helper("xlt_mmu_slow_ld", fn)) return false;
                 callHelper(fn);
@@ -1879,7 +1905,7 @@ void Builder::emitVecSlowStubs()
                 uint64_t fn = 0;
                 if (!helper("xlt_host_read", fn)) return false;
                 callHelper(fn);
-                E.mov_mreg(true, RBP, slot, RAX);
+                E.mov_mreg(true, RSP, slot, RAX);
                 uint64_t ff = 0;
                 if (!helper("xlt_flat_faulted", ff)) return false;
                 callHelper(ff);
@@ -1891,7 +1917,7 @@ void Builder::emitVecSlowStubs()
             return true;
         };
         auto storePart = [&](int64_t off, unsigned size, unsigned v, bool hi) -> bool {
-            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
             if (off != 0) addImmReg(RDI, off);
             E.mov_rmem(true, RSI, R15, static_cast<int64_t>(vOff(v)) + (hi ? 8 : 0));
             const int ok = E.label();
@@ -1924,12 +1950,12 @@ void Builder::emitVecSlowStubs()
         auto commitReg = [&](unsigned v, bool wide) {
             const int vo = vOff(v);
             if (wide) {
-                E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+                E.mov_rmem(true, RAX, RSP, SLOT_TMP);
                 E.mov_mreg(true, R15, vo, RAX);
-                E.mov_rmem(true, R8, RBP, SLOT_SLOW);
+                E.mov_rmem(true, R8, RSP, SLOT_SLOW);
                 E.mov_mreg(true, R15, vo + 8, R8);
             } else {
-                E.mov_rmem(true, R8, RBP, SLOT_TMP);
+                E.mov_rmem(true, R8, RSP, SLOT_TMP);
                 extendLoadedReg(R8, op.width, false);
                 E.mov_mreg(true, R15, vo, R8);
                 E.mov_ri(true, R10, 0);
@@ -2027,7 +2053,7 @@ void Builder::emitAddr(const Insn &in, const Operand &mo, bool &wb, RegRef &wbre
     if (wr && !pre_wb) {
         E.mov_rr(true, RAX, RDI);
         addImmReg(RAX, in.writeback_disp);
-        E.mov_mreg(true, RBP, SLOT_WB, RAX);
+        E.mov_mreg(true, RSP, SLOT_WB, RAX);
     }
     if (has_index) {
         readRegRef(mo.index, RAX);
@@ -2040,7 +2066,7 @@ void Builder::emitAddr(const Insn &in, const Operand &mo, bool &wb, RegRef &wbre
         E.alu_rr(0, true, RDI, RAX);
     }
     if (mo.disp != 0) addImmReg(RDI, mo.disp);
-    if (wr && pre_wb) E.mov_mreg(true, RBP, SLOT_WB, RDI);
+    if (wr && pre_wb) E.mov_mreg(true, RSP, SLOT_WB, RDI);
     if (wr) {
         wb = true;
         wbreg = base;
@@ -2131,22 +2157,22 @@ void Builder::emitLoadStore(const Insn &in)
         emitAddr(in, mo, wb, wbreg);
     }
     if (pair) {
-        E.mov_mreg(true, RBP, SLOT_ADDR, RDI);
+        E.mov_mreg(true, RSP, SLOT_ADDR, RDI);
         if (!store) {
             emitMemLoad(in.pc, size, sext, size);
-            E.mov_mreg(true, RBP, SLOT_TMP, R8);
-            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            E.mov_mreg(true, RSP, SLOT_TMP, R8);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
             addImmReg(RDI, static_cast<int64_t>(size));
             emitMemLoad(in.pc, size, sext, size);
-            E.mov_mreg(true, RBP, SLOT_SLOW, R8);
-            E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+            E.mov_mreg(true, RSP, SLOT_SLOW, R8);
+            E.mov_rmem(true, RAX, RSP, SLOT_TMP);
             writeRegRef(rt0, RAX);
-            E.mov_rmem(true, RAX, RBP, SLOT_SLOW);
+            E.mov_rmem(true, RAX, RSP, SLOT_SLOW);
             writeRegRef(rt1, RAX);
         } else {
             readRegRef(rt0, R8);
             emitMemStore(in.pc, size, size, true);
-            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
             addImmReg(RDI, static_cast<int64_t>(size));
             readRegRef(rt1, R8);
             emitMemStore(in.pc, size, size, true);
@@ -2159,7 +2185,7 @@ void Builder::emitLoadStore(const Insn &in)
         emitMemStore(in.pc, size, size, true);
     }
     if (wb && !literal) {
-        E.mov_rmem(true, RAX, RBP, SLOT_WB);
+        E.mov_rmem(true, RAX, RSP, SLOT_WB);
         writeRegRef(wbreg, RAX);
     }
 }
@@ -2195,7 +2221,7 @@ void Builder::emitFp(const Insn &in)
         E.mov_ri(true, R10, 0);
         E.mov_mreg(true, R15, off + 8, R10);
     };
-    auto loadFpcr = [&](int reg) { E.mov_rmem(false, reg, RBP, SLOT_FPCR); };
+    auto loadFpcr = [&](int reg) { E.mov_rmem(false, reg, RSP, SLOT_FPCR); };
     auto flush = [&]() { emitFpFlushNow(); };
     Cond cc = in.cond;
     for (int i = 0; i < in.operand_count; ++i) {
@@ -2645,7 +2671,7 @@ void Builder::emitVec(const Insn &in)
         bool wb = false;
         RegRef wbreg;
         emitAddr(in, mo, wb, wbreg);
-        E.mov_mreg(true, RBP, SLOT_ADDR, RDI);
+        E.mov_mreg(true, RSP, SLOT_ADDR, RDI);
         const unsigned total = pair ? width * 2 : width;
         const int slow = E.label();
         const int done = E.label();
@@ -2730,7 +2756,7 @@ void Builder::emitVec(const Insn &in)
                                          pair ? in.operands[1].vec : 0u});
         E.bind(done);
         if (wb) {
-            E.mov_rmem(true, RAX, RBP, SLOT_WB);
+            E.mov_rmem(true, RAX, RSP, SLOT_WB);
             writeRegRef(wbreg, RAX);
         }
         if (!store && P.mmu_on && vecld_shadow) {
@@ -2740,10 +2766,10 @@ void Builder::emitVec(const Insn &in)
                                   (static_cast<uint64_t>(pair ? in.operands[1].vec : 0u) << 24);
             E.mov_rr(true, RDI, R15);
             E.mov_ri(true, RSI, pc);
-            E.mov_rmem(true, RDX, RBP, SLOT_ADDR);
+            E.mov_rmem(true, RDX, RSP, SLOT_ADDR);
             E.mov_ri(true, RCX, meta);
-            E.mov_rr(true, R8, R12);
-            E.mov_rr(true, R9, R13);
+            E.mov_rmem(true, R8, RSP, SLOT_EP_LO);
+            E.mov_rmem(true, R9, RSP, SLOT_EP_HI);
             callHelperName("xlt_vecld_shadow_check");
         }
         return;
@@ -2767,7 +2793,7 @@ void Builder::emitSystem(const Insn &in)
         E.mov_ri(false, RDI, sr);
         E.mov_ri(true, RSI, in.pc);
         callHelperName("xlt_sysreg_read");
-        E.mov_mreg(true, RBP, SLOT_WB, RAX);
+        E.mov_mreg(true, RSP, SLOT_WB, RAX);
         if (sr == 0xd922 || sr == 0xd923) {
             E.mov_ri(false, R14, 0);
             E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
@@ -2779,7 +2805,7 @@ void Builder::emitSystem(const Insn &in)
         E.mov_rmem(true, RAX, R15, static_cast<int>(kCpuPcOff));
         E.jmp(lab_ret);
         E.bind(cont);
-        E.mov_rmem(true, RAX, RBP, SLOT_WB);
+        E.mov_rmem(true, RAX, RSP, SLOT_WB);
         writeRegRef(in.operands[0].reg, RAX);
         return;
     }
@@ -2814,7 +2840,7 @@ void Builder::emitSystem(const Insn &in)
         E.mov_ri(false, RDI, 0xda20);
         E.mov_ri(true, RSI, in.pc);
         callHelperName("xlt_sysreg_read");
-        E.mov_mreg(false, RBP, SLOT_FPCR, RAX);
+        E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
     }
 }
 
@@ -2843,9 +2869,9 @@ void Builder::emitExclusiveLse(const Insn &in)
     auto computeAddr = [&]() {
         readRegRef(mo->base, RDI);
         if (mo->disp != 0) addImmReg(RDI, mo->disp);
-        E.mov_mreg(true, RBP, SLOT_ADDR, RDI);
+        E.mov_mreg(true, RSP, SLOT_ADDR, RDI);
     };
-    auto loadAddr = [&](int dst) { E.mov_rmem(true, dst, RBP, SLOT_ADDR); };
+    auto loadAddr = [&](int dst) { E.mov_rmem(true, dst, RSP, SLOT_ADDR); };
     auto alignCheck = [&](unsigned align, bool isWrite) {
         if (align <= 1) return;
         const int ok = E.label();
@@ -2890,13 +2916,13 @@ void Builder::emitExclusiveLse(const Insn &in)
         alignCheck(size, false);
         loadAddr(RDI);
         emitMemLoad(in.pc, size, false, size);
-        E.mov_mreg(true, RBP, SLOT_TMP, R8);
+        E.mov_mreg(true, RSP, SLOT_TMP, R8);
         loadAddr(RDI);
         E.mov_ri(false, RSI, size);
-        E.mov_rmem(true, RDX, RBP, SLOT_TMP);
+        E.mov_rmem(true, RDX, RSP, SLOT_TMP);
         E.mov_ri(false, RCX, 0);
         callHelperName("xlt_mmu_excl_reserve_val");
-        E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+        E.mov_rmem(true, RAX, RSP, SLOT_TMP);
         writeRegRef(in.operands[0].reg, RAX);
         return;
     }
@@ -2906,13 +2932,13 @@ void Builder::emitExclusiveLse(const Insn &in)
         E.mov_ri(true, RDI, in.pc);
         loadAddr(RSI);
         E.mov_ri(false, RDX, size);
-        E.lea(RCX, RBP, SLOT_TMP);
-        E.lea(R8, RBP, SLOT_INV_A);
+        E.lea(RCX, RSP, SLOT_TMP);
+        E.lea(R8, RSP, SLOT_INV_A);
         callHelperName("xlt_mmu_ldxp");
         faultExit();
-        E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+        E.mov_rmem(true, RAX, RSP, SLOT_TMP);
         writeRegRef(in.operands[0].reg, RAX);
-        E.mov_rmem(true, RAX, RBP, SLOT_INV_A);
+        E.mov_rmem(true, RAX, RSP, SLOT_INV_A);
         writeRegRef(in.operands[1].reg, RAX);
         return;
     }
@@ -2972,13 +2998,13 @@ void Builder::emitExclusiveLse(const Insn &in)
         E.mov_ri(false, RDX, in.lse_op);
         E.mov_ri(false, RCX, order);
         E.mov_ri(true, R9, in.pc);
-        E.lea(RAX, RBP, SLOT_TMP);
+        E.lea(RAX, RSP, SLOT_TMP);
         E.mov_mreg(true, RSP, 0, RAX);
         callHelperName("xlt_lse_atomic_rmw");
         faultExit();
         if (in.operands[2].kind == OperandKind::kReg && in.operands[2].reg.valid() &&
             !in.operands[2].reg.is_zero()) {
-            E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+            E.mov_rmem(true, RAX, RSP, SLOT_TMP);
             writeRegRef(in.operands[2].reg, RAX);
         }
         fence(order);
@@ -2995,11 +3021,11 @@ void Builder::emitExclusiveLse(const Insn &in)
         E.mov_ri(false, RSI, size);
         E.mov_ri(false, RDX, order);
         E.mov_ri(true, R9, in.pc);
-        E.lea(RAX, RBP, SLOT_TMP);
+        E.lea(RAX, RSP, SLOT_TMP);
         E.mov_mreg(true, RSP, 0, RAX);
         callHelperName("xlt_lse_atomic_cas");
         faultExit();
-        E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+        E.mov_rmem(true, RAX, RSP, SLOT_TMP);
         writeRegRef(in.operands[0].reg, RAX);
         fence(order);
         return;
@@ -3016,18 +3042,18 @@ void Builder::emitExclusiveLse(const Insn &in)
         E.mov_mreg(true, RSP, 0, RAX);
         E.mov_ri(true, RAX, in.pc);
         E.mov_mreg(true, RSP, 8, RAX);
-        E.lea(RAX, RBP, SLOT_TMP);
+        E.lea(RAX, RSP, SLOT_TMP);
         E.mov_mreg(true, RSP, 16, RAX);
-        E.lea(RAX, RBP, SLOT_INV_A);
+        E.lea(RAX, RSP, SLOT_INV_A);
         E.mov_mreg(true, RSP, 24, RAX);
         loadAddr(RDI);
         E.mov_ri(false, RSI, size);
         E.mov_ri(false, RDX, order);
         callHelperName("xlt_lse_atomic_casp");
         faultExit();
-        E.mov_rmem(true, RAX, RBP, SLOT_TMP);
+        E.mov_rmem(true, RAX, RSP, SLOT_TMP);
         writeRegRef(in.operands[0].reg, RAX);
-        E.mov_rmem(true, RAX, RBP, SLOT_INV_A);
+        E.mov_rmem(true, RAX, RSP, SLOT_INV_A);
         writeRegRef(in.operands[1].reg, RAX);
         fence(order);
         return;
@@ -3104,9 +3130,9 @@ void Builder::emitInst(const Insn &in)
         if (!found) return;
         readRegRef(rr, RAX);
         andImmReg(true, RAX, ~63ULL);
-        E.mov_mreg(true, RBP, SLOT_ADDR, RAX);
+        E.mov_mreg(true, RSP, SLOT_ADDR, RAX);
         for (unsigned off = 0; off < 64; off += 8) {
-            E.mov_rmem(true, RDI, RBP, SLOT_ADDR);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
             if (off != 0) E.alu_ri(0, true, RDI, static_cast<int32_t>(off));
             E.mov_ri(true, R8, 0);
             emitMemStore(in.pc, 8, 8, true);
@@ -3724,12 +3750,12 @@ void Builder::emitGoEdge(const Edge &e, uint64_t from_pc)
         }
         if (loop_insns == 0) loop_insns = 1;
         const int lCont = E.label();
-        E.mov_rmem(false, R10, RBP, SLOT_LOOP);
+        E.mov_rmem(false, R10, RSP, SLOT_LOOP);
         E.alu_ri(5, false, R10, 1);
-        E.store_mreg(4, RBP, SLOT_LOOP, R10);
+        E.store_mreg(4, RSP, SLOT_LOOP, R10);
         for (uint32_t left = loop_insns; left > 0;) {
             const uint32_t chunk = left > 120u ? 120u : left;
-            E.alu_rmem_imm8(0, false, RBP, SLOT_DYN, static_cast<int8_t>(chunk));
+            E.alu_rmem_imm8(0, false, RSP, SLOT_DYN, static_cast<int8_t>(chunk));
             left -= chunk;
         }
         E.test_rr(false, R10, R10);
@@ -3748,7 +3774,7 @@ void Builder::emitExitTo(uint64_t target, bool chainable)
     if (chainable && has_chain && chain_miss_stats) {
         const uint32_t kind = ((target & ~0xfffULL) != entry_page) ? 3u : 4u;
         E.mov_ri(false, R10, kind);
-        E.mov_mreg(false, RBP, SLOT_MISS_KIND, R10);
+        E.mov_mreg(false, RSP, SLOT_MISS_KIND, R10);
     }
     E.mov_ri(true, RAX, target);
     E.jmp((chainable && has_chain) ? lab_chain : lab_ret);
@@ -3822,7 +3848,7 @@ void Builder::emitDynamicBranch(const Insn &in)
     if (has_chain && chain_miss_stats) {
         const uint32_t kind = (in.opcode == Opcode::kRet) ? 0u : (in.opcode == Opcode::kBr ? 1u : 2u);
         E.mov_ri(false, R10, kind);
-        E.mov_mreg(false, RBP, SLOT_MISS_KIND, R10);
+        E.mov_mreg(false, RSP, SLOT_MISS_KIND, R10);
     }
     E.jmp(has_chain ? lab_chain : lab_ret);
 }
@@ -3942,7 +3968,6 @@ void Builder::emitPrologue()
         E.bind(lab_pic_entry);
     }
     E.push_r(RBP);
-    E.mov_rr(true, RBP, RSP);
     E.push_r(RBX);
     E.push_r(R12);
     E.push_r(R13);
@@ -3990,7 +4015,7 @@ void Builder::emitPrologue()
         E.mov_ri(false, RDI, 0xda20);
         E.mov_ri(true, RSI, first_fp_pc);
         callHelperName("xlt_sysreg_read");
-        E.mov_mreg(false, RBP, SLOT_FPCR, RAX);
+        E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
     }
     if (has_backedge) {
         uint32_t block_insns = 0;
@@ -4002,9 +4027,9 @@ void Builder::emitPrologue()
         if (loop_budget < 64u) loop_budget = 64u;
         if (loop_budget > 4096u) loop_budget = 4096u;
         E.mov_ri(false, R10, 0);
-        E.mov_mreg(false, RBP, SLOT_DYN, R10);
+        E.mov_mreg(false, RSP, SLOT_DYN, R10);
         E.mov_ri(false, RAX, loop_budget);
-        E.mov_mreg(false, RBP, SLOT_LOOP, RAX);
+        E.mov_mreg(false, RSP, SLOT_LOOP, RAX);
     }
 }
 
@@ -4038,17 +4063,17 @@ void Builder::emitExitStubs()
         }
         uint64_t spw = 0;
         if (helper("xlt_sp_write", spw)) {
-            E.mov_mreg(true, RBP, SLOT_WB, RAX);
+            E.mov_mreg(true, RSP, SLOT_WB, RAX);
             E.mov_rmem(true, RDI, R15, static_cast<int>(kCpuSpOff));
             E.mov_ri(true, R11, spw);
             E.call_reg(R11);
-            E.mov_rmem(true, RAX, RBP, SLOT_WB);
+            E.mov_rmem(true, RAX, RSP, SLOT_WB);
         }
     };
     auto emitDynFlush = [&]() {
         if (!has_backedge || !has_chain) return;
         const int lSkip = E.label();
-        E.mov_rmem(false, R10, RBP, SLOT_DYN);
+        E.mov_rmem(false, R10, RSP, SLOT_DYN);
         E.test_rr(false, R10, R10);
         E.jcc(4, lSkip);
         if (P.pic_mode && P.mmu_on) {
@@ -4070,9 +4095,9 @@ void Builder::emitExitStubs()
         E.bind(lab_chain);
         emitDynFlush();
         if (fp_used) {
-            E.mov_mreg(true, RBP, SLOT_WB, RAX);
+            E.mov_mreg(true, RSP, SLOT_WB, RAX);
             emitFpFlushNow();
-            E.mov_rmem(true, RAX, RBP, SLOT_WB);
+            E.mov_rmem(true, RAX, RSP, SLOT_WB);
         }
         emitSpSync();
         if (P.pic_mode && P.mmu_on) {
@@ -4150,7 +4175,7 @@ void Builder::emitExitStubs()
         E.bind(lMiss);
         E.alu_rmem_imm8(0, false, RSI, 32, 1);
         if (chain_miss_stats) {
-            E.mov_rmem(false, RDX, RBP, SLOT_MISS_KIND);
+            E.mov_rmem(false, RDX, RSP, SLOT_MISS_KIND);
             E.shift_ri(4, true, RDX, 3);
             E.alu_rr(0, true, RDX, RSI);
             E.mov_ri(true, R10, static_cast<uint64_t>(offsetof(JitChainState, chain_miss_kind)));
@@ -4164,9 +4189,9 @@ void Builder::emitExitStubs()
     E.bind(lab_ret);
     emitDynFlush();
     if (fp_used) {
-        E.mov_mreg(true, RBP, SLOT_WB, RAX);
+        E.mov_mreg(true, RSP, SLOT_WB, RAX);
         emitFpFlushNow();
-        E.mov_rmem(true, RAX, RBP, SLOT_WB);
+        E.mov_rmem(true, RAX, RSP, SLOT_WB);
     }
     emitSpSync();
     E.bind(lab_after);

@@ -1566,6 +1566,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         for (auto &k : impl_->chain_state->chain_miss_kind) k = 0;
     }
     impl_->soft_tlb->chain_state = impl_->chain_state.get();
+    impl_->soft_tlb->excl_line_mask_ptr = &xlt_excl_line_mask;
     if (vc.p2 == nullptr) {
         vc.p2 = std::make_unique<P2Engine>(&impl_->host, regs, impl_->soft_tlb.get());
         vc.p2->set_chain_state(impl_->chain_state.get());

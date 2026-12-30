@@ -8942,6 +8942,7 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
         impl_->owned_soft_tlb = std::make_unique<JitTlbState>();
         impl_->soft_tlb = impl_->owned_soft_tlb.get();
     }
+    impl_->soft_tlb->excl_line_mask_ptr = &xlt_excl_line_mask;
     impl_->sync_active_sp_slot();
     const char *jm = std::getenv("XLT_JIT_MMU");
     const char *legacy = std::getenv("XLT_MMU_JIT");
