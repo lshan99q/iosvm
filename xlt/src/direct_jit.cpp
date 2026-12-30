@@ -481,6 +481,12 @@ struct BB {
     bool decoded = false;
 };
 
+struct DirtyReg {
+    uint8_t guest = 0; /* 0..30 = x0..x30, 31 = sp */
+    int8_t host = -1;  /* RBP/R12/R13, or -1 if compile-time constant */
+    uint64_t cval = 0;
+};
+
 struct SlowOp {
     int slow_lbl = 0;
     int done_lbl = 0;
@@ -488,6 +494,20 @@ struct SlowOp {
     unsigned size = 0;
     bool sext = false;
     bool store = false;
+    int val_reg = R8;
+    std::vector<DirtyReg> dirty_snap;
+};
+
+struct PairSlowOp {
+    int slow_lbl = 0;
+    int done_lbl = 0;
+    uint64_t pc = 0;
+    unsigned size = 0;
+    bool sext = false;
+    bool store = false;
+    RegRef rt0{};
+    RegRef rt1{};
+    std::vector<DirtyReg> dirty_snap;
 };
 
 struct VecSlowOp {
@@ -499,6 +519,7 @@ struct VecSlowOp {
     bool store = false;
     unsigned v0 = 0;
     unsigned v1 = 0;
+    std::vector<DirtyReg> dirty_snap;
 };
 
 struct ExclSlowOp {
@@ -529,8 +550,340 @@ private:
     std::vector<int> worklist;
     std::unordered_map<std::string, uint64_t> symcache;
     std::vector<SlowOp> slow_ops;
+    std::vector<PairSlowOp> pair_slow_ops;
     std::vector<VecSlowOp> vec_slow_ops;
     std::vector<ExclSlowOp> excl_slow_ops;
+
+    /* A2: BB-local callee-saved register cache (RBP, R12, R13 in MMU-on; RBP in flat)
+     * plus compile-time constant propagation for MOVZ/MOVN/MOVK/ADR/ADRP/ADD/SUB/logic. */
+    struct RcSlot {
+        int host = 0;
+        int8_t guest = -1;
+        bool dirty = false;
+        bool zero_ext32 = false;
+        bool pinned = false;
+        uint16_t lru = 0;
+    };
+    struct RcConst {
+        bool valid = false;
+        bool dirty = false;
+        uint64_t val = 0;
+    };
+    RcSlot rc_slots[3];
+    int rc_slot_count = 0;
+    RcConst rc_consts[32];
+    uint16_t rc_use_count[32] = {};
+    uint16_t rc_last_use[32] = {};
+    uint16_t rc_tick = 0;
+    uint16_t cur_insn_idx = 0;
+    bool regcache_en = false;
+    bool regcache_active = false;
+
+    static int guestIdx(const RegRef &rr)
+    {
+        if (!rr.valid() || rr.is_zero()) return -1;
+        if (rr.is_sp()) return 31;
+        const int g = static_cast<int>(rr.gpr);
+        return (g >= 0 && g < 31) ? g : -1;
+    }
+    static int guestOff(int g)
+    {
+        return (g == 31) ? static_cast<int>(kCpuSpOff) : (g * 8);
+    }
+    void rcInitPool()
+    {
+        static constexpr int kPool[3] = {RBP, R12, R13};
+        rc_slot_count = P.mmu_on ? 3 : 1;
+        for (int i = 0; i < 3; ++i) {
+            rc_slots[i] = RcSlot{};
+            rc_slots[i].host = kPool[i];
+        }
+        rcReset();
+    }
+    void rcReset()
+    {
+        for (int i = 0; i < 3; ++i) {
+            rc_slots[i].guest = -1;
+            rc_slots[i].dirty = false;
+            rc_slots[i].zero_ext32 = false;
+            rc_slots[i].pinned = false;
+            rc_slots[i].lru = 0;
+        }
+        for (int i = 0; i < 32; ++i) {
+            rc_consts[i] = RcConst{};
+            rc_use_count[i] = 0;
+            rc_last_use[i] = 0;
+        }
+        rc_tick = 0;
+        cur_insn_idx = 0;
+    }
+    void rcUnpinAll()
+    {
+        for (int i = 0; i < rc_slot_count; ++i) rc_slots[i].pinned = false;
+    }
+    int rcFindSlot(int g) const
+    {
+        if (!regcache_active || g < 0) return -1;
+        for (int i = 0; i < rc_slot_count; ++i) {
+            if (rc_slots[i].guest == g) return i;
+        }
+        return -1;
+    }
+    void rcEmitStoreConst(int g, uint64_t val)
+    {
+        if (val <= 0xffffffffULL) E.mov_ri(false, R10, val);
+        else E.mov_ri(true, R10, val);
+        E.mov_mreg(true, R15, guestOff(g), R10);
+    }
+    void rcFlushSlot(int idx)
+    {
+        RcSlot &s = rc_slots[idx];
+        if (s.guest >= 0 && s.dirty) {
+            E.mov_mreg(true, R15, guestOff(s.guest), s.host);
+            s.dirty = false;
+        }
+    }
+    void rcFlushAll()
+    {
+        if (!regcache_active) return;
+        for (int i = 0; i < rc_slot_count; ++i) rcFlushSlot(i);
+        for (int g = 0; g < 32; ++g) {
+            if (rc_consts[g].valid && rc_consts[g].dirty) {
+                rcEmitStoreConst(g, rc_consts[g].val);
+                rc_consts[g].dirty = false;
+            }
+        }
+    }
+    void rcInvalidateAll()
+    {
+        for (int i = 0; i < rc_slot_count; ++i) {
+            rc_slots[i].guest = -1;
+            rc_slots[i].dirty = false;
+            rc_slots[i].zero_ext32 = false;
+            rc_slots[i].pinned = false;
+        }
+        for (int g = 0; g < 32; ++g) rc_consts[g] = RcConst{};
+    }
+    void rcFlushAndInvalidateAll()
+    {
+        rcFlushAll();
+        rcInvalidateAll();
+    }
+    std::vector<DirtyReg> rcSnapshotDirty() const
+    {
+        std::vector<DirtyReg> snap;
+        if (!regcache_active) return snap;
+        for (int i = 0; i < rc_slot_count; ++i) {
+            if (rc_slots[i].guest >= 0 && rc_slots[i].dirty) {
+                snap.push_back(DirtyReg{static_cast<uint8_t>(rc_slots[i].guest),
+                                        static_cast<int8_t>(rc_slots[i].host), 0ULL});
+            }
+        }
+        for (int g = 0; g < 32; ++g) {
+            if (rc_consts[g].valid && rc_consts[g].dirty) {
+                snap.push_back(DirtyReg{static_cast<uint8_t>(g), -1, rc_consts[g].val});
+            }
+        }
+        return snap;
+    }
+    void emitFlushSnap(const std::vector<DirtyReg> &snap)
+    {
+        for (const DirtyReg &d : snap) {
+            if (d.host >= 0) {
+                E.mov_mreg(true, R15, guestOff(d.guest), d.host);
+            } else {
+                rcEmitStoreConst(d.guest, d.cval);
+            }
+        }
+    }
+    int rcAllocSlot(int g)
+    {
+        int best = -1;
+        int best_pri = 100;
+        uint16_t best_lru = 0xffffu;
+        for (int i = 0; i < rc_slot_count; ++i) {
+            const RcSlot &s = rc_slots[i];
+            if (s.pinned) continue;
+            if (s.guest < 0) return i;
+            const bool dead = (rc_last_use[s.guest] < cur_insn_idx);
+            const int pri = s.dirty ? (dead ? 3 : 4) : (dead ? 1 : 2);
+            if (pri < best_pri || (pri == best_pri && s.lru < best_lru)) {
+                best = i;
+                best_pri = pri;
+                best_lru = s.lru;
+            }
+        }
+        if (best < 0) return -1;
+        rcFlushSlot(best);
+        rc_slots[best].guest = -1;
+        rc_slots[best].dirty = false;
+        rc_slots[best].zero_ext32 = false;
+        (void)g;
+        return best;
+    }
+    void rcSetConst(const RegRef &rr, uint64_t val)
+    {
+        const int g = guestIdx(rr);
+        if (g < 0) return;
+        if (g == 31) sp_written = true;
+        if (rr.width == 32) val &= 0xffffffffULL;
+        if (!regcache_active) {
+            if (val <= 0xffffffffULL) E.mov_ri(false, RAX, val);
+            else E.mov_ri(true, RAX, val);
+            E.mov_mreg(true, R15, guestOff(g), RAX);
+            return;
+        }
+        const int si = rcFindSlot(g);
+        if (si >= 0) {
+            rc_slots[si].guest = -1;
+            rc_slots[si].dirty = false;
+            rc_slots[si].zero_ext32 = false;
+        }
+        rc_consts[g].valid = true;
+        rc_consts[g].dirty = true;
+        rc_consts[g].val = val;
+    }
+    bool rcTryGetConst(const RegRef &rr, uint64_t *out) const
+    {
+        if (!rr.valid() || rr.is_zero()) {
+            *out = 0;
+            return true;
+        }
+        if (!regcache_active) return false;
+        const int g = guestIdx(rr);
+        if (g < 0 || !rc_consts[g].valid) return false;
+        *out = (rr.width == 32) ? (rc_consts[g].val & 0xffffffffULL) : rc_consts[g].val;
+        return true;
+    }
+    bool rcShouldCache(int g) const
+    {
+        return regcache_active && g >= 0 && rc_use_count[g] >= 2 && rc_last_use[g] > cur_insn_idx;
+    }
+    int rcReadHost(const RegRef &rr, int scratch, bool want32 = false)
+    {
+        if (!rr.valid() || rr.is_zero()) {
+            E.mov_ri(false, scratch, 0);
+            return scratch;
+        }
+        const int g = guestIdx(rr);
+        const bool w = want32 || (rr.width == 32);
+        if (regcache_active && rc_consts[g].valid) {
+            const uint64_t v = w ? (rc_consts[g].val & 0xffffffffULL) : rc_consts[g].val;
+            if (w || v <= 0xffffffffULL) E.mov_ri(false, scratch, v);
+            else E.mov_ri(true, scratch, v);
+            return scratch;
+        }
+        int si = rcFindSlot(g);
+        if (si >= 0) {
+            rc_slots[si].lru = ++rc_tick;
+            if (w && !rc_slots[si].zero_ext32) {
+                E.mov_rr(false, scratch, rc_slots[si].host);
+                return scratch;
+            }
+            rc_slots[si].pinned = true;
+            return rc_slots[si].host;
+        }
+        if (rcShouldCache(g)) {
+            si = rcAllocSlot(g);
+            if (si >= 0) {
+                RcSlot &s = rc_slots[si];
+                s.guest = static_cast<int8_t>(g);
+                s.dirty = false;
+                s.zero_ext32 = false;
+                s.lru = ++rc_tick;
+                E.mov_rmem(true, s.host, R15, guestOff(g));
+                if (w) {
+                    E.mov_rr(false, scratch, s.host);
+                    return scratch;
+                }
+                s.pinned = true;
+                return s.host;
+            }
+        }
+        E.mov_rmem(!w, scratch, R15, guestOff(g));
+        return scratch;
+    }
+    int rcPrepareWriteHost(const RegRef &rr, bool want32)
+    {
+        const int g = guestIdx(rr);
+        if (g < 0 || !regcache_active) return -1;
+        int si = rcFindSlot(g);
+        if (si < 0 && rcShouldCache(g)) {
+            si = rcAllocSlot(g);
+            if (si >= 0) {
+                rc_slots[si].guest = static_cast<int8_t>(g);
+            }
+        }
+        if (si < 0) return -1;
+        if (g == 31) sp_written = true;
+        rc_consts[g] = RcConst{};
+        rc_slots[si].dirty = true;
+        rc_slots[si].zero_ext32 = want32 || (rr.width == 32);
+        rc_slots[si].lru = ++rc_tick;
+        rc_slots[si].pinned = true;
+        return rc_slots[si].host;
+    }
+    static bool fitsImm32(bool is64, uint64_t v)
+    {
+        if (!is64) return true;
+        const int64_t sv = static_cast<int64_t>(v);
+        return sv >= INT32_MIN && sv <= INT32_MAX;
+    }
+    bool evalOpConst(const Operand &o, bool w, uint64_t *out) const
+    {
+        const uint64_t wmask = w ? 0xffffffffULL : ~0ULL;
+        if (o.kind == OperandKind::kImm) {
+            uint64_t v = o.imm;
+            const unsigned amt = o.shift_amount;
+            if (amt != 0) {
+                switch (o.shift) {
+                case ShiftType::kLsl: v <<= (amt & 63); break;
+                case ShiftType::kLsr: v >>= (amt & 63); break;
+                case ShiftType::kAsr: v = static_cast<uint64_t>(static_cast<int64_t>(v) >> (amt & 63)); break;
+                case ShiftType::kRor: v = (v >> (amt & 63)) | (v << ((64 - (amt & 63)) & 63)); break;
+                default: break;
+                }
+            }
+            *out = v & wmask;
+            return true;
+        }
+        if (o.kind == OperandKind::kReg) {
+            uint64_t v = 0;
+            if (!rcTryGetConst(o.reg, &v)) return false;
+            if (o.extend != ExtendType::kNone) {
+                switch (o.extend) {
+                case ExtendType::kUxtb: v &= 0xffULL; break;
+                case ExtendType::kUxth: v &= 0xffffULL; break;
+                case ExtendType::kUxtw: v &= 0xffffffffULL; break;
+                case ExtendType::kSxtb: v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(v))); break;
+                case ExtendType::kSxth: v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(v))); break;
+                case ExtendType::kSxtw: v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v))); break;
+                default: break;
+                }
+                if (o.extend_amount != 0) {
+                    const unsigned a = o.extend_amount & (w ? 31u : 63u);
+                    v = w ? ((v & 0xffffffffULL) << a) : (v << a);
+                }
+            } else if (o.shift != ShiftType::kNone && o.shift_amount != 0 && o.shift != ShiftType::kMsl) {
+                const unsigned a = o.shift_amount & (w ? 31u : 63u);
+                if (w) {
+                    const uint32_t v32 = static_cast<uint32_t>(v);
+                    if (o.shift == ShiftType::kLsl) v = static_cast<uint32_t>(v32 << a);
+                    else if (o.shift == ShiftType::kLsr) v = static_cast<uint32_t>(v32 >> a);
+                    else if (o.shift == ShiftType::kAsr) v = static_cast<uint32_t>(static_cast<int32_t>(v32) >> a);
+                    else if (o.shift == ShiftType::kRor) v = static_cast<uint32_t>((v32 >> a) | (v32 << ((32 - a) & 31)));
+                } else {
+                    if (o.shift == ShiftType::kLsl) v <<= a;
+                    else if (o.shift == ShiftType::kLsr) v >>= a;
+                    else if (o.shift == ShiftType::kAsr) v = static_cast<uint64_t>(static_cast<int64_t>(v) >> a);
+                    else if (o.shift == ShiftType::kRor) v = (v >> a) | (v << ((64 - a) & 63));
+                }
+            }
+            *out = v & wmask;
+            return true;
+        }
+        return false;
+    }
     size_t fast_entry_off = 0;
     size_t block_entry_off = 0;
     bool has_block_entry = false;
@@ -1258,18 +1611,65 @@ private:
             return;
         }
         const bool q = (rr.width != 32);
+        const int g = guestIdx(rr);
+        if (regcache_active && g >= 0) {
+            if (rc_consts[g].valid) {
+                const uint64_t v = q ? rc_consts[g].val : (rc_consts[g].val & 0xffffffffULL);
+                if (!q || v <= 0xffffffffULL) E.mov_ri(false, dst, v);
+                else E.mov_ri(true, dst, v);
+                return;
+            }
+            int si = rcFindSlot(g);
+            if (si >= 0) {
+                rc_slots[si].lru = ++rc_tick;
+                if (rc_slots[si].host != dst || (!q && !rc_slots[si].zero_ext32))
+                    E.mov_rr(q, dst, rc_slots[si].host);
+                return;
+            }
+            if (rcShouldCache(g)) {
+                si = rcAllocSlot(g);
+                if (si >= 0) {
+                    RcSlot &s = rc_slots[si];
+                    s.guest = static_cast<int8_t>(g);
+                    s.dirty = false;
+                    s.zero_ext32 = false;
+                    s.lru = ++rc_tick;
+                    E.mov_rmem(true, s.host, R15, guestOff(g));
+                    E.mov_rr(q, dst, s.host);
+                    return;
+                }
+            }
+        }
         const int off = rr.is_sp() ? static_cast<int>(kCpuSpOff) : regOff(rr.gpr);
         E.mov_rmem(q, dst, R15, off);
     }
     void writeRegRef(const RegRef &rr, int src)
     {
         if (!rr.valid() || rr.is_zero()) return;
+        const int g = guestIdx(rr);
+        if (rr.is_sp()) sp_written = true;
+        if (regcache_active && g >= 0) {
+            rc_consts[g] = RcConst{};
+            int si = rcFindSlot(g);
+            if (si < 0 && rcShouldCache(g)) {
+                si = rcAllocSlot(g);
+                if (si >= 0) rc_slots[si].guest = static_cast<int8_t>(g);
+            }
+            if (si >= 0) {
+                RcSlot &s = rc_slots[si];
+                const bool w32 = (rr.width == 32);
+                if (s.host != src || w32) E.mov_rr(!w32, s.host, src);
+                s.dirty = true;
+                s.zero_ext32 = w32;
+                s.lru = ++rc_tick;
+                return;
+            }
+        }
         if (rr.width == 32) {
             E.mov_rr(false, src, src);
         }
         const int off = rr.is_sp() ? static_cast<int>(kCpuSpOff) : regOff(rr.gpr);
         E.mov_mreg(true, R15, off, src);
-        if (rr.is_sp()) sp_written = true;
     }
     void truncReg(int reg, bool w)
     {
@@ -1654,9 +2054,10 @@ private:
     }
 
     void emitMemLoad(uint64_t pc, unsigned size, bool sext, unsigned span);
-    void emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl);
+    void emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl, int val_reg = R8);
     void emitReloadTlbEpochs();
     void emitSlowStubs();
+    void emitPairSlowStubs();
     void emitVecSlowStubs();
     void emitExitStubs();
     void emitPrologue();
@@ -1733,11 +2134,11 @@ void Builder::emitMemLoad(uint64_t pc, unsigned size, bool sext, unsigned span)
         emitFlatProbe(false, false, size, slow);
         emitFastLoad(R10, 0, size, sext, R8);
     }
-    slow_ops.push_back(SlowOp{slow, done, pc, size, sext, false});
+    slow_ops.push_back(SlowOp{slow, done, pc, size, sext, false, R8, rcSnapshotDirty()});
     E.bind(done);
 }
 
-void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl)
+void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notifyExcl, int val_reg)
 {
     const int slow = E.label();
     const int done = E.label();
@@ -1745,12 +2146,14 @@ void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notif
         emitMmuProbe(true, notifyExcl, span, slow);
         E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
         E.alu_rr(0, true, RDI, R10);
-        E.store_mreg(size, RDI, 0, R8);
+        E.store_mreg(size, RDI, 0, val_reg);
     } else {
+        if (val_reg != R8) E.mov_rr(true, R8, val_reg);
         emitFlatProbe(true, notifyExcl, size, slow);
         E.store_mreg(size, R10, 0, R8);
+        val_reg = R8;
     }
-    slow_ops.push_back(SlowOp{slow, done, pc, size, false, true});
+    slow_ops.push_back(SlowOp{slow, done, pc, size, false, true, val_reg, rcSnapshotDirty()});
     E.bind(done);
 }
 
@@ -1801,6 +2204,7 @@ void Builder::emitSlowStubs()
     }
     for (const SlowOp &so : slow_ops) {
         E.bind(so.slow_lbl);
+        emitFlushSnap(so.dirty_snap);
         const int lOk = E.label();
         if (P.mmu_on) {
             E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
@@ -1821,7 +2225,7 @@ void Builder::emitSlowStubs()
                 extendLoadedReg(R8, so.size, so.sext);
                 E.jmp(so.done_lbl);
             } else {
-                E.mov_rr(true, RSI, R8);
+                E.mov_rr(true, RSI, so.val_reg);
                 E.mov_ri(false, RDX, so.size);
                 E.mov_ri(true, RCX, so.pc);
                 uint64_t fn = 0;
@@ -1854,7 +2258,7 @@ void Builder::emitSlowStubs()
             extendLoadedReg(R8, so.size, so.sext);
             E.jmp(so.done_lbl);
         } else {
-            E.mov_rr(true, RSI, R8);
+            E.mov_rr(true, RSI, so.val_reg);
             E.mov_ri(false, RDX, so.size);
             E.mov_ri(true, RCX, so.pc);
             uint64_t fn = 0;
@@ -1873,10 +2277,85 @@ void Builder::emitSlowStubs()
     }
 }
 
+void Builder::emitPairSlowStubs()
+{
+    for (const PairSlowOp &po : pair_slow_ops) {
+        E.bind(po.slow_lbl);
+        emitFlushSnap(po.dirty_snap);
+        E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
+        E.mov_mreg(true, RSP, SLOT_ADDR, RDI);
+        if (!po.store) {
+            uint64_t fn = 0;
+            if (!helper("xlt_mmu_slow_ld", fn)) return;
+            const int lOk0 = E.label();
+            const int lOk1 = E.label();
+            E.mov_ri(false, RSI, po.size);
+            E.mov_ri(true, RDX, po.pc);
+            E.lea(RCX, RSP, SLOT_TMP);
+            callHelper(fn);
+            E.test_rr(false, RAX, RAX);
+            E.jcc(4, lOk0);
+            E.mov_ri(true, RAX, po.pc);
+            E.jmp(lab_ret);
+            E.bind(lOk0);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
+            addImmReg(RDI, static_cast<int64_t>(po.size));
+            E.mov_ri(false, RSI, po.size);
+            E.mov_ri(true, RDX, po.pc);
+            E.lea(RCX, RSP, SLOT_SLOW);
+            callHelper(fn);
+            E.test_rr(false, RAX, RAX);
+            E.jcc(4, lOk1);
+            E.mov_ri(true, RAX, po.pc);
+            E.jmp(lab_ret);
+            E.bind(lOk1);
+            emitReloadTlbEpochs();
+            E.mov_rmem(true, R8, RSP, SLOT_TMP);
+            extendLoadedReg(R8, po.size, po.sext);
+            E.mov_rmem(true, R9, RSP, SLOT_SLOW);
+            extendLoadedReg(R9, po.size, po.sext);
+            E.jmp(po.done_lbl);
+        } else {
+            uint64_t fn = 0;
+            if (!helper("xlt_mmu_slow_st", fn)) return;
+            auto loadRegFromMem = [&](const RegRef &rr, int dst) {
+                const int g = guestIdx(rr);
+                if (g < 0) E.mov_ri(false, dst, 0);
+                else E.mov_rmem(po.size == 8, dst, R15, guestOff(g));
+            };
+            const int lOk0 = E.label();
+            const int lOk1 = E.label();
+            loadRegFromMem(po.rt0, RSI);
+            E.mov_ri(false, RDX, po.size);
+            E.mov_ri(true, RCX, po.pc);
+            callHelper(fn);
+            E.test_rr(false, RAX, RAX);
+            E.jcc(4, lOk0);
+            E.mov_ri(true, RAX, po.pc);
+            E.jmp(lab_ret);
+            E.bind(lOk0);
+            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
+            addImmReg(RDI, static_cast<int64_t>(po.size));
+            loadRegFromMem(po.rt1, RSI);
+            E.mov_ri(false, RDX, po.size);
+            E.mov_ri(true, RCX, po.pc);
+            callHelper(fn);
+            E.test_rr(false, RAX, RAX);
+            E.jcc(4, lOk1);
+            E.mov_ri(true, RAX, po.pc);
+            E.jmp(lab_ret);
+            E.bind(lOk1);
+            emitReloadTlbEpochs();
+            E.jmp(po.done_lbl);
+        }
+    }
+}
+
 void Builder::emitVecSlowStubs()
 {
     for (const VecSlowOp &op : vec_slow_ops) {
         E.bind(op.slow_lbl);
+        emitFlushSnap(op.dirty_snap);
         if (P.mmu_on)
             E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
         auto vOff = [](unsigned v) { return static_cast<int>(kCpuVecOff) + 16 * static_cast<int>(v); };
@@ -2042,14 +2521,62 @@ void Builder::emitAddr(const Insn &in, const Operand &mo, bool &wb, RegRef &wbre
     wb = false;
     wbreg = RegRef{};
     const RegRef base = mo.base;
+    const bool has_index = mo.index.valid();
+    const bool wr = in.writeback && base.valid();
+    const bool pre_wb = wr && !has_index && mo.disp == in.writeback_disp && mo.disp != 0;
+    uint64_t base_cval = 0;
+    if (base.valid() && !has_index && !in.pac_auth && rcTryGetConst(base, &base_cval)) {
+        const uint64_t eff = base_cval + static_cast<uint64_t>(mo.disp);
+        E.mov_ri(true, RDI, eff);
+        if (wr) {
+            const uint64_t wbv = base_cval + static_cast<uint64_t>(in.writeback_disp);
+            E.mov_ri(true, RAX, wbv);
+            E.mov_mreg(true, RSP, SLOT_WB, RAX);
+            wb = true;
+            wbreg = base;
+        }
+        return;
+    }
+    if (base.valid() && !has_index && !in.pac_auth && regcache_active &&
+        mo.disp >= INT32_MIN && mo.disp <= INT32_MAX) {
+        const int hbase = rcReadHost(base, RDI, false);
+        if (hbase != RDI) {
+            if (wr && !pre_wb) {
+                if (in.writeback_disp >= INT32_MIN && in.writeback_disp <= INT32_MAX) {
+                    E.lea(RAX, hbase, in.writeback_disp);
+                } else {
+                    E.mov_rr(true, RAX, hbase);
+                    addImmReg(RAX, in.writeback_disp);
+                }
+                E.mov_mreg(true, RSP, SLOT_WB, RAX);
+            }
+            if (mo.disp != 0) E.lea(RDI, hbase, mo.disp);
+            else E.mov_rr(true, RDI, hbase);
+            if (wr && pre_wb) E.mov_mreg(true, RSP, SLOT_WB, RDI);
+            if (wr) {
+                wb = true;
+                wbreg = base;
+            }
+            return;
+        }
+        if (wr && !pre_wb) {
+            E.mov_rr(true, RAX, RDI);
+            addImmReg(RAX, in.writeback_disp);
+            E.mov_mreg(true, RSP, SLOT_WB, RAX);
+        }
+        if (mo.disp != 0) addImmReg(RDI, mo.disp);
+        if (wr && pre_wb) E.mov_mreg(true, RSP, SLOT_WB, RDI);
+        if (wr) {
+            wb = true;
+            wbreg = base;
+        }
+        return;
+    }
     if (base.valid()) {
         readRegRef(base, RDI);
         if (in.pac_auth) pacLowerReg(RDI);
     }
     else E.mov_ri(true, RDI, 0);
-    const bool has_index = mo.index.valid();
-    const bool wr = in.writeback && base.valid();
-    const bool pre_wb = wr && !has_index && mo.disp == in.writeback_disp && mo.disp != 0;
     if (wr && !pre_wb) {
         E.mov_rr(true, RAX, RDI);
         addImmReg(RAX, in.writeback_disp);
@@ -2157,32 +2684,66 @@ void Builder::emitLoadStore(const Insn &in)
         emitAddr(in, mo, wb, wbreg);
     }
     if (pair) {
-        E.mov_mreg(true, RSP, SLOT_ADDR, RDI);
-        if (!store) {
-            emitMemLoad(in.pc, size, sext, size);
-            E.mov_mreg(true, RSP, SLOT_TMP, R8);
-            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
-            addImmReg(RDI, static_cast<int64_t>(size));
-            emitMemLoad(in.pc, size, sext, size);
-            E.mov_mreg(true, RSP, SLOT_SLOW, R8);
-            E.mov_rmem(true, RAX, RSP, SLOT_TMP);
-            writeRegRef(rt0, RAX);
-            E.mov_rmem(true, RAX, RSP, SLOT_SLOW);
-            writeRegRef(rt1, RAX);
+        if (P.mmu_on) {
+            const int slow_pair = E.label();
+            const int done_pair = E.label();
+            if (!store) {
+                const std::vector<DirtyReg> snap = rcSnapshotDirty();
+                emitMmuProbe(false, false, size * 2u, slow_pair);
+                E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
+                E.alu_rr(0, true, RDI, R10);
+                emitFastLoad(RDI, 0, size, sext, R8);
+                emitFastLoad(RDI, static_cast<int64_t>(size), size, sext, R9);
+                pair_slow_ops.push_back(
+                    PairSlowOp{slow_pair, done_pair, in.pc, size, sext, false, rt0, rt1, snap});
+                E.bind(done_pair);
+                rcUnpinAll();
+                writeRegRef(rt0, R8);
+                writeRegRef(rt1, R9);
+            } else {
+                const int r0 = rcReadHost(rt0, R8, size == 4);
+                const int r1 = rcReadHost(rt1, R9, size == 4);
+                const std::vector<DirtyReg> snap = rcSnapshotDirty();
+                emitMmuProbe(true, true, size * 2u, slow_pair);
+                E.mov_rmem(true, R10, RAX, static_cast<int64_t>(kTlbEntryAddendOff));
+                E.alu_rr(0, true, RDI, R10);
+                E.store_mreg(size, RDI, 0, r0);
+                E.store_mreg(size, RDI, static_cast<int64_t>(size), r1);
+                pair_slow_ops.push_back(
+                    PairSlowOp{slow_pair, done_pair, in.pc, size, false, true, rt0, rt1, snap});
+                E.bind(done_pair);
+                rcUnpinAll();
+            }
         } else {
-            readRegRef(rt0, R8);
-            emitMemStore(in.pc, size, size, true);
-            E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
-            addImmReg(RDI, static_cast<int64_t>(size));
-            readRegRef(rt1, R8);
-            emitMemStore(in.pc, size, size, true);
+            E.mov_mreg(true, RSP, SLOT_ADDR, RDI);
+            if (!store) {
+                emitMemLoad(in.pc, size, sext, size);
+                E.mov_mreg(true, RSP, SLOT_TMP, R8);
+                E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
+                addImmReg(RDI, static_cast<int64_t>(size));
+                emitMemLoad(in.pc, size, sext, size);
+                E.mov_mreg(true, RSP, SLOT_SLOW, R8);
+                E.mov_rmem(true, RAX, RSP, SLOT_TMP);
+                writeRegRef(rt0, RAX);
+                E.mov_rmem(true, RAX, RSP, SLOT_SLOW);
+                writeRegRef(rt1, RAX);
+            } else {
+                readRegRef(rt0, R8);
+                emitMemStore(in.pc, size, size, true);
+                E.mov_rmem(true, RDI, RSP, SLOT_ADDR);
+                addImmReg(RDI, static_cast<int64_t>(size));
+                readRegRef(rt1, R8);
+                emitMemStore(in.pc, size, size, true);
+            }
         }
     } else if (!store) {
         emitMemLoad(in.pc, size, sext, size);
+        rcUnpinAll();
         writeRegRef(rt0, R8);
     } else {
-        readRegRef(rt0, R8);
-        emitMemStore(in.pc, size, size, true);
+        const int rval = P.mmu_on ? rcReadHost(rt0, R8, size <= 4) : (readRegRef(rt0, R8), static_cast<int>(R8));
+        emitMemStore(in.pc, size, size, true, rval);
+        rcUnpinAll();
     }
     if (wb && !literal) {
         E.mov_rmem(true, RAX, RSP, SLOT_WB);
@@ -2753,13 +3314,16 @@ void Builder::emitVec(const Insn &in)
         }
         vec_slow_ops.push_back(VecSlowOp{slow, done, pc, width, pair, store,
                                          in.operands[0].vec,
-                                         pair ? in.operands[1].vec : 0u});
+                                         pair ? in.operands[1].vec : 0u,
+                                         rcSnapshotDirty()});
         E.bind(done);
+        rcUnpinAll();
         if (wb) {
             E.mov_rmem(true, RAX, RSP, SLOT_WB);
             writeRegRef(wbreg, RAX);
         }
         if (!store && P.mmu_on && vecld_shadow) {
+            rcFlushAll();
             const uint64_t meta = static_cast<uint64_t>(width) |
                                   (pair ? (1ULL << 8) : 0ULL) |
                                   (static_cast<uint64_t>(in.operands[0].vec) << 16) |
@@ -2782,6 +3346,7 @@ void Builder::emitVec(const Insn &in)
 
 void Builder::emitSystem(const Insn &in)
 {
+    rcFlushAll();
     if (in.opcode == Opcode::kMrs) {
         const uint32_t sr = static_cast<uint32_t>(in.operands[1].sysreg);
         if (sr == 0xda10) {
@@ -2846,6 +3411,7 @@ void Builder::emitSystem(const Insn &in)
 
 void Builder::emitExclusiveLse(const Insn &in)
 {
+    rcFlushAll();
     if (in.opcode == Opcode::kClrex) {
         callHelperName("xlt_excl_clrex");
         return;
@@ -3084,20 +3650,24 @@ void Builder::emitInst(const Insn &in)
     }
     case Opcode::kWfe:
     case Opcode::kWfi:
+        rcFlushAndInvalidateAll();
         if (P.mmu_on) callHelperName("xlt_request_p2_step");
         return;
     case Opcode::kSvc:
     case Opcode::kBrk:
     case Opcode::kAt:
     case Opcode::kEret:
+        rcFlushAndInvalidateAll();
         callHelperName("xlt_request_p2_step");
         return;
     case Opcode::kTlbi:
+        rcFlushAll();
         E.mov_ri(false, RDI, static_cast<uint32_t>(in.raw));
         callHelperName("xlt_tlbi_op");
         emitReloadTlbEpochs();
         return;
     case Opcode::kIc:
+        rcFlushAll();
         if ((in.raw & 0xffffffe0u) == 0xd50b7520u) {
             const unsigned rt = in.raw & 0x1fu;
             if (rt == 31u)
@@ -3167,6 +3737,19 @@ void Builder::emitInst(const Insn &in)
     }
     case Opcode::kMov: {
         const bool w = in.operands[0].reg.width == 32;
+        uint64_t cv = 0;
+        if (regcache_active && evalOpConst(in.operands[1], w, &cv)) {
+            rcSetConst(in.operands[0].reg, cv);
+            return;
+        }
+        if (regcache_active && in.operands[1].kind == OperandKind::kReg &&
+            in.operands[1].extend == ExtendType::kNone &&
+            in.operands[1].shift == ShiftType::kNone) {
+            const int hsrc = rcReadHost(in.operands[1].reg, RAX, w);
+            writeRegRef(in.operands[0].reg, hsrc);
+            rcUnpinAll();
+            return;
+        }
         emitOpValue(in.operands[1], w, RAX);
         writeRegRef(in.operands[0].reg, RAX);
         return;
@@ -3178,8 +3761,7 @@ void Builder::emitInst(const Insn &in)
         if (in.operands[1].kind == OperandKind::kImm) imm = in.operands[1].imm << in.operands[1].shift_amount;
         const uint64_t mask = w ? 0xffffffffULL : ~0ULL;
         const uint64_t v = (in.opcode == Opcode::kMovz) ? (imm & mask) : ((~imm) & mask);
-        E.mov_ri(!w, RAX, v);
-        writeRegRef(in.operands[0].reg, RAX);
+        rcSetConst(in.operands[0].reg, v);
         return;
     }
     case Opcode::kMovk: {
@@ -3188,10 +3770,15 @@ void Builder::emitInst(const Insn &in)
         const uint64_t imm = (in.operands[1].kind == OperandKind::kImm ? in.operands[1].imm : 0) << sh;
         const uint64_t mask = w ? 0xffffffffULL : ~0ULL;
         const uint64_t keep = ~(0xffffULL << sh) & mask;
+        const uint64_t im = imm & mask;
+        uint64_t cur_c = 0;
+        if (regcache_active && rcTryGetConst(in.operands[0].reg, &cur_c)) {
+            rcSetConst(in.operands[0].reg, (cur_c & keep) | im);
+            return;
+        }
         readRegRef(in.operands[0].reg, RAX);
         truncReg(RAX, w);
         andImmReg(true, RAX, keep);
-        const uint64_t im = imm & mask;
         if (im != 0) {
             E.mov_ri(true, RCX, im);
             E.alu_rr(1, true, RAX, RCX);
@@ -3203,12 +3790,76 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kSub: {
         const bool w = in.operands[0].reg.valid() && in.operands[0].reg.width == 32;
         const bool is64 = !w;
+        const bool sub = (in.opcode == Opcode::kSub);
+        const bool need_flags = in.sets_flags && !suppress_flags;
+        uint64_t c1 = 0, c2 = 0;
+        const bool k1 = regcache_active && rcTryGetConst(in.operands[1].reg, &c1);
+        const bool k2 = regcache_active && evalOpConst(in.operands[2], w, &c2);
+        if (k1 && k2 && !need_flags) {
+            const uint64_t res = sub ? (c1 - c2) : (c1 + c2);
+            rcSetConst(in.operands[0].reg, w ? (res & 0xffffffffULL) : res);
+            return;
+        }
+        const int gd = guestIdx(in.operands[0].reg);
+        const int g1 = guestIdx(in.operands[1].reg);
+        if (regcache_active && !need_flags && gd >= 0 && g1 >= 0 && !k1) {
+            const bool plain_reg2 =
+                in.operands[2].kind == OperandKind::kReg &&
+                in.operands[2].extend == ExtendType::kNone &&
+                in.operands[2].shift == ShiftType::kNone;
+            if (gd == g1 && k2 && fitsImm32(is64, c2)) {
+                const int h = rcReadHost(in.operands[1].reg, RAX, w);
+                if (h != RAX) {
+                    const int si = rcFindSlot(gd);
+                    if (si >= 0) {
+                        if (c2 != 0) E.alu_ri(sub ? 5 : 0, is64, h, static_cast<int32_t>(c2));
+                        else if (w) E.mov_rr(false, h, h);
+                        rc_slots[si].dirty = true;
+                        rc_slots[si].zero_ext32 = w;
+                        if (gd == 31) sp_written = true;
+                        rcUnpinAll();
+                        return;
+                    }
+                }
+                rcUnpinAll();
+            } else if (gd != g1 && is64 && k2 && fitsImm32(true, sub ? (0ULL - c2) : c2)) {
+                const int64_t delta = sub ? -static_cast<int64_t>(c2) : static_cast<int64_t>(c2);
+                if (delta >= INT32_MIN && delta <= INT32_MAX) {
+                    const int h1 = rcReadHost(in.operands[1].reg, RAX, false);
+                    if (h1 != RAX) {
+                        const int hd = rcPrepareWriteHost(in.operands[0].reg, false);
+                        if (hd >= 0) {
+                            E.lea(hd, h1, delta);
+                            rcUnpinAll();
+                            return;
+                        }
+                    }
+                }
+                rcUnpinAll();
+            } else if (gd == g1 && plain_reg2 && !k2) {
+                const int h1 = rcReadHost(in.operands[1].reg, RAX, w);
+                const int h2 = rcReadHost(in.operands[2].reg, RCX, w);
+                const int si = rcFindSlot(gd);
+                if (h1 != RAX && si >= 0) {
+                    E.alu_rr(sub ? 5 : 0, is64, h1, h2);
+                    rc_slots[si].dirty = true;
+                    rc_slots[si].zero_ext32 = w;
+                    if (gd == 31) sp_written = true;
+                    rcUnpinAll();
+                    return;
+                }
+                rcUnpinAll();
+            }
+        }
         readRegRef(in.operands[1].reg, RAX);
         truncReg(RAX, w);
-        emitOpValue(in.operands[2], w, RCX);
-        truncReg(RCX, w);
-        const bool sub = (in.opcode == Opcode::kSub);
-        E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        if (k2 && fitsImm32(is64, c2)) {
+            E.alu_ri(sub ? 5 : 0, is64, RAX, static_cast<int32_t>(c2));
+        } else {
+            emitOpValue(in.operands[2], w, RCX);
+            truncReg(RCX, w);
+            E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        }
         writeRegRef(in.operands[0].reg, RAX);
         if (in.sets_flags) saveFlags(sub);
         return;
@@ -3217,12 +3868,35 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kCmn: {
         const bool w = in.operands[0].reg.valid() && in.operands[0].reg.width == 32;
         const bool is64 = !w;
+        const bool sub = (in.opcode == Opcode::kCmp);
+        uint64_t c2 = 0;
+        const bool k2 = regcache_active && evalOpConst(in.operands[1], w, &c2);
+        if (sub && regcache_active && k2 && fitsImm32(is64, c2)) {
+            const int h0 = rcReadHost(in.operands[0].reg, RAX, w);
+            E.alu_ri(7, is64, h0, static_cast<int32_t>(c2));
+            rcUnpinAll();
+            saveFlags(true);
+            return;
+        }
+        if (sub && regcache_active && in.operands[1].kind == OperandKind::kReg &&
+            in.operands[1].extend == ExtendType::kNone &&
+            in.operands[1].shift == ShiftType::kNone && !k2) {
+            const int h0 = rcReadHost(in.operands[0].reg, RAX, w);
+            const int h1 = rcReadHost(in.operands[1].reg, RCX, w);
+            E.alu_rr(7, is64, h0, h1);
+            rcUnpinAll();
+            saveFlags(true);
+            return;
+        }
         readRegRef(in.operands[0].reg, RAX);
         truncReg(RAX, w);
-        emitOpValue(in.operands[1], w, RCX);
-        truncReg(RCX, w);
-        const bool sub = (in.opcode == Opcode::kCmp);
-        E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        if (k2 && fitsImm32(is64, c2)) {
+            E.alu_ri(sub ? 5 : 0, is64, RAX, static_cast<int32_t>(c2));
+        } else {
+            emitOpValue(in.operands[1], w, RCX);
+            truncReg(RCX, w);
+            E.alu_rr(sub ? 5 : 0, is64, RAX, RCX);
+        }
         saveFlags(sub);
         return;
     }
@@ -3345,16 +4019,32 @@ void Builder::emitInst(const Insn &in)
         const bool w = in.operands[0].reg.valid() ? (in.operands[0].reg.width == 32)
                                                    : (in.operands[1].reg.valid() && in.operands[1].reg.width == 32);
         const bool is64 = !w;
-        readRegRef(in.operands[1].reg, RAX);
-        truncReg(RAX, w);
-        emitOpValue(in.operands[2], w, RCX);
-        truncReg(RCX, w);
         const bool invert = (in.opcode == Opcode::kOrn || in.opcode == Opcode::kBic || in.opcode == Opcode::kEon);
-        if (invert) E.not_r(is64, RCX);
         uint8_t op = 4;
         if (in.opcode == Opcode::kOrr || in.opcode == Opcode::kOrn) op = 1;
         else if (in.opcode == Opcode::kEor || in.opcode == Opcode::kEon) op = 6;
-        E.alu_rr(op, is64, RAX, RCX);
+        const bool need_flags = in.sets_flags && !suppress_flags;
+        uint64_t c1 = 0, c2 = 0;
+        const bool k1 = regcache_active && rcTryGetConst(in.operands[1].reg, &c1);
+        const bool k2 = regcache_active && evalOpConst(in.operands[2], w, &c2);
+        const uint64_t wmask = w ? 0xffffffffULL : ~0ULL;
+        if (k1 && k2 && !need_flags) {
+            const uint64_t rhs = invert ? ((~c2) & wmask) : (c2 & wmask);
+            const uint64_t res = (op == 4) ? (c1 & rhs) : (op == 1 ? (c1 | rhs) : (c1 ^ rhs));
+            rcSetConst(in.operands[0].reg, res & wmask);
+            return;
+        }
+        readRegRef(in.operands[1].reg, RAX);
+        truncReg(RAX, w);
+        const uint64_t eff_c2 = invert ? ((~c2) & wmask) : (c2 & wmask);
+        if (k2 && fitsImm32(is64, eff_c2)) {
+            E.alu_ri(op, is64, RAX, static_cast<int32_t>(eff_c2));
+        } else {
+            emitOpValue(in.operands[2], w, RCX);
+            truncReg(RCX, w);
+            if (invert) E.not_r(is64, RCX);
+            E.alu_rr(op, is64, RAX, RCX);
+        }
         writeRegRef(in.operands[0].reg, RAX);
         if (in.sets_flags) saveFlags(false);
         return;
@@ -3601,8 +4291,7 @@ void Builder::emitInst(const Insn &in)
     }
     case Opcode::kAdr:
     case Opcode::kAdrp: {
-        E.mov_ri(true, RAX, in.operands[1].imm);
-        writeRegRef(in.operands[0].reg, RAX);
+        rcSetConst(in.operands[0].reg, in.operands[1].imm);
         return;
     }
     case Opcode::kB:
@@ -3782,6 +4471,7 @@ void Builder::emitExitTo(uint64_t target, bool chainable)
 
 void Builder::emitCondBranch(const Insn &in, const BB &bb)
 {
+    rcFlushAll();
     Cond cc = in.cond;
     for (int i = 0; i < in.operand_count; ++i) {
         if (in.operands[i].kind == OperandKind::kCond) { cc = in.operands[i].cond; break; }
@@ -3811,18 +4501,17 @@ void Builder::emitCondBranch(const Insn &in, const BB &bb)
         }
     } else if (in.opcode == Opcode::kCbz || in.opcode == Opcode::kCbnz) {
         const bool w = in.operands[0].reg.width == 32;
-        readRegRef(in.operands[0].reg, R9);
-        truncReg(R9, w);
-        E.test_rr(!w, R9, R9);
+        const int h = rcReadHost(in.operands[0].reg, R9, w);
+        E.test_rr(!w, h, h);
         E.jcc(in.opcode == Opcode::kCbz ? 5 : 4, lFalse);
     } else {
         const bool w = in.operands[0].reg.width == 32;
-        readRegRef(in.operands[0].reg, R9);
-        truncReg(R9, w);
+        const int h = rcReadHost(in.operands[0].reg, R9, w);
         const unsigned bit = static_cast<unsigned>(in.operands[1].imm) & 63u;
-        E.bt_ri(true, R9, static_cast<uint8_t>(bit));
+        E.bt_ri(true, h, static_cast<uint8_t>(bit));
         E.jcc(in.opcode == Opcode::kTbz ? 2 : 3, lFalse);
     }
+    rcInvalidateAll();
     emitGoEdge(bb.e0, in.pc);
     E.bind(lFalse);
     emitGoEdge(bb.e1, in.pc);
@@ -3842,9 +4531,9 @@ void Builder::emitDynamicBranch(const Insn &in)
     readRegRef(rt, RAX);
     if (in.pac_auth) pacLowerReg(RAX);
     if (in.opcode == Opcode::kBlr) {
-        E.mov_ri(true, R9, in.pc + 4);
-        writeRegRef(RegRef{Gpr::k30, 64}, R9);
+        rcSetConst(RegRef{Gpr::k30, 64}, in.pc + 4);
     }
+    rcFlushAndInvalidateAll();
     if (has_chain && chain_miss_stats) {
         const uint32_t kind = (in.opcode == Opcode::kRet) ? 0u : (in.opcode == Opcode::kBr ? 1u : 2u);
         E.mov_ri(false, R10, kind);
@@ -3857,14 +4546,15 @@ void Builder::emitTerm(const Insn &in, const BB &bb)
 {
     switch (bb.term) {
     case TermKind::kIsb:
+        rcFlushAndInvalidateAll();
         E.mov_ri(true, RAX, in.pc + 4);
         E.jmp(lab_ret);
         return;
     case TermKind::kJmp:
         if (in.opcode == Opcode::kBl) {
-            E.mov_ri(true, R9, in.pc + 4);
-            writeRegRef(RegRef{Gpr::k30, 64}, R9);
+            rcSetConst(RegRef{Gpr::k30, 64}, in.pc + 4);
         }
+        rcFlushAndInvalidateAll();
         emitGoEdge(bb.e0, in.pc);
         return;
     case TermKind::kCond:
@@ -3875,6 +4565,7 @@ void Builder::emitTerm(const Insn &in, const BB &bb)
         return;
     case TermKind::kExit:
     default:
+        rcFlushAndInvalidateAll();
         emitExitTo(bb.exit_pc, bb.exit_chainable);
         return;
     }
@@ -3951,14 +4642,55 @@ void Builder::emitBB(int idx)
         else if (wr)
             live_flags = false;
     }
+    rcReset();
+    regcache_active = regcache_en;
+    if (regcache_active) {
+        auto noteRef = [&](const RegRef &rr, uint16_t ii) {
+            const int g = guestIdx(rr);
+            if (g >= 0) {
+                rc_use_count[g]++;
+                rc_last_use[g] = ii;
+            }
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t ii = static_cast<uint16_t>(i);
+            const Insn &in = bb.insns[i];
+            for (int k = 0; k < in.operand_count; ++k) {
+                const Operand &o = in.operands[k];
+                if (o.kind == OperandKind::kReg) noteRef(o.reg, ii);
+                else if (o.kind == OperandKind::kMem) {
+                    noteRef(o.base, ii);
+                    noteRef(o.index, ii);
+                }
+            }
+            if (in.opcode == Opcode::kRet && in.operand_count == 0) {
+                rc_use_count[30]++;
+                rc_last_use[30] = ii;
+            } else if (in.opcode == Opcode::kBl || in.opcode == Opcode::kBlr) {
+                rc_use_count[30]++;
+                rc_last_use[30] = ii;
+            }
+        }
+    }
     for (size_t i = 0; i < limit && !failed; ++i) {
+        cur_insn_idx = static_cast<uint16_t>(i);
+        rcUnpinAll();
         suppress_flags = (skip_flags[i] != 0);
         emitInst(bb.insns[i]);
     }
+    cur_insn_idx = static_cast<uint16_t>(n > 0 ? n - 1 : 0);
+    rcUnpinAll();
     suppress_flags = false;
-    if (failed) return;
+    if (failed) {
+        regcache_active = false;
+        return;
+    }
     if (has_term && n > 0) emitTerm(bb.insns.back(), bb);
-    else emitExitTo(bb.exit_pc, bb.exit_chainable);
+    else {
+        rcFlushAndInvalidateAll();
+        emitExitTo(bb.exit_pc, bb.exit_chainable);
+    }
+    regcache_active = false;
 }
 
 // __PART2_C__
@@ -4262,6 +4994,12 @@ bool Builder::compile()
         const char *v = getenv("XLT_DIRECT_VECLD");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
     }();
+    static const bool env_regcache_off = []() -> bool {
+        const char *v = getenv("XLT_DIRECT_REGCACHE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
+    }();
+    regcache_en = !env_regcache_off;
+    rcInitPool();
     vecld_shadow = env_vecld_shadow;
     direct_vecld = !env_direct_vecld_off || env_vecld_shadow;
     static const uint64_t env_cap_insns = []() -> uint64_t {
@@ -4285,6 +5023,7 @@ bool Builder::compile()
     emitPrologue();
     for (size_t i = 0; i < bbs.size() && !failed; ++i) emitBB(static_cast<int>(i));
     if (!failed) emitSlowStubs();
+    if (!failed) emitPairSlowStubs();
     if (!failed) emitVecSlowStubs();
     if (!failed) emitExitStubs();
     if (failed) {
