@@ -56,6 +56,8 @@ struct alignas(32) JitTlbEntry {
 static_assert(sizeof(JitTlbEntry) == 32, "JitTlbEntry must be 32 bytes for shift-indexed GEP");
 static_assert(std::is_standard_layout<JitTlbEntry>::value, "JIT computes offsets on JitTlbEntry");
 
+struct JitChainState;
+
 struct JitTlbState {
     JitTlbEntry tables[3][kSoftTlbEntries];
     uint64_t tlb_epoch = 1;
@@ -84,8 +86,11 @@ struct JitTlbState {
     /* Pointer to the active banked SP mirror (sp_el0 / sp_el1 / gxf SP_GL11) in P2Engine::Impl
      * so direct_jit can mirror SP writes inline in 4 instructions instead of calling p2_sp_write(). */
     uint64_t *active_sp_slot = nullptr;
+    /* B1: per-vCPU chain state pointer accessed via [RBX + disp32] in PIC direct_jit code. */
+    JitChainState *chain_state = nullptr;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
+static_assert(offsetof(JitTlbState, tables) == 0, "JitTlbState::tables must be at offset 0 for RBX PIC addressing");
 
 /* P3.4 direct block-chaining tail-call table (2-way set associative, same 512 KiB total).
  * Hot translated blocks probe bucket slots[2*(((next_pc >> 2) ^ (next_pc >> 16)) &
@@ -206,6 +211,7 @@ class P2Engine
     void tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void tlbi_op(uint32_t raw);
     void set_chain_state(JitChainState *chain_state);
+    JitTlbState *soft_tlb() const;
     void sync_remote_invalidations();
     void request_remote_tlbi();
     void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift);

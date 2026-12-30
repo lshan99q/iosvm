@@ -9010,6 +9010,11 @@ bool P2Engine::enabled() const
     return impl_->enabled();
 }
 
+JitTlbState *P2Engine::soft_tlb() const
+{
+    return impl_->soft_tlb;
+}
+
 bool P2Engine::p2_forced() const
 {
     return impl_->p2_forced();
@@ -10502,6 +10507,17 @@ void p2_sp_write(uint64_t value)
 {
     if (g_engine != nullptr)
         g_engine->sp_write(value);
+}
+
+extern "C" void *xlt_current_tlb_table(uint32_t mmu_mode)
+{
+    if (g_engine == nullptr)
+        return nullptr;
+    JitTlbState *st = g_engine->soft_tlb();
+    if (st == nullptr)
+        return nullptr;
+    const uint32_t idx = (mmu_mode >= 1u && mmu_mode <= 3u) ? (mmu_mode - 1u) : 0u;
+    return &st->tables[idx][0];
 }
 
 bool p2_mmio_read(uint64_t addr, unsigned size, uint64_t *value)

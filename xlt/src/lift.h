@@ -53,6 +53,7 @@ struct TranslateOptions {
     uint8_t *out_tier = nullptr;       /* optional actual tier loaded (e.g. 2 on hot disk-cache hit) */
     uint8_t *out_backend = nullptr;    /* optional: 0=direct, 1=vecld_mini, 2=vecld_llvm, 3=other_mini, 4=other_llvm */
     void **out_fast_code = nullptr;    /* optional direct-to-direct fast chain entry point */
+    void **out_pic_code = nullptr;     /* optional B1 DirectPicFn entry point (regs, tlb_table) */
     uint64_t *out_extra_pages = nullptr;     /* optional caller array[4] of extra 4 KiB PA pages */
     uint8_t *out_extra_page_count = nullptr; /* optional count (0..4, or 0xff if >4 extra pages) */
     std::vector<uint64_t> *touched_pages = nullptr; /* optional extra 4 KiB VA pages read (!mmu_on) */
@@ -100,6 +101,7 @@ void xlt_lse_unsupported(uint64_t pc, uint64_t insn);
 void xlt_semihost(CpuRegs *regs);
 uint64_t xlt_cntvct();
 void xlt_sp_write(uint64_t value);
+void *xlt_current_tlb_table(uint32_t mmu_mode);
 uint64_t xlt_host_read(uint64_t addr, uint64_t size, uint64_t pc);
 uint64_t xlt_host_write(uint64_t addr, uint64_t value, uint64_t size, uint64_t pc);
 /* Compile-time instruction-word probe: device windows only, never raises a guest fault. */

@@ -61,6 +61,9 @@ constexpr uint64_t kTlbAsidHiOff = 786488;
 constexpr uint64_t kTlbEpochHiOff = offsetof(JitTlbState, tlb_epoch_hi);
 constexpr uint64_t kTlbEpochEl0Off = offsetof(JitTlbState, tlb_epoch_el0);
 constexpr uint64_t kTlbEpochEl0HiOff = offsetof(JitTlbState, tlb_epoch_el0_hi);
+constexpr uint64_t kTlbActiveSpSlotOff = offsetof(JitTlbState, active_sp_slot);
+constexpr uint64_t kTlbChainStateOff = offsetof(JitTlbState, chain_state);
+constexpr uint64_t kTlbTableStride = sizeof(JitTlbEntry) * kSoftTlbEntries;
 constexpr uint64_t kTlbEntryAddendOff = 16;
 constexpr uint64_t kTlbEntryGenOff = 24;
 
@@ -516,6 +519,8 @@ private:
     std::vector<VecSlowOp> vec_slow_ops;
     std::vector<ExclSlowOp> excl_slow_ops;
     size_t fast_entry_off = 0;
+    size_t block_entry_off = 0;
+    bool has_block_entry = false;
 
     uint64_t total_decoded = 0;
     uint64_t page_splits = 0;
@@ -534,9 +539,17 @@ private:
     bool failed = false;
     std::string failmsg;
 
+    int lab_pic_entry = -1;
     int lab_chain = -1;
     int lab_ret = -1;
     int lab_after = -1;
+
+    int64_t tlbStateDisp(uint64_t field_off) const
+    {
+        const uint64_t mode_idx = (P.mmu_mode >= 1u && P.mmu_mode <= 3u) ? (P.mmu_mode - 1u) : 0u;
+        const uint64_t base_shift = mode_idx * kTlbTableStride;
+        return static_cast<int64_t>(field_off) - static_cast<int64_t>(base_shift);
+    }
 
     void fail(const std::string &m)
     {
@@ -1718,9 +1731,20 @@ void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notif
 void Builder::emitReloadTlbEpochs()
 {
     if (!P.mmu_on) return;
-    E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
     const uint64_t ep_lo_off = (P.mmu_mode == 3) ? kTlbEpochEl0Off : kTlbEpochOff;
     const uint64_t ep_hi_off = (P.mmu_mode == 3) ? kTlbEpochEl0HiOff : kTlbEpochHiOff;
+    if (P.pic_mode) {
+        E.mov_rmem(true, RAX, RBX, tlbStateDisp(ep_lo_off));
+        E.mov_rmem(true, RCX, RBX, tlbStateDisp(kTlbAsidLoOff));
+        E.mov_rr(true, R12, RAX);
+        E.alu_rr(1, true, R12, RCX);
+        E.mov_rmem(true, RAX, RBX, tlbStateDisp(ep_hi_off));
+        E.mov_rmem(true, RCX, RBX, tlbStateDisp(kTlbAsidHiOff));
+        E.mov_rr(true, R13, RAX);
+        E.alu_rr(1, true, R13, RCX);
+        return;
+    }
+    E.mov_ri(true, R10, reinterpret_cast<uint64_t>(P.tlb_state));
     E.mov_rmem(true, RAX, R10, static_cast<int>(ep_lo_off));
     E.mov_rmem(true, RCX, R10, static_cast<int>(kTlbAsidLoOff));
     E.mov_rr(true, R12, RAX);
@@ -3914,6 +3938,9 @@ void Builder::emitBB(int idx)
 // __PART2_C__
 void Builder::emitPrologue()
 {
+    if (P.pic_mode && P.mmu_on) {
+        E.bind(lab_pic_entry);
+    }
     E.push_r(RBP);
     E.mov_rr(true, RBP, RSP);
     E.push_r(RBX);
@@ -3923,32 +3950,41 @@ void Builder::emitPrologue()
     E.push_r(R15);
     E.alu_ri(5, true, RSP, kFrameSize);
     E.mov_rr(true, R15, RDI);
-    E.mov_mreg(true, R15, static_cast<int>(kCpuSpOff), RSI);
-    E.mov_mreg(true, R15, 0, RDX);
-    E.mov_mreg(true, R15, 8, RCX);
-    E.mov_mreg(true, R15, 16, R8);
-    E.mov_mreg(true, R15, 24, R9);
-    E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
-    if (P.mmu_on) {
+    if (P.pic_mode && P.mmu_on) {
+        /* DirectPicFn(CpuRegs *regs, void *tlb_table): RSI is already tlb_table,
+         * and CpuRegs already holds sp/x0..x3 (skip 5 redundant stores). */
+        E.mov_rr(true, RBX, RSI);
+        E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
         emitReloadTlbEpochs();
-        E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
         fast_entry_off = E.buf.size();
     } else {
-        if (P.ram_host_const != nullptr) {
-            E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
-        } else if (P.ram_region_index >= 0) {
-            uint64_t regions = 0;
-            if (helper("xlt_sym_ram_regions", regions)) {
-                E.mov_ri(true, R10, regions);
-                E.mov_rmem(true, RBX, R10, P.ram_region_index * 8);
-            }
-        } else if (P.ram != nullptr) {
-            E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram));
+        E.mov_mreg(true, R15, static_cast<int>(kCpuSpOff), RSI);
+        E.mov_mreg(true, R15, 0, RDX);
+        E.mov_mreg(true, R15, 8, RCX);
+        E.mov_mreg(true, R15, 16, R8);
+        E.mov_mreg(true, R15, 24, R9);
+        E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
+        if (P.mmu_on) {
+            emitReloadTlbEpochs();
+            E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
+            fast_entry_off = E.buf.size();
         } else {
-            fail("flat direct jit without ram");
+            if (P.ram_host_const != nullptr) {
+                E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
+            } else if (P.ram_region_index >= 0) {
+                uint64_t regions = 0;
+                if (helper("xlt_sym_ram_regions", regions)) {
+                    E.mov_ri(true, R10, regions);
+                    E.mov_rmem(true, RBX, R10, P.ram_region_index * 8);
+                }
+            } else if (P.ram != nullptr) {
+                E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram));
+            } else {
+                fail("flat direct jit without ram");
+            }
+            E.mov_ri(true, R12, P.ram_base);
+            E.mov_ri(true, R13, P.ram_size);
         }
-        E.mov_ri(true, R12, P.ram_base);
-        E.mov_ri(true, R13, P.ram_size);
     }
     if (fp_used) {
         E.mov_ri(false, RDI, 0xda20);
@@ -3977,6 +4013,16 @@ void Builder::emitExitStubs()
     if (failed) return;
     auto emitSpSync = [&]() {
         if (!sp_written) return;
+        if (P.pic_mode && P.mmu_on) {
+            const int lSkip = E.label();
+            E.mov_rmem(true, R11, RBX, tlbStateDisp(kTlbActiveSpSlotOff));
+            E.test_rr(true, R11, R11);
+            E.jcc(4, lSkip);
+            E.mov_rmem(true, R10, R15, static_cast<int>(kCpuSpOff));
+            E.mov_mreg(true, R11, 0, R10);
+            E.bind(lSkip);
+            return;
+        }
         if (P.tlb_state != nullptr) {
             const auto *st = static_cast<const JitTlbState *>(P.tlb_state);
             const uint64_t slot_addr = reinterpret_cast<uint64_t>(&st->active_sp_slot);
@@ -4001,12 +4047,18 @@ void Builder::emitExitStubs()
     };
     auto emitDynFlush = [&]() {
         if (!has_backedge || !has_chain) return;
-        const uint64_t cs = reinterpret_cast<uint64_t>(P.chain_state);
         const int lSkip = E.label();
         E.mov_rmem(false, R10, RBP, SLOT_DYN);
         E.test_rr(false, R10, R10);
         E.jcc(4, lSkip);
-        E.mov_ri(true, R11, cs);
+        if (P.pic_mode && P.mmu_on) {
+            E.mov_rmem(true, R11, RBX, tlbStateDisp(kTlbChainStateOff));
+            E.test_rr(true, R11, R11);
+            E.jcc(4, lSkip);
+        } else {
+            const uint64_t cs = reinterpret_cast<uint64_t>(P.chain_state);
+            E.mov_ri(true, R11, cs);
+        }
         E.mov_rmem(true, RDX, R11, 24);
         E.alu_rr(0, true, RDX, R10);
         E.mov_mreg(true, R11, 24, RDX);
@@ -4023,7 +4075,13 @@ void Builder::emitExitStubs()
             E.mov_rmem(true, RAX, RBP, SLOT_WB);
         }
         emitSpSync();
-        E.mov_ri(true, RSI, cs);
+        if (P.pic_mode && P.mmu_on) {
+            E.mov_rmem(true, RSI, RBX, tlbStateDisp(kTlbChainStateOff));
+            E.test_rr(true, RSI, RSI);
+            E.jcc(4, lab_after);
+        } else {
+            E.mov_ri(true, RSI, cs);
+        }
         E.mov_rmem(true, R8, RSI, 8);
         E.test_rr(true, R8, R8);
         E.jcc(4, lab_after);
@@ -4121,6 +4179,28 @@ void Builder::emitExitStubs()
     E.pop_r(RBX);
     E.pop_r(RBP);
     E.ret();
+    if (P.pic_mode && P.mmu_on) {
+        /* Cold BlockFn adapter for LLVM/MiniJIT -> direct_jit PIC chains and BlockFn callers:
+         * BlockFn(RDI=regs, RSI=sp, RDX=x0, RCX=x1, R8=x2, R9=x3). */
+        uint64_t get_tlb_fn = 0;
+        if (P.resolve_symbol && P.resolve_symbol("xlt_current_tlb_table", &get_tlb_fn) &&
+            get_tlb_fn != 0) {
+            block_entry_off = E.buf.size();
+            has_block_entry = true;
+            E.mov_mreg(true, RDI, static_cast<int>(kCpuSpOff), RSI);
+            E.mov_mreg(true, RDI, 0, RDX);
+            E.mov_mreg(true, RDI, 8, RCX);
+            E.mov_mreg(true, RDI, 16, R8);
+            E.mov_mreg(true, RDI, 24, R9);
+            E.push_r(RDI);
+            E.mov_ri(false, RDI, P.mmu_mode);
+            E.mov_ri(true, R11, get_tlb_fn);
+            E.call_reg(R11);
+            E.pop_r(RDI);
+            E.mov_rr(true, RSI, RAX);
+            E.jmp(lab_pic_entry);
+        }
+    }
 }
 
 bool Builder::compile()
@@ -4132,7 +4212,7 @@ bool Builder::compile()
         return false;
     }
     if (P.mmu_on) {
-        if (!P.soft_tlb || P.tlb_state == nullptr || P.tlb_table == nullptr) {
+        if (!P.soft_tlb || (!P.pic_mode && (P.tlb_state == nullptr || P.tlb_table == nullptr))) {
             fail("mmu direct jit requires soft tlb");
             if (err_) *err_ = failmsg;
             return false;
@@ -4143,7 +4223,7 @@ bool Builder::compile()
         return false;
     }
     entry_page = P.entry_pc & ~0xfffULL;
-    has_chain = P.chain_state != nullptr;
+    has_chain = P.pic_mode ? P.has_chain : (P.chain_state != nullptr);
     static const bool env_cm_stats = []() -> bool {
         const char *v = getenv("XLT_CHAIN_MISS_STATS");
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
@@ -4169,6 +4249,7 @@ bool Builder::compile()
     }();
     const uint64_t cap_insns = env_cap_insns != 0 ? env_cap_insns : (P.mmu_on ? 96ull : 256ull);
     run_cap_bytes = cap_insns * 4;
+    lab_pic_entry = E.label();
     lab_chain = E.label();
     lab_ret = E.label();
     lab_after = E.label();
@@ -4203,7 +4284,15 @@ bool Builder::compile()
     }
     memcpy(mem, E.buf.data(), E.buf.size());
     if (out_ != nullptr) {
-        out_->code = mem;
+        if (P.pic_mode && P.mmu_on) {
+            out_->pic_code = mem;
+            out_->code = has_block_entry
+                ? static_cast<void *>(static_cast<uint8_t *>(mem) + block_entry_off)
+                : nullptr;
+        } else {
+            out_->code = mem;
+            out_->pic_code = nullptr;
+        }
         out_->fast_code = (P.mmu_on && fast_entry_off > 0)
             ? static_cast<void *>(static_cast<uint8_t *>(mem) + fast_entry_off)
             : nullptr;

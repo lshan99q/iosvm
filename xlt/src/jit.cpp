@@ -760,6 +760,7 @@ bool Jit::init(std::string *error)
         add_symbol("xlt_sysreg_trapped", &xlt_sysreg_trapped);
         add_symbol("xlt_pstate_write", &xlt_pstate_write);
         add_symbol("xlt_sp_write", &xlt_sp_write);
+        add_symbol("xlt_current_tlb_table", &xlt_current_tlb_table);
         add_symbol("xlt_fp_binary", &xlt_fp_binary);
         add_symbol("xlt_fp_unary", &xlt_fp_unary);
         add_symbol("xlt_vec_int_op", &xlt_vec_int_op);
@@ -1208,8 +1209,13 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                                       std::getenv("XLT_STORE_TRACE") != nullptr ||
                                       std::getenv("XLT_LAST_PCS") != nullptr;
         static const bool direct_log = std::getenv("XLT_DIRECT_JIT_LOG") != nullptr;
+        static const bool direct_pic_en = []() -> bool {
+            const char *v = std::getenv("XLT_DIRECT_PIC");
+            return !(v != nullptr && v[0] != '\0' && std::strcmp(v, "0") == 0);
+        }();
         if (direct_enabled && !(opts.opt_tier == 2u && opts.out_tier == nullptr) && direct_mode &&
             !debug_split && !trace_env) {
+            const bool use_pic = direct_pic_en && mmu_on && soft_tlb;
             DirectJitParams dp;
             dp.entry_pc = pc;
             dp.ram = ram;
@@ -1217,11 +1223,13 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             dp.ram_size = ram_size;
             dp.mmu_on = mmu_on;
             dp.soft_tlb = soft_tlb;
+            dp.pic_mode = use_pic;
+            dp.has_chain = opts.chain_state != nullptr;
             dp.pa_page = opts.pa_page;
             dp.mmu_mode = opts.mmu_mode;
-            dp.tlb_state = opts.tlb_state;
-            dp.tlb_table = opts.tlb_table;
-            dp.chain_state = opts.chain_state;
+            dp.tlb_state = use_pic ? nullptr : opts.tlb_state;
+            dp.tlb_table = use_pic ? nullptr : opts.tlb_table;
+            dp.chain_state = use_pic ? nullptr : opts.chain_state;
             dp.ram_host_const = opts.ram_host_const;
             dp.ram_region_index = ram_region_index;
             dp.ram_region_base = opts.ram_region_base;
@@ -1267,12 +1275,13 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                 if (opts.out_tier != nullptr) *opts.out_tier = req_tier;
                 if (opts.out_backend != nullptr) *opts.out_backend = 0u;
                 if (opts.out_fast_code != nullptr) *opts.out_fast_code = dres.fast_code;
+                if (opts.out_pic_code != nullptr) *opts.out_pic_code = dres.pic_code;
                 if (opts.out_extra_page_count != nullptr) *opts.out_extra_page_count = 0;
                 if (instruction_count != nullptr) *instruction_count = dres.instruction_count;
                 if (can_cache && opts.page_splits != nullptr) *opts.page_splits += dres.page_splits;
                 p2_register_compiled_page(pc & ~0xfffULL,
                                           mmu_on ? (opts.pa_page & ~0xfffULL) : (pc & ~0xfffULL));
-                jmap_record_direct(pc, dres.code, dres.size);
+                jmap_record_direct(pc, dres.pic_code != nullptr ? dres.pic_code : dres.code, dres.size);
                 if (direct_log)
                     std::fprintf(stderr, "xlt: direct_jit ok pc=%llx size=%zu insns=%llu\n",
                                  (unsigned long long)pc, dres.size,
@@ -1289,6 +1298,7 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
     auto module = translate_region(*impl_->ctx, pc, ram, ram_base, ram_size, instruction_count,
                                    error, local_opts);
     if (opts.out_fast_code != nullptr) *opts.out_fast_code = nullptr;
+    if (opts.out_pic_code != nullptr) *opts.out_pic_code = nullptr;
     uint64_t t1 = nowNs();
     if (!module)
         return nullptr;

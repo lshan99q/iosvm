@@ -7,8 +7,14 @@
 
 namespace xlt {
 
+struct CpuRegs;
+
+/* B1: position-independent direct_jit entry taking per-vCPU SoftTLB table pointer in RSI. */
+using DirectPicFn = uint64_t (*)(CpuRegs *regs, void *tlb_table);
+
 struct DirectJitResult {
     void *code = nullptr;
+    void *pic_code = nullptr;
     void *fast_code = nullptr;
     size_t size = 0;
     uint64_t instruction_count = 0;
@@ -25,6 +31,8 @@ struct DirectJitParams {
     uint64_t ram_size = 0;
     bool mmu_on = false;
     bool soft_tlb = false;
+    bool pic_mode = false;
+    bool has_chain = false;
     uint64_t pa_page = 0;
     unsigned mmu_mode = 1;
     void *tlb_state = nullptr;
