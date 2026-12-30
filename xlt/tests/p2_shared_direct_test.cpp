@@ -7,6 +7,7 @@
 #include "direct_jit.h"
 #include "lift.h"
 #include "p2.h"
+#include "shared_direct_cache.h"
 #include "xlt.h"
 
 #include <atomic>
@@ -328,6 +329,48 @@ void test_mode_isolation_and_chaining(unsigned mmu_mode)
     CHECK(thread_errs.load() == 0);
 }
 
+void test_shared_cache_concurrency()
+{
+    SharedDirectCodeCache cache;
+    constexpr int kThreads = 4;
+    constexpr int kKeys = 2000;
+    std::atomic<int> errs{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < kKeys; ++i) {
+                SharedDirectKey k{};
+                k.va = 0x10000000ULL + static_cast<uint64_t>(i) * 4ULL;
+                k.pa = 0x40000000ULL + static_cast<uint64_t>(i) * 4ULL;
+                k.code_fp = 0xdeadbeef0000ULL ^ static_cast<uint64_t>(i);
+                k.page_hash = 0xcafebabe0000ULL ^ static_cast<uint64_t>(i >> 4);
+                k.mmu_mode = static_cast<uint8_t>((i % 3) + 1);
+                k.flags = 1;
+
+                SharedDirectEntry cand{};
+                cand.fn = reinterpret_cast<BlockFn>(static_cast<uintptr_t>(0x1000 + t * 0x10000 + i));
+                cand.pic_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(0x2000 + t * 0x10000 + i));
+                cand.fast_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(0x3000 + t * 0x10000 + i));
+                cand.insns = static_cast<uint64_t>(i + 1);
+                cand.page_splits = 0;
+
+                const SharedDirectEntry win = cache.insert_or_get(k, cand);
+                SharedDirectEntry got{};
+                if (!cache.lookup(k, &got) || got.fn != win.fn || got.pic_fn != win.pic_fn ||
+                    got.fast_fn != win.fast_fn || got.insns != static_cast<uint64_t>(i + 1)) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto &th : threads) th.join();
+    CHECK(errs.load() == 0);
+    CHECK(cache.size() == kKeys);
+    cache.clear();
+    CHECK(cache.size() == 0);
+}
+
 } // namespace
 
 int main()
@@ -335,6 +378,7 @@ int main()
     for (unsigned mode = 1; mode <= 3; ++mode) {
         test_mode_isolation_and_chaining(mode);
     }
+    test_shared_cache_concurrency();
     std::printf("p2_shared_direct_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -16,6 +16,7 @@
 #include "flat_map.h"
 #include "jit.h"
 #include "p2.h"
+#include "shared_direct_cache.h"
 
 #include <atomic>
 #include <chrono>
@@ -1292,7 +1293,7 @@ struct LibXlt::Impl {
             "chain_gen=%llu chain_flushes=%llu bump_page=%llu bump_cep=%llu bump_tlbep=%llu bump_mode=%llu tlb_ep=%llu cep=%llu mode=%u tier0=%llu disk_hits=%llu disk_writes=%llu d_lookups=%llu "
             "d_chains=%llu d_opt_ms=%.1f "
             "ic_gen=%llu ic_bumps=%llu ver_calls=%llu ver_fails=%llu full_hashes=%llu fp_calls=%llu "
-            "c_dir=%llu c_vld_m=%llu c_vld_l=%llu c_oth_m=%llu c_oth_l=%llu "
+            "c_dir=%llu c_vld_m=%llu c_vld_l=%llu c_oth_m=%llu c_oth_l=%llu sh_hits=%llu "
             "e_dir=%llu e_vld=%llu e_oth=%llu "
             "cm_ret=%llu cm_br=%llu cm_blr=%llu cm_sx=%llu cm_ss=%llu cm_lde=%llu cm_lind=%llu%s\n",
             elapsed_s, static_cast<unsigned long long>(cur_pc),
@@ -1345,6 +1346,7 @@ struct LibXlt::Impl {
             static_cast<unsigned long long>(cs.compiled_vecld_llvm),
             static_cast<unsigned long long>(cs.compiled_other_mini),
             static_cast<unsigned long long>(cs.compiled_other_llvm),
+            static_cast<unsigned long long>(cs.shared_direct_hits),
             static_cast<unsigned long long>(cs.exec_direct),
             static_cast<unsigned long long>(cs.exec_vecld_fb),
             static_cast<unsigned long long>(cs.exec_other_fb),
@@ -2278,12 +2280,28 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 pa_sweep_state[pa_pg] = PaSweepState{cur_pg_hash, sweep_ic_gen};
             return true;
         };
+        static const bool shared_direct_en = []() -> bool {
+            const char *sd = std::getenv("XLT_SHARED_DIRECT");
+            if (sd != nullptr && sd[0] != '\0' && std::strcmp(sd, "0") == 0)
+                return false;
+            const char *dp = std::getenv("XLT_DIRECT_PIC");
+            if (dp != nullptr && dp[0] != '\0' && std::strcmp(dp, "0") == 0)
+                return false;
+            const char *dj = std::getenv("XLT_DIRECT_JIT");
+            if (dj != nullptr && dj[0] != '\0' && std::strcmp(dj, "0") == 0)
+                return false;
+            return true;
+        }();
+        static const bool direct_trace_env = std::getenv("XLT_BLOCK_TRACE") != nullptr ||
+                                             std::getenv("XLT_CALL_TRACE") != nullptr ||
+                                             std::getenv("XLT_STORE_TRACE") != nullptr ||
+                                             std::getenv("XLT_LAST_PCS") != nullptr;
         auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, void *cb_fast_fn,
                                        void *cb_pic_fn, uint64_t cb_insns,
                                        uint8_t cb_tier, uint8_t cb_backend,
                                        const uint64_t *extra_pa_pages,
                                        uint8_t extra_pa_count, uint64_t cb_ic_gen, L1Slot &cb_slot,
-                                       uint64_t cb_pa) {
+                                       uint64_t cb_pa, bool from_shared = false) {
             const uint64_t pa_pg = cb_pa & ~0xfffULL;
             CachedBlock cb{};
             cb.fn = cb_fn;
@@ -2320,7 +2338,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             cb_slot.exec_count = 1u;
             cb_slot.tier = cb_tier;
             cb_slot.backend = cb_backend;
-            if (cache_stats_en) {
+            if (cache_stats_en && !from_shared) {
                 if (cb_backend == 0u) impl_->cache_stats.compiled_direct++;
                 else if (cb_backend == 1u) impl_->cache_stats.compiled_vecld_mini++;
                 else if (cb_backend == 2u) impl_->cache_stats.compiled_vecld_llvm++;
@@ -2954,39 +2972,91 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     }
                     const Impl::RamMap map = impl_->ram_map_for(pc);
                     TranslateOptions opts = make_opts(mmu_now, pa, cepoch, mode, init_tier);
-                    opts.out_tier = &actual_tier;
-                    opts.out_backend = &actual_backend;
-                    opts.out_fast_code = &fast_fn;
-                    opts.out_pic_code = &pic_fn;
-                    opts.out_extra_pages = extra_pa_pages;
-                    opts.out_extra_page_count = &extra_pa_count;
-                    fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
-                                         map.index);
-                    impl_->translate_ns_value += impl_->jit->timing().translate_ns;
-                    impl_->pass_ns_value += impl_->jit->timing().pass_ns;
-                    impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
-                    impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
-                    impl_->load_ns_value += impl_->jit->timing().load_ns;
-                    impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
-                    impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
-                    dbg_compile_ns =
-                        impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
-                    if (fn == nullptr) {
-                        if (error != nullptr && error->empty()) {
-                            *error = "cannot translate pc " + hex_value(pc);
+                    const bool debug_split =
+                        opts.stop_split_pc != ~0ULL || opts.dump_split_pc != ~0ULL ||
+                        opts.regs_split_lo != ~0ULL || opts.regs_split_hi != ~0ULL;
+                    const bool can_share_direct =
+                        shared_direct_en && mmu_now && opts.soft_tlb && mode >= 1u &&
+                        mode <= 3u && !debug_split && !direct_trace_env;
+                    uint64_t sh_pg_hash = 0;
+                    SharedDirectKey sh_key{};
+                    bool shared_hit = false;
+                    if (can_share_direct) {
+                        sh_pg_hash = full_page_hash_cached(pa_pg);
+                        if (sh_pg_hash != 0) {
+                            sh_key.va = pc;
+                            sh_key.pa = pa;
+                            sh_key.code_fp = cur_code_fp;
+                            sh_key.page_hash = sh_pg_hash;
+                            sh_key.mmu_mode = mode;
+                            sh_key.flags = (opts.chain_state != nullptr) ? 1u : 0u;
+                            SharedDirectEntry se{};
+                            if (SharedDirectCodeCache::global().lookup(sh_key, &se) &&
+                                se.fn != nullptr && se.pic_fn != nullptr && se.insns != 0) {
+                                fn = se.fn;
+                                fast_fn = se.fast_fn;
+                                pic_fn = se.pic_fn;
+                                insns = se.insns;
+                                actual_tier = init_tier;
+                                actual_backend = 0u;
+                                impl_->cache_stats.page_splits += se.page_splits;
+                                impl_->cache_stats.shared_direct_hits++;
+                                shared_hit = true;
+                            }
                         }
-                        close_stats();
-                        return -1;
                     }
-                    if (insns == 0) {
-                        if (error != nullptr) {
-                            *error = "empty region at " + hex_value(pc);
+                    if (!shared_hit) {
+                        opts.out_tier = &actual_tier;
+                        opts.out_backend = &actual_backend;
+                        opts.out_fast_code = &fast_fn;
+                        opts.out_pic_code = &pic_fn;
+                        opts.out_extra_pages = extra_pa_pages;
+                        opts.out_extra_page_count = &extra_pa_count;
+                        const uint64_t ps_before = impl_->cache_stats.page_splits;
+                        fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
+                                             map.index);
+                        impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                        impl_->pass_ns_value += impl_->jit->timing().pass_ns;
+                        impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
+                        impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
+                        impl_->load_ns_value += impl_->jit->timing().load_ns;
+                        impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
+                        impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
+                        dbg_compile_ns =
+                            impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
+                        if (fn == nullptr) {
+                            if (error != nullptr && error->empty()) {
+                                *error = "cannot translate pc " + hex_value(pc);
+                            }
+                            close_stats();
+                            return -1;
                         }
-                        close_stats();
-                        return -1;
+                        if (insns == 0) {
+                            if (error != nullptr) {
+                                *error = "empty region at " + hex_value(pc);
+                            }
+                            close_stats();
+                            return -1;
+                        }
+                        if (can_share_direct && sh_pg_hash != 0 && actual_backend == 0u &&
+                            pic_fn != nullptr) {
+                            SharedDirectEntry se_in{};
+                            se_in.fn = fn;
+                            se_in.pic_fn = pic_fn;
+                            se_in.fast_fn = fast_fn;
+                            se_in.insns = insns;
+                            se_in.page_splits = impl_->cache_stats.page_splits - ps_before;
+                            const SharedDirectEntry winner =
+                                SharedDirectCodeCache::global().insert_or_get(sh_key, se_in);
+                            fn = winner.fn;
+                            pic_fn = winner.pic_fn;
+                            fast_fn = winner.fast_fn;
+                            insns = winner.insns;
+                        }
                     }
                     install_compiled_cb(key, fn, fast_fn, pic_fn, insns, actual_tier, actual_backend,
-                                        extra_pa_pages, extra_pa_count, cur_ic_gen, slot, pa);
+                                        extra_pa_pages, extra_pa_count, cur_ic_gen, slot, pa,
+                                        shared_hit);
                 }
             }
             if (cache_stats_en) {

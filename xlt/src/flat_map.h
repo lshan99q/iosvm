@@ -75,6 +75,23 @@ class FlatMap
         }
     }
 
+    const V *find_ptr(const K &key) const
+    {
+        const size_t cap = slots_.size();
+        if (cap == 0 || size_ == 0)
+            return nullptr;
+        const size_t mask = cap - 1;
+        size_t idx = hash_(key) & mask;
+        for (;;) {
+            const Slot &s = slots_[idx];
+            if (s.state == 0)
+                return nullptr;
+            if (s.state == 1 && s.kv.first == key)
+                return &s.kv.second;
+            idx = (idx + 1) & mask;
+        }
+    }
+
     std::pair<Iterator, bool> emplace(const K &key, const V &val)
     {
         ensure_capacity();

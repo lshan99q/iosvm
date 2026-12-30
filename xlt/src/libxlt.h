@@ -257,6 +257,8 @@ struct CodeCacheStats {
     uint64_t exec_direct = 0;
     uint64_t exec_vecld_fb = 0;
     uint64_t exec_other_fb = 0;
+    /* B2 shared direct_jit code pool hits (cross-vCPU reuse, zero recompile). */
+    uint64_t shared_direct_hits = 0;
 };
 
 /* Cooperative SMP scheduling: one host thread round-robins N guest CPUs. */
