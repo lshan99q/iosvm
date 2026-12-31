@@ -128,9 +128,9 @@ void install_chain_slot(JitChainState &cs, uint64_t target_va, uint64_t ep, Bloc
     const uint32_t flat = bucket * 2u;
     cs.slots[flat].key_va = target_va;
     cs.slots[flat].key_epoch = ep;
-    cs.slots[flat].fn = fn;
+    CHECK(fast_fn == nullptr || (reinterpret_cast<uintptr_t>(fast_fn) & 1ULL) == 0ULL);
+    cs.slots[flat].fn = fast_fn != nullptr ? encode_chain_fast_fn(fast_fn) : fn;
     cs.slots[flat].insns = insns;
-    cs.fast_slots[flat] = fast_fn;
 }
 
 /* Compile a PIC block with ZERO per-vCPU pointers (tlb_state/tlb_table/chain_state all nullptr). */

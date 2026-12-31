@@ -3082,14 +3082,18 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 else
                     way_sel = 0u;
                 ce_p = &ways[way_sel];
-                const uint32_t flat_slot = chain_idx * 2u + way_sel;
                 JitChainEntry &ce = *ce_p;
+                static const bool chain_fast_merge_en = []() -> bool {
+                    const char *v = std::getenv("XLT_CHAIN_FAST_MERGE");
+                    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+                }();
+                const BlockFn slot_fn =
+                    (fast_fn != nullptr && chain_fast_merge_en) ? encode_chain_fast_fn(fast_fn) : fn;
                 if (__atomic_load_n(&ce.key_va, __ATOMIC_ACQUIRE) != pc ||
                     __atomic_load_n(&ce.key_epoch, __ATOMIC_ACQUIRE) != active_chain_ep ||
-                    ce.fn != fn) {
+                    ce.fn != slot_fn) {
                     __atomic_store_n(&ce.key_va, pc, __ATOMIC_RELAXED);
-                    __atomic_store_n(&ce.fn, fn, __ATOMIC_RELAXED);
-                    __atomic_store_n(&impl_->chain_state->fast_slots[flat_slot], fast_fn, __ATOMIC_RELAXED);
+                    __atomic_store_n(&ce.fn, slot_fn, __ATOMIC_RELAXED);
                     __atomic_store_n(&ce.insns, insns, __ATOMIC_RELAXED);
                     __atomic_store_n(&ce.key_epoch, active_chain_ep, __ATOMIC_RELEASE);
                 }

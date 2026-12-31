@@ -120,6 +120,13 @@ struct alignas(32) JitChainEntry {
 static_assert(sizeof(JitChainEntry) == 32, "JitChainEntry must be 32 bytes for shift-indexed GEP");
 static_assert(std::is_standard_layout<JitChainEntry>::value, "JIT computes offsets on JitChainEntry");
 
+/* WP-C2a: tag direct_jit fast_code entries with bit 0 = 1 inside JitChainEntry::fn so direct
+ * chain hops touch a single 32B cache line instead of probing a separate 128 KiB fast_slots[]. */
+inline BlockFn encode_chain_fast_fn(void *fast_fn)
+{
+    return reinterpret_cast<BlockFn>(reinterpret_cast<uintptr_t>(fast_fn) | 1ULL);
+}
+
 /* P3.5/t249 self-contained direct patchable jump slot embedded in each compiled object's
  * own .data section (RIP-relative, position-independent, zero pool limit across restarts). */
 struct alignas(32) JitDirectEdge {
@@ -162,11 +169,6 @@ struct alignas(64) JitChainState {
     JitDirectEdgeRegistry *direct_edges = nullptr;
     uint64_t pad = 0;
     JitChainEntry slots[kChainEntries];
-    /* Parallel direct-to-direct fast chain entry pointers (non-null only for direct_jit
-     * MMU-on blocks; nullptr for LLVM/MiniJIT blocks).  Allows chained direct_jit blocks
-     * to jump directly into the target body without spilling/reloading frame, ABI regs,
-     * NZCV, or SoftTLB epochs. */
-    void *fast_slots[kChainEntries] = {};
     /* WP0 diagnostic counters (populated only when XLT_CHAIN_MISS_STATS=1):
      * 0=direct_RET, 1=direct_BR, 2=direct_BLR, 3=direct_static_xpage,
      * 4=direct_static_same, 5=lift_direct_edge, 6=lift_indirect. */

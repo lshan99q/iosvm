@@ -4748,6 +4748,7 @@ void Builder::emitPrologue()
         E.mov_rr(true, RBX, RSI);
         E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
         emitReloadTlbEpochs();
+        if (E.buf.size() & 1u) E.u8(0x90);
         fast_entry_off = E.buf.size();
     } else {
         E.mov_mreg(true, R15, static_cast<int>(kCpuSpOff), RSI);
@@ -4759,6 +4760,7 @@ void Builder::emitPrologue()
         if (P.mmu_on) {
             emitReloadTlbEpochs();
             E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
+            if (E.buf.size() & 1u) E.u8(0x90);
             fast_entry_off = E.buf.size();
         } else {
             if (P.ram_host_const != nullptr) {
@@ -4858,7 +4860,7 @@ void Builder::emitExitStubs()
     };
     if (has_chain) {
         const uint64_t cs = reinterpret_cast<uint64_t>(P.chain_state);
-        const int64_t fast_slots_off = static_cast<int64_t>(offsetof(JitChainState, fast_slots));
+        const int64_t slots_off = static_cast<int64_t>(offsetof(JitChainState, slots));
         E.bind(lab_chain);
         emitDynFlush();
         if (fp_used) {
@@ -4885,8 +4887,7 @@ void Builder::emitExitStubs()
         E.alu_rr(6, true, R10, R11);
         E.alu_ri(4, false, R10, 8191);
         E.shift_ri(4, true, R10, 6);
-        E.mov_rr(true, RCX, R10);
-        E.alu_ri(0, true, R10, 64);
+        E.alu_ri(0, true, R10, slots_off);
         E.alu_rr(0, true, R10, RSI);
         const int lHit = E.label();
         const int lMiss = E.label();
@@ -4895,16 +4896,13 @@ void Builder::emitExitStubs()
         E.mov_rmem(true, RDX, R10, 8);
         E.alu_rr(6, true, RDX, R9);
         E.alu_rr(1, true, R11, RDX);
-        E.test_rr(true, R11, R11);
         E.jcc(4, lHit);
         E.alu_ri(0, true, R10, 32);
-        E.alu_ri(0, true, RCX, 32);
         E.mov_rmem(true, R11, R10, 0);
         E.alu_rr(6, true, R11, RAX);
         E.mov_rmem(true, RDX, R10, 8);
         E.alu_rr(6, true, RDX, R9);
         E.alu_rr(1, true, R11, RDX);
-        E.test_rr(true, R11, R11);
         E.jcc(5, lMiss);
         E.bind(lHit);
         E.alu_ri(5, true, R8, 1);
@@ -4916,12 +4914,10 @@ void Builder::emitExitStubs()
         E.mov_rmem(true, R11, R10, 16);
         if (P.mmu_on) {
             const int lStdTail = E.label();
-            E.shift_ri(5, true, RCX, 2);
-            E.alu_rr(0, true, RCX, RSI);
-            E.mov_rmem(true, RDX, RCX, fast_slots_off);
-            E.test_rr(true, RDX, RDX);
-            E.jcc(4, lStdTail);
-            E.jmp_reg(RDX);
+            E.bt_ri(true, R11, 0);
+            E.jcc(3 /* jnc */, lStdTail);
+            E.alu_ri(5, true, R11, 1);
+            E.jmp_reg(R11);
             E.bind(lStdTail);
         }
         E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);

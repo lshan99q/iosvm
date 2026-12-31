@@ -5030,6 +5030,17 @@ void finalizeRegion(Region &r)
     }
 
     r.B.SetInsertPoint(hit_bb);
+    Value *fn_ptr =
+        r.B.CreateAlignedLoad(ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, fn_off)), Align(8));
+    if (!use_direct_edge) {
+        /* WP-C2a: JitChainEntry::fn with bit 0 = 1 holds a direct_jit fast_code entry
+         * (not a standard BlockFn ABI); fall back to miss_bb before touching budget. */
+        BasicBlock *std_hit_bb = BasicBlock::Create(r.C, "chain.hit.std", r.F);
+        Value *is_fast = r.B.CreateICmpNE(
+            r.B.CreateAnd(r.B.CreatePtrToInt(fn_ptr, i64T(r)), c64(r, 1)), c64(r, 0));
+        createWeightedBr(r, is_fast, miss_bb, std_hit_bb, false);
+        r.B.SetInsertPoint(std_hit_bb);
+    }
     r.B.CreateAlignedStore(r.B.CreateSub(budget, c64(r, 1)), budget_p, Align(8));
     Value *tgt_insns =
         r.B.CreateAlignedLoad(i64T(r), r.B.CreateGEP(i8T(r), ent, c64(r, insns_off)), Align(8));
@@ -5037,8 +5048,6 @@ void finalizeRegion(Region &r)
     r.B.CreateAlignedStore(
         r.B.CreateAdd(r.B.CreateAlignedLoad(i64T(r), cinsns_p, Align(8)), tgt_insns), cinsns_p,
         Align(8));
-    Value *fn_ptr =
-        r.B.CreateAlignedLoad(ptrT(r), r.B.CreateGEP(i8T(r), ent, c64(r, fn_off)), Align(8));
     if (r.sp_written && r.a_sp != nullptr) {
         /* A block that wrote SP must publish it to the active P2 SP bank even when
          * chaining straight into the next region; otherwise a later ERET (which does
