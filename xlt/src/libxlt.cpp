@@ -838,6 +838,7 @@ struct RunEnvSnapshot {
     bool async_jit = false;
     bool async_promote = false;
     unsigned async_workers = 1;
+    bool shared_before_tier0 = true;
 };
 
 static RunEnvSnapshot parse_run_env()
@@ -948,6 +949,8 @@ static RunEnvSnapshot parse_run_env()
         if (n >= 1 && n <= 4)
             e.async_workers = static_cast<unsigned>(n);
     }
+    v = std::getenv("XLT_SHARED_BEFORE_TIER0");
+    e.shared_before_tier0 = !(nonempty(v) && std::strcmp(v, "0") == 0);
     return e;
 }
 
@@ -1802,6 +1805,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const bool async_promote = async_jit || (re.async_promote && tiered);
         const uint32_t hot_threshold = re.hot_threshold;
         uint32_t jit_threshold = re.jit_threshold;
+        const bool shared_before_tier0 = re.shared_before_tier0;
         const uint64_t raw_chain_budget = re.raw_chain_budget;
         /* Per-instruction traces live in the interpreter and need the dispatcher to see
          * every pc inside the window.  Chaining would musttail straight into a traced block
@@ -2929,8 +2933,64 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             async_handled = true;
                         }
                     }
-                    if (!async_handled && mmu_now && jit_threshold > 1u && !has_stop_pc &&
-                        after_pc == std::numeric_limits<uint64_t>::max()) {
+                    const uint8_t init_tier = tiered ? 0 : 2;
+                    const uint64_t pa_pg = pa & ~0xfffULL;
+                    bool pre_shared_hit = false;
+                    bool pre_sh_checked = false;
+                    uint64_t pre_sh_pg_hash = 0;
+                    SharedDirectKey pre_sh_key{};
+                    if (!async_handled && shared_before_tier0 && shared_direct_en && mmu_now &&
+                        soft_tlb_en && mode >= 1u && mode <= 3u && !direct_trace_env) {
+                        const bool pre_debug_split =
+                            watch_pc != 0 || has_stop_pc ||
+                            after_pc != std::numeric_limits<uint64_t>::max() ||
+                            (impl_->p2 != nullptr &&
+                             (impl_->p2->dump_split_va() != ~0ULL ||
+                              impl_->p2->regs_split_lo() != ~0ULL ||
+                              impl_->p2->regs_split_hi() != ~0ULL));
+                        if (!pre_debug_split) {
+                            pre_sh_pg_hash = full_page_hash_cached(pa_pg);
+                            if (pre_sh_pg_hash != 0) {
+                                pre_sh_key.va = pc;
+                                pre_sh_key.pa = pa;
+                                pre_sh_key.code_fp = cur_code_fp;
+                                pre_sh_key.page_hash = pre_sh_pg_hash;
+                                pre_sh_key.mmu_mode = mode;
+                                pre_sh_key.flags = chain_enabled ? 1u : 0u;
+                                pre_sh_checked = true;
+                                SharedDirectEntry se{};
+                                if (SharedDirectCodeCache::global().lookup(pre_sh_key, &se) &&
+                                    se.fn != nullptr && se.pic_fn != nullptr && se.insns != 0) {
+                                    if (!tier0_hits.empty()) {
+                                        tier0_hits.erase(key);
+                                    }
+                                    if (!sweep_pa_page(pa_pg, cur_ic_gen)) {
+                                        patch_edge = nullptr;
+                                        continue;
+                                    }
+                                    dbg_level = "miss";
+                                    was_miss = true;
+                                    impl_->cache_stats.misses++;
+                                    if (!seen_vas.insert(pc).second) {
+                                        impl_->cache_stats.recompiles++;
+                                    }
+                                    fn = se.fn;
+                                    fast_fn = se.fast_fn;
+                                    pic_fn = se.pic_fn;
+                                    insns = se.insns;
+                                    impl_->cache_stats.page_splits += se.page_splits;
+                                    impl_->cache_stats.shared_direct_hits++;
+                                    uint64_t zero_extra[4] = {};
+                                    install_compiled_cb(key, fn, fast_fn, pic_fn, insns, init_tier,
+                                                        0u, zero_extra, 0u, cur_ic_gen, slot, pa,
+                                                        true);
+                                    pre_shared_hit = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!async_handled && !pre_shared_hit && mmu_now && jit_threshold > 1u &&
+                        !has_stop_pc && after_pc == std::numeric_limits<uint64_t>::max()) {
                         if (tier0_hits.size() >= 65536u) {
                             tier0_hits.clear();
                         }
@@ -2961,18 +3021,17 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             continue;
                         }
                     }
+                    if (!pre_shared_hit && !async_handled) {
                     dbg_level = "miss";
                     was_miss = true;
                     impl_->cache_stats.misses++;
                     if (!seen_vas.insert(pc).second) {
                         impl_->cache_stats.recompiles++;
                     }
-                    const uint8_t init_tier = tiered ? 0 : 2;
                     uint8_t actual_tier = init_tier;
                     uint8_t actual_backend = 0;
                     uint64_t extra_pa_pages[4] = {};
                     uint8_t extra_pa_count = 0;
-                    const uint64_t pa_pg = pa & ~0xfffULL;
                     /* Sweep any stale-content entries on this same PA page (e.g. prologue SMC
                      * where cur_code_fp changed so l2.find(key) missed the old entry). */
                     if (!sweep_pa_page(pa_pg, cur_ic_gen)) {
@@ -2991,26 +3050,31 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     SharedDirectKey sh_key{};
                     bool shared_hit = false;
                     if (can_share_direct) {
-                        sh_pg_hash = full_page_hash_cached(pa_pg);
-                        if (sh_pg_hash != 0) {
-                            sh_key.va = pc;
-                            sh_key.pa = pa;
-                            sh_key.code_fp = cur_code_fp;
-                            sh_key.page_hash = sh_pg_hash;
-                            sh_key.mmu_mode = mode;
-                            sh_key.flags = (opts.chain_state != nullptr) ? 1u : 0u;
-                            SharedDirectEntry se{};
-                            if (SharedDirectCodeCache::global().lookup(sh_key, &se) &&
-                                se.fn != nullptr && se.pic_fn != nullptr && se.insns != 0) {
-                                fn = se.fn;
-                                fast_fn = se.fast_fn;
-                                pic_fn = se.pic_fn;
-                                insns = se.insns;
-                                actual_tier = init_tier;
-                                actual_backend = 0u;
-                                impl_->cache_stats.page_splits += se.page_splits;
-                                impl_->cache_stats.shared_direct_hits++;
-                                shared_hit = true;
+                        if (pre_sh_checked) {
+                            sh_pg_hash = pre_sh_pg_hash;
+                            sh_key = pre_sh_key;
+                        } else {
+                            sh_pg_hash = full_page_hash_cached(pa_pg);
+                            if (sh_pg_hash != 0) {
+                                sh_key.va = pc;
+                                sh_key.pa = pa;
+                                sh_key.code_fp = cur_code_fp;
+                                sh_key.page_hash = sh_pg_hash;
+                                sh_key.mmu_mode = mode;
+                                sh_key.flags = (opts.chain_state != nullptr) ? 1u : 0u;
+                                SharedDirectEntry se{};
+                                if (SharedDirectCodeCache::global().lookup(sh_key, &se) &&
+                                    se.fn != nullptr && se.pic_fn != nullptr && se.insns != 0) {
+                                    fn = se.fn;
+                                    fast_fn = se.fast_fn;
+                                    pic_fn = se.pic_fn;
+                                    insns = se.insns;
+                                    actual_tier = init_tier;
+                                    actual_backend = 0u;
+                                    impl_->cache_stats.page_splits += se.page_splits;
+                                    impl_->cache_stats.shared_direct_hits++;
+                                    shared_hit = true;
+                                }
                             }
                         }
                     }
@@ -3066,6 +3130,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     install_compiled_cb(key, fn, fast_fn, pic_fn, insns, actual_tier, actual_backend,
                                         extra_pa_pages, extra_pa_count, cur_ic_gen, slot, pa,
                                         shared_hit);
+                    }
                 }
             }
             if (cache_stats_en) {

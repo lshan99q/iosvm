@@ -5,6 +5,7 @@
  * JitChainState, CpuRegs, active_sp_slot, and host backing pages) with zero crosstalk.
  */
 #include "direct_jit.h"
+#include "libxlt.h"
 #include "lift.h"
 #include "p2.h"
 #include "shared_direct_cache.h"
@@ -371,6 +372,260 @@ void test_shared_cache_concurrency()
     CHECK(cache.size() == 0);
 }
 
+uint32_t enc_movz_t(uint32_t rd, uint16_t imm, uint32_t hw)
+{
+    return 0xd2800000u | (hw << 21) | (static_cast<uint32_t>(imm) << 5) | (rd & 31u);
+}
+uint32_t enc_movk_t(uint32_t rd, uint16_t imm, uint32_t hw)
+{
+    return 0xf2800000u | (hw << 21) | (static_cast<uint32_t>(imm) << 5) | (rd & 31u);
+}
+uint32_t enc_msr_t(uint32_t op0, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t rt)
+{
+    return 0xd5100000u | ((op0 & 1u) << 19) | ((op1 & 7u) << 16) | ((crn & 15u) << 12) |
+           ((crm & 15u) << 8) | ((op2 & 7u) << 5) | (rt & 31u);
+}
+uint32_t enc_mrs_t(uint32_t op0, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint32_t rt)
+{
+    return 0xd5300000u | ((op0 & 1u) << 19) | ((op1 & 7u) << 16) | ((crn & 15u) << 12) |
+           ((crm & 15u) << 8) | ((op2 & 7u) << 5) | (rt & 31u);
+}
+uint32_t enc_bl_t(int32_t byte_off)
+{
+    return 0x94000000u | (static_cast<uint32_t>(byte_off >> 2) & 0x03ffffffu);
+}
+uint32_t enc_subs_imm_t(uint32_t rd, uint32_t rn, uint16_t imm12)
+{
+    return 0xf1000000u | (static_cast<uint32_t>(imm12 & 0xfffu) << 10) | ((rn & 31u) << 5) |
+           (rd & 31u);
+}
+uint32_t enc_cbnz_t(uint32_t rt, int32_t byte_off)
+{
+    return 0xb5000000u | ((static_cast<uint32_t>(byte_off >> 2) & 0x7ffffu) << 5) | (rt & 31u);
+}
+void emit_mov64_t(std::vector<uint32_t> &c, uint32_t rd, uint64_t val)
+{
+    c.push_back(enc_movz_t(rd, static_cast<uint16_t>(val & 0xffffu), 0));
+    if ((val >> 16) & 0xffffu)
+        c.push_back(enc_movk_t(rd, static_cast<uint16_t>((val >> 16) & 0xffffu), 1));
+    if ((val >> 32) & 0xffffu)
+        c.push_back(enc_movk_t(rd, static_cast<uint16_t>((val >> 32) & 0xffffu), 2));
+    if ((val >> 48) & 0xffffu)
+        c.push_back(enc_movk_t(rd, static_cast<uint16_t>((val >> 48) & 0xffffu), 3));
+}
+
+uint64_t d0_dummy_read(void *, uint64_t, unsigned) { return 0; }
+void d0_dummy_write(void *, uint64_t, uint64_t, unsigned) {}
+void d0_semihost(void *, CpuRegs *regs)
+{
+    regs->halted = 1;
+    regs->exit_code = regs->x[2];
+}
+[[noreturn]] void d0_fatal(void *, const char *msg, int code)
+{
+    std::fprintf(stderr, "D0 TEST FATAL (%d): %s\n", code, msg);
+    std::exit(code != 0 ? code : 70);
+}
+
+/* WP-D0: verify that SharedDirectCodeCache::lookup() runs BEFORE tier0_hits (jit_threshold),
+ * so secondary vCPUs execute blocks already compiled by vCPU 0 natively on their very first
+ * visit (tier0_blocks == 0 && shared_direct_hits >= 1), both sequentially and concurrently. */
+void test_shared_before_tier0()
+{
+    constexpr uint64_t kBase = 0x40000000ULL;
+    constexpr uint64_t kSize = 4ULL << 20;
+    constexpr uint64_t kEntryAddr = kBase + 0x1000ULL;
+    constexpr uint64_t kLoopAddr = kBase + 0x2000ULL;
+    constexpr uint64_t kFuncAddr = kBase + 0x3000ULL;
+    constexpr uint64_t kL1Addr = kBase + 0x10000ULL;
+    constexpr uint64_t kL2Addr = kBase + 0x11000ULL;
+    constexpr uint64_t kL3Addr = kBase + 0x12000ULL;
+    constexpr uint64_t kStackTop = kBase + 0x30000ULL;
+
+    std::vector<uint8_t> ram(kSize, 0);
+    auto write_u64 = [&](uint64_t addr, uint64_t v) {
+        std::memcpy(ram.data() + (addr - kBase), &v, 8);
+    };
+    auto write_code = [&](uint64_t addr, const std::vector<uint32_t> &insns) {
+        for (size_t i = 0; i < insns.size(); ++i) {
+            uint32_t w = insns[i];
+            std::memcpy(ram.data() + (addr - kBase) + i * 4, &w, 4);
+        }
+    };
+
+    /* 39-bit identity page tables covering 0x40000000..0x401fffff. */
+    write_u64(kL1Addr + 1 * 8, kL2Addr | 3ULL);
+    write_u64(kL2Addr + 0 * 8, kL3Addr | 3ULL);
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t pa = kBase + i * 0x1000ULL;
+        write_u64(kL3Addr + i * 8, pa | (1ULL << 10) | (3ULL << 8) | 3ULL);
+    }
+
+    /* Phase A (kEntryAddr): enable MMU, ISB, then halt so Phase B starts cleanly at kLoopAddr
+     * with MMU already active and zero one-shot ISB/HLT instructions in the measured window. */
+    std::vector<uint32_t> entry;
+    emit_mov64_t(entry, 20, 0x00000000000000ffULL);
+    entry.push_back(enc_msr_t(1, 0, 10, 2, 0, 20)); /* MAIR_EL1 */
+    emit_mov64_t(entry, 20, 25ULL);                 /* T0SZ=25, TG0=4K */
+    entry.push_back(enc_msr_t(1, 0, 2, 0, 2, 20));  /* TCR_EL1 */
+    emit_mov64_t(entry, 20, kL1Addr);
+    entry.push_back(enc_msr_t(1, 0, 2, 0, 0, 20));  /* TTBR0_EL1 */
+    entry.push_back(0xd5033f9fu);                   /* DSB SY */
+    entry.push_back(0xd5033fdfu);                   /* ISB */
+    entry.push_back(enc_mrs_t(1, 0, 1, 0, 0, 20));  /* MRS x20, SCTLR_EL1 */
+    emit_mov64_t(entry, 21, 1ULL);
+    entry.push_back(0xaa150294u);                   /* ORR x20, x20, x21 */
+    entry.push_back(enc_msr_t(1, 0, 1, 0, 0, 20));  /* SCTLR_EL1.M = 1 */
+    entry.push_back(0xd5033fdfu);                   /* ISB */
+    entry.push_back(0xd45e0000u);                   /* hlt #0xf000 */
+    write_code(kEntryAddr, entry);
+
+    /* Phase B (kLoopAddr): call kFuncAddr, decrement x1, loop forever (all pure direct_jit). */
+    std::vector<uint32_t> loop = {
+        enc_bl_t(static_cast<int32_t>(kFuncAddr - kLoopAddr)),
+        enc_subs_imm_t(1, 1, 1),
+        enc_cbnz_t(1, -8),
+        enc_b(-12),
+    };
+    write_code(kLoopAddr, loop);
+
+    /* Func at kFuncAddr: add x2, x2, #7; ret */
+    std::vector<uint32_t> func = {
+        enc_add_imm(2, 2, 7),
+        enc_ret(),
+    };
+    write_code(kFuncAddr, func);
+
+    HostOps ops{};
+    ops.ram = ram.data();
+    ops.ram_base = kBase;
+    ops.ram_size = kSize;
+    ops.read_mem = d0_dummy_read;
+    ops.write_mem = d0_dummy_write;
+    ops.semihost = d0_semihost;
+    ops.fatal = d0_fatal;
+
+    setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_DIRECT_JIT", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "4", 1);
+    setenv("XLT_CACHE", "off", 1);
+    SharedDirectCodeCache::global().clear();
+
+    auto enable_mmu_phase = [&](LibXlt &lib, CpuRegs &r, std::string &err) -> bool {
+        r.pc = kEntryAddr;
+        r.sp = kStackTop;
+        if (lib.add_vcpu(&r) != 0)
+            return false;
+        int reason = -1;
+        if (lib.run_vcpu(0, 1000, &reason, &err) != 0 || reason != kSliceHalted)
+            return false;
+        r.halted = 0;
+        r.pc = kLoopAddr;
+        return true;
+    };
+
+    /* Step 1: vCPU 0 runs enough instructions (>= threshold 4 iterations) to compile kLoopAddr,
+     * kFuncAddr, and the post-call tail into SharedDirectCodeCache::global(). */
+    {
+        setenv("XLT_SHARED_BEFORE_TIER0", "1", 1);
+        LibXlt lib0(ops);
+        std::string err;
+        CHECK(lib0.init(&err));
+        CpuRegs r0{};
+        CHECK(enable_mmu_phase(lib0, r0, err));
+        const uint64_t t0_before = lib0.cache_stats().tier0_blocks;
+        r0.x[1] = 1000;
+        r0.x[2] = 0;
+        int reason = -1;
+        CHECK(lib0.run_vcpu(0, 400, &reason, &err) == 0);
+        CHECK(reason == kSliceBudget);
+        CHECK(r0.x[2] > 42);
+        CHECK(lib0.cache_stats().tier0_blocks - t0_before >= 6);
+        CHECK(SharedDirectCodeCache::global().size() >= 2);
+    }
+
+    /* Step 2: vCPU 1 runs with XLT_SHARED_BEFORE_TIER0=1.
+     * Every Phase B block is already in SharedDirectCodeCache, so Phase B tier0_blocks MUST be 0! */
+    {
+        setenv("XLT_SHARED_BEFORE_TIER0", "1", 1);
+        LibXlt lib1(ops);
+        std::string err;
+        CHECK(lib1.init(&err));
+        CpuRegs r1{};
+        CHECK(enable_mmu_phase(lib1, r1, err));
+        const uint64_t t0_before = lib1.cache_stats().tier0_blocks;
+        const uint64_t sh_before = lib1.cache_stats().shared_direct_hits;
+        r1.x[1] = 1000;
+        r1.x[2] = 0;
+        int reason = -1;
+        CHECK(lib1.run_vcpu(0, 40, &reason, &err) == 0);
+        CHECK(reason == kSliceBudget);
+        CHECK(r1.x[2] >= 7);
+        CHECK(lib1.cache_stats().tier0_blocks - t0_before == 0);
+        CHECK(lib1.cache_stats().shared_direct_hits - sh_before >= 2);
+    }
+
+    /* Step 3: vCPU 2 with XLT_SHARED_BEFORE_TIER0=0 (old behaviour) must fall into tier0
+     * instead of hitting SharedDirectCodeCache on first visit. */
+    {
+        setenv("XLT_SHARED_BEFORE_TIER0", "0", 1);
+        LibXlt lib2(ops);
+        std::string err;
+        CHECK(lib2.init(&err));
+        CpuRegs r2{};
+        CHECK(enable_mmu_phase(lib2, r2, err));
+        const uint64_t t0_before = lib2.cache_stats().tier0_blocks;
+        const uint64_t sh_before = lib2.cache_stats().shared_direct_hits;
+        r2.x[1] = 1000;
+        r2.x[2] = 0;
+        int reason = -1;
+        CHECK(lib2.run_vcpu(0, 12, &reason, &err) == 0);
+        CHECK(reason == kSliceBudget);
+        CHECK(r2.x[2] >= 7);
+        CHECK(lib2.cache_stats().tier0_blocks - t0_before >= 3);
+        CHECK(lib2.cache_stats().shared_direct_hits - sh_before == 0);
+    }
+
+    /* Step 4: 4 concurrent secondary vCPUs all hit SharedDirectCodeCache with 0 Phase B tier0. */
+    setenv("XLT_SHARED_BEFORE_TIER0", "1", 1);
+    std::atomic<int> conc_errs{0};
+    std::vector<std::thread> ths;
+    for (int t = 0; t < 4; ++t) {
+        ths.emplace_back([&, t]() {
+            LibXlt lib(ops);
+            std::string err;
+            if (!lib.init(&err)) {
+                conc_errs.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            CpuRegs r{};
+            r.sp = kStackTop - static_cast<uint64_t>(t) * 0x100ULL;
+            if (!enable_mmu_phase(lib, r, err)) {
+                conc_errs.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            const uint64_t t0_before = lib.cache_stats().tier0_blocks;
+            const uint64_t sh_before = lib.cache_stats().shared_direct_hits;
+            r.x[1] = 1000;
+            r.x[2] = static_cast<uint64_t>(t * 100);
+            int reason = -1;
+            if (lib.run_vcpu(0, 50, &reason, &err) != 0 || reason != kSliceBudget ||
+                r.x[2] < static_cast<uint64_t>(t * 100 + 7) ||
+                lib.cache_stats().tier0_blocks - t0_before != 0 ||
+                lib.cache_stats().shared_direct_hits - sh_before < 2) {
+                conc_errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto &th : ths) th.join();
+    CHECK(conc_errs.load() == 0);
+
+    SharedDirectCodeCache::global().clear();
+    unsetenv("XLT_SHARED_BEFORE_TIER0");
+    unsetenv("XLT_JIT_THRESHOLD");
+    unsetenv("XLT_JIT_MMU");
+}
+
 } // namespace
 
 int main()
@@ -379,6 +634,7 @@ int main()
         test_mode_isolation_and_chaining(mode);
     }
     test_shared_cache_concurrency();
+    test_shared_before_tier0();
     std::printf("p2_shared_direct_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
