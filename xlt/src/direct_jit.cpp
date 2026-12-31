@@ -442,12 +442,47 @@ void *alloc_exec(size_t n)
     std::lock_guard<std::mutex> lk(g_direct_arena.mu);
     n = (n + 15) & ~static_cast<size_t>(15);
     if (g_direct_arena.cur == nullptr || n > g_direct_arena.left) {
+        static const bool thp_en = []() -> bool {
+            const char *v = std::getenv("XLT_DIRECT_THP");
+            return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+        }();
         const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-        size_t chunk = 1u << 20;
-        if (n > chunk) chunk = (n + page - 1) & ~(page - 1);
-        void *p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
+        void *p = MAP_FAILED;
+        size_t chunk = 0;
+        if (thp_en) {
+            constexpr size_t kHuge = 2u << 20;
+            chunk = n <= kHuge ? kHuge : ((n + kHuge - 1) & ~(kHuge - 1));
+            p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED && (reinterpret_cast<uintptr_t>(p) & (kHuge - 1)) != 0) {
+                ::munmap(p, chunk);
+                const size_t over = chunk + kHuge;
+                void *raw = ::mmap(nullptr, over, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (raw != MAP_FAILED) {
+                    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+                    const uintptr_t aligned = (base + kHuge - 1) & ~(kHuge - 1);
+                    const size_t head = static_cast<size_t>(aligned - base);
+                    const size_t tail = over - head - chunk;
+                    if (head != 0) ::munmap(raw, head);
+                    if (tail != 0) ::munmap(reinterpret_cast<void *>(aligned + chunk), tail);
+                    p = reinterpret_cast<void *>(aligned);
+                } else {
+                    p = MAP_FAILED;
+                }
+            }
+#ifdef MADV_HUGEPAGE
+            if (p != MAP_FAILED)
+                (void)::madvise(p, chunk, MADV_HUGEPAGE);
+#endif
+        }
+        if (p == MAP_FAILED) {
+            chunk = 1u << 20;
+            if (n > chunk) chunk = (n + page - 1) & ~(page - 1);
+            p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) return nullptr;
+        }
         g_direct_arena.cur = static_cast<uint8_t *>(p);
         g_direct_arena.left = chunk;
     }

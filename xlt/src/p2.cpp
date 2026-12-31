@@ -997,6 +997,10 @@ struct P2Engine::Impl {
         const char *e = std::getenv("XLT_DUMP_AT_PC");
         return e != nullptr && *e != '\0';
     }();
+    bool lse_softtlb_en_ = [] {
+        const char *e = std::getenv("XLT_LSE_SOFTTLB");
+        return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
+    }();
     ForceRet fr_cfg_ = force_ret_cfg();
     RegsTrace regs_trace_cfg_ = regs_trace_cfg();
     StoreTrace store_trace_cfg_ = store_trace_cfg();
@@ -2615,6 +2619,50 @@ struct P2Engine::Impl {
     bool ram_window(uint64_t addr, unsigned size) const
     {
         return ram_lookup(addr, size, nullptr);
+    }
+
+    bool ram_host_to_pa(const uint8_t *host_ptr, unsigned size, uint64_t *pa_out) const
+    {
+        if (host == nullptr || host_ptr == nullptr)
+            return false;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(host_ptr);
+        if (host->ram_regions != nullptr) {
+            const unsigned n = host->ram_region_count;
+            if (ram_cache_idx >= 0 && static_cast<unsigned>(ram_cache_idx) < n) {
+                const HostOps::RamRegion &r = host->ram_regions[ram_cache_idx];
+                if (r.host != nullptr) {
+                    const uintptr_t base = reinterpret_cast<uintptr_t>(r.host);
+                    if (p >= base && p - base <= r.size && size <= r.size - (p - base)) {
+                        if (pa_out != nullptr)
+                            *pa_out = r.base + static_cast<uint64_t>(p - base);
+                        return true;
+                    }
+                }
+            }
+            for (unsigned i = 0; i < n; i++) {
+                const HostOps::RamRegion &r = host->ram_regions[i];
+                if (r.host == nullptr)
+                    continue;
+                const uintptr_t base = reinterpret_cast<uintptr_t>(r.host);
+                if (p >= base && p - base <= r.size && size <= r.size - (p - base)) {
+                    ram_cache_idx = static_cast<int>(i);
+                    if (pa_out != nullptr)
+                        *pa_out = r.base + static_cast<uint64_t>(p - base);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (host->ram == nullptr)
+            return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(host->ram);
+        const uint64_t rsz = ram_size();
+        if (p >= base && p - base <= rsz && size <= rsz - (p - base)) {
+            if (pa_out != nullptr)
+                *pa_out = ram_base() + static_cast<uint64_t>(p - base);
+            return true;
+        }
+        return false;
     }
 
     /* M1.17: is the RAM window backing [addr, addr+size) read-only?  ROM/pflash windows are
@@ -6192,11 +6240,58 @@ struct P2Engine::Impl {
                               : write_data(address, size, value);
     }
 
+    static constexpr uint64_t kLsePaDeferred = ~0ULL;
+
+    uint64_t resolve_lse_pa(uint64_t address, uint64_t pa, const uint8_t *host_bytes,
+                            unsigned size)
+    {
+        if (pa != kLsePaDeferred)
+            return pa;
+        uint64_t resolved = 0;
+        if (host_bytes != nullptr && ram_host_to_pa(host_bytes, size, &resolved))
+            return resolved;
+        return excl_key(address);
+    }
+
     int lse_host_target(uint64_t address, unsigned size, uint8_t **host_out, uint64_t *pa_out)
     {
         *host_out = nullptr;
         if (!access_span_ok(address, size))
             return 2;
+        if (lse_softtlb_en_ && soft_tlb != nullptr && size > 0 &&
+            ((address & 0xfffULL) + size) <= 0x1000ULL) {
+            const uint8_t mode = mmu_mode();
+            if (mode >= 1 && mode <= 3) {
+                if (remote_tlbi_seq.load(std::memory_order_acquire) != applied_tlbi_seq)
+                    drain_remote_tlbi();
+                const uint64_t canon_va = untag_va(address, false);
+                const uint64_t sext48 =
+                    static_cast<uint64_t>(static_cast<int64_t>(canon_va << 16) >> 16);
+                if (canon_va == sext48) {
+                    const uint64_t va_page = canon_va & ~0xfffULL;
+                    const bool use_ttbr1 = ((canon_va >> 55) & 1u) != 0;
+                    const uint64_t *ep_field =
+                        (mode == 3)
+                            ? (use_ttbr1 ? &soft_tlb->tlb_epoch_el0_hi : &soft_tlb->tlb_epoch_el0)
+                            : (use_ttbr1 ? &soft_tlb->tlb_epoch_hi : &soft_tlb->tlb_epoch);
+                    const uint64_t expected_gen =
+                        __atomic_load_n(ep_field, __ATOMIC_ACQUIRE) |
+                        ((asid_for_va(va_page) & 0xffffULL) << kSoftTlbAsidShift);
+                    const JitTlbEntry &e =
+                        soft_tlb->tables[mode - 1][(va_page >> 12) & kSoftTlbMask];
+                    const uint64_t tr = __atomic_load_n(&e.tag_r, __ATOMIC_ACQUIRE);
+                    const uint64_t tw = __atomic_load_n(&e.tag_w, __ATOMIC_ACQUIRE);
+                    if (tr == va_page && tw == va_page &&
+                        __atomic_load_n(&e.gen, __ATOMIC_ACQUIRE) == expected_gen) {
+                        *host_out = reinterpret_cast<uint8_t *>(
+                            static_cast<uintptr_t>(static_cast<intptr_t>(canon_va) + e.addend));
+                        if (pa_out != nullptr)
+                            *pa_out = kLsePaDeferred;
+                        return 0;
+                    }
+                }
+            }
+        }
         uint64_t pa = 0;
         uint32_t fsc = 0;
         WalkExtra extra;
@@ -6233,15 +6328,24 @@ struct P2Engine::Impl {
     /* Diagnostics after a successful host atomic: the same store trace and CAS shadow the
      * legacy write_data path performed, plus the exclusive-monitor invalidation a guest
      * atomic performs on every PE's reservation. */
-    void lse_host_note(uint64_t address, uint64_t pa, unsigned size, uint64_t old, uint64_t nv)
+    void lse_host_note(uint64_t address, uint64_t pa, const uint8_t *host_bytes, unsigned size,
+                       uint64_t old, uint64_t nv)
     {
-        store_trace(cur_pc, address, size, nv);
-        uint8_t old_bytes[8] = {};
-        for (unsigned i = 0; i < size && i < 8; i++)
-            old_bytes[i] = static_cast<uint8_t>(old >> (8 * i));
-        cas_shadow_on_read(pa, size, old_bytes);
-        cas_shadow_on_write(pa, size, nv);
-        xlt_excl_invalidate(pa, size);
+        const bool excl_on = __atomic_load_n(&xlt_excl_active, __ATOMIC_ACQUIRE) != 0u;
+        if (__builtin_expect(!store_trace_cfg_.on && !cas_shadow_on() && !excl_on, 1))
+            return;
+        const uint64_t real_pa = resolve_lse_pa(address, pa, host_bytes, size);
+        if (__builtin_expect(store_trace_cfg_.on, 0))
+            store_trace(cur_pc, address, size, nv);
+        if (__builtin_expect(cas_shadow_on(), 0)) {
+            uint8_t old_bytes[8] = {};
+            for (unsigned i = 0; i < size && i < 8; i++)
+                old_bytes[i] = static_cast<uint8_t>(old >> (8 * i));
+            cas_shadow_on_read(real_pa, size, old_bytes);
+            cas_shadow_on_write(real_pa, size, nv);
+        }
+        if (excl_on)
+            xlt_excl_invalidate(real_pa, size);
     }
 
     /* LSE atomic add/clr/eor/set/smax/smin/umax/umin/swp.  Returns false on a guest fault. */
@@ -6279,7 +6383,7 @@ struct P2Engine::Impl {
             break;
         default: return false;
         }
-        lse_host_note(address, pa, size, old, xlt_lse_op(op, size, old, src));
+        lse_host_note(address, pa, host_bytes, size, old, xlt_lse_op(op, size, old, src));
         *old_out = old;
         return true;
     }
@@ -6325,7 +6429,7 @@ struct P2Engine::Impl {
             default: return false;
             }
             if (wrote)
-                lse_host_note(address, pa, size, old, newv);
+                lse_host_note(address, pa, host_bytes, size, old, newv);
         }
         *old_out = old;
         if (wrote_out != nullptr)
@@ -6379,7 +6483,9 @@ struct P2Engine::Impl {
                 const uint64_t got_lo = *reinterpret_cast<const uint64_t *>(host_bytes);
                 const uint64_t got_hi = *reinterpret_cast<const uint64_t *>(host_bytes + 8);
                 if (got_lo == cmp_lo && got_hi == cmp_hi) {
-                    xlt_excl_invalidate(pa, 2 * size);
+                    if (__atomic_load_n(&xlt_excl_active, __ATOMIC_ACQUIRE) != 0u)
+                        xlt_excl_invalidate(resolve_lse_pa(address, pa, host_bytes, 2 * size),
+                                            2 * size);
                     *reinterpret_cast<uint64_t *>(host_bytes) = new_lo;
                     *reinterpret_cast<uint64_t *>(host_bytes + 8) = new_hi;
                     wrote = true;
@@ -6393,8 +6499,9 @@ struct P2Engine::Impl {
                 old_hi = expect_hi;
             }
             if (wrote) {
-                lse_host_note(address, pa, 8, old_lo, new_lo);
-                lse_host_note(address + 8, pa + 8, 8, old_hi, new_hi);
+                const uint64_t pa_hi = (pa == kLsePaDeferred) ? kLsePaDeferred : (pa + 8);
+                lse_host_note(address, pa, host_bytes, 8, old_lo, new_lo);
+                lse_host_note(address + 8, pa_hi, host_bytes + 8, 8, old_hi, new_hi);
             }
         } else {
             const uint64_t expect = (cmp_lo & mask) | ((cmp_hi & mask) << 32);
@@ -6407,8 +6514,9 @@ struct P2Engine::Impl {
             old_hi = (got >> 32) & mask;
             wrote = ok;
             if (wrote) {
-                lse_host_note(address, pa, 4, old_lo, new_lo);
-                lse_host_note(address + 4, pa + 4, 4, old_hi, new_hi);
+                const uint64_t pa_hi = (pa == kLsePaDeferred) ? kLsePaDeferred : (pa + 4);
+                lse_host_note(address, pa, host_bytes, 4, old_lo, new_lo);
+                lse_host_note(address + 4, pa_hi, host_bytes + 4, 4, old_hi, new_hi);
             }
         }
         *old_lo_out = old_lo;
@@ -8442,7 +8550,7 @@ struct P2Engine::Impl {
                 return 1u;
             }
             if (wrote)
-                lse_host_note(va, pa_w, size, exp_lo, val);
+                lse_host_note(va, pa_w, host_bytes, size, exp_lo, val);
             restore();
             return wrote ? 0u : 1u;
         }
@@ -8504,7 +8612,7 @@ struct P2Engine::Impl {
                 (void)lse_host_cas<uint64_t>(reinterpret_cast<uint64_t *>(host_bytes), exp64,
                                              new64, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED, &wrote);
                 if (wrote)
-                    lse_host_note(va, pa_w, 8, exp64, new64);
+                    lse_host_note(va, pa_w, host_bytes, 8, exp64, new64);
             } else {
                 if ((reinterpret_cast<uintptr_t>(host_bytes) & 15u) != 0) {
                     static std::mutex stxp_pair_lock;
@@ -8522,8 +8630,10 @@ struct P2Engine::Impl {
                                            v0, v1, __ATOMIC_SEQ_CST);
                 }
                 if (wrote) {
-                    lse_host_note(va, pa_w, 8, exp_lo, v0);
-                    lse_host_note(va + 8, pa_w + 8, 8, exp_hi, v1);
+                    const uint64_t pa_hi =
+                        (pa_w == kLsePaDeferred) ? kLsePaDeferred : (pa_w + 8);
+                    lse_host_note(va, pa_w, host_bytes, 8, exp_lo, v0);
+                    lse_host_note(va + 8, pa_hi, host_bytes + 8, 8, exp_hi, v1);
                 }
             }
             restore();
