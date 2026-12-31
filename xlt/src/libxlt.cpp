@@ -732,23 +732,58 @@ struct CachedBlock {
     uint64_t extra_pa[4] = {};
     uint64_t extra_hash[4] = {};
 };
-struct L1Slot {
-    BlockKey key{};
-    BlockFn fn = nullptr;
-    void *fast_fn = nullptr;
-    void *pic_fn = nullptr;
-    uint64_t insns = 0;
-    uint32_t exec_count = 0;
-    uint8_t tier = 0;
-    uint8_t backend = 0;
+/* WP-D2: 32-byte zero-collision compact L1 slot (down from 80B).
+ * 4-way L1Set is 128B (exact 2 cache lines, 64B aligned, down from 328B straddling 6 lines).
+ * Default 8192 sets = 1.0 MiB/vCPU (8 MiB across 8 cores, fitting comfortably inside 40 MiB L3). */
+struct CompactL1Slot {
+    uint64_t va_mode = 0;   /* (va & ~3ULL) | (mmu_mode & 3ULL) */
+    uint64_t pa = 0;        /* exact 64-bit guest physical address */
+    void *entry = nullptr;  /* bit 0 = 1 -> direct PIC fast_code; bit 0 = 0 -> BlockFn */
+    uint32_t code_fp32 = 0; /* folded 32-bit code fingerprint */
+    uint32_t insns_meta = 0;/* [15:0]=insns, [18:16]=backend, [20:19]=tier, [29:21]=cpu, [31:30]=rr(way0) */
+
+    static uint64_t make_va_mode(uint64_t va, uint8_t mode) noexcept
+    {
+        return (va & ~3ULL) | static_cast<uint64_t>(mode & 3u);
+    }
+    static uint32_t fold_fp32(uint64_t fp) noexcept
+    {
+        return static_cast<uint32_t>(fp ^ (fp >> 32));
+    }
+    static uint32_t pack_meta(uint64_t insns, uint8_t backend, uint8_t tier, uint32_t cpu,
+                              uint32_t keep_rr) noexcept
+    {
+        const uint32_t ins = static_cast<uint32_t>(insns > 0xffffULL ? 0xffffULL : insns);
+        return (keep_rr & 0xc0000000u) |
+               ((cpu & 0x1ffu) << 21) |
+               ((static_cast<uint32_t>(tier) & 3u) << 19) |
+               ((static_cast<uint32_t>(backend) & 7u) << 16) |
+               ins;
+    }
+    uint64_t insns() const noexcept { return insns_meta & 0xffffu; }
+    uint8_t backend() const noexcept { return static_cast<uint8_t>((insns_meta >> 16) & 7u); }
+    uint8_t tier() const noexcept { return static_cast<uint8_t>((insns_meta >> 19) & 3u); }
+    uint32_t cpu() const noexcept { return (insns_meta >> 21) & 0x1ffu; }
+    bool is_fast_pic() const noexcept { return (reinterpret_cast<uintptr_t>(entry) & 1ULL) != 0; }
+    void *fast_ptr() const noexcept
+    {
+        return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(entry) & ~1ULL);
+    }
+    BlockFn block_fn() const noexcept { return reinterpret_cast<BlockFn>(entry); }
 };
-/* Two-way set-associative first-level block cache: a direct-mapped table with ~1.4k live
- * blocks collides hot pairs (two blocks alternating into the same slot), which showed up as
- * ~18% of dispatches falling through to the unordered_map l2 lookup. */
-struct L1Set {
-    L1Slot way[4];
-    uint8_t next = 0;
+static_assert(sizeof(CompactL1Slot) == 32, "CompactL1Slot must be 32 bytes");
+using L1Slot = CompactL1Slot;
+
+struct alignas(64) L1Set {
+    CompactL1Slot way[4];
+    uint8_t rr_next() const noexcept { return static_cast<uint8_t>(way[0].insns_meta >> 30); }
+    void set_rr_next(uint8_t v) noexcept
+    {
+        way[0].insns_meta =
+            (way[0].insns_meta & 0x3fffffffu) | (static_cast<uint32_t>(v & 3u) << 30);
+    }
 };
+static_assert(sizeof(L1Set) == 128, "L1Set must be 128 bytes (2 cache lines)");
 
 struct PaSweepState {
     uint64_t hash = 0;
@@ -756,7 +791,20 @@ struct PaSweepState {
 };
 
 struct MmuCache {
+    static uint32_t l1_sets_from_env()
+    {
+        const char *v = std::getenv("XLT_L1_SETS_BITS");
+        unsigned bits = 13u; /* 8192 sets * 128B = 1.0 MiB/vCPU (8 MiB / 8 cores) */
+        if (v != nullptr && v[0] != '\0') {
+            const unsigned long b = std::strtoul(v, nullptr, 0);
+            if (b >= 10u && b <= 15u)
+                bits = static_cast<unsigned>(b);
+        }
+        return 1u << bits;
+    }
+
     std::vector<L1Set> l1;
+    uint64_t l1_code_epoch = ~0ULL;
     FlatMap<BlockKey, CachedBlock, BlockKeyHash> l2;
     std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_va_page;
     std::unordered_map<uint64_t, std::vector<BlockKey>> l2_by_pa_page;
@@ -790,7 +838,7 @@ struct MmuCache {
     unsigned fault_streak = 0;
     bool started = false;
 
-    MmuCache() : l1(1u << 15) {}
+    MmuCache() : l1(l1_sets_from_env()) {}
 };
 
 /* Parsed once per engine (LibXlt::Impl construction).  Tests set the XLT_* knobs before
@@ -839,6 +887,7 @@ struct RunEnvSnapshot {
     bool async_promote = false;
     unsigned async_workers = 1;
     bool shared_before_tier0 = true;
+    bool l2_skip_shared = false;
 };
 
 static RunEnvSnapshot parse_run_env()
@@ -951,6 +1000,8 @@ static RunEnvSnapshot parse_run_env()
     }
     v = std::getenv("XLT_SHARED_BEFORE_TIER0");
     e.shared_before_tier0 = !(nonempty(v) && std::strcmp(v, "0") == 0);
+    v = std::getenv("XLT_L2_SKIP_SHARED");
+    e.l2_skip_shared = nonempty(v) && std::strcmp(v, "0") != 0;
     return e;
 }
 
@@ -1806,6 +1857,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         const uint32_t hot_threshold = re.hot_threshold;
         uint32_t jit_threshold = re.jit_threshold;
         const bool shared_before_tier0 = re.shared_before_tier0;
+        const bool l2_skip_shared = re.l2_skip_shared;
         const uint64_t raw_chain_budget = re.raw_chain_budget;
         /* Per-instruction traces live in the interpreter and need the dispatcher to see
          * every pc inside the window.  Chaining would musttail straight into a traced block
@@ -1899,13 +1951,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.l2_by_pa_page.clear();
             mc.verified_page_hashes.clear();
             mc.pa_sweep_state.clear();
-            for (auto &slot : mc.l1) {
-                for (unsigned w = 0; w < 4; ++w) {
-                    slot.way[w].fn = nullptr;
-                    slot.way[w].key = BlockKey{};
-                }
-            }
+            std::fill(mc.l1.begin(), mc.l1.end(), L1Set{});
             mc.reclaimed_epoch = impl_->p2->code_epoch();
+            mc.l1_code_epoch = mc.reclaimed_epoch;
             mc.last_ic_verify_gen = impl_->p2->ic_verify_gen();
             mc.chain_gen++;
             if (mc.chain_gen == 0)
@@ -1924,6 +1972,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             mc.fault_streak = 0;
         }
         auto &l1 = mc.l1;
+        const uint32_t l1_mask = static_cast<uint32_t>(l1.size() - 1u);
         auto &l2 = mc.l2;
         auto &l2_by_va_page = mc.l2_by_va_page;
         auto &l2_by_pa_page = mc.l2_by_pa_page;
@@ -1995,10 +2044,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             l2_by_pa_page.clear();
             verified_page_hashes.clear();
             pa_sweep_state.clear();
-            for (auto &slot : l1) {
-                for (unsigned w = 0; w < 4; ++w)
-                    slot.way[w].fn = nullptr;
-            }
+            std::fill(l1.begin(), l1.end(), L1Set{});
+            mc.l1_code_epoch = cur_epoch;
             tier0_hits.clear();
             if (impl_->chain_state->direct_edges != nullptr)
                 impl_->chain_state->direct_edges->clear();
@@ -2059,10 +2106,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 const uint32_t sidx =
                     static_cast<uint32_t>(((k.va >> 2) ^ (k.va >> 16) ^
                                            (static_cast<uint64_t>(k.mmu_mode) * 0x9e37ULL)) &
-                                          0x7fffu);
+                                          l1_mask);
+                const uint64_t vm = CompactL1Slot::make_va_mode(k.va, k.mmu_mode);
+                const uint32_t fp32 = CompactL1Slot::fold_fp32(k.code_fp);
                 for (unsigned w = 0; w < 4; ++w) {
-                    if (l1[sidx].way[w].fn != nullptr && l1[sidx].way[w].key == k)
-                        l1[sidx].way[w].fn = nullptr;
+                    CompactL1Slot &cw = l1[sidx].way[w];
+                    if (cw.entry != nullptr && cw.va_mode == vm && cw.pa == k.pa &&
+                        cw.code_fp32 == fp32)
+                        cw.entry = nullptr;
                 }
             }
         };
@@ -2315,6 +2366,26 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             direct_jit_enter_pic_fn(2),
             direct_jit_enter_pic_fn(3),
         };
+        static const bool chain_fast_merge_en = []() -> bool {
+            const char *v = std::getenv("XLT_CHAIN_FAST_MERGE");
+            return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+        }();
+        auto write_l1_slot = [&](L1Slot &dst, const BlockKey &bk, BlockFn bfn, void *bfast,
+                                 void *bpic, uint64_t binsns, uint8_t btier, uint8_t bbackend) {
+            const bool can_encode_fast =
+                bfast != nullptr && bpic != nullptr && chain_fast_merge_en &&
+                bk.mmu_mode >= 1u && bk.mmu_mode <= 3u &&
+                fast_enter_tbl[bk.mmu_mode] != nullptr &&
+                (reinterpret_cast<uintptr_t>(bfast) & 1ULL) == 0ULL;
+            dst.va_mode = CompactL1Slot::make_va_mode(bk.va, bk.mmu_mode);
+            dst.pa = bk.pa;
+            dst.entry = can_encode_fast
+                            ? reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(bfast) | 1ULL)
+                            : reinterpret_cast<void *>(bfn);
+            dst.code_fp32 = CompactL1Slot::fold_fp32(bk.code_fp);
+            dst.insns_meta =
+                CompactL1Slot::pack_meta(binsns, bbackend, btier, bk.cpu, dst.insns_meta);
+        };
         auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, void *cb_fast_fn,
                                        void *cb_pic_fn, uint64_t cb_insns,
                                        uint8_t cb_tier, uint8_t cb_backend,
@@ -2322,25 +2393,32 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                        uint8_t extra_pa_count, uint64_t cb_ic_gen, L1Slot &cb_slot,
                                        uint64_t cb_pa, bool from_shared = false) {
             const uint64_t pa_pg = cb_pa & ~0xfffULL;
-            CachedBlock cb{};
-            cb.fn = cb_fn;
-            cb.fast_fn = cb_fast_fn;
-            cb.pic_fn = cb_pic_fn;
-            cb.insns = cb_insns;
-            cb.exec_count = 1u;
-            cb.tier = cb_tier;
-            cb.backend = cb_backend;
-            cb.extra_pa_count = extra_pa_count;
-            cb.verified_ic_gen = cb_ic_gen;
-            cb.pa_page_hash = full_page_hash_cached(pa_pg);
-            if (extra_pa_count <= 4u) {
-                for (uint8_t i = 0; i < extra_pa_count; ++i) {
-                    cb.extra_pa[i] = extra_pa_pages[i] & ~0xfffULL;
-                    cb.extra_hash[i] = full_page_hash_cached(cb.extra_pa[i]);
+            const bool skip_l2 = l2_skip_shared && from_shared && !tiered && cb_backend == 0u &&
+                                 extra_pa_count == 0u && cb_fast_fn != nullptr &&
+                                 cb_pic_fn != nullptr && cb_key.mmu_mode >= 1u &&
+                                 cb_key.mmu_mode <= 3u &&
+                                 fast_enter_tbl[cb_key.mmu_mode] != nullptr;
+            if (!skip_l2) {
+                CachedBlock cb{};
+                cb.fn = cb_fn;
+                cb.fast_fn = cb_fast_fn;
+                cb.pic_fn = cb_pic_fn;
+                cb.insns = cb_insns;
+                cb.exec_count = 1u;
+                cb.tier = cb_tier;
+                cb.backend = cb_backend;
+                cb.extra_pa_count = extra_pa_count;
+                cb.verified_ic_gen = cb_ic_gen;
+                cb.pa_page_hash = full_page_hash_cached(pa_pg);
+                if (extra_pa_count <= 4u) {
+                    for (uint8_t i = 0; i < extra_pa_count; ++i) {
+                        cb.extra_pa[i] = extra_pa_pages[i] & ~0xfffULL;
+                        cb.extra_hash[i] = full_page_hash_cached(cb.extra_pa[i]);
+                    }
                 }
+                l2.emplace(cb_key, cb);
+                index_l2_entry(cb_key, cb);
             }
-            l2.emplace(cb_key, cb);
-            index_l2_entry(cb_key, cb);
             /* P2 records every compiled code page for guest IC IVAU/IALLU and
              * cross-engine invalidation (p2_register_compiled_page is a no-op when
              * called from an async compile worker, which has no thread-local
@@ -2349,14 +2427,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->p2->register_compiled_page(cb_key.va, cb_pa);
             for (uint8_t i = 0; i < extra_pa_count && i < 4u; ++i)
                 impl_->p2->register_compiled_page(extra_pa_pages[i], extra_pa_pages[i]);
-            cb_slot.key = cb_key;
-            cb_slot.fn = cb_fn;
-            cb_slot.fast_fn = cb_fast_fn;
-            cb_slot.pic_fn = cb_pic_fn;
-            cb_slot.insns = cb_insns;
-            cb_slot.exec_count = 1u;
-            cb_slot.tier = cb_tier;
-            cb_slot.backend = cb_backend;
+            write_l1_slot(cb_slot, cb_key, cb_fn, cb_fast_fn, cb_pic_fn, cb_insns, cb_tier,
+                          cb_backend);
             if (cache_stats_en && !from_shared) {
                 if (cb_backend == 0u) impl_->cache_stats.compiled_direct++;
                 else if (cb_backend == 1u) impl_->cache_stats.compiled_vecld_mini++;
@@ -2578,6 +2650,27 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         }
                     }
                 }
+                if (l2_skip_shared) {
+                    if (invalid_pages.size() >= 8u) {
+                        std::fill(l1.begin(), l1.end(), L1Set{});
+                    } else {
+                        for (auto &s : l1) {
+                            for (unsigned w = 0; w < 4; ++w) {
+                                CompactL1Slot &cw = s.way[w];
+                                if (cw.entry == nullptr) continue;
+                                const uint64_t cw_va_pg = cw.va_mode & ~0xfffULL;
+                                const uint64_t cw_pa_pg = cw.pa & ~0xfffULL;
+                                for (const auto &pg : invalid_pages) {
+                                    if ((pg.first != kNoInvalidPage && cw_va_pg == pg.first) ||
+                                        (pg.second != kNoInvalidPage && cw_pa_pg == pg.second)) {
+                                        cw.entry = nullptr;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (orphan_evictions >= orphan_reclaim_limit) {
                     impl_->p2->bump_code_epoch();
                     orphan_evictions = 0;
@@ -2591,16 +2684,17 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 last_ic_verify_gen = cur_ic_gen;
                 verified_page_hashes.clear();
                 pa_sweep_state.clear();
-                for (auto &set : l1) {
-                    for (unsigned w = 0; w < 4; ++w)
-                        set.way[w].fn = nullptr;
-                }
+                std::fill(l1.begin(), l1.end(), L1Set{});
                 patch_edge = nullptr;
             }
             const uint64_t cepoch = impl_->p2->code_epoch();
             if (cepoch > reclaimed_epoch)
                 patch_edge = nullptr;
             reclaim_stale_epochs(cepoch);
+            if (__builtin_expect(cepoch != mc.l1_code_epoch, 0)) {
+                std::fill(l1.begin(), l1.end(), L1Set{});
+                mc.l1_code_epoch = cepoch;
+            }
             static const uint64_t max_live_modules = []() -> uint64_t {
                 const char *v = std::getenv("XLT_MAX_LIVE_MODULES");
                 if (v != nullptr && v[0] != '\0') {
@@ -2705,31 +2799,37 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 chain_last_space = space_tok;
                 patch_edge = nullptr;
             }
-            const BlockKey key{pc, pa, cepoch, cur_code_fp, mode,
-                               static_cast<uint32_t>(impl_->p2->cpu_index())};
+            const uint32_t cur_cpu = static_cast<uint32_t>(impl_->p2->cpu_index());
+            const BlockKey key{pc, pa, cepoch, cur_code_fp, mode, cur_cpu};
+            const uint64_t want_va_mode = CompactL1Slot::make_va_mode(pc, mode);
+            const uint32_t want_fp32 = CompactL1Slot::fold_fp32(cur_code_fp);
+            const uint32_t want_cpu = cur_cpu & 0x1ffu;
             const uint32_t slot_idx = static_cast<uint32_t>(
-                ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & 0x7fffu);
+                ((pc >> 2) ^ (pc >> 16) ^ (static_cast<uint64_t>(mode) * 0x9e37ULL)) & l1_mask);
             L1Set &set = l1[slot_idx];
             L1Slot *slotp = nullptr;
             bool l1_hit = false;
             for (unsigned w = 0; w < 4; ++w) {
-                if (set.way[w].fn != nullptr && set.way[w].key == key) {
-                    slotp = &set.way[w];
+                CompactL1Slot &cw = set.way[w];
+                if (cw.entry != nullptr && cw.va_mode == want_va_mode && cw.pa == pa &&
+                    cw.code_fp32 == want_fp32 && cw.cpu() == want_cpu) {
+                    slotp = &cw;
                     l1_hit = true;
                     break;
                 }
             }
             if (slotp == nullptr) {
                 for (unsigned w = 0; w < 4; ++w) {
-                    if (set.way[w].fn == nullptr) {
+                    if (set.way[w].entry == nullptr) {
                         slotp = &set.way[w];
                         break;
                     }
                 }
             }
             if (slotp == nullptr) {
-                slotp = &set.way[set.next];
-                set.next = static_cast<uint8_t>((set.next + 1) & 3);
+                const uint8_t nxt = set.rr_next();
+                slotp = &set.way[nxt];
+                set.set_rr_next(static_cast<uint8_t>((nxt + 1u) & 3u));
             }
             L1Slot &slot = *slotp;
             impl_->cache_stats.lookups++;
@@ -2741,79 +2841,91 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 debug_dispatches < debug_miss_limit && pc >= dbg_pc_start && pc < dbg_pc_end;
             const char *dbg_level = "l1hit";
             uint64_t dbg_compile_ns = 0;
-            const bool had_evict = log_dispatch && slot.fn != nullptr && !(slot.key == key);
-            const BlockKey evicted_key = had_evict ? slot.key : BlockKey{};
+            const bool had_evict = log_dispatch && slot.entry != nullptr && !l1_hit;
+            BlockKey evicted_key{};
+            if (had_evict) {
+                evicted_key.va = slot.va_mode & ~3ULL;
+                evicted_key.pa = slot.pa;
+                evicted_key.mmu_mode = static_cast<uint8_t>(slot.va_mode & 3u);
+                evicted_key.code_epoch = cepoch;
+            }
             bool was_miss = false;
 
             if (l1_hit) {
                 impl_->cache_stats.l1_hits++;
-                if (async_promote && slot.tier == 0 &&
-                    impl_->async_promote_pending.load(std::memory_order_relaxed) != 0 &&
-                    poll_promotion(key, slot.fn, slot.fast_fn, slot.pic_fn, slot.insns, slot.tier, active_chain_ep)) {
+                if (slot.is_fast_pic()) {
+                    fast_fn = slot.fast_ptr();
+                    pic_fn = fast_fn;
+                    fn = nullptr;
+                    insns = slot.insns();
+                } else {
+                    fn = slot.block_fn();
+                    fast_fn = nullptr;
+                    pic_fn = nullptr;
+                    insns = slot.insns();
+                }
+                if (tiered && slot.tier() == 0) {
                     auto it = l2.find(key);
                     if (it != l2.end()) {
-                        it->second.fn = slot.fn;
-                        it->second.fast_fn = slot.fast_fn;
-                        it->second.pic_fn = slot.pic_fn;
-                        it->second.insns = slot.insns;
-                        it->second.tier = 2;
-                        it->second.exec_count = slot.exec_count;
+                        if (async_promote &&
+                            impl_->async_promote_pending.load(std::memory_order_relaxed) != 0 &&
+                            poll_promotion(key, it->second.fn, it->second.fast_fn,
+                                           it->second.pic_fn, it->second.insns, it->second.tier,
+                                           active_chain_ep)) {
+                            fn = it->second.fn;
+                            fast_fn = it->second.fast_fn;
+                            pic_fn = it->second.pic_fn;
+                            insns = it->second.insns;
+                            write_l1_slot(slot, key, fn, fast_fn, pic_fn, insns, it->second.tier,
+                                          it->second.backend);
+                        } else if (hot_threshold != 0 && ++it->second.exec_count == hot_threshold) {
+                            if (async_promote &&
+                                submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
+                            } else {
+                                uint64_t hot_insns = 0;
+                                TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
+                                hot_opts.page_splits = nullptr;
+                                const Impl::RamMap hot_map = impl_->ram_map_for(pc);
+                                BlockFn hot_fn = impl_->jit->get(
+                                    pc, hot_map.host, hot_map.base, hot_map.size, &hot_insns,
+                                    error, hot_opts, hot_map.index);
+                                impl_->translate_ns_value += impl_->jit->timing().translate_ns;
+                                impl_->pass_ns_value += impl_->jit->timing().pass_ns;
+                                impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
+                                impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
+                                impl_->load_ns_value += impl_->jit->timing().load_ns;
+                                impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
+                                impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
+                                dbg_compile_ns = impl_->jit->timing().translate_ns +
+                                                 impl_->jit->timing().opt_jit_ns;
+                                if (hot_fn != nullptr) {
+                                    it->second.fn = hot_fn;
+                                    it->second.fast_fn = nullptr;
+                                    it->second.pic_fn = nullptr;
+                                    it->second.insns = hot_insns;
+                                    it->second.tier = 2;
+                                    fn = hot_fn;
+                                    fast_fn = nullptr;
+                                    pic_fn = nullptr;
+                                    insns = hot_insns;
+                                    write_l1_slot(slot, key, fn, nullptr, nullptr, insns, 2,
+                                                  it->second.backend);
+                                    impl_->cache_stats.tier_promotions++;
+                                    impl_->cache_stats.live_modules = impl_->jit->live_modules();
+                                    if (chain_enabled) {
+                                        if (++chain_gen == 0)
+                                            chain_gen = 1;
+                                        mc.chain_gen_by_mode[mode & 7u] = chain_gen;
+                                        active_chain_ep =
+                                            encode_chain_epoch(chain_gen, mode, space_tok);
+                                        __atomic_store_n(&impl_->chain_state->active_epoch_mode,
+                                                         active_chain_ep, __ATOMIC_RELEASE);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                if (tiered && slot.tier == 0 && hot_threshold != 0 &&
-                    ++slot.exec_count == hot_threshold) {
-                    /* A declined async job (RAM map cannot cover the worker's fetch) falls
-                     * back to the synchronous hot-tier compile below. */
-                    if (async_promote &&
-                        submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
-                    } else {
-                    uint64_t hot_insns = 0;
-                    TranslateOptions hot_opts = make_opts(mmu_now, pa, cepoch, mode, 2);
-                    hot_opts.page_splits = nullptr;
-                    const Impl::RamMap hot_map = impl_->ram_map_for(pc);
-                    BlockFn hot_fn =
-                        impl_->jit->get(pc, hot_map.host, hot_map.base, hot_map.size,
-                                        &hot_insns, error, hot_opts, hot_map.index);
-                    impl_->translate_ns_value += impl_->jit->timing().translate_ns;
-                    impl_->pass_ns_value += impl_->jit->timing().pass_ns;
-                    impl_->codegen_ns_value += impl_->jit->timing().codegen_ns;
-                    impl_->codegen_obj_ns_value += impl_->jit->timing().codegen_obj_ns;
-                    impl_->load_ns_value += impl_->jit->timing().load_ns;
-                    impl_->diskput_ns_value += impl_->jit->timing().diskput_ns;
-                    impl_->opt_jit_ns_value += impl_->jit->timing().opt_jit_ns;
-                    dbg_compile_ns = impl_->jit->timing().translate_ns + impl_->jit->timing().opt_jit_ns;
-                    if (hot_fn != nullptr) {
-                        slot.fn = hot_fn;
-                        slot.fast_fn = nullptr;
-                        slot.pic_fn = nullptr;
-                        slot.insns = hot_insns;
-                        slot.tier = 2;
-                        auto it = l2.find(key);
-                        if (it != l2.end()) {
-                            it->second.fn = hot_fn;
-                            it->second.fast_fn = nullptr;
-                            it->second.pic_fn = nullptr;
-                            it->second.insns = hot_insns;
-                            it->second.tier = 2;
-                            it->second.exec_count = slot.exec_count;
-                        }
-                        impl_->cache_stats.tier_promotions++;
-                        impl_->cache_stats.live_modules = impl_->jit->live_modules();
-                        if (chain_enabled) {
-                            if (++chain_gen == 0)
-                                chain_gen = 1;
-                            mc.chain_gen_by_mode[mode & 7u] = chain_gen;
-                            active_chain_ep = encode_chain_epoch(chain_gen, mode, space_tok);
-                            __atomic_store_n(&impl_->chain_state->active_epoch_mode,
-                                             active_chain_ep, __ATOMIC_RELEASE);
-                        }
-                    }
-                    }
-                }
-                fn = slot.fn;
-                fast_fn = slot.fast_fn;
-                pic_fn = slot.pic_fn;
-                insns = slot.insns;
             } else {
                 auto it = l2.find(key);
                 if (it != l2.end() && it->second.verified_ic_gen != cur_ic_gen) {
@@ -2878,14 +2990,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     fast_fn = it->second.fast_fn;
                     pic_fn = it->second.pic_fn;
                     insns = it->second.insns;
-                    slot.key = key;
-                    slot.fn = fn;
-                    slot.fast_fn = fast_fn;
-                    slot.pic_fn = pic_fn;
-                    slot.insns = insns;
-                    slot.exec_count = it->second.exec_count;
-                    slot.tier = it->second.tier;
-                    slot.backend = it->second.backend;
+                    write_l1_slot(slot, key, fn, fast_fn, pic_fn, insns, it->second.tier,
+                                  it->second.backend);
                 } else {
                     bool async_handled = false;
                     if (async_jit) {
@@ -3140,8 +3246,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
             }
             if (cache_stats_en) {
-                if (slot.backend == 0u) impl_->cache_stats.exec_direct++;
-                else if (slot.backend == 1u || slot.backend == 2u) impl_->cache_stats.exec_vecld_fb++;
+                const uint8_t b = slot.backend();
+                if (b == 0u) impl_->cache_stats.exec_direct++;
+                else if (b == 1u || b == 2u) impl_->cache_stats.exec_vecld_fb++;
                 else impl_->cache_stats.exec_other_fb++;
             }
             if (chain_enabled) {
@@ -3162,10 +3269,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     way_sel = 0u;
                 ce_p = &ways[way_sel];
                 JitChainEntry &ce = *ce_p;
-                static const bool chain_fast_merge_en = []() -> bool {
-                    const char *v = std::getenv("XLT_CHAIN_FAST_MERGE");
-                    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
-                }();
                 const BlockFn slot_fn =
                     (fast_fn != nullptr && chain_fast_merge_en) ? encode_chain_fast_fn(fast_fn) : fn;
                 if (__atomic_load_n(&ce.key_va, __ATOMIC_ACQUIRE) != pc ||
@@ -3177,8 +3280,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     __atomic_store_n(&ce.key_epoch, active_chain_ep, __ATOMIC_RELEASE);
                 }
                 if (patch_edge != nullptr) {
-                    if (patch_edge->expected_va == pc) {
-                        __atomic_store_n(&patch_edge->fn, fn, __ATOMIC_RELAXED);
+                    BlockFn edge_fn = fn;
+                    if (edge_fn == nullptr) {
+                        auto it = l2.find(key);
+                        if (it != l2.end())
+                            edge_fn = it->second.fn;
+                    }
+                    if (edge_fn != nullptr && patch_edge->expected_va == pc) {
+                        __atomic_store_n(&patch_edge->fn, edge_fn, __ATOMIC_RELAXED);
                         __atomic_store_n(&patch_edge->insns, insns, __ATOMIC_RELAXED);
                         __atomic_store_n(&patch_edge->key_epoch, active_chain_ep,
                                          __ATOMIC_RELEASE);

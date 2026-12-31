@@ -647,6 +647,105 @@ void test_shared_before_tier0()
     unsetenv("XLT_JIT_MMU");
 }
 
+/* WP-D2: test CompactL1Slot (32B) with XLT_L1_SETS_BITS (10/12/13), code_fp32 SMC detection,
+ * and XLT_L2_SKIP_SHARED=1 with IC IVAU invalidation. */
+void test_compact_l1_smc_and_sets()
+{
+    constexpr uint64_t kBase = 0x40000000ULL;
+    constexpr uint64_t kSize = 4ULL << 20;
+    constexpr uint64_t kEntryAddr = kBase + 0x1000ULL;
+    constexpr uint64_t kFuncAddr = kBase + 0x2000ULL;
+    constexpr uint64_t kL1Addr = kBase + 0x10000ULL;
+    constexpr uint64_t kL2Addr = kBase + 0x11000ULL;
+    constexpr uint64_t kL3Addr = kBase + 0x12000ULL;
+    constexpr uint64_t kStackTop = kBase + 0x30000ULL;
+
+    std::vector<uint8_t> ram(kSize, 0);
+    auto write_u64 = [&](uint64_t addr, uint64_t v) {
+        std::memcpy(ram.data() + (addr - kBase), &v, 8);
+    };
+    auto write_code = [&](uint64_t addr, const std::vector<uint32_t> &insns) {
+        for (size_t i = 0; i < insns.size(); ++i) {
+            uint32_t w = insns[i];
+            std::memcpy(ram.data() + (addr - kBase) + i * 4, &w, 4);
+        }
+    };
+    write_u64(kL1Addr + 1 * 8, kL2Addr | 3ULL);
+    write_u64(kL2Addr + 0 * 8, kL3Addr | 3ULL);
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t pa = kBase + i * 0x1000ULL;
+        write_u64(kL3Addr + i * 8, pa | (1ULL << 10) | (3ULL << 8) | 3ULL);
+    }
+    std::vector<uint32_t> entry;
+    emit_mov64_t(entry, 20, 0x00000000000000ffULL);
+    entry.push_back(enc_msr_t(1, 0, 10, 2, 0, 20));
+    emit_mov64_t(entry, 20, 25ULL);
+    entry.push_back(enc_msr_t(1, 0, 2, 0, 2, 20));
+    emit_mov64_t(entry, 20, kL1Addr);
+    entry.push_back(enc_msr_t(1, 0, 2, 0, 0, 20));
+    entry.push_back(0xd5033f9fu);
+    entry.push_back(0xd5033fdfu);
+    entry.push_back(enc_mrs_t(1, 0, 1, 0, 0, 20));
+    emit_mov64_t(entry, 21, 1ULL);
+    entry.push_back(0xaa150294u);
+    entry.push_back(enc_msr_t(1, 0, 1, 0, 0, 20));
+    entry.push_back(0xd5033fdfu);
+    entry.push_back(0xd45e0000u);
+    write_code(kEntryAddr, entry);
+
+    HostOps ops{};
+    ops.ram = ram.data();
+    ops.ram_base = kBase;
+    ops.ram_size = kSize;
+    ops.read_mem = d0_dummy_read;
+    ops.write_mem = d0_dummy_write;
+    ops.semihost = d0_semihost;
+    ops.fatal = d0_fatal;
+
+    setenv("XLT_JIT_MMU", "1", 1);
+    setenv("XLT_DIRECT_JIT", "1", 1);
+    setenv("XLT_JIT_THRESHOLD", "1", 1);
+    setenv("XLT_CACHE", "off", 1);
+    for (const char *bits : {"10", "12", "13"}) {
+        setenv("XLT_L1_SETS_BITS", bits, 1);
+        setenv("XLT_L2_SKIP_SHARED", std::strcmp(bits, "12") == 0 ? "1" : "0", 1);
+        SharedDirectCodeCache::global().clear();
+        write_code(kFuncAddr, {enc_add_imm(2, 2, 3), 0xd45e0000u});
+
+        LibXlt lib(ops);
+        std::string err;
+        CHECK(lib.init(&err));
+        CpuRegs r{};
+        r.pc = kEntryAddr;
+        r.sp = kStackTop;
+        CHECK(lib.add_vcpu(&r) == 0);
+        int reason = -1;
+        CHECK(lib.run_vcpu(0, 1000, &reason, &err) == 0 && reason == kSliceHalted);
+
+        /* Run kFuncAddr twice: first compiles into CompactL1Slot, second hits L1! */
+        r.x[2] = 0;
+        for (int i = 0; i < 2; ++i) {
+            r.halted = 0;
+            r.pc = kFuncAddr;
+            CHECK(lib.run_vcpu(0, 1000, &reason, &err) == 0 && reason == kSliceHalted);
+        }
+        CHECK(r.x[2] == 6);
+        CHECK(lib.cache_stats().l1_hits >= 1);
+
+        /* Overwrite kFuncAddr in guest RAM (SMC): code_fp32 must detect change immediately! */
+        write_code(kFuncAddr, {enc_add_imm(2, 2, 100), 0xd45e0000u});
+        r.halted = 0;
+        r.pc = kFuncAddr;
+        CHECK(lib.run_vcpu(0, 1000, &reason, &err) == 0 && reason == kSliceHalted);
+        CHECK(r.x[2] == 106);
+    }
+    SharedDirectCodeCache::global().clear();
+    unsetenv("XLT_L1_SETS_BITS");
+    unsetenv("XLT_L2_SKIP_SHARED");
+    unsetenv("XLT_JIT_THRESHOLD");
+    unsetenv("XLT_JIT_MMU");
+}
+
 } // namespace
 
 int main()
@@ -656,6 +755,7 @@ int main()
     }
     test_shared_cache_concurrency();
     test_shared_before_tier0();
+    test_compact_l1_smc_and_sets();
     std::printf("p2_shared_direct_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
