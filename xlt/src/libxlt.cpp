@@ -2309,6 +2309,12 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                              std::getenv("XLT_CALL_TRACE") != nullptr ||
                                              std::getenv("XLT_STORE_TRACE") != nullptr ||
                                              std::getenv("XLT_LAST_PCS") != nullptr;
+        const DirectFastEnterFn fast_enter_tbl[4] = {
+            nullptr,
+            direct_jit_enter_pic_fn(1),
+            direct_jit_enter_pic_fn(2),
+            direct_jit_enter_pic_fn(3),
+        };
         auto install_compiled_cb = [&](const BlockKey &cb_key, BlockFn cb_fn, void *cb_fast_fn,
                                        void *cb_pic_fn, uint64_t cb_insns,
                                        uint8_t cb_tier, uint8_t cb_backend,
@@ -3305,8 +3311,11 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
             const uint64_t next =
                 (pic_fn != nullptr && mmu_now && mode >= 1u && mode <= 3u)
-                    ? reinterpret_cast<DirectPicFn>(pic_fn)(
-                          regs, &impl_->soft_tlb->tables[mode - 1u][0])
+                    ? ((fast_fn != nullptr && fast_enter_tbl[mode] != nullptr)
+                           ? fast_enter_tbl[mode](regs, &impl_->soft_tlb->tables[mode - 1u][0],
+                                                  fast_fn)
+                           : reinterpret_cast<DirectPicFn>(pic_fn)(
+                                 regs, &impl_->soft_tlb->tables[mode - 1u][0]))
                     : fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
             if (__builtin_expect(!use_fast_hooks, 0))
                 watch_block(pc, watch_before, true);

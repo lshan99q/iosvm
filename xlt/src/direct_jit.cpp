@@ -11,6 +11,7 @@
 #include "direct_jit.h"
 
 #include "decode.h"
+#include "libxlt.h"
 #include "lift.h"
 #include "p2.h"
 #include "xlt.h"
@@ -79,30 +80,55 @@ constexpr uint64_t kTlbEntryGenOff = 24;
 class X64 {
 public:
     std::vector<uint8_t> buf;
-    std::vector<int> labs;
+    std::vector<uint8_t> cold_buf;
+    bool emitting_cold = false;
+    struct LabelInfo {
+        int off = -1;
+        bool is_cold = false;
+        uintptr_t abs_target = 0;
+    };
+    std::vector<LabelInfo> labs;
     struct Fix {
         int pos;
         int lab;
+        bool in_cold;
     };
     std::vector<Fix> fix;
 
+    void setCold(bool c) { emitting_cold = c; }
+    size_t cur_pos() const { return emitting_cold ? cold_buf.size() : buf.size(); }
+
     int label()
     {
-        labs.push_back(-1);
+        labs.push_back(LabelInfo{});
+        return static_cast<int>(labs.size()) - 1;
+    }
+    int ext_label(uintptr_t addr)
+    {
+        labs.push_back(LabelInfo{0, false, addr});
         return static_cast<int>(labs.size()) - 1;
     }
     void bind(int id)
     {
-        labs[static_cast<size_t>(id)] = static_cast<int>(buf.size());
+        labs[static_cast<size_t>(id)] = LabelInfo{static_cast<int>(cur_pos()), emitting_cold, 0};
+    }
+    void bind_external(int id, uintptr_t addr)
+    {
+        labs[static_cast<size_t>(id)] = LabelInfo{0, false, addr};
     }
 
-    void u8(uint8_t v) { buf.push_back(v); }
+    void u8(uint8_t v)
+    {
+        if (emitting_cold) cold_buf.push_back(v);
+        else buf.push_back(v);
+    }
     void u32(uint32_t v)
     {
-        buf.push_back(static_cast<uint8_t>(v));
-        buf.push_back(static_cast<uint8_t>(v >> 8));
-        buf.push_back(static_cast<uint8_t>(v >> 16));
-        buf.push_back(static_cast<uint8_t>(v >> 24));
+        auto &b = emitting_cold ? cold_buf : buf;
+        b.push_back(static_cast<uint8_t>(v));
+        b.push_back(static_cast<uint8_t>(v >> 8));
+        b.push_back(static_cast<uint8_t>(v >> 16));
+        b.push_back(static_cast<uint8_t>(v >> 24));
     }
     void u64(uint64_t v)
     {
@@ -395,6 +421,16 @@ public:
         modrm_rr(4, r);
     }
     void ret() { u8(0xC3); }
+    void clc() { u8(0xF8); }
+    void stc() { u8(0xF9); }
+
+    void test_mem_imm32(int base, int64_t disp, uint32_t imm)
+    {
+        if (base >= 8) u8(0x41);
+        u8(0xF7);
+        modrm_mem(0, base, disp);
+        u32(imm);
+    }
 
     void sse_rmem(uint8_t pfx, uint8_t op, int xmm, int base, int64_t disp)
     {
@@ -427,36 +463,447 @@ public:
     {
         u8(0x0F);
         u8(static_cast<uint8_t>(0x80 + cc));
-        const int pos = static_cast<int>(buf.size());
+        const int pos = static_cast<int>(cur_pos());
         u32(0);
-        fix.push_back({pos, lab});
+        fix.push_back({pos, lab, emitting_cold});
     }
     void jmp(int lab)
     {
         u8(0xE9);
-        const int pos = static_cast<int>(buf.size());
+        const int pos = static_cast<int>(cur_pos());
         u32(0);
-        fix.push_back({pos, lab});
+        fix.push_back({pos, lab, emitting_cold});
+    }
+    void call_lab(int lab)
+    {
+        u8(0xE8);
+        const int pos = static_cast<int>(cur_pos());
+        u32(0);
+        fix.push_back({pos, lab, emitting_cold});
+    }
+    void lea_rip_lab(int reg, int lab)
+    {
+        rex2(true, reg, 0);
+        u8(0x8D);
+        u8(static_cast<uint8_t>(0x05 | ((reg & 7) << 3)));
+        const int pos = static_cast<int>(cur_pos());
+        u32(0);
+        fix.push_back({pos, lab, emitting_cold});
+    }
+    bool finalizeDual(uintptr_t hot_base, uintptr_t cold_base)
+    {
+        for (const auto &f : fix) {
+            if (f.lab < 0 || f.lab >= static_cast<int>(labs.size()))
+                return false;
+            const LabelInfo &li = labs[static_cast<size_t>(f.lab)];
+            if (li.abs_target == 0 && li.off < 0)
+                return false;
+            const uintptr_t src_addr =
+                (f.in_cold ? cold_base : hot_base) + static_cast<uintptr_t>(f.pos + 4);
+            const uintptr_t dst_addr =
+                (li.abs_target != 0)
+                    ? li.abs_target
+                    : ((li.is_cold ? cold_base : hot_base) + static_cast<uintptr_t>(li.off));
+            const int64_t rel = static_cast<int64_t>(dst_addr) - static_cast<int64_t>(src_addr);
+            if (rel < INT32_MIN || rel > INT32_MAX) return false;
+            const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(rel));
+            auto &b = f.in_cold ? cold_buf : buf;
+            b[static_cast<size_t>(f.pos)] = static_cast<uint8_t>(v);
+            b[static_cast<size_t>(f.pos + 1)] = static_cast<uint8_t>(v >> 8);
+            b[static_cast<size_t>(f.pos + 2)] = static_cast<uint8_t>(v >> 16);
+            b[static_cast<size_t>(f.pos + 3)] = static_cast<uint8_t>(v >> 24);
+        }
+        return true;
     }
     bool finalize()
     {
-        for (const auto &f : fix) {
-            if (f.lab < 0 || f.lab >= static_cast<int>(labs.size()) || labs[static_cast<size_t>(f.lab)] < 0)
-                return false;
-            const int64_t rel = static_cast<int64_t>(labs[static_cast<size_t>(f.lab)]) -
-                                static_cast<int64_t>(f.pos + 4);
-            if (rel < INT32_MIN || rel > INT32_MAX) return false;
-            const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(rel));
-            buf[static_cast<size_t>(f.pos)] = static_cast<uint8_t>(v);
-            buf[static_cast<size_t>(f.pos + 1)] = static_cast<uint8_t>(v >> 8);
-            buf[static_cast<size_t>(f.pos + 2)] = static_cast<uint8_t>(v >> 16);
-            buf[static_cast<size_t>(f.pos + 3)] = static_cast<uint8_t>(v >> 24);
+        return finalizeDual(0, 0);
+    }
+};
+
+/* ---------------------------------------------------------------- executable arena */
+
+int64_t tlbStateDispForMode(unsigned mmu_mode, uint64_t field_off)
+{
+    const uint64_t mode_idx = (mmu_mode >= 1u && mmu_mode <= 3u) ? (mmu_mode - 1u) : 0u;
+    const uint64_t base_shift = mode_idx * kTlbTableStride;
+    return static_cast<int64_t>(field_off) - static_cast<int64_t>(base_shift);
+}
+
+void emitPicReloadTlbEpochsTo(X64 &a, unsigned mmu_mode, int64_t rsp_delta)
+{
+    const uint64_t ep_lo_off = (mmu_mode == 3u) ? kTlbEpochEl0Off : kTlbEpochOff;
+    const uint64_t ep_hi_off = (mmu_mode == 3u) ? kTlbEpochEl0HiOff : kTlbEpochHiOff;
+    a.mov_rmem(true, RAX, RBX, tlbStateDispForMode(mmu_mode, ep_lo_off));
+    a.mov_rmem(true, RCX, RBX, tlbStateDispForMode(mmu_mode, kTlbAsidLoOff));
+    a.alu_rr(1, true, RAX, RCX);
+    a.mov_mreg(true, RSP, SLOT_EP_LO + rsp_delta, RAX);
+    a.mov_rmem(true, RAX, RBX, tlbStateDispForMode(mmu_mode, ep_hi_off));
+    a.mov_rmem(true, RCX, RBX, tlbStateDispForMode(mmu_mode, kTlbAsidHiOff));
+    a.alu_rr(1, true, RAX, RCX);
+    a.mov_mreg(true, RSP, SLOT_EP_HI + rsp_delta, RAX);
+}
+
+void *mmap_exec_aligned(size_t chunk, bool try_thp)
+{
+    const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    void *p = MAP_FAILED;
+    if (try_thp) {
+        constexpr size_t kHuge = 2u << 20;
+        chunk = (chunk + kHuge - 1) & ~(kHuge - 1);
+        p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED && (reinterpret_cast<uintptr_t>(p) & (kHuge - 1)) != 0) {
+            ::munmap(p, chunk);
+            const size_t over = chunk + kHuge;
+            void *raw = ::mmap(nullptr, over, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+                const uintptr_t aligned = (base + kHuge - 1) & ~(kHuge - 1);
+                const size_t head = static_cast<size_t>(aligned - base);
+                const size_t tail = over - head - chunk;
+                if (head != 0) ::munmap(raw, head);
+                if (tail != 0) ::munmap(reinterpret_cast<void *>(aligned + chunk), tail);
+                p = reinterpret_cast<void *>(aligned);
+            } else {
+                p = MAP_FAILED;
+            }
+        }
+#ifdef MADV_HUGEPAGE
+        if (p != MAP_FAILED)
+            (void)::madvise(p, chunk, MADV_HUGEPAGE);
+#endif
+    }
+    if (p == MAP_FAILED) {
+        chunk = (chunk + page - 1) & ~(page - 1);
+        p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    return (p == MAP_FAILED) ? nullptr : p;
+}
+
+bool direct_thp_enabled()
+{
+    static const bool thp_en = []() -> bool {
+        const char *v = std::getenv("XLT_DIRECT_THP");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    return thp_en;
+}
+
+bool hot_cold_split_enabled()
+{
+    const char *v = std::getenv("XLT_HOT_COLD_SPLIT");
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
+/* WP-D1a + D1b: Contiguous 1 GiB 2 MiB-aligned THP dual arena segment:
+ *   [base,         base + 512M) = hot arena  (first 4 KiB: shared L1i-pinned trampolines)
+ *   [base + 512M,  base + 1G  ) = cold arena (first 4 KiB: shared slow_ld/st trampolines)
+ * Every hot <-> cold and block <-> trampoline distance is strictly < 1 GiB (< +-2 GiB rel32). */
+struct DualArenaSegment {
+    static constexpr size_t kHalfBytes = 512ULL << 20;
+    static constexpr size_t kTotalBytes = kHalfBytes * 2ULL;
+    static constexpr size_t kTrampReserve = 4096ULL;
+    static constexpr size_t kSafetyMargin = 1ULL << 20;
+
+    uint8_t *base = nullptr;
+    uint8_t *hot_cur = nullptr;
+    size_t hot_left = 0;
+    uint8_t *cold_cur = nullptr;
+    size_t cold_left = 0;
+
+    uintptr_t enter_pic_tramp[3] = {};
+    uintptr_t epilogue_tramp = 0;
+    uintptr_t sp_epilogue_tramp[3] = {};
+    uintptr_t sp_chain_tramp[3] = {};
+    uintptr_t chain_tramp[3] = {};
+    uintptr_t slow_ld_tramp[3] = {};
+    uintptr_t slow_st_tramp[3] = {};
+
+    std::mutex mu;
+
+    bool init(bool chain_miss_stats)
+    {
+        void *mem = mmap_exec_aligned(kTotalBytes, direct_thp_enabled());
+        if (mem == nullptr) return false;
+        base = static_cast<uint8_t *>(mem);
+        uint8_t *hot_base = base;
+        uint8_t *cold_base = base + kHalfBytes;
+
+        X64 a;
+        const int lEpi = a.label();
+        int lSpEpi[3] = {a.label(), a.label(), a.label()};
+        int lSpChain[3] = {a.label(), a.label(), a.label()};
+        int lChain[3] = {a.label(), a.label(), a.label()};
+        int lEnter[3] = {a.label(), a.label(), a.label()};
+        int lSlowLd[3] = {a.label(), a.label(), a.label()};
+        int lSlowSt[3] = {a.label(), a.label(), a.label()};
+
+        /* Hot shared trampolines (all fit well within first 4 KiB of g_hot_arena). */
+        a.setCold(false);
+        a.bind(lEpi);
+        a.mov_mreg(false, R15, static_cast<int>(kCpuNzcvOff), R14);
+        a.alu_ri(0, true, RSP, kFrameSize);
+        a.pop_r(R15);
+        a.pop_r(R14);
+        a.pop_r(R13);
+        a.pop_r(R12);
+        a.pop_r(RBX);
+        a.pop_r(RBP);
+        a.ret();
+
+        const int64_t slots_off = static_cast<int64_t>(offsetof(JitChainState, slots));
+        for (unsigned m = 1u; m <= 3u; ++m) {
+            const unsigned mi = m - 1u;
+            while (a.cur_pos() & 15u) a.u8(0x90);
+            a.bind(lEnter[mi]);
+            a.push_r(RBP);
+            a.push_r(RBX);
+            a.push_r(R12);
+            a.push_r(R13);
+            a.push_r(R14);
+            a.push_r(R15);
+            a.alu_ri(5, true, RSP, kFrameSize);
+            a.mov_rr(true, R15, RDI);
+            a.mov_rr(true, RBX, RSI);
+            a.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
+            emitPicReloadTlbEpochsTo(a, m, 0);
+            a.jmp_reg(RDX);
+
+            while (a.cur_pos() & 15u) a.u8(0x90);
+            a.bind(lSpEpi[mi]);
+            a.mov_rmem(true, R11, RBX, tlbStateDispForMode(m, kTlbActiveSpSlotOff));
+            a.test_rr(true, R11, R11);
+            a.jcc(4, lEpi);
+            a.mov_rmem(true, R10, R15, static_cast<int>(kCpuSpOff));
+            a.mov_mreg(true, R11, 0, R10);
+            a.jmp(lEpi);
+
+            while (a.cur_pos() & 15u) a.u8(0x90);
+            a.bind(lSpChain[mi]);
+            a.mov_rmem(true, R11, RBX, tlbStateDispForMode(m, kTlbActiveSpSlotOff));
+            a.test_rr(true, R11, R11);
+            a.jcc(4, lChain[mi]);
+            a.mov_rmem(true, R10, R15, static_cast<int>(kCpuSpOff));
+            a.mov_mreg(true, R11, 0, R10);
+            /* Fall through into lChain[mi]! */
+            a.bind(lChain[mi]);
+            a.mov_rmem(true, RSI, RBX, tlbStateDispForMode(m, kTlbChainStateOff));
+            a.test_rr(true, RSI, RSI);
+            a.jcc(4, lEpi);
+            a.mov_rmem(true, R8, RSI, 8);
+            a.test_rr(true, R8, R8);
+            a.jcc(4, lEpi);
+            a.mov_rmem(true, R9, RSI, 0);
+            a.mov_rr(true, R10, RAX);
+            a.shift_ri(5, true, R10, 2);
+            a.mov_rr(true, R11, RAX);
+            a.shift_ri(5, true, R11, 16);
+            a.alu_rr(6, true, R10, R11);
+            a.alu_ri(4, false, R10, 8191);
+            a.shift_ri(4, true, R10, 6);
+            a.alu_ri(0, true, R10, slots_off);
+            a.alu_rr(0, true, R10, RSI);
+            const int lHit = a.label();
+            const int lMiss = a.label();
+            a.mov_rmem(true, R11, R10, 0);
+            a.alu_rr(6, true, R11, RAX);
+            a.mov_rmem(true, RDX, R10, 8);
+            a.alu_rr(6, true, RDX, R9);
+            a.alu_rr(1, true, R11, RDX);
+            a.jcc(4, lHit);
+            a.alu_ri(0, true, R10, 32);
+            a.mov_rmem(true, R11, R10, 0);
+            a.alu_rr(6, true, R11, RAX);
+            a.mov_rmem(true, RDX, R10, 8);
+            a.alu_rr(6, true, RDX, R9);
+            a.alu_rr(1, true, R11, RDX);
+            a.jcc(5, lMiss);
+            a.bind(lHit);
+            a.alu_ri(5, true, R8, 1);
+            a.mov_mreg(true, RSI, 8, R8);
+            a.mov_rmem(true, RAX, R10, 24);
+            a.mov_rmem(true, R11, RSI, 24);
+            a.alu_rr(0, true, R11, RAX);
+            a.mov_mreg(true, RSI, 24, R11);
+            a.mov_rmem(true, R11, R10, 16);
+            const int lStdTail = a.label();
+            a.bt_ri(true, R11, 0);
+            a.jcc(3 /* jnc */, lStdTail);
+            a.alu_ri(5, true, R11, 1);
+            a.jmp_reg(R11);
+            a.bind(lStdTail);
+            a.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
+            a.mov_rr(true, RDI, R15);
+            a.mov_rmem(true, RSI, R15, static_cast<int>(kCpuSpOff));
+            a.mov_rmem(true, RDX, R15, 0);
+            a.mov_rmem(true, RCX, R15, 8);
+            a.mov_rmem(true, R8, R15, 16);
+            a.mov_rmem(true, R9, R15, 24);
+            a.alu_ri(0, true, RSP, kFrameSize);
+            a.pop_r(R15);
+            a.pop_r(R14);
+            a.pop_r(R13);
+            a.pop_r(R12);
+            a.pop_r(RBX);
+            a.pop_r(RBP);
+            a.jmp_reg(R11);
+            a.bind(lMiss);
+            a.alu_rmem_imm8(0, false, RSI, 32, 1);
+            if (chain_miss_stats) {
+                a.mov_rmem(false, RDX, RSP, SLOT_MISS_KIND);
+                a.shift_ri(4, true, RDX, 3);
+                a.alu_rr(0, true, RDX, RSI);
+                a.mov_ri(true, R10, static_cast<uint64_t>(offsetof(JitChainState, chain_miss_kind)));
+                a.alu_rr(0, true, RDX, R10);
+                a.alu_rmem_imm8(0, true, RDX, 0, 1);
+            }
+            a.jmp(lEpi);
+        }
+
+        /* Cold shared slow_ld / slow_st trampolines (first 4 KiB of g_cold_arena). */
+        a.setCold(true);
+        const uint64_t slow_ld_addr = reinterpret_cast<uint64_t>(&xlt_mmu_slow_ld);
+        const uint64_t slow_st_addr = reinterpret_cast<uint64_t>(&xlt_mmu_slow_st);
+        for (unsigned m = 1u; m <= 3u; ++m) {
+            const unsigned mi = m - 1u;
+            while (a.cur_pos() & 15u) a.u8(0x90);
+            a.bind(lSlowLd[mi]);
+            /* Entry: RDI=va, ESI=size, RDX=pc; RSP = block_rsp - 8 (return address). */
+            a.push_r(RDX); /* RSP = block_rsp - 16 (16-byte aligned for C call!) */
+            a.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
+            a.lea(RCX, RSP, SLOT_SLOW + 16);
+            a.mov_ri(true, R11, slow_ld_addr);
+            a.call_reg(R11);
+            a.pop_r(RDX); /* RSP = block_rsp - 8 */
+            const int lFailLd = a.label();
+            a.test_rr(false, RAX, RAX);
+            a.jcc(5, lFailLd);
+            emitPicReloadTlbEpochsTo(a, m, 8);
+            a.mov_rmem(true, R8, RSP, SLOT_SLOW + 8);
+            a.clc();
+            a.ret();
+            a.bind(lFailLd);
+            a.mov_rr(true, RAX, RDX);
+            a.stc();
+            a.ret();
+
+            while (a.cur_pos() & 15u) a.u8(0x90);
+            a.bind(lSlowSt[mi]);
+            /* Entry: RDI=va, RSI=val, EDX=size, RCX=pc; RSP = block_rsp - 8. */
+            a.push_r(RCX); /* RSP = block_rsp - 16 (16-byte aligned!) */
+            a.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
+            a.mov_ri(true, R11, slow_st_addr);
+            a.call_reg(R11);
+            a.pop_r(RCX);
+            const int lFailSt = a.label();
+            a.test_rr(false, RAX, RAX);
+            a.jcc(5, lFailSt);
+            emitPicReloadTlbEpochsTo(a, m, 8);
+            a.clc();
+            a.ret();
+            a.bind(lFailSt);
+            a.mov_rr(true, RAX, RCX);
+            a.stc();
+            a.ret();
+        }
+        a.setCold(false);
+
+        if (a.buf.size() > kTrampReserve || a.cold_buf.size() > kTrampReserve) {
+            ::munmap(base, kTotalBytes);
+            base = nullptr;
+            return false;
+        }
+        if (!a.finalizeDual(reinterpret_cast<uintptr_t>(hot_base),
+                            reinterpret_cast<uintptr_t>(cold_base))) {
+            ::munmap(base, kTotalBytes);
+            base = nullptr;
+            return false;
+        }
+        std::memcpy(hot_base, a.buf.data(), a.buf.size());
+        std::memcpy(cold_base, a.cold_buf.data(), a.cold_buf.size());
+
+        const uintptr_t hb = reinterpret_cast<uintptr_t>(hot_base);
+        const uintptr_t cb = reinterpret_cast<uintptr_t>(cold_base);
+        epilogue_tramp = hb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lEpi)].off);
+        for (unsigned mi = 0; mi < 3u; ++mi) {
+            enter_pic_tramp[mi] = hb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lEnter[mi])].off);
+            sp_epilogue_tramp[mi] = hb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lSpEpi[mi])].off);
+            sp_chain_tramp[mi] = hb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lSpChain[mi])].off);
+            chain_tramp[mi] = hb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lChain[mi])].off);
+            slow_ld_tramp[mi] = cb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lSlowLd[mi])].off);
+            slow_st_tramp[mi] = cb + static_cast<uintptr_t>(a.labs[static_cast<size_t>(lSlowSt[mi])].off);
+        }
+
+        hot_cur = hot_base + kTrampReserve;
+        hot_left = kHalfBytes - kTrampReserve;
+        cold_cur = cold_base + kTrampReserve;
+        cold_left = kHalfBytes - kTrampReserve;
+        return true;
+    }
+
+    bool alloc_pair(size_t hot_n, size_t cold_n, void **hot_out, void **cold_out)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        const size_t hn = (hot_n + 15u) & ~static_cast<size_t>(15u);
+        const size_t cn = (cold_n + 15u) & ~static_cast<size_t>(15u);
+        if (hn > hot_left || cn > cold_left) return false;
+        *hot_out = hot_cur;
+        hot_cur += hn;
+        hot_left -= hn;
+        if (cn > 0) {
+            *cold_out = cold_cur;
+            cold_cur += cn;
+            cold_left -= cn;
+        } else {
+            *cold_out = nullptr;
         }
         return true;
     }
 };
 
-/* ---------------------------------------------------------------- executable arena */
+struct DualArenaManager {
+    std::mutex mu;
+    std::vector<DualArenaSegment *> segments; /* immortal for process lifetime */
+    DualArenaSegment *active = nullptr;
+
+    DualArenaSegment *acquire(bool chain_miss_stats)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (active != nullptr) {
+            std::lock_guard<std::mutex> slk(active->mu);
+            if (active->hot_left >= DualArenaSegment::kSafetyMargin &&
+                active->cold_left >= DualArenaSegment::kSafetyMargin) {
+                return active;
+            }
+        }
+        auto *seg = new DualArenaSegment();
+        if (!seg->init(chain_miss_stats)) {
+            delete seg;
+            return nullptr;
+        }
+        segments.push_back(seg);
+        active = seg;
+        return seg;
+    }
+
+    DualArenaSegment *primary(bool chain_miss_stats)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!segments.empty()) return segments[0];
+        auto *seg = new DualArenaSegment();
+        if (!seg->init(chain_miss_stats)) {
+            delete seg;
+            return nullptr;
+        }
+        segments.push_back(seg);
+        active = seg;
+        return seg;
+    }
+};
+DualArenaManager g_dual_arena;
 
 struct DirectArena {
     uint8_t *cur = nullptr;
@@ -470,47 +917,15 @@ void *alloc_exec(size_t n)
     std::lock_guard<std::mutex> lk(g_direct_arena.mu);
     n = (n + 15) & ~static_cast<size_t>(15);
     if (g_direct_arena.cur == nullptr || n > g_direct_arena.left) {
-        static const bool thp_en = []() -> bool {
-            const char *v = std::getenv("XLT_DIRECT_THP");
-            return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
-        }();
         const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-        void *p = MAP_FAILED;
-        size_t chunk = 0;
-        if (thp_en) {
-            constexpr size_t kHuge = 2u << 20;
-            chunk = n <= kHuge ? kHuge : ((n + kHuge - 1) & ~(kHuge - 1));
-            p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED && (reinterpret_cast<uintptr_t>(p) & (kHuge - 1)) != 0) {
-                ::munmap(p, chunk);
-                const size_t over = chunk + kHuge;
-                void *raw = ::mmap(nullptr, over, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (raw != MAP_FAILED) {
-                    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-                    const uintptr_t aligned = (base + kHuge - 1) & ~(kHuge - 1);
-                    const size_t head = static_cast<size_t>(aligned - base);
-                    const size_t tail = over - head - chunk;
-                    if (head != 0) ::munmap(raw, head);
-                    if (tail != 0) ::munmap(reinterpret_cast<void *>(aligned + chunk), tail);
-                    p = reinterpret_cast<void *>(aligned);
-                } else {
-                    p = MAP_FAILED;
-                }
-            }
-#ifdef MADV_HUGEPAGE
-            if (p != MAP_FAILED)
-                (void)::madvise(p, chunk, MADV_HUGEPAGE);
-#endif
+        const bool thp_en = direct_thp_enabled();
+        size_t chunk = thp_en ? (2u << 20) : (1u << 20);
+        if (n > chunk) {
+            const size_t gran = thp_en ? (2u << 20) : page;
+            chunk = (n + gran - 1) & ~(gran - 1);
         }
-        if (p == MAP_FAILED) {
-            chunk = 1u << 20;
-            if (n > chunk) chunk = (n + page - 1) & ~(page - 1);
-            p = ::mmap(nullptr, chunk, PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) return nullptr;
-        }
+        void *p = mmap_exec_aligned(chunk, thp_en);
+        if (p == nullptr) return nullptr;
         g_direct_arena.cur = static_cast<uint8_t *>(p);
         g_direct_arena.left = chunk;
     }
@@ -948,8 +1363,13 @@ private:
         return false;
     }
     size_t fast_entry_off = 0;
+    bool has_fast_entry = false;
+    size_t pic_stub_off = 0;
+    bool has_pic_stub = false;
     size_t block_entry_off = 0;
     bool has_block_entry = false;
+    bool use_dual_split = false;
+    DualArenaSegment *dual_seg = nullptr;
 
     uint64_t total_decoded = 0;
     uint64_t page_splits = 0;
@@ -965,16 +1385,32 @@ private:
     bool fp_needs_fpcr = false;
     bool fp_flags_possible = false;
     bool fp_fast_en = true;
+    bool fp_sse_en = true;
     bool suppress_flags = false;
     int cur_bb = -1;
     uint64_t first_fp_pc = 0;
+
+    struct FpSlowOp {
+        int slow_lbl = -1;
+        int done_lbl = -1;
+        uint8_t kind = 0; /* 0=binary, 1=sqrt, 2=fcvt */
+        uint8_t op = 0;   /* fop (0..3) for binary; to_prec for fcvt */
+        uint8_t prec = 0; /* prec (0/1) for binary/sqrt; from_prec for fcvt */
+        uint8_t vd = 0;
+        uint8_t vn = 0;
+        uint8_t vm = 0;
+    };
+    std::vector<FpSlowOp> fp_slow_ops;
     bool failed = false;
     std::string failmsg;
 
     int lab_pic_entry = -1;
+    int lab_fast_entry = -1;
     int lab_chain = -1;
     int lab_ret = -1;
     int lab_after = -1;
+    int lab_slow_ld_tramp = -1;
+    int lab_slow_st_tramp = -1;
 
     int64_t tlbStateDisp(uint64_t field_off) const
     {
@@ -2201,6 +2637,7 @@ private:
     void emitSlowStubs();
     void emitPairSlowStubs();
     void emitVecSlowStubs();
+    void emitFpSlowStubs();
     void emitLoadFpcrToSlot(uint64_t pc);
     void emitExitStubs();
     void emitPrologue();
@@ -2350,13 +2787,23 @@ void Builder::emitSlowStubs()
         emitFlushSnap(so.dirty_snap);
         const int lOk = E.label();
         if (P.mmu_on) {
-            E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
             if (!so.store) {
+                uint64_t fn = 0;
+                if (!helper("xlt_mmu_slow_ld", fn)) return;
+                if (use_dual_split && lab_slow_ld_tramp >= 0 &&
+                    fn == reinterpret_cast<uint64_t>(&xlt_mmu_slow_ld)) {
+                    E.mov_ri(false, RSI, so.size);
+                    E.mov_ri(true, RDX, so.pc);
+                    E.call_lab(lab_slow_ld_tramp);
+                    E.jcc(2 /* jc */, lab_ret);
+                    extendLoadedReg(R8, so.size, so.sext);
+                    E.jmp(so.done_lbl);
+                    continue;
+                }
+                E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
                 E.mov_ri(false, RSI, so.size);
                 E.mov_ri(true, RDX, so.pc);
                 E.lea(RCX, RSP, SLOT_SLOW);
-                uint64_t fn = 0;
-                if (!helper("xlt_mmu_slow_ld", fn)) return;
                 callHelper(fn);
                 E.test_rr(false, RAX, RAX);
                 E.jcc(4, lOk);
@@ -2368,11 +2815,22 @@ void Builder::emitSlowStubs()
                 extendLoadedReg(R8, so.size, so.sext);
                 E.jmp(so.done_lbl);
             } else {
+                uint64_t fn = 0;
+                if (!helper("xlt_mmu_slow_st", fn)) return;
+                if (use_dual_split && lab_slow_st_tramp >= 0 &&
+                    fn == reinterpret_cast<uint64_t>(&xlt_mmu_slow_st)) {
+                    E.mov_rr(true, RSI, so.val_reg);
+                    E.mov_ri(false, RDX, so.size);
+                    E.mov_ri(true, RCX, so.pc);
+                    E.call_lab(lab_slow_st_tramp);
+                    E.jcc(2 /* jc */, lab_ret);
+                    E.jmp(so.done_lbl);
+                    continue;
+                }
+                E.store_mreg(4, R15, static_cast<int>(kCpuNzcvOff), R14);
                 E.mov_rr(true, RSI, so.val_reg);
                 E.mov_ri(false, RDX, so.size);
                 E.mov_ri(true, RCX, so.pc);
-                uint64_t fn = 0;
-                if (!helper("xlt_mmu_slow_st", fn)) return;
                 callHelper(fn);
                 E.test_rr(false, RAX, RAX);
                 E.jcc(4, lOk);
@@ -2627,6 +3085,48 @@ void Builder::emitVecSlowStubs()
         }
         emitReloadTlbEpochs();
         E.jmp(op.done_lbl);
+    }
+}
+
+void Builder::emitFpSlowStubs()
+{
+    auto readVecReg = [&](uint8_t v, uint8_t prec, int dst) {
+        const int off = static_cast<int>(kCpuVecOff) + 16 * static_cast<int>(v);
+        E.mov_rmem(prec == 1, dst, R15, off);
+    };
+    auto writeVecReg = [&](uint8_t v, uint8_t prec, int src) {
+        if (prec == 0) E.mov_rr(false, src, src);
+        const int off = static_cast<int>(kCpuVecOff) + 16 * static_cast<int>(v);
+        E.mov_mreg(true, R15, off, src);
+        E.mov_ri(true, R10, 0);
+        E.mov_mreg(true, R15, off + 8, R10);
+    };
+    for (const FpSlowOp &fo : fp_slow_ops) {
+        E.bind(fo.slow_lbl);
+        if (fo.kind == 0) {
+            readVecReg(fo.vn, fo.prec, RSI);
+            readVecReg(fo.vm, fo.prec, RDX);
+            E.mov_ri(false, RDI, fo.op);
+            E.mov_ri(false, RCX, fo.prec);
+            E.mov_rmem(false, R8, RSP, SLOT_FPCR);
+            callHelperName("xlt_fp_binary");
+            writeVecReg(fo.vd, fo.prec, RAX);
+        } else if (fo.kind == 1) {
+            readVecReg(fo.vn, fo.prec, RSI);
+            E.mov_ri(false, RDI, 6);
+            E.mov_ri(false, RDX, fo.prec);
+            E.mov_rmem(false, RCX, RSP, SLOT_FPCR);
+            callHelperName("xlt_fp_unary");
+            writeVecReg(fo.vd, fo.prec, RAX);
+        } else {
+            readVecReg(fo.vn, fo.prec, RDI);
+            E.mov_ri(false, RSI, fo.prec);
+            E.mov_ri(false, RDX, fo.op);
+            E.mov_rmem(false, RCX, RSP, SLOT_FPCR);
+            callHelperName("xlt_fp_convert");
+            writeVecReg(fo.vd, fo.op, RAX);
+        }
+        E.jmp(fo.done_lbl);
     }
 }
 
@@ -3035,9 +3535,42 @@ void Builder::emitFp(const Insn &in)
         return;
     }
     case Opcode::kFcvt: {
+        const uint32_t from_prec = fpPrecWidth(in.operands[1].vec_width);
+        const uint32_t to_prec = fpPrecWidth(in.operands[0].vec_width);
+        if (fp_sse_en && from_prec != to_prec && from_prec <= 1u && to_prec <= 1u &&
+            in.operands[1].vec_index == 0 && in.operands[0].vec_index == 0) {
+            const int srcOff = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            const int dstOff = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            const int slow = E.label();
+            const int done = E.label();
+            E.test_mem_imm32(RSP, SLOT_FPCR, 0x07c00000u);
+            E.jcc(5, slow);
+            E.sse_rr(0x00, 0x57, 0, 0); /* xorps xmm0, xmm0 (clears upper bits) */
+            if (from_prec == 0u) {
+                /* f32 -> f64 */
+                E.sse_rmem(0xF3, 0x5A, 0, R15, srcOff); /* cvtss2sd xmm0, [r15+src] */
+                E.sse_rr(0x66, 0x2E, 0, 0);             /* ucomisd xmm0, xmm0 */
+                E.jcc(10, slow);                        /* jp slow (NaN) */
+            } else {
+                /* f64 -> f32: fallback on NaN or inexact/underflow so FPSR IXC/UFC matches */
+                E.sse_rmem(0xF2, 0x5A, 0, R15, srcOff); /* cvtsd2ss xmm0, [r15+src] */
+                E.sse_rr(0x00, 0x2E, 0, 0);             /* ucomiss xmm0, xmm0 */
+                E.jcc(10, slow);                        /* jp slow (NaN) */
+                E.sse_rr(0xF3, 0x5A, 1, 0);             /* cvtss2sd xmm1, xmm0 */
+                E.sse_rmem(0x66, 0x2E, 1, R15, srcOff); /* ucomisd xmm1, [r15+src] */
+                E.jcc(5, slow);                         /* jne slow (inexact/underflow) */
+            }
+            E.sse_rmem(0x00, 0x11, 0, R15, dstOff); /* movups [r15+dst], xmm0 */
+            E.bind(done);
+            fp_slow_ops.push_back(FpSlowOp{slow, done, 2, static_cast<uint8_t>(to_prec),
+                                           static_cast<uint8_t>(from_prec),
+                                           static_cast<uint8_t>(in.operands[0].vec),
+                                           static_cast<uint8_t>(in.operands[1].vec), 0});
+            return;
+        }
         readFp(in.operands[1], RDI);
-        E.mov_ri(false, RSI, fpPrecWidth(in.operands[1].vec_width));
-        E.mov_ri(false, RDX, fpPrecWidth(in.operands[0].vec_width));
+        E.mov_ri(false, RSI, from_prec);
+        E.mov_ri(false, RDX, to_prec);
         loadFpcr(RCX);
         callHelperName("xlt_fp_convert");
         writeFp(in.operands[0], RAX);
@@ -3063,9 +3596,30 @@ void Builder::emitFp(const Insn &in)
         return;
     }
     case Opcode::kFsqrt: {
+        const uint32_t prec = fpPrecWidth(in.operands[0].vec_width);
+        if (fp_sse_en && prec <= 1u && in.operands[1].vec_index == 0 &&
+            in.operands[0].vec_index == 0) {
+            const int srcOff = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            const int dstOff = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            const int slow = E.label();
+            const int done = E.label();
+            const uint8_t pfx = prec == 1u ? 0xF2 : 0xF3;
+            E.test_mem_imm32(RSP, SLOT_FPCR, 0x07c00000u);
+            E.jcc(5, slow);
+            E.sse_rr(0x00, 0x57, 0, 0);                     /* xorps xmm0, xmm0 */
+            E.sse_rmem(pfx, 0x51, 0, R15, srcOff);          /* sqrtss/sqrtsd xmm0, [r15+src] */
+            E.sse_rr(prec == 1u ? 0x66 : 0x00, 0x2E, 0, 0); /* ucomiss/d xmm0, xmm0 */
+            E.jcc(10, slow);                                /* jp slow (NaN / neg sqrt) */
+            E.sse_rmem(0x00, 0x11, 0, R15, dstOff);         /* movups [r15+dst], xmm0 */
+            E.bind(done);
+            fp_slow_ops.push_back(FpSlowOp{slow, done, 1, 0, static_cast<uint8_t>(prec),
+                                           static_cast<uint8_t>(in.operands[0].vec),
+                                           static_cast<uint8_t>(in.operands[1].vec), 0});
+            return;
+        }
         readFp(in.operands[1], RSI);
         E.mov_ri(false, RDI, 6);
-        E.mov_ri(false, RDX, fpPrecWidth(in.operands[0].vec_width));
+        E.mov_ri(false, RDX, prec);
         loadFpcr(RCX);
         callHelperName("xlt_fp_unary");
         writeFp(in.operands[0], RAX);
@@ -3126,6 +3680,31 @@ void Builder::emitFp(const Insn &in)
         default: fop = 10; break;
         }
         const uint32_t prec = fpPrecWidth(in.operands[0].vec_width);
+        if (fp_sse_en && fop <= 3u && prec <= 1u && in.operands[1].vec_index == 0 &&
+            in.operands[2].vec_index == 0 && in.operands[0].vec_index == 0) {
+            const int src1Off = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            const int src2Off = static_cast<int>(kCpuVecOff) + 16 * in.operands[2].vec;
+            const int dstOff = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            const int slow = E.label();
+            const int done = E.label();
+            const uint8_t pfx = prec == 1u ? 0xF2 : 0xF3;
+            const uint8_t sseOp =
+                fop == 0u ? 0x58 : (fop == 1u ? 0x5C : (fop == 2u ? 0x59 : 0x5E));
+            E.test_mem_imm32(RSP, SLOT_FPCR, 0x07c00000u);
+            E.jcc(5, slow);
+            E.sse_rmem(pfx, 0x10, 0, R15, src1Off); /* movss/d xmm0, [r15+rn] (zeros hi) */
+            E.sse_rmem(pfx, sseOp, 0, R15, src2Off); /* add/sub/mul/div ss/sd xmm0, [r15+rm] */
+            E.sse_rr(prec == 1u ? 0x66 : 0x00, 0x2E, 0, 0); /* ucomiss/d xmm0, xmm0 */
+            E.jcc(10, slow);                                /* jp slow (NaN) */
+            E.sse_rmem(0x00, 0x11, 0, R15, dstOff);         /* movups [r15+rd], xmm0 */
+            E.bind(done);
+            fp_slow_ops.push_back(FpSlowOp{slow, done, 0, static_cast<uint8_t>(fop),
+                                           static_cast<uint8_t>(prec),
+                                           static_cast<uint8_t>(in.operands[0].vec),
+                                           static_cast<uint8_t>(in.operands[1].vec),
+                                           static_cast<uint8_t>(in.operands[2].vec)});
+            return;
+        }
         readFp(in.operands[1], RSI);
         readFp(in.operands[2], RDX);
         E.mov_ri(false, RDI, fop >= 7 ? fop - 7 : fop);
@@ -4902,53 +5481,64 @@ void Builder::emitBB(int idx)
 // __PART2_C__
 void Builder::emitPrologue()
 {
-    if (P.pic_mode && P.mmu_on) {
-        E.bind(lab_pic_entry);
-    }
-    E.push_r(RBP);
-    E.push_r(RBX);
-    E.push_r(R12);
-    E.push_r(R13);
-    E.push_r(R14);
-    E.push_r(R15);
-    E.alu_ri(5, true, RSP, kFrameSize);
-    E.mov_rr(true, R15, RDI);
-    if (P.pic_mode && P.mmu_on) {
-        /* DirectPicFn(CpuRegs *regs, void *tlb_table): RSI is already tlb_table,
-         * and CpuRegs already holds sp/x0..x3 (skip 5 redundant stores). */
-        E.mov_rr(true, RBX, RSI);
-        E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
-        emitReloadTlbEpochs();
-        if (E.buf.size() & 1u) E.u8(0x90);
-        fast_entry_off = E.buf.size();
+    if (use_dual_split) {
+        /* WP-D1b: Hot body begins directly at fast_code (offset 0, 16-byte aligned).
+         * Register save, frame allocation, and TLB epoch reload live in shared
+         * g_enter_pic_trampoline[mode] in the first 4 KiB of g_hot_arena. */
+        E.bind(lab_fast_entry);
+        fast_entry_off = E.cur_pos();
+        has_fast_entry = true;
     } else {
-        E.mov_mreg(true, R15, static_cast<int>(kCpuSpOff), RSI);
-        E.mov_mreg(true, R15, 0, RDX);
-        E.mov_mreg(true, R15, 8, RCX);
-        E.mov_mreg(true, R15, 16, R8);
-        E.mov_mreg(true, R15, 24, R9);
-        E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
-        if (P.mmu_on) {
+        if (P.pic_mode && P.mmu_on) {
+            E.bind(lab_pic_entry);
+        }
+        E.push_r(RBP);
+        E.push_r(RBX);
+        E.push_r(R12);
+        E.push_r(R13);
+        E.push_r(R14);
+        E.push_r(R15);
+        E.alu_ri(5, true, RSP, kFrameSize);
+        E.mov_rr(true, R15, RDI);
+        if (P.pic_mode && P.mmu_on) {
+            /* DirectPicFn(CpuRegs *regs, void *tlb_table): RSI is already tlb_table,
+             * and CpuRegs already holds sp/x0..x3 (skip 5 redundant stores). */
+            E.mov_rr(true, RBX, RSI);
+            E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
             emitReloadTlbEpochs();
-            E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
             if (E.buf.size() & 1u) E.u8(0x90);
             fast_entry_off = E.buf.size();
+            has_fast_entry = true;
         } else {
-            if (P.ram_host_const != nullptr) {
-                E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
-            } else if (P.ram_region_index >= 0) {
-                uint64_t regions = 0;
-                if (helper("xlt_sym_ram_regions", regions)) {
-                    E.mov_ri(true, R10, regions);
-                    E.mov_rmem(true, RBX, R10, P.ram_region_index * 8);
-                }
-            } else if (P.ram != nullptr) {
-                E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram));
+            E.mov_mreg(true, R15, static_cast<int>(kCpuSpOff), RSI);
+            E.mov_mreg(true, R15, 0, RDX);
+            E.mov_mreg(true, R15, 8, RCX);
+            E.mov_mreg(true, R15, 16, R8);
+            E.mov_mreg(true, R15, 24, R9);
+            E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
+            if (P.mmu_on) {
+                emitReloadTlbEpochs();
+                E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.tlb_table));
+                if (E.buf.size() & 1u) E.u8(0x90);
+                fast_entry_off = E.buf.size();
+                has_fast_entry = true;
             } else {
-                fail("flat direct jit without ram");
+                if (P.ram_host_const != nullptr) {
+                    E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram_host_const));
+                } else if (P.ram_region_index >= 0) {
+                    uint64_t regions = 0;
+                    if (helper("xlt_sym_ram_regions", regions)) {
+                        E.mov_ri(true, R10, regions);
+                        E.mov_rmem(true, RBX, R10, P.ram_region_index * 8);
+                    }
+                } else if (P.ram != nullptr) {
+                    E.mov_ri(true, RBX, reinterpret_cast<uint64_t>(P.ram));
+                } else {
+                    fail("flat direct jit without ram");
+                }
+                E.mov_ri(true, R12, P.ram_base);
+                E.mov_ri(true, R13, P.ram_size);
             }
-            E.mov_ri(true, R12, P.ram_base);
-            E.mov_ri(true, R13, P.ram_size);
         }
     }
     if (fp_needs_fpcr) {
@@ -5026,6 +5616,72 @@ void Builder::emitExitStubs()
         E.mov_mreg(true, R11, 24, RDX);
         E.bind(lSkip);
     };
+    if (use_dual_split) {
+        const unsigned mi = (P.mmu_mode >= 1u && P.mmu_mode <= 3u) ? (P.mmu_mode - 1u) : 0u;
+        const uintptr_t epi_target =
+            sp_written ? dual_seg->sp_epilogue_tramp[mi] : dual_seg->epilogue_tramp;
+        const uintptr_t chain_target =
+            has_chain ? (sp_written ? dual_seg->sp_chain_tramp[mi] : dual_seg->chain_tramp[mi])
+                      : epi_target;
+        E.bind_external(lab_after, dual_seg->epilogue_tramp);
+        if (!has_backedge && !fp_flags_possible) {
+            /* Zero exit-stub bytes in g_hot_arena: jump straight to L1i-pinned trampolines! */
+            E.bind_external(lab_chain, chain_target);
+            E.bind_external(lab_ret, epi_target);
+        } else {
+            const int lChainTramp = E.ext_label(chain_target);
+            const int lEpiTramp = E.ext_label(epi_target);
+            /* Hot chain tail for the minority of blocks with backedges or deferred FPSR. */
+            E.setCold(false);
+            E.bind(lab_chain);
+            emitDynFlush();
+            if (fp_flags_possible) {
+                E.mov_mreg(true, RSP, SLOT_WB, RAX);
+                emitFpFlushNow();
+                E.mov_rmem(true, RAX, RSP, SLOT_WB);
+            }
+            E.jmp(lChainTramp);
+            /* Fault/non-chain exit tail goes into g_cold_arena. */
+            E.setCold(true);
+            E.bind(lab_ret);
+            emitDynFlush();
+            if (fp_flags_possible) {
+                E.mov_mreg(true, RSP, SLOT_WB, RAX);
+                emitFpFlushNow();
+                E.mov_rmem(true, RAX, RSP, SLOT_WB);
+            }
+            E.jmp(lEpiTramp);
+        }
+        /* Cold DirectPicFn (12B) and BlockFn compatibility adapters live in g_cold_arena. */
+        E.setCold(true);
+        const int lEnterTramp = E.ext_label(dual_seg->enter_pic_tramp[mi]);
+        pic_stub_off = E.cur_pos();
+        has_pic_stub = true;
+        E.bind(lab_pic_entry);
+        E.lea_rip_lab(RDX, lab_fast_entry);
+        E.jmp(lEnterTramp);
+
+        uint64_t get_tlb_fn = 0;
+        if (P.resolve_symbol && P.resolve_symbol("xlt_current_tlb_table", &get_tlb_fn) &&
+            get_tlb_fn != 0) {
+            block_entry_off = E.cur_pos();
+            has_block_entry = true;
+            E.mov_mreg(true, RDI, static_cast<int>(kCpuSpOff), RSI);
+            E.mov_mreg(true, RDI, 0, RDX);
+            E.mov_mreg(true, RDI, 8, RCX);
+            E.mov_mreg(true, RDI, 16, R8);
+            E.mov_mreg(true, RDI, 24, R9);
+            E.push_r(RDI);
+            E.mov_ri(false, RDI, P.mmu_mode);
+            E.mov_ri(true, R11, get_tlb_fn);
+            E.call_reg(R11);
+            E.pop_r(RDI);
+            E.mov_rr(true, RSI, RAX);
+            E.jmp(lab_pic_entry);
+        }
+        E.setCold(false);
+        return;
+    }
     if (has_chain) {
         const uint64_t cs = reinterpret_cast<uint64_t>(P.chain_state);
         const int64_t slots_off = static_cast<int64_t>(offsetof(JitChainState, slots));
@@ -5202,6 +5858,18 @@ bool Builder::compile()
         const char *v = getenv("XLT_DIRECT_FP_FAST");
         fp_fast_en = (v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0);
     }
+    {
+        const char *v = getenv("XLT_DIRECT_FP_SSE");
+        fp_sse_en = fp_fast_en && (v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0);
+    }
+    use_dual_split = hot_cold_split_enabled() && P.pic_mode && P.mmu_on &&
+                     P.mmu_mode >= 1u && P.mmu_mode <= 3u;
+    if (use_dual_split) {
+        dual_seg = g_dual_arena.acquire(chain_miss_stats);
+        if (dual_seg == nullptr) {
+            use_dual_split = false;
+        }
+    }
     rcInitPool();
     vecld_shadow = env_vecld_shadow;
     direct_vecld = !env_direct_vecld_off || env_vecld_shadow;
@@ -5216,30 +5884,74 @@ bool Builder::compile()
     const uint64_t cap_insns = env_cap_insns != 0 ? env_cap_insns : (P.mmu_on ? 96ull : 256ull);
     run_cap_bytes = cap_insns * 4;
     lab_pic_entry = E.label();
+    lab_fast_entry = E.label();
     lab_chain = E.label();
     lab_ret = E.label();
     lab_after = E.label();
+    if (use_dual_split) {
+        const unsigned mi = P.mmu_mode - 1u;
+        lab_slow_ld_tramp = E.ext_label(dual_seg->slow_ld_tramp[mi]);
+        lab_slow_st_tramp = E.ext_label(dual_seg->slow_st_tramp[mi]);
+    }
     if (!discover() || failed) {
         if (err_) *err_ = failmsg.empty() ? std::string("discover failed") : failmsg;
         return false;
     }
     emitPrologue();
     for (size_t i = 0; i < bbs.size() && !failed; ++i) emitBB(static_cast<int>(i));
+    if (use_dual_split) E.setCold(true);
     if (!failed) emitSlowStubs();
     if (!failed) emitPairSlowStubs();
     if (!failed) emitVecSlowStubs();
+    if (!failed) emitFpSlowStubs();
+    if (use_dual_split) E.setCold(false);
     if (!failed) emitExitStubs();
     if (failed) {
         if (err_) *err_ = failmsg;
         return false;
     }
-    if (!E.finalize()) {
-        fail("unresolved label");
+    if (E.buf.empty()) {
+        fail("empty code");
         if (err_) *err_ = failmsg;
         return false;
     }
-    if (E.buf.empty()) {
-        fail("empty code");
+    if (use_dual_split) {
+        void *hot_mem = nullptr;
+        void *cold_mem = nullptr;
+        if (!dual_seg->alloc_pair(E.buf.size(), E.cold_buf.size(), &hot_mem, &cold_mem)) {
+            fail("dual arena alloc failed");
+            if (err_) *err_ = failmsg;
+            return false;
+        }
+        if (!E.finalizeDual(reinterpret_cast<uintptr_t>(hot_mem),
+                            reinterpret_cast<uintptr_t>(cold_mem))) {
+            fail("unresolved dual label");
+            if (err_) *err_ = failmsg;
+            return false;
+        }
+        memcpy(hot_mem, E.buf.data(), E.buf.size());
+        if (cold_mem != nullptr && !E.cold_buf.empty()) {
+            memcpy(cold_mem, E.cold_buf.data(), E.cold_buf.size());
+        }
+        if (out_ != nullptr) {
+            out_->fast_code = has_fast_entry
+                ? static_cast<void *>(static_cast<uint8_t *>(hot_mem) + fast_entry_off)
+                : nullptr;
+            out_->pic_code = (has_pic_stub && cold_mem != nullptr)
+                ? static_cast<void *>(static_cast<uint8_t *>(cold_mem) + pic_stub_off)
+                : nullptr;
+            out_->code = (has_block_entry && cold_mem != nullptr)
+                ? static_cast<void *>(static_cast<uint8_t *>(cold_mem) + block_entry_off)
+                : nullptr;
+            out_->size = E.buf.size();
+            out_->cold_size = E.cold_buf.size();
+            out_->instruction_count = total_decoded;
+            out_->page_splits = page_splits;
+        }
+        return true;
+    }
+    if (!E.finalize()) {
+        fail("unresolved label");
         if (err_) *err_ = failmsg;
         return false;
     }
@@ -5260,10 +5972,11 @@ bool Builder::compile()
             out_->code = mem;
             out_->pic_code = nullptr;
         }
-        out_->fast_code = (P.mmu_on && fast_entry_off > 0)
+        out_->fast_code = (P.mmu_on && has_fast_entry)
             ? static_cast<void *>(static_cast<uint8_t *>(mem) + fast_entry_off)
             : nullptr;
         out_->size = E.buf.size();
+        out_->cold_size = 0;
         out_->instruction_count = total_decoded;
         out_->page_splits = page_splits;
     }
@@ -5271,6 +5984,20 @@ bool Builder::compile()
 }
 
 } // namespace
+
+DirectFastEnterFn direct_jit_enter_pic_fn(unsigned mmu_mode)
+{
+    if (!hot_cold_split_enabled() || mmu_mode < 1u || mmu_mode > 3u)
+        return nullptr;
+    static const bool env_cm_stats = []() -> bool {
+        const char *v = getenv("XLT_CHAIN_MISS_STATS");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    DualArenaSegment *seg = g_dual_arena.primary(env_cm_stats);
+    if (seg == nullptr)
+        return nullptr;
+    return reinterpret_cast<DirectFastEnterFn>(seg->enter_pic_tramp[mmu_mode - 1u]);
+}
 
 bool direct_jit_compile(const DirectJitParams &params, DirectJitResult *out, std::string *err)
 {

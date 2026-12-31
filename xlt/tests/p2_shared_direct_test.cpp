@@ -210,6 +210,27 @@ void test_mode_isolation_and_chaining(unsigned mmu_mode)
     CHECK(r1.pic_code != nullptr && r1.fast_code != nullptr && r1.code != nullptr);
     CHECK(r2a.pic_code != nullptr && r2a.fast_code != nullptr);
     CHECK(r2b.pic_code != nullptr && r2b.fast_code != nullptr);
+    if (r1.cold_size > 0) {
+        /* WP-D1: hot body lives in low 512 MiB, cold stubs/adapters in high 512 MiB (< 1 GiB apart). */
+        const uintptr_t hot_p = reinterpret_cast<uintptr_t>(r1.fast_code);
+        const uintptr_t cold_p = reinterpret_cast<uintptr_t>(r1.pic_code);
+        CHECK(cold_p > hot_p);
+        CHECK((cold_p - hot_p) < (1ULL << 30));
+        /* Pure ALU+RET block r2a must be tiny (zero prologue/exit/chain stubs in hot arena). */
+        CHECK(r2a.size < 96u);
+        /* Compare against legacy single-buffer size: hot body must be < 50% of legacy. */
+        setenv("XLT_HOT_COLD_SPLIT", "0", 1);
+        DirectJitResult r1_legacy{};
+        CHECK(compile_pic_block(blk1, kCodePage1, 0x40000000ULL, mmu_mode, true, &r1_legacy));
+        unsetenv("XLT_HOT_COLD_SPLIT");
+        if (mmu_mode == 1u) {
+            std::printf("  WP-D1 size (mode=1): r1 hot=%zuB cold=%zuB vs legacy=%zuB (%.1f%%); r2a hot=%zuB\n",
+                        r1.size, r1.cold_size, r1_legacy.size,
+                        100.0 * static_cast<double>(r1.size) / static_cast<double>(r1_legacy.size),
+                        r2a.size);
+        }
+        CHECK(r1.size * 2u < r1_legacy.size);
+    }
 
     auto tlb_a = std::make_unique<JitTlbState>();
     auto tlb_b = std::make_unique<JitTlbState>();

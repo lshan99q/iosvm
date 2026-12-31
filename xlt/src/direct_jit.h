@@ -11,12 +11,16 @@ struct CpuRegs;
 
 /* B1: position-independent direct_jit entry taking per-vCPU SoftTLB table pointer in RSI. */
 using DirectPicFn = uint64_t (*)(CpuRegs *regs, void *tlb_table);
+/* D1b: shared hot-arena trampoline entering fast_code directly (zero per-block prologue). */
+using DirectFastEnterFn = uint64_t (*)(CpuRegs *regs, void *tlb_table, void *fast_code);
+DirectFastEnterFn direct_jit_enter_pic_fn(unsigned mmu_mode);
 
 struct DirectJitResult {
     void *code = nullptr;
     void *pic_code = nullptr;
     void *fast_code = nullptr;
     size_t size = 0;
+    size_t cold_size = 0;
     uint64_t instruction_count = 0;
     uint64_t page_splits = 0;
     bool fail_vecld = false;
