@@ -215,7 +215,7 @@ void test_mode_isolation_and_chaining(unsigned mmu_mode)
         const uintptr_t hot_p = reinterpret_cast<uintptr_t>(r1.fast_code);
         const uintptr_t cold_p = reinterpret_cast<uintptr_t>(r1.pic_code);
         CHECK(cold_p > hot_p);
-        CHECK((cold_p - hot_p) < (1ULL << 30));
+        CHECK((cold_p - hot_p) < (1536ULL << 20));
         /* Pure ALU+RET block r2a must be tiny (zero prologue/exit/chain stubs in hot arena). */
         CHECK(r2a.size < 96u);
         /* Compare against legacy single-buffer size: hot body must be < 50% of legacy. */

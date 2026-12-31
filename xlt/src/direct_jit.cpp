@@ -603,8 +603,9 @@ bool hot_cold_split_enabled()
  *   [base + 512M,  base + 1G  ) = cold arena (first 4 KiB: shared slow_ld/st trampolines)
  * Every hot <-> cold and block <-> trampoline distance is strictly < 1 GiB (< +-2 GiB rel32). */
 struct DualArenaSegment {
-    static constexpr size_t kHalfBytes = 512ULL << 20;
-    static constexpr size_t kTotalBytes = kHalfBytes * 2ULL;
+    static constexpr size_t kHotBytes = 512ULL << 20;
+    static constexpr size_t kColdBytes = 1024ULL << 20;
+    static constexpr size_t kTotalBytes = kHotBytes + kColdBytes;
     static constexpr size_t kTrampReserve = 4096ULL;
     static constexpr size_t kSafetyMargin = 1ULL << 20;
 
@@ -630,7 +631,7 @@ struct DualArenaSegment {
         if (mem == nullptr) return false;
         base = static_cast<uint8_t *>(mem);
         uint8_t *hot_base = base;
-        uint8_t *cold_base = base + kHalfBytes;
+        uint8_t *cold_base = base + kHotBytes;
 
         X64 a;
         const int lEpi = a.label();
@@ -838,9 +839,9 @@ struct DualArenaSegment {
         }
 
         hot_cur = hot_base + kTrampReserve;
-        hot_left = kHalfBytes - kTrampReserve;
+        hot_left = kHotBytes - kTrampReserve;
         cold_cur = cold_base + kTrampReserve;
-        cold_left = kHalfBytes - kTrampReserve;
+        cold_left = kColdBytes - kTrampReserve;
         return true;
     }
 

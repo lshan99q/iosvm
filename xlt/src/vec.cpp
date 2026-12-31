@@ -557,6 +557,75 @@ void xlt_vec_mul_wide(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uint64
                       unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
                       unsigned src_off, int elem)
 {
+    static const bool vec_fast_d4 = []() -> bool {
+        const char *v = std::getenv("XLT_VEC_FAST_D4");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+#ifdef XLT_HAS_X86_SIMD
+    if (vec_fast_d4 && op <= 5 && dst_off == 0 && dst_eb == src_eb * 2u &&
+        (src_off == 0 || src_off == lanes)) {
+        const bool sgn = (op == 0 || op == 2 || op == 4);
+        const bool acc = (op >= 2);
+        const bool sub = (op >= 4);
+        const uint64_t a64 = (src_off == 0) ? alo : ahi;
+        const uint64_t b64 = (src_off == 0) ? blo : bhi;
+        const uint64_t bx = elem >= 0 ? lane(get(blo, bhi), static_cast<unsigned>(elem), src_eb) : 0;
+        if (src_eb == 1u && lanes == 8u) {
+            const __m128i zero = _mm_setzero_si128();
+            __m128i va = _mm_cvtsi64_si128(static_cast<long long>(a64));
+            __m128i vb = elem >= 0 ? _mm_set1_epi8(static_cast<char>(bx))
+                                   : _mm_cvtsi64_si128(static_cast<long long>(b64));
+            if (sgn) {
+                va = _mm_srai_epi16(_mm_unpacklo_epi8(zero, va), 8);
+                vb = _mm_srai_epi16(_mm_unpacklo_epi8(zero, vb), 8);
+            } else {
+                va = _mm_unpacklo_epi8(va, zero);
+                vb = _mm_unpacklo_epi8(vb, zero);
+            }
+            __m128i prod = _mm_mullo_epi16(va, vb);
+            if (acc) {
+                const __m128i o = load_m128(oldlo, oldhi);
+                prod = sub ? _mm_sub_epi16(o, prod) : _mm_add_epi16(o, prod);
+            }
+            store_m128(prod, dlo, dhi);
+            return;
+        }
+        if (src_eb == 2u && lanes == 4u) {
+            const __m128i va = _mm_cvtsi64_si128(static_cast<long long>(a64));
+            const __m128i vb = elem >= 0 ? _mm_set1_epi16(static_cast<short>(bx))
+                                         : _mm_cvtsi64_si128(static_cast<long long>(b64));
+            const __m128i lo = _mm_mullo_epi16(va, vb);
+            const __m128i hi = sgn ? _mm_mulhi_epi16(va, vb) : _mm_mulhi_epu16(va, vb);
+            __m128i prod = _mm_unpacklo_epi16(lo, hi);
+            if (acc) {
+                const __m128i o = load_m128(oldlo, oldhi);
+                prod = sub ? _mm_sub_epi32(o, prod) : _mm_add_epi32(o, prod);
+            }
+            store_m128(prod, dlo, dhi);
+            return;
+        }
+        if (src_eb == 4u && lanes == 2u) {
+            const uint32_t a0 = static_cast<uint32_t>(a64);
+            const uint32_t a1 = static_cast<uint32_t>(a64 >> 32);
+            const uint32_t b0 = elem >= 0 ? static_cast<uint32_t>(bx) : static_cast<uint32_t>(b64);
+            const uint32_t b1 =
+                elem >= 0 ? static_cast<uint32_t>(bx) : static_cast<uint32_t>(b64 >> 32);
+            uint64_t r0 = sgn ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a0)) *
+                                                      static_cast<int64_t>(static_cast<int32_t>(b0)))
+                              : (static_cast<uint64_t>(a0) * static_cast<uint64_t>(b0));
+            uint64_t r1 = sgn ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a1)) *
+                                                      static_cast<int64_t>(static_cast<int32_t>(b1)))
+                              : (static_cast<uint64_t>(a1) * static_cast<uint64_t>(b1));
+            if (acc) {
+                r0 = sub ? (oldlo - r0) : (oldlo + r0);
+                r1 = sub ? (oldhi - r1) : (oldhi + r1);
+            }
+            *dlo = r0;
+            *dhi = r1;
+            return;
+        }
+    }
+#endif
     V a = get(alo, ahi), b = get(blo, bhi), old = get(oldlo, oldhi), d{};
     for (unsigned i = 0; i < lanes; ++i) {
         const unsigned si = src_off + i;
@@ -640,6 +709,50 @@ void xlt_vec_widen_shift(int op, uint64_t *dlo, uint64_t *dhi, uint64_t alo, uin
                          unsigned dst_eb, unsigned src_eb, unsigned lanes, unsigned dst_off,
                          unsigned src_off, unsigned shift)
 {
+    static const bool vec_fast_d4 = []() -> bool {
+        const char *v = std::getenv("XLT_VEC_FAST_D4");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+#ifdef XLT_HAS_X86_SIMD
+    if (vec_fast_d4 && dst_off == 0 && dst_eb == src_eb * 2u &&
+        (src_off == 0 || src_off == lanes) && shift < dst_eb * 8u) {
+        const uint64_t a64 = (src_off == 0) ? alo : ahi;
+        const bool sgn = (op == 0);
+        if (src_eb == 1u && lanes == 8u) {
+            const __m128i zero = _mm_setzero_si128();
+            __m128i va = _mm_cvtsi64_si128(static_cast<long long>(a64));
+            va = sgn ? _mm_srai_epi16(_mm_unpacklo_epi8(zero, va), 8)
+                     : _mm_unpacklo_epi8(va, zero);
+            va = _mm_slli_epi16(va, static_cast<int>(shift));
+            store_m128(va, dlo, dhi);
+            return;
+        }
+        if (src_eb == 2u && lanes == 4u) {
+            const __m128i zero = _mm_setzero_si128();
+            __m128i va = _mm_cvtsi64_si128(static_cast<long long>(a64));
+            va = sgn ? _mm_srai_epi32(_mm_unpacklo_epi16(zero, va), 16)
+                     : _mm_unpacklo_epi16(va, zero);
+            va = _mm_slli_epi32(va, static_cast<int>(shift));
+            store_m128(va, dlo, dhi);
+            return;
+        }
+        if (src_eb == 4u && lanes == 2u) {
+            const uint32_t a0 = static_cast<uint32_t>(a64);
+            const uint32_t a1 = static_cast<uint32_t>(a64 >> 32);
+            const uint64_t r0 =
+                (sgn ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a0)))
+                     : static_cast<uint64_t>(a0))
+                << shift;
+            const uint64_t r1 =
+                (sgn ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a1)))
+                     : static_cast<uint64_t>(a1))
+                << shift;
+            *dlo = r0;
+            *dhi = r1;
+            return;
+        }
+    }
+#endif
     V a = get(alo, ahi), d{};
     for (unsigned i = 0; i < lanes; ++i) {
         const uint64_t x = lane(a, src_off + i, src_eb);
@@ -1274,6 +1387,59 @@ void xlt_vec_adalp(int op, unsigned seb, unsigned lanes, uint64_t alo, uint64_t 
 void xlt_vec_ld_struct(const uint8_t *mem, uint8_t *regs, unsigned count, unsigned s,
                        unsigned eb, unsigned lanes, unsigned replicate, int laneidx)
 {
+    static const bool vec_fast_d4 = []() -> bool {
+        const char *v = std::getenv("XLT_VEC_FAST_D4");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    if (vec_fast_d4 && !replicate && laneidx < 0) {
+        const unsigned bytes = lanes * eb;
+        if (s == 1u && bytes <= 16u) {
+            for (unsigned r = 0; r < count; ++r) {
+                uint8_t *dst = regs + r * 16u;
+                std::memcpy(dst, mem + r * bytes, bytes);
+                if (bytes < 16u)
+                    std::memset(dst + bytes, 0, 16u - bytes);
+            }
+            return;
+        }
+        if ((s == 2u || s == 3u || s == 4u) && count == s && bytes <= 16u &&
+            (eb == 1u || eb == 2u || eb == 4u || eb == 8u)) {
+            for (unsigned r = 0; r < count; ++r) {
+                if (bytes < 16u)
+                    std::memset(regs + r * 16u + bytes, 0, 16u - bytes);
+            }
+            if (eb == 1u) {
+                for (unsigned i = 0; i < lanes; ++i) {
+                    const uint8_t *m = mem + i * s;
+                    for (unsigned r = 0; r < count; ++r)
+                        regs[r * 16u + i] = m[r];
+                }
+                return;
+            }
+            if (eb == 2u) {
+                for (unsigned i = 0; i < lanes; ++i) {
+                    const uint8_t *m = mem + i * s * 2u;
+                    for (unsigned r = 0; r < count; ++r)
+                        std::memcpy(regs + r * 16u + i * 2u, m + r * 2u, 2u);
+                }
+                return;
+            }
+            if (eb == 4u) {
+                for (unsigned i = 0; i < lanes; ++i) {
+                    const uint8_t *m = mem + i * s * 4u;
+                    for (unsigned r = 0; r < count; ++r)
+                        std::memcpy(regs + r * 16u + i * 4u, m + r * 4u, 4u);
+                }
+                return;
+            }
+            for (unsigned i = 0; i < lanes; ++i) {
+                const uint8_t *m = mem + i * s * 8u;
+                for (unsigned r = 0; r < count; ++r)
+                    std::memcpy(regs + r * 16u + i * 8u, m + r * 8u, 8u);
+            }
+            return;
+        }
+    }
     for (unsigned r = 0; r < count; ++r) {
         uint8_t *dst = regs + r * 16;
         if (replicate) {
@@ -1296,6 +1462,51 @@ void xlt_vec_ld_struct(const uint8_t *mem, uint8_t *regs, unsigned count, unsign
 void xlt_vec_st_struct(uint8_t *mem, const uint8_t *regs, unsigned count, unsigned s,
                        unsigned eb, unsigned lanes, int laneidx)
 {
+    static const bool vec_fast_d4 = []() -> bool {
+        const char *v = std::getenv("XLT_VEC_FAST_D4");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    if (vec_fast_d4 && laneidx < 0) {
+        const unsigned bytes = lanes * eb;
+        if (s == 1u && bytes <= 16u) {
+            for (unsigned r = 0; r < count; ++r)
+                std::memcpy(mem + r * bytes, regs + r * 16u, bytes);
+            return;
+        }
+        if ((s == 2u || s == 3u || s == 4u) && count == s && bytes <= 16u &&
+            (eb == 1u || eb == 2u || eb == 4u || eb == 8u)) {
+            if (eb == 1u) {
+                for (unsigned i = 0; i < lanes; ++i) {
+                    uint8_t *m = mem + i * s;
+                    for (unsigned r = 0; r < count; ++r)
+                        m[r] = regs[r * 16u + i];
+                }
+                return;
+            }
+            if (eb == 2u) {
+                for (unsigned i = 0; i < lanes; ++i) {
+                    uint8_t *m = mem + i * s * 2u;
+                    for (unsigned r = 0; r < count; ++r)
+                        std::memcpy(m + r * 2u, regs + r * 16u + i * 2u, 2u);
+                }
+                return;
+            }
+            if (eb == 4u) {
+                for (unsigned i = 0; i < lanes; ++i) {
+                    uint8_t *m = mem + i * s * 4u;
+                    for (unsigned r = 0; r < count; ++r)
+                        std::memcpy(m + r * 4u, regs + r * 16u + i * 4u, 4u);
+                }
+                return;
+            }
+            for (unsigned i = 0; i < lanes; ++i) {
+                uint8_t *m = mem + i * s * 8u;
+                for (unsigned r = 0; r < count; ++r)
+                    std::memcpy(m + r * 8u, regs + r * 16u + i * 8u, 8u);
+            }
+            return;
+        }
+    }
     for (unsigned r = 0; r < count; ++r) {
         const uint8_t *src = regs + r * 16;
         if (laneidx >= 0) {
