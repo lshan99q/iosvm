@@ -90,6 +90,10 @@ struct JitTlbState {
     JitChainState *chain_state = nullptr;
     /* A1: pointer to global xlt_excl_line_mask accessed via [RBX + disp32] to save 10B movabs/store. */
     const uint64_t *excl_line_mask_ptr = nullptr;
+    /* WP-C3 (C1a): cached FPCR mirror updated on MSR FPCR / reset so direct_jit loads
+     * SLOT_FPCR in 1 instruction via [RBX + disp32] instead of calling xlt_sysreg_read(0xda20). */
+    uint32_t cached_fpcr = 0;
+    uint32_t cached_fpcr_pad = 0;
 };
 static_assert(std::is_standard_layout<JitTlbState>::value, "JIT computes offsets on JitTlbState");
 static_assert(offsetof(JitTlbState, tables) == 0, "JitTlbState::tables must be at offset 0 for RBX PIC addressing");
@@ -260,6 +264,16 @@ class P2Engine
     /* XLT_SYSREG_TRACE_PC_START/END: the JIT dispatcher notes the block PC so MRS/MSR
      * tracing can report a useful address for compiled code too. */
     void note_block_pc(uint64_t pc);
+    /* WP-C3: inline-accessible hot dispatch pointers so LibXlt::run_impl skips 10+ cross-TU
+     * diagnostic/state calls per block dispatch when no trace/dump/watch hooks are armed. */
+    struct DispatchFastHooks {
+        uint64_t *cur_pc = nullptr;
+        uint64_t *block_pc_hint = nullptr;
+        uint64_t *kernel_anchor = nullptr;
+        JitExitReason *exit_reason = nullptr;
+        bool fast_eligible = false;
+    };
+    DispatchFastHooks fast_dispatch_hooks() const;
     /* M1.27: XLT_CALL_TRACE — record a bl/blr/blraa call site and print its result when the
      * return address is reached (both no-ops unless the knob is on). */
     /* XLT_DUMP_AT_PC as a runtime VA for block splitting (0 when unset). */

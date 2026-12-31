@@ -69,6 +69,7 @@ constexpr uint64_t kTlbEpochEl0HiOff = offsetof(JitTlbState, tlb_epoch_el0_hi);
 constexpr uint64_t kTlbActiveSpSlotOff = offsetof(JitTlbState, active_sp_slot);
 constexpr uint64_t kTlbChainStateOff = offsetof(JitTlbState, chain_state);
 constexpr uint64_t kTlbExclMaskPtrOff = offsetof(JitTlbState, excl_line_mask_ptr);
+constexpr uint64_t kTlbCachedFpcrOff = offsetof(JitTlbState, cached_fpcr);
 constexpr uint64_t kTlbTableStride = sizeof(JitTlbEntry) * kSoftTlbEntries;
 constexpr uint64_t kTlbEntryAddendOff = 16;
 constexpr uint64_t kTlbEntryGenOff = 24;
@@ -394,6 +395,33 @@ public:
         modrm_rr(4, r);
     }
     void ret() { u8(0xC3); }
+
+    void sse_rmem(uint8_t pfx, uint8_t op, int xmm, int base, int64_t disp)
+    {
+        if (pfx != 0) u8(pfx);
+        if (xmm >= 8 || base >= 8) {
+            uint8_t rex = 0x40;
+            if (xmm >= 8) rex |= 4;
+            if (base >= 8) rex |= 1;
+            u8(rex);
+        }
+        u8(0x0F);
+        u8(op);
+        modrm_mem(xmm, base, disp);
+    }
+    void sse_rr(uint8_t pfx, uint8_t op, int dst_xmm, int src_xmm)
+    {
+        if (pfx != 0) u8(pfx);
+        if (dst_xmm >= 8 || src_xmm >= 8) {
+            uint8_t rex = 0x40;
+            if (dst_xmm >= 8) rex |= 4;
+            if (src_xmm >= 8) rex |= 1;
+            u8(rex);
+        }
+        u8(0x0F);
+        u8(op);
+        modrm_rr(dst_xmm, src_xmm);
+    }
 
     void jcc(uint8_t cc, int lab)
     {
@@ -934,6 +962,9 @@ private:
     bool has_backedge = false;
     bool sp_written = false;
     bool fp_used = false;
+    bool fp_needs_fpcr = false;
+    bool fp_flags_possible = false;
+    bool fp_fast_en = true;
     bool suppress_flags = false;
     int cur_bb = -1;
     uint64_t first_fp_pc = 0;
@@ -1041,6 +1072,71 @@ private:
         const Operand &o = in.operands[idx];
         return o.kind == OperandKind::kVec &&
                (o.vec_width == 2 || o.vec_width == 4 || o.vec_width == 8);
+    }
+    static bool isFpFpcrOp(Opcode op)
+    {
+        switch (op) {
+        case Opcode::kFcvt:
+        case Opcode::kFadd:
+        case Opcode::kFsub:
+        case Opcode::kFmul:
+        case Opcode::kFdiv:
+        case Opcode::kFmin:
+        case Opcode::kFmax:
+        case Opcode::kFminnm:
+        case Opcode::kFmaxnm:
+        case Opcode::kFnmul:
+        case Opcode::kFsqrt:
+        case Opcode::kFrinta:
+        case Opcode::kFrintn:
+        case Opcode::kFrintp:
+        case Opcode::kFrintm:
+        case Opcode::kFrintz:
+        case Opcode::kFrintx:
+        case Opcode::kFrinti:
+        case Opcode::kFrint32z:
+        case Opcode::kFrint32x:
+        case Opcode::kFrint64z:
+        case Opcode::kFrint64x:
+        case Opcode::kFmadd:
+        case Opcode::kFmsub:
+        case Opcode::kFnmadd:
+        case Opcode::kFnmsub:
+            return true;
+        default:
+            return false;
+        }
+    }
+    static bool isFpSideEffectFlagOp(const Insn &x)
+    {
+        switch (x.opcode) {
+        case Opcode::kScvtf:
+        case Opcode::kUcvtf:
+        case Opcode::kFcvtzs:
+        case Opcode::kFcvtzu:
+        case Opcode::kFmin:
+        case Opcode::kFmax:
+        case Opcode::kFminnm:
+        case Opcode::kFmaxnm:
+        case Opcode::kFrinta:
+        case Opcode::kFrintn:
+        case Opcode::kFrintp:
+        case Opcode::kFrintm:
+        case Opcode::kFrintz:
+        case Opcode::kFrintx:
+        case Opcode::kFrinti:
+        case Opcode::kFrint32z:
+        case Opcode::kFrint32x:
+        case Opcode::kFrint64z:
+        case Opcode::kFrint64x:
+        case Opcode::kFjcvtzs:
+            return true;
+        case Opcode::kFcvt:
+            return !(x.operand_count >= 2 && x.operands[1].vec_width == 4 &&
+                     x.operands[0].vec_width == 8);
+        default:
+            return false;
+        }
     }
     static bool isFpFlagOp(Opcode op)
     {
@@ -1629,7 +1725,18 @@ private:
                     fp_used = true;
                     first_fp_pc = x.pc;
                 }
+                if (isFpFpcrOp(x.opcode)) {
+                    if (!fp_needs_fpcr) first_fp_pc = x.pc;
+                    fp_needs_fpcr = true;
+                }
+                if (isFpSideEffectFlagOp(x)) {
+                    fp_flags_possible = true;
+                }
             }
+        }
+        if (!fp_fast_en) {
+            fp_needs_fpcr = fp_used;
+            fp_flags_possible = fp_used;
         }
         return true;
     }
@@ -2094,6 +2201,7 @@ private:
     void emitSlowStubs();
     void emitPairSlowStubs();
     void emitVecSlowStubs();
+    void emitLoadFpcrToSlot(uint64_t pc);
     void emitExitStubs();
     void emitPrologue();
     void emitBB(int idx);
@@ -2522,6 +2630,28 @@ void Builder::emitVecSlowStubs()
     }
 }
 
+void Builder::emitLoadFpcrToSlot(uint64_t pc)
+{
+    if (fp_fast_en) {
+        if (P.pic_mode && P.mmu_on) {
+            E.mov_rmem(false, RAX, RBX, tlbStateDisp(kTlbCachedFpcrOff));
+            E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
+            return;
+        }
+        if (P.tlb_state != nullptr) {
+            const auto *st = static_cast<const JitTlbState *>(P.tlb_state);
+            E.mov_ri(true, RAX, reinterpret_cast<uint64_t>(&st->cached_fpcr));
+            E.mov_rmem(false, RAX, RAX, 0);
+            E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
+            return;
+        }
+    }
+    E.mov_ri(false, RDI, 0xda20);
+    E.mov_ri(true, RSI, pc);
+    callHelperName("xlt_sysreg_read");
+    E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
+}
+
 void Builder::emitClzCore(int reg, bool is64, uint32_t zeroVal)
 {
     const int lZero = E.label();
@@ -2818,7 +2948,9 @@ void Builder::emitFp(const Insn &in)
         E.mov_mreg(true, R15, off + 8, R10);
     };
     auto loadFpcr = [&](int reg) { E.mov_rmem(false, reg, RSP, SLOT_FPCR); };
-    auto flush = [&]() { emitFpFlushNow(); };
+    auto flush = [&]() {
+        if (!fp_fast_en) emitFpFlushNow();
+    };
     Cond cc = in.cond;
     for (int i = 0; i < in.operand_count; ++i) {
         if (in.operands[i].kind == OperandKind::kCond) { cc = in.operands[i].cond; break; }
@@ -3045,10 +3177,31 @@ void Builder::emitFp(const Insn &in)
     }
     case Opcode::kFcmp:
     case Opcode::kFcmpe: {
+        const uint32_t prec = fpPrecWidth(in.operands[0].vec_width);
+        if (fp_fast_en && prec <= 1u && in.operands[0].vec_index == 0 &&
+            (!fpVecOk(in, 1) || in.operands[1].vec_index == 0)) {
+            const int off0 = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            E.sse_rmem(prec == 1u ? 0xF2 : 0xF3, 0x10, 0, R15, off0);
+            if (fpVecOk(in, 1)) {
+                const int off1 = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+                E.sse_rmem(prec == 1u ? 0x66 : 0x00, 0x2E, 0, R15, off1);
+            } else {
+                E.sse_rr(0x00, 0x57, 1, 1);
+                E.sse_rr(prec == 1u ? 0x66 : 0x00, 0x2E, 0, 1);
+            }
+            E.mov_ri(false, R14, 0x20000000u);
+            E.mov_ri(false, RAX, 0x80000000u);
+            E.cmovcc(false, 2, R14, RAX);
+            E.mov_ri(false, RAX, 0x60000000u);
+            E.cmovcc(false, 4, R14, RAX);
+            E.mov_ri(false, RAX, 0x30000000u);
+            E.cmovcc(false, 10, R14, RAX);
+            return;
+        }
         readFp(in.operands[0], RDI);
         if (fpVecOk(in, 1)) readFp(in.operands[1], RSI);
         else E.mov_ri(true, RSI, 0);
-        E.mov_ri(false, RDX, fpPrecWidth(in.operands[0].vec_width));
+        E.mov_ri(false, RDX, prec);
         callHelperName("xlt_fp_compare");
         andImmReg(false, RAX, 0xf);
         E.shift_ri(4, false, RAX, 28);
@@ -3057,9 +3210,30 @@ void Builder::emitFp(const Insn &in)
     }
     case Opcode::kFccmp:
     case Opcode::kFccmpe: {
+        const uint32_t prec = fpPrecWidth(in.operands[0].vec_width);
+        if (fp_fast_en && prec <= 1u && in.operands[0].vec_index == 0 &&
+            in.operands[1].vec_index == 0) {
+            evalCondTo(cc, R9);
+            const int off0 = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            const int off1 = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            E.sse_rmem(prec == 1u ? 0xF2 : 0xF3, 0x10, 0, R15, off0);
+            E.sse_rmem(prec == 1u ? 0x66 : 0x00, 0x2E, 0, R15, off1);
+            E.mov_ri(false, RDX, 0x20000000u);
+            E.mov_ri(false, RAX, 0x80000000u);
+            E.cmovcc(false, 2, RDX, RAX);
+            E.mov_ri(false, RAX, 0x60000000u);
+            E.cmovcc(false, 4, RDX, RAX);
+            E.mov_ri(false, RAX, 0x30000000u);
+            E.cmovcc(false, 10, RDX, RAX);
+            E.mov_ri(false, R8, static_cast<uint64_t>(in.operands[2].imm & 0xf) << 28);
+            E.test_rr(false, R9, R9);
+            E.cmovcc(false, 4, RDX, R8);
+            E.mov_rr(false, R14, RDX);
+            return;
+        }
         readFp(in.operands[0], RDI);
         readFp(in.operands[1], RSI);
-        E.mov_ri(false, RDX, fpPrecWidth(in.operands[0].vec_width));
+        E.mov_ri(false, RDX, prec);
         callHelperName("xlt_fp_compare");
         E.mov_rr(false, RDX, RAX);
         andImmReg(false, RDX, 0xf);
@@ -3389,7 +3563,7 @@ void Builder::emitSystem(const Insn &in)
             writeRegRef(in.operands[0].reg, RAX);
             return;
         }
-        if (sr == 0xda21 && fp_used) emitFpFlushNow();
+        if (sr == 0xda21 && fp_flags_possible) emitFpFlushNow();
         E.mov_ri(false, RDI, sr);
         E.mov_ri(true, RSI, in.pc);
         callHelperName("xlt_sysreg_read");
@@ -3419,7 +3593,7 @@ void Builder::emitSystem(const Insn &in)
         return;
     }
     const uint32_t sr = static_cast<uint32_t>(dst.sysreg);
-    if (sr == 0xda21 && fp_used) emitFpFlushNow();
+    if (sr == 0xda21 && fp_flags_possible) emitFpFlushNow();
     E.mov_ri(false, RDI, sr);
     if (in.operands[1].kind == OperandKind::kReg) readRegRef(in.operands[1].reg, RSI);
     else E.mov_ri(true, RSI, 0);
@@ -3436,11 +3610,8 @@ void Builder::emitSystem(const Insn &in)
     /* xlt_sysreg_write may switch SPRR permission slots, ASID, or TLB epochs; refresh
      * R12/R13 immediately so subsequent loads/stores and fast-chained blocks stay hot. */
     emitReloadTlbEpochs();
-    if (!msrEndsBlock(in) && fp_used) {
-        E.mov_ri(false, RDI, 0xda20);
-        E.mov_ri(true, RSI, in.pc);
-        callHelperName("xlt_sysreg_read");
-        E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
+    if (!msrEndsBlock(in) && fp_needs_fpcr && (!fp_fast_en || sr == 0xda20)) {
+        emitLoadFpcrToSlot(in.pc);
     }
 }
 
@@ -4780,11 +4951,8 @@ void Builder::emitPrologue()
             E.mov_ri(true, R13, P.ram_size);
         }
     }
-    if (fp_used) {
-        E.mov_ri(false, RDI, 0xda20);
-        E.mov_ri(true, RSI, first_fp_pc);
-        callHelperName("xlt_sysreg_read");
-        E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
+    if (fp_needs_fpcr) {
+        emitLoadFpcrToSlot(first_fp_pc);
     }
     if (has_backedge) {
         uint32_t block_insns = 0;
@@ -4863,7 +5031,7 @@ void Builder::emitExitStubs()
         const int64_t slots_off = static_cast<int64_t>(offsetof(JitChainState, slots));
         E.bind(lab_chain);
         emitDynFlush();
-        if (fp_used) {
+        if (fp_flags_possible) {
             E.mov_mreg(true, RSP, SLOT_WB, RAX);
             emitFpFlushNow();
             E.mov_rmem(true, RAX, RSP, SLOT_WB);
@@ -4951,7 +5119,7 @@ void Builder::emitExitStubs()
     }
     E.bind(lab_ret);
     emitDynFlush();
-    if (fp_used) {
+    if (fp_flags_possible) {
         E.mov_mreg(true, RSP, SLOT_WB, RAX);
         emitFpFlushNow();
         E.mov_rmem(true, RAX, RSP, SLOT_WB);
@@ -5030,6 +5198,10 @@ bool Builder::compile()
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") == 0;
     }();
     regcache_en = !env_regcache_off;
+    {
+        const char *v = getenv("XLT_DIRECT_FP_FAST");
+        fp_fast_en = (v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0);
+    }
     rcInitPool();
     vecld_shadow = env_vecld_shadow;
     direct_vecld = !env_direct_vecld_off || env_vecld_shadow;

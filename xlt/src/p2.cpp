@@ -1001,6 +1001,19 @@ struct P2Engine::Impl {
         const char *e = std::getenv("XLT_LSE_SOFTTLB");
         return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
     }();
+    bool sysreg_trace_en_ = std::getenv("XLT_SYSREG_TRACE_PC_START") != nullptr ||
+                            std::getenv("XLT_SYSREG_TRACE_PC_END") != nullptr;
+    bool insn_trace_en_ = [] {
+        const char *a = std::getenv("XLT_INSN_TRACE_LINK");
+        const char *b = std::getenv("XLT_INSN_TRACE_RELVBAR");
+        const char *c = std::getenv("XLT_INSN_TRACE_PC_OFF");
+        return (a != nullptr && a[0] != '\0') || (b != nullptr && b[0] != '\0') ||
+               (c != nullptr && c[0] != '\0');
+    }();
+    bool disp_ring_en_ = [] {
+        const char *e = std::getenv("XLT_DISP_RING");
+        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    }();
     ForceRet fr_cfg_ = force_ret_cfg();
     RegsTrace regs_trace_cfg_ = regs_trace_cfg();
     StoreTrace store_trace_cfg_ = store_trace_cfg();
@@ -6814,6 +6827,8 @@ struct P2Engine::Impl {
 
     void sysreg_trace(bool write, uint32_t reg, uint64_t value) const
     {
+        if (__builtin_expect(!sysreg_trace_en_, 1))
+            return;
         uint64_t win_start = 0;
         uint64_t win_end = 0;
         if (!sysreg_trace_window(&win_start, &win_end))
@@ -7460,6 +7475,9 @@ struct P2Engine::Impl {
             return true;
         case 0xda20:
             fpcr = value;
+            if (soft_tlb != nullptr)
+                __atomic_store_n(&soft_tlb->cached_fpcr, static_cast<uint32_t>(value),
+                                 __ATOMIC_RELEASE);
             return true;
         case 0xda21:
             fpsr = value;
@@ -9053,6 +9071,7 @@ P2Engine::P2Engine(const HostOps *host, CpuRegs *regs, JitTlbState *soft_tlb)
         impl_->soft_tlb = impl_->owned_soft_tlb.get();
     }
     impl_->soft_tlb->excl_line_mask_ptr = &xlt_excl_line_mask;
+    impl_->soft_tlb->cached_fpcr = static_cast<uint32_t>(impl_->fpcr);
     impl_->sync_active_sp_slot();
     const char *jm = std::getenv("XLT_JIT_MMU");
     const char *legacy = std::getenv("XLT_MMU_JIT");
@@ -9959,6 +9978,8 @@ void P2Engine::reset_for_cpu_on()
     s.cpacr_el1 = 0x300000ULL;
     s.contextidr_el1 = 0;
     s.fpcr = 0;
+    if (s.soft_tlb != nullptr)
+        s.soft_tlb->cached_fpcr = 0;
     s.fpsr = 0;
     s.par_el1 = 0;
     s.pstate = 0x3c5u;
@@ -10329,6 +10350,21 @@ void P2Engine::note_block_pc(uint64_t pc)
         impl_->set_kernel_anchor(impl_->host != nullptr && impl_->host->kernel_entry_pc != 0
                                      ? impl_->host->kernel_entry_pc : pc);
     }
+}
+
+P2Engine::DispatchFastHooks P2Engine::fast_dispatch_hooks() const
+{
+    DispatchFastHooks h{};
+    h.cur_pc = &impl_->cur_pc;
+    h.block_pc_hint = &impl_->block_pc_hint;
+    h.kernel_anchor = &impl_->kernel_anchor_;
+    h.exit_reason = &impl_->exit_reason;
+    const bool dump_any =
+        impl_->dump_at_pc_env_ || impl_->stop_dump_env_ || impl_->dump_va_state_.on;
+    h.fast_eligible = !impl_->dbg_pc_ && !dump_any && !impl_->fr_cfg_.on &&
+                      !impl_->regs_trace_cfg_.on && !impl_->insn_trace_en_ &&
+                      !impl_->disp_ring_en_ && impl_->watch_reg < 0;
+    return h;
 }
 
 uint64_t P2Engine::dump_split_va() const

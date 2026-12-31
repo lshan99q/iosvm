@@ -1818,6 +1818,14 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             !sampling_pc_enabled;
         const uint64_t chain_budget = chain_enabled ? raw_chain_budget : 0ULL;
         const bool count_tlb_hits = cache_stats_en;
+        static const bool fast_dispatch_hooks_env = []() -> bool {
+            const char *v = std::getenv("XLT_FAST_DISPATCH_HOOKS");
+            return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+        }();
+        const P2Engine::DispatchFastHooks fh = impl_->p2->fast_dispatch_hooks();
+        const bool fast_hooks_base =
+            fast_dispatch_hooks_env && fh.fast_eligible && !trace_window_armed && !dump_armed &&
+            !re.disp_prof && watch_pc == 0 && pa_log_limit == 0 && watch_armed;
 
         /* The keyed block cache is shared by every vCPU and survives slice boundaries; only
          * a new top-level run resets the epoch bookkeeping. */
@@ -3170,61 +3178,73 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->last_pc = pc;
             const uint64_t cinsns_before = impl_->chain_state->chained_insns;
             impl_->chain_state->pending_patch_edge = nullptr;
-            impl_->p2->note_block_pc(pc);
-            crash_diag_note_block(pc);
-            impl_->p2->clear_exit_reason();
-            watch_arm_check(pc);
-            const uint64_t watch_before = impl_->p2->watch_reg() >= 0 ? regs->x[impl_->p2->watch_reg()] : 0;
-            const uint64_t prof_t_call = disp_prof ? now_ns() : 0;
-            if (disp_prof && prof_loop_ts != 0)
-                prof_pre += prof_t_call - prof_loop_ts;
-            if (pa_log_hits < pa_log_limit && pa_log_match(pc)) {
-                pa_log_hits++;
-                pa_logged = true;
-                impl_->p2->log_translation(pc);
-            }
-            if (watch_pc != 0 && pc == watch_pc && watch_hits < watch_limit) {
-                ++watch_hits;
-                dump_gprs("WATCH", pc, impl_->last_pc, regs);
-            }
-            /* XLT_INSN_TRACE_PC_OFF: the per-instruction trace lives in the interpreter
-             * (step_one), so a window block is executed there instead of through the JIT
-             * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
-             * dispatcher at the next pc, where the window check runs again. */
-            if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc) ||
-                impl_->p2->force_interp_for_dump()) {
-                uint64_t step_cap = 64ULL;
-                if (max_instructions != 0) {
-                    const uint64_t rem = max_instructions > impl_->stats.instructions_executed
-                                             ? (max_instructions - impl_->stats.instructions_executed)
-                                             : 0ULL;
-                    if (rem == 0) {
-                        if (error != nullptr) {
-                            *error = "instruction limit exceeded at " + hex_value(pc);
+            const bool use_fast_hooks =
+                fast_hooks_base && (*fh.kernel_anchor != 0 || pc < 0xfffffe0000000000ULL);
+            uint64_t watch_before = 0;
+            uint64_t prof_t_call = 0;
+            if (__builtin_expect(use_fast_hooks, 1)) {
+                *fh.cur_pc = pc;
+                *fh.block_pc_hint = pc;
+                *fh.exit_reason = JitExitReason::kNormal;
+                crash_diag_note_block(pc);
+            } else {
+                impl_->p2->note_block_pc(pc);
+                crash_diag_note_block(pc);
+                impl_->p2->clear_exit_reason();
+                watch_arm_check(pc);
+                watch_before = impl_->p2->watch_reg() >= 0 ? regs->x[impl_->p2->watch_reg()] : 0;
+                prof_t_call = disp_prof ? now_ns() : 0;
+                if (disp_prof && prof_loop_ts != 0)
+                    prof_pre += prof_t_call - prof_loop_ts;
+                if (pa_log_hits < pa_log_limit && pa_log_match(pc)) {
+                    pa_log_hits++;
+                    pa_logged = true;
+                    impl_->p2->log_translation(pc);
+                }
+                if (watch_pc != 0 && pc == watch_pc && watch_hits < watch_limit) {
+                    ++watch_hits;
+                    dump_gprs("WATCH", pc, impl_->last_pc, regs);
+                }
+                /* XLT_INSN_TRACE_PC_OFF: the per-instruction trace lives in the interpreter
+                 * (step_one), so a window block is executed there instead of through the JIT
+                 * block.  A 64-instruction chunk keeps the cost bounded and re-enters this
+                 * dispatcher at the next pc, where the window check runs again. */
+                if (impl_->p2->insn_trace_window(pc) || impl_->p2->regs_trace_window(pc) ||
+                    impl_->p2->force_interp_for_dump()) {
+                    uint64_t step_cap = 64ULL;
+                    if (max_instructions != 0) {
+                        const uint64_t rem = max_instructions > impl_->stats.instructions_executed
+                                                 ? (max_instructions - impl_->stats.instructions_executed)
+                                                 : 0ULL;
+                        if (rem == 0) {
+                            if (error != nullptr) {
+                                *error = "instruction limit exceeded at " + hex_value(pc);
+                            }
+                            close_stats();
+                            return -1;
                         }
+                        step_cap = std::min<uint64_t>(step_cap, rem);
+                    }
+                    regs->pc = pc;
+                    uint64_t stepped = 0;
+                    if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
                         close_stats();
                         return -1;
                     }
-                    step_cap = std::min<uint64_t>(step_cap, rem);
+                    impl_->stats.instructions_executed += stepped;
+                    impl_->stats.blocks_executed++;
+                    pc = regs->pc;
+                    patch_edge = nullptr;
+                    continue;
                 }
-                regs->pc = pc;
-                uint64_t stepped = 0;
-                if (impl_->p2->step_block(step_cap, &stepped, error) != 0) {
-                    close_stats();
-                    return -1;
-                }
-                impl_->stats.instructions_executed += stepped;
-                impl_->stats.blocks_executed++;
-                pc = regs->pc;
-                patch_edge = nullptr;
-                continue;
             }
             const uint64_t next =
                 (pic_fn != nullptr && mmu_now && mode >= 1u && mode <= 3u)
                     ? reinterpret_cast<DirectPicFn>(pic_fn)(
                           regs, &impl_->soft_tlb->tables[mode - 1u][0])
                     : fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
-            watch_block(pc, watch_before, true);
+            if (__builtin_expect(!use_fast_hooks, 0))
+                watch_block(pc, watch_before, true);
             const uint64_t prof_t_post = disp_prof ? now_ns() : 0;
             if (disp_prof)
                 prof_call += prof_t_post - prof_t_call;
@@ -3246,7 +3266,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             impl_->cache_stats.chained_hops += hops_done;
             if (sampling_enabled)
                 sampling_jit(pc, insns + cinsns_done);
-            const JitExitReason reason = impl_->p2->exit_reason();
+            const JitExitReason reason =
+                __builtin_expect(use_fast_hooks, 1) ? *fh.exit_reason : impl_->p2->exit_reason();
             if (reason == JitExitReason::kSyncFault) {
                 impl_->stats.instructions_executed += cinsns_done;
                 impl_->p2->commit_pending_fault();

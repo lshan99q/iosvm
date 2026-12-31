@@ -2,8 +2,12 @@
 #include "fp.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace xlt
 {
@@ -855,6 +859,53 @@ extern "C" void xlt_vec_fixed_conv(uint32_t op, uint32_t eb, uint32_t is_64, uin
 extern "C" void xlt_vec_fp_binop(uint32_t op, uint32_t eb, uint64_t alo, uint64_t ahi, uint64_t blo,
                                   uint64_t bhi, uint32_t fpcr, uint64_t *dlo, uint64_t *dhi)
 {
+#if defined(__SSE2__)
+    static const bool vec_sse_en = []() -> bool {
+        const char *v = std::getenv("XLT_DIRECT_FP_FAST");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    if (vec_sse_en && op <= 3u && (fpcr & 0x07c00000u) == 0u) {
+        if (eb == 4u) {
+            const __m128 va = _mm_castsi128_ps(
+                _mm_set_epi64x(static_cast<long long>(ahi), static_cast<long long>(alo)));
+            const __m128 vb = _mm_castsi128_ps(
+                _mm_set_epi64x(static_cast<long long>(bhi), static_cast<long long>(blo)));
+            __m128 vr;
+            switch (op) {
+            case 0u: vr = _mm_add_ps(va, vb); break;
+            case 1u: vr = _mm_sub_ps(va, vb); break;
+            case 2u: vr = _mm_mul_ps(va, vb); break;
+            default: vr = _mm_div_ps(va, vb); break;
+            }
+            if (_mm_movemask_ps(_mm_cmpunord_ps(vr, vr)) == 0) {
+                uint64_t out[2];
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out), _mm_castps_si128(vr));
+                *dlo = out[0];
+                *dhi = out[1];
+                return;
+            }
+        } else if (eb == 8u) {
+            const __m128d va = _mm_castsi128_pd(
+                _mm_set_epi64x(static_cast<long long>(ahi), static_cast<long long>(alo)));
+            const __m128d vb = _mm_castsi128_pd(
+                _mm_set_epi64x(static_cast<long long>(bhi), static_cast<long long>(blo)));
+            __m128d vr;
+            switch (op) {
+            case 0u: vr = _mm_add_pd(va, vb); break;
+            case 1u: vr = _mm_sub_pd(va, vb); break;
+            case 2u: vr = _mm_mul_pd(va, vb); break;
+            default: vr = _mm_div_pd(va, vb); break;
+            }
+            if (_mm_movemask_pd(_mm_cmpunord_pd(vr, vr)) == 0) {
+                uint64_t out[2];
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out), _mm_castpd_si128(vr));
+                *dlo = out[0];
+                *dhi = out[1];
+                return;
+            }
+        }
+    }
+#endif
     const uint32_t prec = eb == 8 ? 1u : (eb == 2 ? 2u : 0u);
     const unsigned bits = eb * 8;
     const unsigned lanes = 64 / bits;
@@ -986,6 +1037,59 @@ extern "C" void xlt_vec_fp_mul(uint32_t op, uint32_t eb, uint32_t lanes, int32_t
                                uint64_t oldlo, uint64_t oldhi, uint32_t fpcr,
                                uint64_t *dlo, uint64_t *dhi)
 {
+#if defined(__SSE2__)
+    static const bool vec_sse_en = []() -> bool {
+        const char *v = std::getenv("XLT_DIRECT_FP_FAST");
+        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+    }();
+    if (vec_sse_en && op == 2u && (fpcr & 0x07c00000u) == 0u) {
+        if (eb == 4u && (lanes == 2u || lanes == 4u)) {
+            const __m128 va = _mm_castsi128_ps(_mm_set_epi64x(
+                lanes == 4u ? static_cast<long long>(ahi) : 0LL, static_cast<long long>(alo)));
+            __m128 vb;
+            if (elem >= 0) {
+                const uint64_t w = (elem < 2) ? blo : bhi;
+                const uint32_t bits = static_cast<uint32_t>((w >> ((elem & 1) * 32)) & 0xffffffffu);
+                float f;
+                std::memcpy(&f, &bits, sizeof(f));
+                vb = _mm_set1_ps(f);
+            } else {
+                vb = _mm_castsi128_ps(_mm_set_epi64x(
+                    lanes == 4u ? static_cast<long long>(bhi) : 0LL, static_cast<long long>(blo)));
+            }
+            const __m128 vr = _mm_mul_ps(va, vb);
+            const int unord = _mm_movemask_ps(_mm_cmpunord_ps(vr, vr));
+            if ((lanes == 4u ? unord : (unord & 3)) == 0) {
+                uint64_t out[2];
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out), _mm_castps_si128(vr));
+                *dlo = out[0];
+                *dhi = (lanes == 4u) ? out[1] : 0ull;
+                return;
+            }
+        } else if (eb == 8u && lanes == 2u) {
+            const __m128d va = _mm_castsi128_pd(
+                _mm_set_epi64x(static_cast<long long>(ahi), static_cast<long long>(alo)));
+            __m128d vb;
+            if (elem >= 0) {
+                const uint64_t bits = (elem == 0) ? blo : bhi;
+                double d;
+                std::memcpy(&d, &bits, sizeof(d));
+                vb = _mm_set1_pd(d);
+            } else {
+                vb = _mm_castsi128_pd(
+                    _mm_set_epi64x(static_cast<long long>(bhi), static_cast<long long>(blo)));
+            }
+            const __m128d vr = _mm_mul_pd(va, vb);
+            if (_mm_movemask_pd(_mm_cmpunord_pd(vr, vr)) == 0) {
+                uint64_t out[2];
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out), _mm_castpd_si128(vr));
+                *dlo = out[0];
+                *dhi = out[1];
+                return;
+            }
+        }
+    }
+#endif
     const uint32_t prec = eb == 8 ? 1u : (eb == 2 ? 2u : 0u);
     uint64_t rl = 0, rh = 0;
     for (unsigned i = 0; i < lanes; ++i) {
