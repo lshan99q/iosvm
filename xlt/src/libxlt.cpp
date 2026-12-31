@@ -827,7 +827,7 @@ struct RunEnvSnapshot {
     bool opt_override = false;
     bool tiered = false;
     uint32_t hot_threshold = 256;
-    uint32_t jit_threshold = 4;
+    uint32_t jit_threshold = 2;
     uint64_t raw_chain_budget = 64;
     bool trace_window_armed = false;
     bool dump_armed = false;
@@ -917,7 +917,7 @@ static RunEnvSnapshot parse_run_env()
     e.hot_threshold = v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 256u;
     v = std::getenv("XLT_JIT_THRESHOLD");
     e.jit_threshold =
-        v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 4u;
+        v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 2u;
     if (e.jit_threshold == 0)
         e.jit_threshold = 1u;
     v = std::getenv("XLT_CHAIN_BUDGET");
