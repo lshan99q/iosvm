@@ -180,6 +180,10 @@ std::shared_ptr<KvmVm> KvmVm::create(const std::vector<KvmRamSlice> &ram_slices,
         dst.readonly = rs.readonly ? 1u : 0u;
         dst.exec = rs.exec ? 1u : 0u;
     }
+    if (g->num_ram_regions == 0) {
+        if (error) *error = "no 4 KiB-aligned guest RAM regions for KVM";
+        return nullptr;
+    }
 
     /* Slot 128: JIT code arena (zero-copy, read-only from KVM side). */
     if (jit_host_base != nullptr && jit_size > 0) {

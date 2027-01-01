@@ -98,6 +98,10 @@ typedef struct InvpcidDesc {
 /* type 0 = single address in pcid; type 1 = single pcid; type 2 = all pcids incl global */
 static inline void do_invpcid(uint64_t type, uint64_t pcid, uint64_t addr)
 {
+    if (type == 0u && ((int64_t)(addr << 16) >> 16) != (int64_t)addr) {
+        type = 1u;
+        addr = 0u;
+    }
     InvpcidDesc desc = { pcid & 0xfffULL, addr };
     __asm__ volatile("invpcid %1, %0" : : "r"(type), "m"(desc) : "memory");
 }
@@ -192,7 +196,12 @@ typedef struct __attribute__((aligned(64))) MonitorCpu {
 
     uint64_t lru_clock;
     int32_t  active_slot;
-    uint32_t pad1;
+    uint32_t same_pf_streak;
+    uint32_t in_ring3;
+    uint32_t pad_r3;
+    uint64_t last_pf_rip;
+    uint64_t last_pf_cr2;
+    uint64_t last_pf_err;
     ShadowRootSlot slots[HWMMU_MAX_PCID_SLOTS];
 
     /* Per-vCPU GDT (7 qwords: null, kcode, kdata, udata, ucode, tss_lo, tss_hi), TSS, stacks */
@@ -360,7 +369,7 @@ static ShadowRootKey build_root_key(const KvmVcpuCtrl *ctrl)
     const uint32_t gl0p = (el0 && guarded && ctrl->gl0_permissive) ? 1u : 0u;
 
     k.ttbr0_key = ctrl->ttbr0_el1;
-    k.ttbr1_key = el0 ? 0ULL : ctrl->ttbr1_el1;
+    k.ttbr1_key = ctrl->ttbr1_el1;
     k.sprr_perm = sprr_en ? (el0 ? ctrl->sprr_uperm_el0 : ctrl->sprr_uperm_el1) : 0ULL;
     /* Keep all translation-affecting TCR bits (T0SZ, EPD0, TG0, T1SZ, A1, EPD1, TG1, IPS, TBI, E0PD, DS) */
     k.tcr_key = ctrl->tcr_el1 & 0x09980077C0FFC0BFULL;
@@ -480,12 +489,10 @@ static void apply_tlbi_va(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t va, unsigne
 {
     const uint64_t subpages = page_shift >= 12u ? (1ULL << (page_shift - 12u)) : 1ULL;
     const uint64_t base_va = va & ~((subpages << 12) - 1ULL);
-    const int is_hi = ((base_va >> 55) & 1ULL) != 0;
     for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
         ShadowRootSlot *sl = &c->slots[s];
         if (!sl->valid) continue;
         if (sl->key.mode_flags & (1u << 4)) continue; /* flat mode */
-        if (is_hi && (sl->key.mode_flags & 1u)) continue; /* EL0 has no TTBR1 */
         if (asid != 0xffffu && slot_asid_for_va(sl, base_va) != asid) continue;
         for (uint64_t p = 0; p < subpages; ++p)
             clear_shadow_va_4k_in_root(sl->pml4_gpa, sl->pcid, base_va + (p << 12), ctrl);
@@ -498,11 +505,20 @@ static void apply_tlbi_asid(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint16_t asid)
         ShadowRootSlot *sl = &c->slots[s];
         if (!sl->valid || (sl->key.mode_flags & (1u << 4))) continue;
         uint16_t ttbr0_asid = (uint16_t)((sl->key.ttbr0_key >> 48) & 0xffffu);
+        uint16_t ttbr1_asid = (uint16_t)((sl->key.ttbr1_key >> 48) & 0xffffu);
+        int touched = 0;
+        uint64_t *pml4 = pt_gpa_to_va(sl->pml4_gpa);
         if (ttbr0_asid == asid) {
-            /* Clear only TTBR0 half PML4[0..255] so kernel TTBR1 stays hot! */
-            uint64_t *pml4 = pt_gpa_to_va(sl->pml4_gpa);
             for (unsigned i = 0; i < 256u; ++i)
                 pml4[i] = 0;
+            touched = 1;
+        }
+        if (ttbr1_asid == asid) {
+            for (unsigned i = 384u; i < 512u; ++i)
+                pml4[i] = 0;
+            touched = 1;
+        }
+        if (touched) {
             do_invpcid(1u, sl->pcid, 0u);
             ctrl->stat_invpcid_ops++;
         }
@@ -512,6 +528,8 @@ static void apply_tlbi_asid(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint16_t asid)
 /* Write-protect any mapped 4K/2M shadow entry matching physical page pa_page (for LDXR). */
 static void apply_excl_wp_pa(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t pa_page)
 {
+    if (!__atomic_load_n(&vm_global()->excl_wp_active, __ATOMIC_ACQUIRE))
+        return;
     /* Fast safe strategy: if exclusive WP is armed on a PA, scan active slot(s) or drop
      * writable bit on any shadow PTE mapping pa_page. Because LDXR conflicts are rare and
      * active slots are small, walking valid PML4s is bounded, or if >4 slots active we can
@@ -587,7 +605,7 @@ static void sync_mmu_commands(MonitorCpu *c, KvmVcpuCtrl *ctrl)
             break;
         case HWMMU_TLBI_RANGE: {
             uint32_t cnt = cmd->count;
-            if (cnt > 64u) {
+            if (cnt > 512u) {
                 reset_all_shadow_roots(c, ctrl);
             } else {
                 uint64_t step = 1ULL << (cmd->page_shift >= 12u ? cmd->page_shift : 12u);
@@ -987,12 +1005,19 @@ static void fatal_exit_to_host(MonitorCpu *c, KvmVcpuCtrl *ctrl, const TrapFrame
     ctrl->stat_last_rip = f->rip;
     ctrl->stat_last_err = f->err;
     ctrl->stat_last_rsp = f->rsp;
-    monitor_return_to_ring0(c->ring0_resume_rsp);
+    if (c->in_ring3) {
+        c->in_ring3 = 0u;
+        monitor_return_to_ring0(c->ring0_resume_rsp);
+    }
+    for (;;) {
+        outb(HWMMU_IO_EXIT_PORT, (uint8_t)HWMMU_EXIT_FATAL);
+    }
 }
 
 static void redirect_or_fatal(MonitorCpu *c, KvmVcpuCtrl *ctrl, TrapFrame *f, uint64_t cr2,
                               uint32_t fault_kind)
 {
+    c->same_pf_streak = 0u;
     const KvmVmGlobal *g = vm_global();
     uint64_t cold_rip = lookup_ex_table(g, f->rip);
     if (cold_rip != 0) {
@@ -1010,8 +1035,9 @@ static void redirect_or_fatal(MonitorCpu *c, KvmVcpuCtrl *ctrl, TrapFrame *f, ui
     fatal_exit_to_host(c, ctrl, f, cr2);
 }
 
-/* Check if faulting PTE has PTE_EXCL_WP set. */
-static int check_pte_excl_wp(uint64_t root_gpa, uint64_t va)
+/* Check if faulting PTE has PTE_EXCL_WP set.
+ * Returns: 0 = not WP, 1 = actively WP (must redirect), 2 = stale WP restored in Ring-0 (0 VM-Exit!). */
+static int handle_pte_excl_wp(const KvmVmGlobal *g, uint64_t root_gpa, uint64_t va)
 {
     const uint64_t *pml4 = pt_gpa_to_va(root_gpa);
     unsigned i4 = (unsigned)((va >> 39) & 0x1ffu);
@@ -1022,9 +1048,19 @@ static int check_pte_excl_wp(uint64_t root_gpa, uint64_t va)
     const uint64_t *pd = pt_gpa_to_va(pdpt[i3] & PTE_ADDR_MASK);
     unsigned i2 = (unsigned)((va >> 21) & 0x1ffu);
     if (!(pd[i2] & PTE_P) || (pd[i2] & PTE_PS)) return 0;
-    const uint64_t *pt = pt_gpa_to_va(pd[i2] & PTE_ADDR_MASK);
+    uint64_t *pt = pt_gpa_to_va(pd[i2] & PTE_ADDR_MASK);
     unsigned i1 = (unsigned)((va >> 12) & 0x1ffu);
-    return (pt[i1] & (PTE_P | PTE_EXCL_WP)) == (PTE_P | PTE_EXCL_WP);
+    uint64_t pte = pt[i1];
+    if ((pte & (PTE_P | PTE_EXCL_WP)) != (PTE_P | PTE_EXCL_WP))
+        return 0;
+    uint64_t pa = pte & PTE_ADDR_MASK;
+    if (!pa_is_excl_wp(g, pa, 4096ULL)) {
+        /* Exclusive reservation already completed via STXR/CLREX: restore RW in Ring-0! */
+        pt[i1] = (pte & ~PTE_EXCL_WP) | PTE_RW;
+        invlpg_va(va);
+        return 2;
+    }
+    return 1;
 }
 
 /* ---- Trap Handlers (called from monitor_entry.S) ---------------------------------- */
@@ -1033,6 +1069,17 @@ void monitor_handle_pf(TrapFrame *f, uint64_t cr2)
     MonitorCpu *c = cur_mcpu();
     KvmVcpuCtrl *ctrl = cur_ctrl();
     ctrl->stat_pf_total++;
+
+    if (f->rip == c->last_pf_rip && cr2 == c->last_pf_cr2 && f->err == c->last_pf_err) {
+        if (++c->same_pf_streak >= 8u) {
+            fatal_exit_to_host(c, ctrl, f, cr2);
+        }
+    } else {
+        c->last_pf_rip = f->rip;
+        c->last_pf_cr2 = cr2;
+        c->last_pf_err = f->err;
+        c->same_pf_streak = 0u;
+    }
 
     /* Fault from Ring-0 or instruction fetch fault: always fatal */
     if (!(f->err & PF_ERR_U) || (f->err & PF_ERR_I)) {
@@ -1052,14 +1099,21 @@ void monitor_handle_pf(TrapFrame *f, uint64_t cr2)
         select_pcid_cr3(c, ctrl);
     uint64_t root_gpa = c->slots[c->active_slot].pml4_gpa;
 
-    /* Exclusive monitor write-protect hit: redirect to cold_abort_stub so host runs
-     * exact xlt_excl_invalidate() and clears WP cleanly. */
-    if (is_present && is_write && check_pte_excl_wp(root_gpa, cr2)) {
-        redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_EXCL_WP);
-        return;
+    const KvmVmGlobal *g = vm_global();
+    /* Exclusive monitor write-protect hit: if reservation is still active, redirect to
+     * cold_abort_stub for exact xlt_excl_invalidate(); if already finished, restore RW in Ring-0! */
+    if (is_present && is_write) {
+        int wp = handle_pte_excl_wp(g, root_gpa, cr2);
+        if (wp == 2) {
+            c->same_pf_streak = 0u;
+            return;
+        }
+        if (wp == 1) {
+            redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_EXCL_WP);
+            return;
+        }
     }
 
-    const KvmVmGlobal *g = vm_global();
     WalkResult wr;
     if (!walk_guest_stage1(g, ctrl, cr2, is_write, &wr)) {
         redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_ABORT);
@@ -1195,8 +1249,11 @@ void monitor_main(uint64_t vcpu_id_arg)
         sync_mmu_commands(c, ctrl);
         select_pcid_cr3(c, ctrl);
         ctrl->fault_kind = HWMMU_FAULT_NONE;
+        c->same_pf_streak = 0u;
+        c->in_ring3 = 1u;
         monitor_enter_ring3(&c->ring0_resume_rsp, ctrl->entry_rip, ctrl->entry_rsp,
                             ctrl->entry_r15, ctrl->entry_arg0);
+        c->in_ring3 = 0u;
         ctrl->stat_vm_exits++;
         outb(HWMMU_IO_EXIT_PORT, (uint8_t)(ctrl->exit_reason & 0xffu));
     }

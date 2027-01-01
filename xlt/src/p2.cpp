@@ -3780,6 +3780,8 @@ struct P2Engine::Impl {
         P2DBG_ADD(rdrain_ops, count);
         if (overflow) {
             P2DBG(remote_ovf);
+            if (hwmmu_vcpu != nullptr)
+                hwmmu_vcpu->queue_tlbi_full();
             generation++;
             bump_all_space();
             clear_ttbr0_asid_base();
@@ -3803,26 +3805,61 @@ struct P2Engine::Impl {
             switch (op.kind) {
             case RemoteTlbiKind::kVa:
                 drop_p2_tlb_va(op.a, op.b, op.all_asids, op.page_shift);
+                if (hwmmu_vcpu != nullptr) {
+                    const unsigned ps =
+                        op.page_shift != 0u ? op.page_shift
+                                            : granule_shift_for(((op.a >> 55) & 1ULL) != 0);
+                    hwmmu_vcpu->queue_tlbi_va(op.a, ps, static_cast<uint16_t>(op.b & 0xffffu),
+                                              op.all_asids);
+                }
                 if (soft_tlb != nullptr)
                     soft_tlb->tlb_selective++;
                 break;
             case RemoteTlbiKind::kAsid:
                 drop_p2_tlb_asid(op.b);
+                if (hwmmu_vcpu != nullptr)
+                    hwmmu_vcpu->queue_tlbi_asid(static_cast<uint16_t>(op.b & 0xffffu));
                 if (soft_tlb != nullptr)
                     soft_tlb->tlb_selective++;
                 break;
             case RemoteTlbiKind::kRange:
                 drop_p2_tlb_range(op.a, op.b, op.all_asids);
+                if (hwmmu_vcpu != nullptr) {
+                    const unsigned tg = static_cast<unsigned>((op.a >> 46) & 3u);
+                    const unsigned sh = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
+                    if (sh == 0u) {
+                        hwmmu_vcpu->queue_tlbi_full();
+                    } else {
+                        const bool hh = ((op.a >> 36) & 1u) != 0u;
+                        const unsigned num = static_cast<unsigned>((op.a >> 39) & 0x1fu);
+                        const unsigned sc = static_cast<unsigned>((op.a >> 44) & 3u);
+                        uint64_t bva = op.a & 0x1fffffffffULL;
+                        if (hh)
+                            bva = static_cast<uint64_t>(static_cast<int64_t>(bva << 27) >> 27);
+                        bva <<= sh;
+                        const uint64_t cnt = static_cast<uint64_t>(num + 1u) << (5u * sc + 1u);
+                        if (cnt > 512u)
+                            hwmmu_vcpu->queue_tlbi_full();
+                        else
+                            hwmmu_vcpu->queue_tlbi_range(bva, sh, static_cast<uint32_t>(cnt),
+                                                         static_cast<uint16_t>(op.b & 0xffffu),
+                                                         op.all_asids);
+                    }
+                }
                 if (soft_tlb != nullptr)
                     soft_tlb->tlb_selective++;
                 break;
             case RemoteTlbiKind::kRangeBig:
                 drop_p2_tlb_range(op.a, op.b, op.all_asids);
+                if (hwmmu_vcpu != nullptr)
+                    hwmmu_vcpu->queue_tlbi_full();
                 if (soft_tlb != nullptr)
                     bump_tlb_epoch();
                 break;
             case RemoteTlbiKind::kFull:
             default:
+                if (hwmmu_vcpu != nullptr)
+                    hwmmu_vcpu->queue_tlbi_full();
                 generation++;
                 bump_all_space();
                 clear_ttbr0_asid_base();
@@ -4027,19 +4064,6 @@ struct P2Engine::Impl {
             invalidate_tlb();
             return;
         }
-        if (hwmmu_vcpu != nullptr) {
-            const uint64_t base_va = range_descriptor & 0x0000001fffffffffULL;
-            const uint64_t va = (base_va << shift);
-            const unsigned num = static_cast<unsigned>(((range_descriptor >> 39) & 0x1fu) + 1u);
-            const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
-            const uint64_t cnt = static_cast<uint64_t>(num) << (5u * scale + 1u);
-            if (cnt > 64u)
-                hwmmu_vcpu->queue_tlbi_full();
-            else
-                hwmmu_vcpu->queue_tlbi_range(va, shift, static_cast<uint32_t>(cnt),
-                                             static_cast<uint16_t>(asid & 0xffffu), all_asids);
-        }
-        epoch.fetch_add(1, std::memory_order_release);
         const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
         const unsigned num = static_cast<unsigned>((range_descriptor >> 39) & 0x1fu);
         const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
@@ -4047,6 +4071,15 @@ struct P2Engine::Impl {
         if (high_half)
             base = static_cast<uint64_t>(static_cast<int64_t>(base << 27) >> 27); /* sext 36 */
         base <<= shift;
+        if (hwmmu_vcpu != nullptr) {
+            const uint64_t cnt = static_cast<uint64_t>(num + 1u) << (5u * scale + 1u);
+            if (cnt > 512u)
+                hwmmu_vcpu->queue_tlbi_full();
+            else
+                hwmmu_vcpu->queue_tlbi_range(base, shift, static_cast<uint32_t>(cnt),
+                                             static_cast<uint16_t>(asid & 0xffffu), all_asids);
+        }
+        epoch.fetch_add(1, std::memory_order_release);
         const uint64_t length = static_cast<uint64_t>(num + 1u) << (5u * scale + 1u + shift);
         const uint64_t end = length > ~base ? ~0ULL : base + length; /* saturate */
         for (auto &entry : tlb) {
@@ -8484,6 +8517,10 @@ struct P2Engine::Impl {
         if ((sctlr & 1) != 0)
             (void)mmu_excl_pa(va, &pa);
         excl.reserve_val(pa, size, val_lo, val_hi);
+        if (hwmmu_vcpu != nullptr) {
+            hwmmu_vcpu->vm()->add_excl_wp_page(pa);
+            hwmmu_vcpu->queue_excl_wp_pa(pa);
+        }
     }
 
     /* Single-copy atomic LDXP/LDAXP (returns 0=success, 1=guest fault). */
@@ -8577,6 +8614,8 @@ struct P2Engine::Impl {
         auto restore = [&]() {
             cur_pc = prev_pc;
             lse_jit_caller = prev_jit;
+            if (hwmmu_vcpu != nullptr && __atomic_load_n(&xlt_excl_active, __ATOMIC_ACQUIRE) == 0u)
+                hwmmu_vcpu->vm()->clear_excl_wp_pages();
         };
 
         uint64_t pa = va;
@@ -8653,6 +8692,8 @@ struct P2Engine::Impl {
         auto restore = [&]() {
             cur_pc = prev_pc;
             lse_jit_caller = prev_jit;
+            if (hwmmu_vcpu != nullptr && __atomic_load_n(&xlt_excl_active, __ATOMIC_ACQUIRE) == 0u)
+                hwmmu_vcpu->vm()->clear_excl_wp_pages();
         };
 
         uint64_t pa = va;
@@ -10309,6 +10350,26 @@ void P2Engine::sync_hwmmu_state() const
     c->guarded_el0 = impl_->guarded_el0 ? 1u : 0u;
     c->mmu_mode = impl_->mmu_mode();
     c->gl0_permissive = impl_->gl0_permissive_ ? 1u : 0u;
+    c->tpidr_el0 = impl_->tpidr_el0;
+    c->tpidrro_el0 = impl_->tpidrro_el0;
+    c->tpidr_el1 = impl_->tpidr_el1;
+    c->elr_el1 = impl_->elr;
+    c->spsr_el1 = impl_->spsr;
+    c->esr_el1 = impl_->esr;
+    c->far_el1 = impl_->far;
+    c->par_el1 = impl_->par_el1;
+    c->mpidr_el1 = 0x80000000ULL |
+                   (impl_->mpidr_affinity_override
+                        ? (impl_->mpidr_affinity & 0xffffffULL)
+                        : (static_cast<uint64_t>(impl_->cpu_index) & 0xffu));
+    c->vbar_el1 = impl_->vbar;
+    c->cntfrq_el0 = impl_->timer_hz();
+    c->ctr_el0 = impl_->host_id_regs_valid_ ? impl_->host_id_regs_[5] : 0x8444c004ULL;
+    c->dczid_el0 = 4ULL;
+    c->sp_el0 = impl_->uses_sp_elx() ? impl_->sp_el0 : (impl_->regs != nullptr ? impl_->regs->sp : 0ULL);
+    c->gxf_status_el1 = impl_->gxf_regs[kVregGxfStatus];
+    c->cached_fpsr = static_cast<uint32_t>(impl_->fpsr);
+    c->dirty_sysreg_mask = 0u;
     c->cached_fpcr = impl_->soft_tlb != nullptr ? impl_->soft_tlb->cached_fpcr : 0u;
 }
 

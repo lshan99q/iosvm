@@ -7,6 +7,10 @@
 
 namespace xlt {
 
+namespace hwmmu {
+class KvmVm;
+}
+
 struct CpuRegs;
 
 /* B1: position-independent direct_jit entry taking per-vCPU SoftTLB table pointer in RSI. */
@@ -16,11 +20,15 @@ using DirectFastEnterFn = uint64_t (*)(CpuRegs *regs, void *tlb_table, void *fas
 DirectFastEnterFn direct_jit_enter_pic_fn(unsigned mmu_mode);
 /* M9.1: expose primary 1.5 GiB DualArenaSegment for zero-copy KVM_SET_USER_MEMORY_REGION. */
 bool direct_jit_primary_arena(void **base_out, size_t *size_out);
+/* M9.2: KVM Ring-3 entry trampoline VA in PML4[256] (HWMMU_JIT_VA_BASE + off). */
+uint64_t direct_jit_hwmmu_enter_tramp_kvm_va();
 
 struct DirectJitResult {
     void *code = nullptr;
     void *pic_code = nullptr;
     void *fast_code = nullptr;
+    uint64_t hwmmu_fast_kvm_va = 0;
+    bool is_hw_mmu = false;
     size_t size = 0;
     size_t cold_size = 0;
     uint64_t instruction_count = 0;
@@ -39,6 +47,8 @@ struct DirectJitParams {
     bool soft_tlb = false;
     bool pic_mode = false;
     bool has_chain = false;
+    bool hw_mmu = false;
+    hwmmu::KvmVm *hwmmu_vm = nullptr;
     uint64_t pa_page = 0;
     unsigned mmu_mode = 1;
     void *tlb_state = nullptr;

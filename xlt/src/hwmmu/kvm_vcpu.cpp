@@ -2,6 +2,8 @@
 #include "kvm_vcpu.h"
 
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <linux/kvm.h>
 #include <sys/ioctl.h>
@@ -109,6 +111,26 @@ struct BootPtBuilder {
 
 KvmVcpu::~KvmVcpu()
 {
+    if (shared_base_ != nullptr) {
+        const char *st = std::getenv("XLT_HWMMU_STATS");
+        if (st != nullptr && st[0] != '\0' && std::strcmp(st, "0") != 0) {
+            const KvmVcpuCtrl *c = ctrl();
+            std::fprintf(stderr,
+                         "[xlt-hwmmu vcpu=%u] vm_exits=%llu pf=%llu (4k=%llu 2m=%llu "
+                         "redir_pf=%llu redir_gp=%llu) pcid_sw=%llu evict=%llu invpcid=%llu "
+                         "pool_rst=%llu\n",
+                         slot_id_, (unsigned long long)c->stat_vm_exits,
+                         (unsigned long long)c->stat_pf_total,
+                         (unsigned long long)c->stat_pf_filled_4k,
+                         (unsigned long long)c->stat_pf_filled_2m,
+                         (unsigned long long)c->stat_pf_redirect,
+                         (unsigned long long)c->stat_gp_redirect,
+                         (unsigned long long)c->stat_pcid_switches,
+                         (unsigned long long)c->stat_pcid_evictions,
+                         (unsigned long long)c->stat_invpcid_ops,
+                         (unsigned long long)c->stat_pool_resets);
+        }
+    }
     if (run_ != nullptr && run_ != MAP_FAILED) {
         ::munmap(run_, run_mmap_size_);
         run_ = nullptr;
@@ -397,7 +419,7 @@ void KvmVcpu::queue_tlbi_range(uint64_t va, unsigned page_shift, uint32_t count,
     KvmVcpuCtrl *c = ctrl();
     if (c->tlbi_full_pending)
         return;
-    if (count > 64u || c->tlbi_cmd_count >= HWMMU_MAX_TLBI_CMDS) {
+    if (count > 512u || c->tlbi_cmd_count >= HWMMU_MAX_TLBI_CMDS) {
         queue_tlbi_full();
         return;
     }

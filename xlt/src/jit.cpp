@@ -1262,6 +1262,55 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
             };
             DirectJitResult dres;
             std::string derr;
+            if (opts.hw_mmu && opts.hwmmu_vm != nullptr && mmu_on) {
+                DirectJitParams hdp = dp;
+                hdp.hw_mmu = true;
+                hdp.hwmmu_vm = static_cast<hwmmu::KvmVm *>(opts.hwmmu_vm);
+                DirectJitResult hdres;
+                std::string hderr;
+                if (direct_jit_compile(hdp, &hdres, &hderr) && hdres.is_hw_mmu &&
+                    hdres.hwmmu_fast_kvm_va != 0 && hdres.fast_code != nullptr) {
+                    const uint64_t t_d = nowNs();
+                    const uint64_t total = t_d - t0;
+                    impl_->timing.translate_ns = 0;
+                    impl_->timing.pass_ns = 0;
+                    impl_->timing.codegen_ns = total;
+                    impl_->timing.codegen_obj_ns = total;
+                    impl_->timing.load_ns = 0;
+                    impl_->timing.diskput_ns = 0;
+                    impl_->timing.opt_jit_ns = total;
+                    if (opts.out_tier != nullptr) *opts.out_tier = req_tier;
+                    if (opts.out_backend != nullptr) *opts.out_backend = 5u; /* HWMMU Ring-3 */
+                    if (opts.out_fast_code != nullptr)
+                        *opts.out_fast_code =
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(hdres.hwmmu_fast_kvm_va));
+                    if (opts.out_pic_code != nullptr)
+                        *opts.out_pic_code =
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(hdres.hwmmu_fast_kvm_va));
+                    if (opts.out_hwmmu_fast_kvm_va != nullptr)
+                        *opts.out_hwmmu_fast_kvm_va = hdres.hwmmu_fast_kvm_va;
+                    if (opts.out_extra_page_count != nullptr) *opts.out_extra_page_count = 0;
+                    if (instruction_count != nullptr) *instruction_count = hdres.instruction_count;
+                    if (can_cache && opts.page_splits != nullptr)
+                        *opts.page_splits += hdres.page_splits;
+                    p2_register_compiled_page(pc & ~0xfffULL, opts.pa_page & ~0xfffULL);
+                    return reinterpret_cast<BlockFn>(hdres.fast_code);
+                } else {
+                    static const bool hw_dbg = []() -> bool {
+                        const char *v = std::getenv("XLT_HWMMU_STATS");
+                        return v != nullptr && v[0] != '\0' && v[0] != '0';
+                    }();
+                    if (hw_dbg) {
+                        static std::atomic<uint64_t> rej_cnt{0};
+                        const uint64_t n = rej_cnt.fetch_add(1, std::memory_order_relaxed);
+                        if (n < 60u) {
+                            std::fprintf(stderr, "[hwmmu-rej #%llu] pc=0x%llx err=%s\n",
+                                         (unsigned long long)n, (unsigned long long)pc,
+                                         hderr.c_str());
+                        }
+                    }
+                }
+            }
             if (direct_jit_compile(dp, &dres, &derr) && dres.code != nullptr) {
                 const uint64_t t_d = nowNs();
                 const uint64_t total = t_d - t0;

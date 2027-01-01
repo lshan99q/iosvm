@@ -54,6 +54,9 @@ struct TranslateOptions {
     uint8_t *out_backend = nullptr;    /* optional: 0=direct, 1=vecld_mini, 2=vecld_llvm, 3=other_mini, 4=other_llvm */
     void **out_fast_code = nullptr;    /* optional direct-to-direct fast chain entry point */
     void **out_pic_code = nullptr;     /* optional B1 DirectPicFn entry point (regs, tlb_table) */
+    bool hw_mmu = false;               /* M9.2: emit KVM Ring-3 native hardware-MMU block */
+    void *hwmmu_vm = nullptr;          /* M9.2: hwmmu::KvmVm* for HwMmuExTable registration */
+    uint64_t *out_hwmmu_fast_kvm_va = nullptr; /* M9.2: KVM VA in PML4[256] when hw_mmu ok */
     uint64_t *out_extra_pages = nullptr;     /* optional caller array[4] of extra 4 KiB PA pages */
     uint8_t *out_extra_page_count = nullptr; /* optional count (0..4, or 0xff if >4 extra pages) */
     std::vector<uint64_t> *touched_pages = nullptr; /* optional extra 4 KiB VA pages read (!mmu_on) */

@@ -56,6 +56,7 @@ struct SharedDirectEntry {
     BlockFn fn = nullptr;
     void *pic_fn = nullptr;
     void *fast_fn = nullptr;
+    uint64_t hwmmu_fast_kvm_va = 0;
     uint64_t insns = 0;
     uint64_t page_splits = 0;
 };

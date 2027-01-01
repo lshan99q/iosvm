@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -29,6 +30,23 @@ void check(bool cond, const char *what)
         failures++;
     }
 }
+
+struct AlignedRam {
+    uint8_t *p = nullptr;
+    size_t len = 0;
+    explicit AlignedRam(size_t n) : len(n)
+    {
+        if (::posix_memalign(reinterpret_cast<void **>(&p), 4096, n) != 0 || !p)
+            std::abort();
+        std::memset(p, 0, n);
+    }
+    ~AlignedRam() { std::free(p); }
+    AlignedRam(const AlignedRam &) = delete;
+    AlignedRam &operator=(const AlignedRam &) = delete;
+    uint8_t *data() { return p; }
+    const uint8_t *data() const { return p; }
+    size_t size() const { return len; }
+};
 
 struct TbiFixture {
     static constexpr uint64_t kRamBase = 0x40000000ULL;
@@ -53,9 +71,9 @@ struct TbiFixture {
     static constexpr uint64_t kCodeVa = 0x0000000080018000ULL;
     static constexpr uint64_t kCodeTaggedVa = 0xaa00000080018000ULL;
 
-    std::vector<uint8_t> ram;
+    AlignedRam ram;
 
-    TbiFixture() : ram(kRamSize, 0)
+    TbiFixture() : ram(kRamSize)
     {
         auto wr64 = [&](uint64_t pa, uint64_t v) {
             std::memcpy(ram.data() + (pa - kRamBase), &v, 8);

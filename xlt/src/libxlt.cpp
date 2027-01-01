@@ -1549,33 +1549,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     set_host_ops(&impl_->host);
     if (impl_->p2 != nullptr) {
         impl_->p2->make_current();
-        if (impl_->run_env.hw_mmu && !vc.hwmmu_init_attempted) {
-            vc.hwmmu_init_attempted = true;
-            const unsigned cid = impl_->logical_vcpu_index(vcpu_index);
-            const bool is_sep = (cid >= 8u);
-            if (!impl_->run_env.hw_mmu_ap_only || !is_sep) {
-                void *arena_base = nullptr;
-                size_t arena_size = 0;
-                if (direct_jit_primary_arena(&arena_base, &arena_size)) {
-                    std::string kerr;
-                    auto vm = hwmmu::KvmVm::get_or_create_shared(impl_->host, arena_base,
-                                                                 arena_size, &kerr);
-                    if (vm) {
-                        vc.hwmmu_vcpu = hwmmu::KvmVcpu::create(vm, cid, &kerr);
-                        if (vc.hwmmu_vcpu) {
-                            impl_->p2->set_hwmmu_vcpu(vc.hwmmu_vcpu.get());
-                            impl_->p2->sync_hwmmu_state();
-                        } else if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
-                            std::fprintf(stderr, "xlt-hwmmu: vCPU %u KvmVcpu::create failed: %s\n",
-                                         cid, kerr.c_str());
-                        }
-                    } else if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
-                        std::fprintf(stderr, "xlt-hwmmu: vCPU %u KvmVm failed: %s\n", cid,
-                                     kerr.c_str());
-                    }
-                }
-            }
-        }
     }
     {
         /* M1.32bu: the first slice of two vCPU threads can race here.  Serialise creation and
@@ -1687,6 +1660,32 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
         }
     } engine_slot_guard{impl_->p2};
     impl_->p2->make_current();
+    if (impl_->run_env.hw_mmu && !vc.hwmmu_init_attempted) {
+        vc.hwmmu_init_attempted = true;
+        const unsigned cid = impl_->logical_vcpu_index(vcpu_index);
+        const bool is_sep = (cid >= 8u);
+        if (!impl_->run_env.hw_mmu_ap_only || !is_sep) {
+            void *arena_base = nullptr;
+            size_t arena_size = 0;
+            if (direct_jit_primary_arena(&arena_base, &arena_size)) {
+                std::string kerr;
+                auto vm = hwmmu::KvmVm::get_or_create_shared(impl_->host, arena_base, arena_size,
+                                                             &kerr);
+                if (vm) {
+                    vc.hwmmu_vcpu = hwmmu::KvmVcpu::create(vm, cid, &kerr);
+                    if (vc.hwmmu_vcpu) {
+                        impl_->p2->set_hwmmu_vcpu(vc.hwmmu_vcpu.get());
+                        impl_->p2->sync_hwmmu_state();
+                    } else if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
+                        std::fprintf(stderr, "xlt-hwmmu: vCPU %u KvmVcpu::create failed: %s\n", cid,
+                                     kerr.c_str());
+                    }
+                } else if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
+                    std::fprintf(stderr, "xlt-hwmmu: vCPU %u KvmVm failed: %s\n", cid, kerr.c_str());
+                }
+            }
+        }
+    }
     if (slice_reason != nullptr) {
         impl_->slice_end = budget_instructions == 0
                                ? std::numeric_limits<uint64_t>::max()
@@ -2410,13 +2409,38 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             const char *v = std::getenv("XLT_CHAIN_FAST_MERGE");
             return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
         }();
+        const bool hwmmu_active = (vc.hwmmu_vcpu != nullptr);
+        static const bool hwmmu_el0_only = []() -> bool {
+            const char *v = std::getenv("XLT_HWMMU_EL0_ONLY");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const uint64_t hwmmu_enter_va =
+            hwmmu_active ? direct_jit_hwmmu_enter_tramp_kvm_va() : 0ULL;
+        const uint64_t hwmmu_chain_budget = []() -> uint64_t {
+            const char *v = std::getenv("XLT_HWMMU_CHAIN_BUDGET");
+            if (v != nullptr && v[0] != '\0') {
+                const unsigned long long n = std::strtoull(v, nullptr, 0);
+                if (n > 0) return static_cast<uint64_t>(n);
+            }
+            return 2048ULL;
+        }();
+        auto *hw_chain =
+            hwmmu_active ? reinterpret_cast<JitChainState *>(vc.hwmmu_vcpu->chain_state_raw())
+                         : nullptr;
+        auto *hw_l1 =
+            hwmmu_active ? reinterpret_cast<HwMmuL1Slot *>(vc.hwmmu_vcpu->compact_l1_raw())
+                         : nullptr;
+        uint8_t hw_l1_rr[kChainBuckets] = {};
+
         auto write_l1_slot = [&](L1Slot &dst, const BlockKey &bk, BlockFn bfn, void *bfast,
                                  void *bpic, uint64_t binsns, uint8_t btier, uint8_t bbackend) {
+            const bool is_hwmmu_blk = (bbackend == 5u && bfast != nullptr);
             const bool can_encode_fast =
-                bfast != nullptr && bpic != nullptr && chain_fast_merge_en &&
-                bk.mmu_mode >= 1u && bk.mmu_mode <= 3u &&
-                fast_enter_tbl[bk.mmu_mode] != nullptr &&
-                (reinterpret_cast<uintptr_t>(bfast) & 1ULL) == 0ULL;
+                is_hwmmu_blk ||
+                (bfast != nullptr && bpic != nullptr && chain_fast_merge_en &&
+                 bk.mmu_mode >= 1u && bk.mmu_mode <= 3u &&
+                 fast_enter_tbl[bk.mmu_mode] != nullptr &&
+                 (reinterpret_cast<uintptr_t>(bfast) & 1ULL) == 0ULL);
             dst.va_mode = CompactL1Slot::make_va_mode(bk.va, bk.mmu_mode);
             dst.pa = bk.pa;
             dst.entry = can_encode_fast
@@ -2904,7 +2928,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     pic_fn = nullptr;
                     insns = slot.insns();
                 }
-                if (tiered && slot.tier() == 0) {
+                if (tiered && slot.tier() == 0 && slot.backend() != 5u) {
                     auto it = l2.find(key);
                     if (it != l2.end()) {
                         if (async_promote &&
@@ -2991,8 +3015,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         poll_promotion(key, it->second.fn, it->second.fast_fn, it->second.pic_fn, it->second.insns, it->second.tier,
                                        active_chain_ep);
                     }
-                    if (tiered && it->second.tier == 0 && hot_threshold != 0 &&
-                        ++it->second.exec_count == hot_threshold) {
+                    if (tiered && it->second.tier == 0 && it->second.backend != 5u &&
+                        hot_threshold != 0 && ++it->second.exec_count == hot_threshold) {
                         if (async_promote &&
                             submit_async_job(key, pc, pa, cepoch, mode, mmu_now, 2, true)) {
                         } else {
@@ -3108,7 +3132,8 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 pre_sh_key.code_fp = cur_code_fp;
                                 pre_sh_key.page_hash = pre_sh_pg_hash;
                                 pre_sh_key.mmu_mode = mode;
-                                pre_sh_key.flags = chain_enabled ? 1u : 0u;
+                                pre_sh_key.flags =
+                                    (chain_enabled ? 1u : 0u) | (hwmmu_active ? 2u : 0u);
                                 pre_sh_checked = true;
                                 SharedDirectEntry se{};
                                 if (SharedDirectCodeCache::global().lookup(pre_sh_key, &se) &&
@@ -3127,15 +3152,20 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                         impl_->cache_stats.recompiles++;
                                     }
                                     fn = se.fn;
-                                    fast_fn = se.fast_fn;
+                                    fast_fn = se.hwmmu_fast_kvm_va != 0
+                                                  ? reinterpret_cast<void *>(
+                                                        static_cast<uintptr_t>(se.hwmmu_fast_kvm_va))
+                                                  : se.fast_fn;
                                     pic_fn = se.pic_fn;
                                     insns = se.insns;
+                                    const uint8_t sh_backend =
+                                        se.hwmmu_fast_kvm_va != 0 ? 5u : 0u;
                                     impl_->cache_stats.page_splits += se.page_splits;
                                     impl_->cache_stats.shared_direct_hits++;
                                     uint64_t zero_extra[4] = {};
                                     install_compiled_cb(key, fn, fast_fn, pic_fn, insns, init_tier,
-                                                        0u, zero_extra, 0u, cur_ic_gen, slot, pa,
-                                                        true);
+                                                        sh_backend, zero_extra, 0u, cur_ic_gen,
+                                                        slot, pa, true);
                                     pre_shared_hit = true;
                                 }
                             }
@@ -3213,16 +3243,21 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                                 sh_key.code_fp = cur_code_fp;
                                 sh_key.page_hash = sh_pg_hash;
                                 sh_key.mmu_mode = mode;
-                                sh_key.flags = (opts.chain_state != nullptr) ? 1u : 0u;
+                                sh_key.flags =
+                                    ((opts.chain_state != nullptr) ? 1u : 0u) |
+                                    ((hwmmu_active && (!hwmmu_el0_only || mode == 3u)) ? 2u : 0u);
                                 SharedDirectEntry se{};
                                 if (SharedDirectCodeCache::global().lookup(sh_key, &se) &&
                                     se.fn != nullptr && se.pic_fn != nullptr && se.insns != 0) {
                                     fn = se.fn;
-                                    fast_fn = se.fast_fn;
+                                    fast_fn = se.hwmmu_fast_kvm_va != 0
+                                                  ? reinterpret_cast<void *>(
+                                                        static_cast<uintptr_t>(se.hwmmu_fast_kvm_va))
+                                                  : se.fast_fn;
                                     pic_fn = se.pic_fn;
                                     insns = se.insns;
                                     actual_tier = init_tier;
-                                    actual_backend = 0u;
+                                    actual_backend = se.hwmmu_fast_kvm_va != 0 ? 5u : 0u;
                                     impl_->cache_stats.page_splits += se.page_splits;
                                     impl_->cache_stats.shared_direct_hits++;
                                     shared_hit = true;
@@ -3230,6 +3265,7 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             }
                         }
                     }
+                    uint64_t hwmmu_compiled_kvm_va = 0;
                     if (!shared_hit) {
                         opts.out_tier = &actual_tier;
                         opts.out_backend = &actual_backend;
@@ -3237,6 +3273,20 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                         opts.out_pic_code = &pic_fn;
                         opts.out_extra_pages = extra_pa_pages;
                         opts.out_extra_page_count = &extra_pa_count;
+                        static const uint64_t hwmmu_compile_cap = []() -> uint64_t {
+                            const char *v = std::getenv("XLT_HWMMU_COMPILE_CAP");
+                            return (v != nullptr && *v) ? std::strtoull(v, nullptr, 10) : ~0ULL;
+                        }();
+                        static std::atomic<uint64_t> hwmmu_compile_seq{0};
+                        if (hwmmu_active && mmu_now && mode >= 1u && mode <= 3u &&
+                            (!hwmmu_el0_only || mode == 3u) && !debug_split && !direct_trace_env) {
+                            const uint64_t seq = hwmmu_compile_seq.fetch_add(1, std::memory_order_relaxed);
+                            if (seq < hwmmu_compile_cap) {
+                                opts.hw_mmu = true;
+                                opts.hwmmu_vm = vc.hwmmu_vcpu->vm().get();
+                                opts.out_hwmmu_fast_kvm_va = &hwmmu_compiled_kvm_va;
+                            }
+                        }
                         const uint64_t ps_before = impl_->cache_stats.page_splits;
                         fn = impl_->jit->get(pc, map.host, map.base, map.size, &insns, error, opts,
                                              map.index);
@@ -3263,19 +3313,24 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                             close_stats();
                             return -1;
                         }
-                        if (can_share_direct && sh_pg_hash != 0 && actual_backend == 0u &&
-                            pic_fn != nullptr) {
+                        if (can_share_direct && sh_pg_hash != 0 &&
+                            (actual_backend == 0u || actual_backend == 5u) && pic_fn != nullptr) {
                             SharedDirectEntry se_in{};
                             se_in.fn = fn;
                             se_in.pic_fn = pic_fn;
                             se_in.fast_fn = fast_fn;
+                            se_in.hwmmu_fast_kvm_va =
+                                (actual_backend == 5u) ? hwmmu_compiled_kvm_va : 0ULL;
                             se_in.insns = insns;
                             se_in.page_splits = impl_->cache_stats.page_splits - ps_before;
                             const SharedDirectEntry winner =
                                 SharedDirectCodeCache::global().insert_or_get(sh_key, se_in);
                             fn = winner.fn;
                             pic_fn = winner.pic_fn;
-                            fast_fn = winner.fast_fn;
+                            fast_fn = winner.hwmmu_fast_kvm_va != 0
+                                          ? reinterpret_cast<void *>(
+                                                static_cast<uintptr_t>(winner.hwmmu_fast_kvm_va))
+                                          : winner.fast_fn;
                             insns = winner.insns;
                         }
                     }
@@ -3291,7 +3346,64 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 else if (b == 1u || b == 2u) impl_->cache_stats.exec_vecld_fb++;
                 else impl_->cache_stats.exec_other_fb++;
             }
-            if (chain_enabled) {
+            const bool exec_in_kvm =
+                hwmmu_active && hwmmu_enter_va != 0 && slot.backend() == 5u && fast_fn != nullptr &&
+                mmu_now && mode >= 1u && mode <= 3u && (!hwmmu_el0_only || mode == 3u);
+            if (chain_enabled && hwmmu_active && hw_chain != nullptr && hw_l1 != nullptr) {
+                const uint32_t chain_idx = static_cast<uint32_t>(
+                    ((pc >> 2) ^ (pc >> 16) ^ active_chain_ep) & kChainBucketMask);
+                JitChainEntry *hways = &hw_chain->slots[chain_idx * 2u];
+                HwMmuL1Slot *l1set = &hw_l1[chain_idx * 4u];
+                if (exec_in_kvm) {
+                    const uint64_t kvm_va = reinterpret_cast<uint64_t>(fast_fn);
+                    const BlockFn tagged = encode_chain_fast_fn(fast_fn);
+                    uint32_t wsel = 0u;
+                    if (hways[0].key_va == pc && hways[0].key_epoch == active_chain_ep) wsel = 0u;
+                    else if (hways[1].key_va == pc && hways[1].key_epoch == active_chain_ep) wsel = 1u;
+                    else if (hways[0].key_epoch == 0) wsel = 0u;
+                    else if (hways[1].key_epoch == 0) wsel = 1u;
+                    else wsel = (hw_l1_rr[chain_idx] >> 2) & 1u;
+                    hways[wsel].key_va = pc;
+                    hways[wsel].fn = tagged;
+                    hways[wsel].insns = insns;
+                    hways[wsel].key_epoch = active_chain_ep;
+
+                    /* Also populate 4-way Ring-3 HwMmuL1 (preserve entries for OTHER epochs/ASIDs!). */
+                    int l1w = -1;
+                    for (int w = 0; w < 4; ++w) {
+                        if (l1set[w].key_va == pc && l1set[w].key_epoch == active_chain_ep) {
+                            l1w = w;
+                            break;
+                        }
+                    }
+                    if (l1w < 0) {
+                        for (int w = 0; w < 4; ++w) {
+                            if (l1set[w].key_epoch == 0) {
+                                l1w = w;
+                                break;
+                            }
+                        }
+                    }
+                    if (l1w < 0) {
+                        l1w = hw_l1_rr[chain_idx] & 3u;
+                        hw_l1_rr[chain_idx] = static_cast<uint8_t>((hw_l1_rr[chain_idx] + 1) & 7u);
+                    }
+                    l1set[l1w].key_va = pc;
+                    l1set[l1w].kvm_fast_va = kvm_va;
+                    l1set[l1w].insns = insns;
+                    l1set[l1w].key_epoch = active_chain_ep;
+                } else {
+                    if (hways[0].key_va == pc && hways[0].key_epoch == active_chain_ep)
+                        hways[0].key_epoch = 0;
+                    if (hways[1].key_va == pc && hways[1].key_epoch == active_chain_ep)
+                        hways[1].key_epoch = 0;
+                    for (int w = 0; w < 4; ++w) {
+                        if (l1set[w].key_va == pc && l1set[w].key_epoch == active_chain_ep)
+                            l1set[w].key_epoch = 0;
+                    }
+                }
+            }
+            if (chain_enabled && !exec_in_kvm) {
                 const uint32_t chain_idx =
                     static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & kChainBucketMask);
                 JitChainEntry *ways = &impl_->chain_state->slots[chain_idx * 2u];
@@ -3458,14 +3570,259 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                     continue;
                 }
             }
-            const uint64_t next =
-                (pic_fn != nullptr && mmu_now && mode >= 1u && mode <= 3u)
-                    ? ((fast_fn != nullptr && fast_enter_tbl[mode] != nullptr)
-                           ? fast_enter_tbl[mode](regs, &impl_->soft_tlb->tables[mode - 1u][0],
-                                                  fast_fn)
-                           : reinterpret_cast<DirectPicFn>(pic_fn)(
-                                 regs, &impl_->soft_tlb->tables[mode - 1u][0]))
-                    : fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+            uint64_t next = 0;
+            uint64_t hops_done = 0;
+            uint64_t cinsns_done = 0;
+            JitDirectEdge *returned_patch_edge = nullptr;
+            if (exec_in_kvm) {
+                impl_->p2->sync_hwmmu_state();
+                *vc.hwmmu_vcpu->regs_ptr() = *regs;
+                uint64_t hw_b_init = 0;
+                if (chain_enabled) {
+                    hw_b_init = hwmmu_chain_budget;
+                    if (max_instructions != 0) {
+                        const uint64_t rem =
+                            max_instructions > impl_->stats.instructions_executed
+                                ? (max_instructions - impl_->stats.instructions_executed)
+                                : 0ULL;
+                        hw_b_init = rem < 1024ULL ? 0ULL : std::min<uint64_t>(hw_b_init, rem / 256ULL);
+                    } else if (slice_reason != nullptr) {
+                        const uint64_t rem_s =
+                            impl_->slice_end > impl_->stats.instructions_executed
+                                ? (impl_->slice_end - impl_->stats.instructions_executed)
+                                : 0ULL;
+                        hw_b_init = std::min<uint64_t>(hw_b_init, rem_s / 8ULL + 1ULL);
+                    }
+                }
+                hw_chain->active_epoch_mode = active_chain_ep;
+                hw_chain->budget = hw_b_init;
+                const uint64_t hw_cinsns_before = hw_chain->chained_insns;
+                const uint64_t hw_exit = vc.hwmmu_vcpu->run_ring3(
+                    hwmmu_enter_va, reinterpret_cast<uint64_t>(fast_fn), error);
+                *regs = *vc.hwmmu_vcpu->regs_ptr();
+                if (impl_->soft_tlb != nullptr && impl_->soft_tlb->active_sp_slot != nullptr)
+                    *impl_->soft_tlb->active_sp_slot = regs->sp;
+                const uint64_t hw_b_after = hw_chain->budget;
+                hops_done = (hw_b_init > hw_b_after) ? (hw_b_init - hw_b_after) : 0ULL;
+                hw_chain->chained_hops += hops_done;
+                cinsns_done = hw_chain->chained_insns - hw_cinsns_before;
+                KvmVcpuCtrl *hctrl = vc.hwmmu_vcpu->ctrl();
+                if (__builtin_expect(hctrl->dirty_sysreg_mask != 0u, 0)) {
+                    const uint32_t dm = hctrl->dirty_sysreg_mask;
+                    hctrl->dirty_sysreg_mask = 0u;
+                    if (dm & 1u) impl_->p2->sysreg_write(0xde82u, hctrl->tpidr_el0);
+                    if (dm & 2u) impl_->p2->sysreg_write(0xde83u, hctrl->tpidrro_el0);
+                    if (dm & 4u) impl_->p2->sysreg_write(0xc684u, hctrl->tpidr_el1);
+                }
+                /* M9.2 Zero-Ping-Pong Adaptive Demotion:
+                 * On Haswell/Xeon, a KVM_RUN round-trip costs ~3.5-5K cycles (IBPB + L1D flush).
+                 * If a block consistently exits KVM with 0 chained hops (e.g., 6-insn wrapper
+                 * before SHA256/AES/SVC/LDXR/MMIO polling), demote it to Host SoftTLB after 16
+                 * consecutive 0-hop exits (or 4 MMIO aborts) so ping-pong loops run at 0 VM-Exits! */
+                static thread_local uint8_t tls_hw_zstreak[kChainBuckets] = {};
+                static thread_local uint64_t tls_hw_demotes = 0;
+                const uint32_t zidx =
+                    static_cast<uint32_t>(((pc >> 2) ^ (pc >> 16)) & kChainBucketMask);
+                if (hops_done > 0ULL) {
+                    tls_hw_zstreak[zidx] = 0u;
+                } else if (hw_exit == HWMMU_EXIT_COLD_ABORT ||
+                           (hw_exit == HWMMU_EXIT_NORMAL && hw_b_after > 0ULL)) {
+                    const uint8_t inc =
+                        (hw_exit == HWMMU_EXIT_COLD_ABORT &&
+                         hctrl->fault_kind == HWMMU_FAULT_PF_MMIO)
+                            ? 16u
+                            : 1u;
+                    uint8_t cur_z = tls_hw_zstreak[zidx];
+                    cur_z = static_cast<uint8_t>(cur_z + inc);
+                    if (cur_z >= 64u) {
+                        tls_hw_zstreak[zidx] = 0u;
+                        auto dit = l2.find(key);
+                        if (dit != l2.end() && dit->second.backend == 5u) {
+                            TranslateOptions dopts =
+                                make_opts(mmu_now, pa, cepoch, mode, dit->second.tier);
+                            dopts.hw_mmu = false;
+                            uint8_t d_tier = dit->second.tier;
+                            uint8_t d_backend = 0u;
+                            void *d_fast = nullptr;
+                            void *d_pic = nullptr;
+                            uint64_t d_insns = 0;
+                            dopts.out_tier = &d_tier;
+                            dopts.out_backend = &d_backend;
+                            dopts.out_fast_code = &d_fast;
+                            dopts.out_pic_code = &d_pic;
+                            std::string derr;
+                            const Impl::RamMap dmap = impl_->ram_map_for(pc);
+                            BlockFn dfn = impl_->jit->get(pc, dmap.host, dmap.base, dmap.size,
+                                                          &d_insns, &derr, dopts, dmap.index);
+                            if (dfn != nullptr && d_insns != 0 && d_backend != 5u) {
+                                dit->second.fn = dfn;
+                                dit->second.fast_fn = d_fast;
+                                dit->second.pic_fn = d_pic;
+                                dit->second.insns = d_insns;
+                                dit->second.tier = d_tier;
+                                dit->second.backend = d_backend;
+                                write_l1_slot(slot, key, dfn, d_fast, d_pic, d_insns, d_tier,
+                                              d_backend);
+                                if (hw_chain != nullptr && hw_l1 != nullptr) {
+                                    const uint32_t cidx = static_cast<uint32_t>(
+                                        ((pc >> 2) ^ (pc >> 16) ^ active_chain_ep) &
+                                        kChainBucketMask);
+                                    JitChainEntry *hways = &hw_chain->slots[cidx * 2u];
+                                    if (hways[0].key_va == pc && hways[0].key_epoch == active_chain_ep)
+                                        hways[0].key_epoch = 0;
+                                    if (hways[1].key_va == pc && hways[1].key_epoch == active_chain_ep)
+                                        hways[1].key_epoch = 0;
+                                    HwMmuL1Slot *l1set = &hw_l1[cidx * 4u];
+                                    for (int w = 0; w < 4; ++w) {
+                                        if (l1set[w].key_va == pc &&
+                                            l1set[w].key_epoch == active_chain_ep)
+                                            l1set[w].key_epoch = 0;
+                                    }
+                                }
+                                tls_hw_demotes++;
+                            }
+                        }
+                    } else {
+                        tls_hw_zstreak[zidx] = cur_z;
+                    }
+                }
+                static const bool hwmmu_stats_en = []() -> bool {
+                    const char *v = std::getenv("XLT_HWMMU_STATS");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                if (__builtin_expect(hwmmu_stats_en, 0)) {
+                    static thread_local uint64_t tls_calls = 0, tls_aborts = 0, tls_hops = 0;
+                    static thread_local uint64_t tls_b0 = 0, tls_in_l1 = 0, tls_not_l1 = 0;
+                    static thread_local uint64_t tls_abort_kind[8] = {};
+                    static thread_local std::unordered_map<uint64_t, uint64_t> tls_notl1_hist;
+                    tls_calls++;
+                    tls_hops += hops_done;
+                    if (hw_exit == HWMMU_EXIT_COLD_ABORT) {
+                        tls_aborts++;
+                        if (hctrl->fault_kind < 8u) tls_abort_kind[hctrl->fault_kind]++;
+                    } else if (hw_b_after == 0) {
+                        tls_b0++;
+                    } else {
+                        const uint64_t nx = hctrl->exit_next_pc;
+                        const uint32_t cidx = static_cast<uint32_t>(
+                            ((nx >> 2) ^ (nx >> 16) ^ active_chain_ep) & kChainBucketMask);
+                        bool found = false;
+                        if (hw_l1 != nullptr) {
+                            for (int w = 0; w < 4; ++w) {
+                                if (hw_l1[cidx * 4u + w].key_va == nx &&
+                                    hw_l1[cidx * 4u + w].key_epoch == active_chain_ep) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found) tls_in_l1++;
+                        else {
+                            tls_not_l1++;
+                            if (tls_calls >= 400000ULL && tls_calls <= 700000ULL)
+                                tls_notl1_hist[nx]++;
+                        }
+                    }
+                    if (tls_calls == 700000ULL && vc.hwmmu_vcpu->slot_id() == 0u) {
+                        std::vector<std::pair<uint64_t, uint64_t>> top(tls_notl1_hist.begin(),
+                                                                       tls_notl1_hist.end());
+                        std::sort(top.begin(), top.end(),
+                                  [](const auto &a, const auto &b) { return a.second > b.second; });
+                        std::fprintf(stderr, "=== TOP 25 XNU notL1 targets (unique=%zu) ===\n",
+                                     top.size());
+                        for (size_t i = 0; i < top.size() && i < 25u; ++i) {
+                            uint64_t tpa = 0;
+                            uint32_t tfsc = 0, word = 0;
+                            if (impl_->p2->mmu_translate_fetch(top[i].first, &tpa, &tfsc)) {
+                                (void)impl_->p2->read_phys_u32(tpa, &word);
+                            }
+                            std::fprintf(stderr, "  #%2zu cnt=%7llu pc=0x%016llx word=0x%08x\n", i,
+                                         (unsigned long long)top[i].second,
+                                         (unsigned long long)top[i].first, word);
+                        }
+                    }
+                    if ((tls_calls % 50000ULL) == 0ULL) {
+                        std::fprintf(
+                            stderr,
+                            "[hwmmu-live vcpu=%u] calls=%llu aborts=%llu (mmio=%llu abt=%llu "
+                            "ro=%llu wp=%llu gp=%llu) b0=%llu inL1=%llu notL1=%llu dem=%llu avg_hops=%.2f "
+                            "cgen=%llu mode=%u pc=0x%llx next=0x%llx pf=%llu 4k=%llu 2m=%llu pcid=%llu inv=%llu rst=%llu\n",
+                            vc.hwmmu_vcpu->slot_id(), (unsigned long long)tls_calls,
+                            (unsigned long long)tls_aborts,
+                            (unsigned long long)tls_abort_kind[HWMMU_FAULT_PF_MMIO],
+                            (unsigned long long)tls_abort_kind[HWMMU_FAULT_PF_ABORT],
+                            (unsigned long long)tls_abort_kind[HWMMU_FAULT_PF_RO_RAM],
+                            (unsigned long long)tls_abort_kind[HWMMU_FAULT_PF_EXCL_WP],
+                            (unsigned long long)tls_abort_kind[HWMMU_FAULT_GP_TBI],
+                            (unsigned long long)tls_b0, (unsigned long long)tls_in_l1,
+                            (unsigned long long)tls_not_l1, (unsigned long long)tls_hw_demotes,
+                            static_cast<double>(tls_hops) / 50000.0,
+                            (unsigned long long)chain_gen, (unsigned)mode,
+                            (unsigned long long)pc,
+                            (unsigned long long)hctrl->exit_next_pc,
+                            (unsigned long long)hctrl->stat_pf_total,
+                            (unsigned long long)hctrl->stat_pf_filled_4k,
+                            (unsigned long long)hctrl->stat_pf_filled_2m,
+                            (unsigned long long)hctrl->stat_pcid_switches,
+                            (unsigned long long)hctrl->stat_invpcid_ops,
+                            (unsigned long long)hctrl->stat_pool_resets);
+                        tls_hops = 0;
+                    }
+                }
+                if (hw_exit == HWMMU_EXIT_COLD_ABORT) {
+                    impl_->stats.blocks_executed += 1ULL + hops_done;
+                    impl_->cache_stats.chained_hops += hops_done;
+                    impl_->stats.instructions_executed += cinsns_done;
+                    regs->pc = hctrl->exit_next_pc;
+                    if (impl_->p2->step_one(error) != 0) {
+                        close_stats();
+                        return -1;
+                    }
+                    if (hctrl->fault_kind == HWMMU_FAULT_PF_EXCL_WP) {
+                        if (__atomic_load_n(&xlt_excl_active, __ATOMIC_ACQUIRE) == 0u)
+                            vc.hwmmu_vcpu->vm()->clear_excl_wp_pages();
+                        vc.hwmmu_vcpu->queue_tlbi_va(hctrl->fault_va, 12u, 0, true);
+                    }
+                    impl_->stats.instructions_executed++;
+                    impl_->cache_stats.p2_steps++;
+                    impl_->dispatch_count++;
+                    if (regs->halted != 0)
+                        break;
+                    pc = regs->pc;
+                    patch_edge = nullptr;
+                    continue;
+                }
+                if (hw_exit != HWMMU_EXIT_NORMAL) {
+                    std::fprintf(stderr,
+                                 "xlt-hwmmu FATAL vcpu=%u exit=%llu kind=%u vec=%llu rip=0x%llx "
+                                 "cr2=0x%llx err=0x%llx guest_pc=0x%llx\n",
+                                 vc.hwmmu_vcpu->slot_id(), (unsigned long long)hw_exit,
+                                 hctrl->fault_kind, (unsigned long long)hctrl->stat_last_vec,
+                                 (unsigned long long)hctrl->stat_last_rip,
+                                 (unsigned long long)hctrl->stat_last_cr2,
+                                 (unsigned long long)hctrl->stat_last_err,
+                                 (unsigned long long)pc);
+                    if (error != nullptr && error->empty())
+                        *error = "xlt-hwmmu fatal KVM Ring-0/Ring-3 trap";
+                    close_stats();
+                    return -1;
+                }
+                next = hctrl->exit_next_pc;
+            } else {
+                next = (pic_fn != nullptr && mmu_now && mode >= 1u && mode <= 3u)
+                           ? ((fast_fn != nullptr && fast_enter_tbl[mode] != nullptr)
+                                  ? fast_enter_tbl[mode](
+                                        regs, &impl_->soft_tlb->tables[mode - 1u][0], fast_fn)
+                                  : reinterpret_cast<DirectPicFn>(pic_fn)(
+                                        regs, &impl_->soft_tlb->tables[mode - 1u][0]))
+                           : fn(regs, regs->sp, regs->x[0], regs->x[1], regs->x[2], regs->x[3]);
+                const uint64_t b_after = impl_->chain_state->budget;
+                hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;
+                impl_->chain_state->chained_hops += hops_done;
+                returned_patch_edge = impl_->chain_state->pending_patch_edge;
+                impl_->chain_state->pending_patch_edge = nullptr;
+                cinsns_done = impl_->chain_state->chained_insns - cinsns_before;
+            }
             if (__builtin_expect(!use_fast_hooks, 0))
                 watch_block(pc, watch_before, true);
             const uint64_t prof_t_post = disp_prof ? now_ns() : 0;
@@ -3479,12 +3836,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
                 }
                 return -1;
             }
-            const uint64_t b_after = impl_->chain_state->budget;
-            const uint64_t hops_done = (b_init > b_after) ? (b_init - b_after) : 0ULL;
-            impl_->chain_state->chained_hops += hops_done;
-            JitDirectEdge *returned_patch_edge = impl_->chain_state->pending_patch_edge;
-            impl_->chain_state->pending_patch_edge = nullptr;
-            const uint64_t cinsns_done = impl_->chain_state->chained_insns - cinsns_before;
             impl_->stats.blocks_executed += 1ULL + hops_done;
             impl_->cache_stats.chained_hops += hops_done;
             if (sampling_enabled)

@@ -47,10 +47,10 @@ extern "C" {
 #define HWMMU_GLOBAL_BYTES       (2ULL << 20)          /* 2 MiB */
 #define HWMMU_EXTABLE_BYTES      (16ULL << 20)         /* 16 MiB -> 2M entries */
 #define HWMMU_EXTABLE_MAX_ENTRIES (HWMMU_EXTABLE_BYTES / 8ULL)
-#define HWMMU_SHADOW_PT_BYTES    (256ULL << 20)        /* 256 MiB total */
-#define HWMMU_SHADOW_PT_PER_VCPU (16ULL << 20)         /* 16 MiB = 4096 x 4K pages per vCPU */
+#define HWMMU_SHADOW_PT_BYTES    (512ULL << 20)        /* 512 MiB total */
+#define HWMMU_SHADOW_PT_PER_VCPU (32ULL << 20)         /* 32 MiB = 8192 x 4K pages per vCPU */
 #define HWMMU_MAX_PCID_SLOTS     64u
-#define HWMMU_MAX_TLBI_CMDS      64u
+#define HWMMU_MAX_TLBI_CMDS      128u
 #define HWMMU_MAX_EXCL_WP_PAGES  64u
 
 /* Offsets inside the 2 MiB KvmVcpuShared slab (mapped at HWMMU_VCPU_SHARED_VA). */
@@ -93,6 +93,14 @@ extern "C" {
 #define HWMMU_TLBI_RANGE         3u /* Range flush: va, page_shift, count, asid */
 #define HWMMU_TLBI_WP_PA_ADD     4u /* Write-protect physical 4K page `va` (PA) for LDXR */
 #define HWMMU_TLBI_WP_PA_CLR     5u /* Clear write-protect on physical 4K page `va` (PA) */
+
+/* 32-byte 4-way Ring-3 inline block lookup slot (8192 sets x 4 ways x 32B = 1 MiB at HWMMU_OFF_COMPACT_L1). */
+typedef struct HwMmuL1Slot {
+    uint64_t key_va;       /* exact guest next_pc */
+    uint64_t key_epoch;    /* active_epoch_mode (ASID + mmu_mode + code_epoch + SPRR) */
+    uint64_t kvm_fast_va;  /* target HWMMU fast_code VA in PML4[256] */
+    uint64_t insns;        /* guest instruction count */
+} HwMmuL1Slot;
 
 /* Sorted exception table entry: 8 bytes (0 bytes in hot JIT code!).
  * Both offsets are relative to HWMMU_JIT_VA_BASE. */
@@ -164,8 +172,26 @@ typedef struct KvmVcpuCtrl {
     uint8_t  mmu_mode;     /* 0=flat, 1=El1Pan0, 2=El1Pan1, 3=El0 */
     uint8_t  gl0_permissive;
     uint64_t active_sp_mirror;
+    uint64_t tpidr_el0;
+    uint64_t tpidrro_el0;
+    uint64_t tpidr_el1;
+    uint64_t elr_el1;
+    uint64_t spsr_el1;
+    uint64_t esr_el1;
+    uint64_t far_el1;
+    uint64_t par_el1;
+    uint64_t mpidr_el1;
+    uint64_t vbar_el1;
+    uint64_t cntfrq_el0;
+    uint64_t ctr_el0;
+    uint64_t dczid_el0;
+    uint64_t sp_el0;
+    uint64_t gxf_status_el1;
+    uint32_t cached_fpsr;
+    uint32_t dirty_sysreg_mask; /* bit0=tpidr_el0, bit1=tpidrro_el0, bit2=tpidr_el1 */
     uint32_t cached_fpcr;
     uint32_t active_l1_sets_mask; /* e.g. 8191 for 8192 sets */
+    uint32_t _pad_l1;
     uint64_t active_l1_epoch;
 
     /* Host -> Ring-0 pending TLBI / shadow invalidation commands */

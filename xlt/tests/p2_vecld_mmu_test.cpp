@@ -121,12 +121,16 @@ struct MmuFixture {
     /* TTBR1 high-half alias of kBase (39-bit VA: 0xffffff8040000000) */
     static constexpr uint64_t kHiBase = 0xffffff8000000000ULL | kBase;
 
-    std::vector<uint8_t> ram;
+    uint8_t *ram_buf = nullptr;
     HostOps ops{};
 
-    MmuFixture() : ram(kSize, 0)
+    MmuFixture()
     {
-        ops.ram = ram.data();
+        if (::posix_memalign(reinterpret_cast<void **>(&ram_buf), 4096, kSize) != 0 || !ram_buf) {
+            std::abort();
+        }
+        std::memset(ram_buf, 0, kSize);
+        ops.ram = ram_buf;
         ops.ram_base = kBase;
         ops.ram_size = kSize;
         ops.read_mem = dummy_read;
@@ -136,22 +140,28 @@ struct MmuFixture {
         setup_tables();
         fill_data_pattern();
     }
+    ~MmuFixture() { std::free(ram_buf); }
+    MmuFixture(const MmuFixture &) = delete;
+    MmuFixture &operator=(const MmuFixture &) = delete;
+
+    uint8_t *ram_data() { return ram_buf; }
+    const uint8_t *ram_data() const { return ram_buf; }
 
     void write_u64(uint64_t addr, uint64_t v)
     {
-        std::memcpy(ram.data() + (addr - kBase), &v, 8);
+        std::memcpy(ram_buf + (addr - kBase), &v, 8);
     }
     uint64_t read_u64(uint64_t addr) const
     {
         uint64_t v = 0;
-        std::memcpy(&v, ram.data() + (addr - kBase), 8);
+        std::memcpy(&v, ram_buf + (addr - kBase), 8);
         return v;
     }
     void write_code(uint64_t addr, const std::vector<uint32_t> &insns)
     {
         for (size_t i = 0; i < insns.size(); ++i) {
             uint32_t w = insns[i];
-            std::memcpy(ram.data() + (addr - kBase) + i * 4, &w, 4);
+            std::memcpy(ram_buf + (addr - kBase) + i * 4, &w, 4);
         }
     }
 
@@ -159,11 +169,11 @@ struct MmuFixture {
     {
         for (uint64_t off = 0; off < 0x2000ULL; ++off) {
             const uint8_t b = static_cast<uint8_t>(((off * 37ULL + 0x5aULL) ^ (off >> 5)) & 0xffu);
-            ram[static_cast<size_t>((kDataPage0 - kBase) + off)] = b;
+            ram_buf[static_cast<size_t>((kDataPage0 - kBase) + off)] = b;
         }
         /* Stack data for SP-based loads */
         for (uint64_t off = 0; off < 0x200ULL; ++off) {
-            ram[static_cast<size_t>((kStackTop - 0x200ULL - kBase) + off)] =
+            ram_buf[static_cast<size_t>((kStackTop - 0x200ULL - kBase) + off)] =
                 static_cast<uint8_t>((0xa1u + off * 13u) & 0xffu);
         }
     }

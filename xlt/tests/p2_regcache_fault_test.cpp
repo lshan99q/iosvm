@@ -137,6 +137,22 @@ void emit_mov64(std::vector<uint32_t> &c, uint32_t rd, uint64_t val)
     if ((val >> 48) & 0xffffu) c.push_back(enc_movk(rd, static_cast<uint16_t>((val >> 48) & 0xffffu), 3));
 }
 
+struct AlignedRam {
+    uint8_t *p = nullptr;
+    explicit AlignedRam(size_t n)
+    {
+        if (::posix_memalign(reinterpret_cast<void **>(&p), 4096, n) != 0 || !p)
+            std::abort();
+        std::memset(p, 0, n);
+    }
+    ~AlignedRam() { std::free(p); }
+    AlignedRam(const AlignedRam &) = delete;
+    AlignedRam &operator=(const AlignedRam &) = delete;
+    uint8_t *data() { return p; }
+    const uint8_t *data() const { return p; }
+    uint8_t &operator[](size_t i) { return p[i]; }
+};
+
 struct MmuFixture {
     static constexpr uint64_t kBase = 0x40000000ULL;
     static constexpr uint64_t kSize = 4ULL << 20;
@@ -151,8 +167,8 @@ struct MmuFixture {
     static constexpr uint64_t kUnmappedPage = kBase + 0x23000ULL;
     static constexpr uint64_t kStackTop = kBase + 0x30000ULL;
 
-    std::vector<uint8_t> ram;
-    MmuFixture() : ram(kSize, 0) {}
+    AlignedRam ram;
+    MmuFixture() : ram(kSize) {}
 
     void write_u32(uint64_t pa, uint32_t v) { std::memcpy(ram.data() + (pa - kBase), &v, 4); }
     void write_u64(uint64_t pa, uint64_t v) { std::memcpy(ram.data() + (pa - kBase), &v, 8); }
