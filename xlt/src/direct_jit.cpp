@@ -6000,6 +6000,22 @@ DirectFastEnterFn direct_jit_enter_pic_fn(unsigned mmu_mode)
     return reinterpret_cast<DirectFastEnterFn>(seg->enter_pic_tramp[mmu_mode - 1u]);
 }
 
+bool direct_jit_primary_arena(void **base_out, size_t *size_out)
+{
+    static const bool env_cm_stats = []() -> bool {
+        const char *v = getenv("XLT_CHAIN_MISS_STATS");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+    DualArenaSegment *seg = g_dual_arena.primary(env_cm_stats);
+    if (seg == nullptr || seg->base == nullptr)
+        return false;
+    if (base_out != nullptr)
+        *base_out = seg->base;
+    if (size_out != nullptr)
+        *size_out = DualArenaSegment::kTotalBytes;
+    return true;
+}
+
 bool direct_jit_compile(const DirectJitParams &params, DirectJitResult *out, std::string *err)
 {
     Builder b(params, out, err);

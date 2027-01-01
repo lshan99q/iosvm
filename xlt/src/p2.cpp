@@ -11,6 +11,7 @@
 #include "sampling.h"
 #include "p2.h"
 #include "hwmmu_audit.h"
+#include "hwmmu/kvm_vcpu.h"
 
 #include "fp.h"
 #include "vec.h"
@@ -975,6 +976,7 @@ struct P2Engine::Impl {
      * current-engine slot (g_engine) to this vCPU without a scheduler call. */
     P2Engine *owner = nullptr;
     CpuRegs *regs = nullptr;
+    hwmmu::KvmVcpu *hwmmu_vcpu = nullptr;
     /* Environment knobs consulted on every interpreted instruction / block dispatch / eret /
      * guest store.  They are parsed once per engine at construction: the 2026-12 ignition
      * profile showed getenv+strncmp at ~25% of total boot CPU because these were re-read on
@@ -3927,6 +3929,9 @@ struct P2Engine::Impl {
         P2DBG(drop_va);
         if (hwmmu_audit_enabled())
             hwmmu_audit_tlbi(cpu_index >= 8u, 1u);
+        if (hwmmu_vcpu != nullptr)
+            hwmmu_vcpu->queue_tlbi_va(va, granule_shift_for(((va >> 55) & 1ULL) != 0),
+                                      static_cast<uint16_t>(asid & 0xffffu), all_asids);
         epoch.fetch_add(1, std::memory_order_release);
         const bool use_ttbr1 = ((va >> 55) & 1ULL) != 0;
         const unsigned page_shift = granule_shift_for(use_ttbr1);
@@ -3986,6 +3991,8 @@ struct P2Engine::Impl {
         P2DBG(drop_asid);
         if (hwmmu_audit_enabled())
             hwmmu_audit_tlbi(cpu_index >= 8u, 2u);
+        if (hwmmu_vcpu != nullptr)
+            hwmmu_vcpu->queue_tlbi_asid(static_cast<uint16_t>(asid & 0xffffu));
         bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         bool hit_hi = false;
@@ -4019,6 +4026,18 @@ struct P2Engine::Impl {
         if (shift == 0u) {
             invalidate_tlb();
             return;
+        }
+        if (hwmmu_vcpu != nullptr) {
+            const uint64_t base_va = range_descriptor & 0x0000001fffffffffULL;
+            const uint64_t va = (base_va << shift);
+            const unsigned num = static_cast<unsigned>(((range_descriptor >> 39) & 0x1fu) + 1u);
+            const unsigned scale = static_cast<unsigned>((range_descriptor >> 44) & 3u);
+            const uint64_t cnt = static_cast<uint64_t>(num) << (5u * scale + 1u);
+            if (cnt > 64u)
+                hwmmu_vcpu->queue_tlbi_full();
+            else
+                hwmmu_vcpu->queue_tlbi_range(va, shift, static_cast<uint32_t>(cnt),
+                                             static_cast<uint16_t>(asid & 0xffffu), all_asids);
         }
         epoch.fetch_add(1, std::memory_order_release);
         const bool high_half = ((range_descriptor >> 36) & 1u) != 0u;
@@ -4288,6 +4307,8 @@ struct P2Engine::Impl {
     {
         if (hwmmu_audit_enabled())
             hwmmu_audit_tlbi(cpu_index >= 8u, 0u);
+        if (hwmmu_vcpu != nullptr)
+            hwmmu_vcpu->queue_tlbi_full();
         bump_code_gen();
         generation++;
         bump_chain_epoch();
@@ -10258,6 +10279,37 @@ void P2Engine::tlbi_op(uint32_t raw)
 void P2Engine::set_chain_state(JitChainState *chain_state)
 {
     impl_->chain_state = chain_state;
+}
+
+void P2Engine::set_hwmmu_vcpu(hwmmu::KvmVcpu *vcpu)
+{
+    impl_->hwmmu_vcpu = vcpu;
+}
+
+hwmmu::KvmVcpu *P2Engine::hwmmu_vcpu() const
+{
+    return impl_->hwmmu_vcpu;
+}
+
+void P2Engine::sync_hwmmu_state() const
+{
+    if (impl_->hwmmu_vcpu == nullptr)
+        return;
+    KvmVcpuCtrl *c = impl_->hwmmu_vcpu->ctrl();
+    c->sctlr_el1 = impl_->sctlr;
+    c->ttbr0_el1 = impl_->ttbr0;
+    c->ttbr1_el1 = impl_->ttbr1;
+    c->tcr_el1 = impl_->tcr;
+    c->mair_el1 = impl_->mair;
+    c->sprr_config_el1 = impl_->gxf_regs[kVregSprrConfigEl1];
+    c->sprr_uperm_el0 = impl_->sprr_perm_table(true);
+    c->sprr_uperm_el1 = impl_->sprr_perm_table(false);
+    c->pstate = impl_->pstate;
+    c->guarded_el1 = impl_->guarded ? 1u : 0u;
+    c->guarded_el0 = impl_->guarded_el0 ? 1u : 0u;
+    c->mmu_mode = impl_->mmu_mode();
+    c->gl0_permissive = impl_->gl0_permissive_ ? 1u : 0u;
+    c->cached_fpcr = impl_->soft_tlb != nullptr ? impl_->soft_tlb->cached_fpcr : 0u;
 }
 
 void P2Engine::sync_remote_invalidations()

@@ -1,0 +1,1203 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * monitor_ring0.c — Freestanding x86-64 KVM Ring-0 Micro-Monitor & Shadow MMU Engine.
+ *
+ * Runs strictly in KVM Ring-0 (U/S=0, PML4[258..259]) with SSE/AVX disabled so Ring-3
+ * XMM0..15 registers remain untouched across #PF / #GP / INT 0x80 fast paths.
+ *
+ * Core responsibilities:
+ *   1. Per-vCPU GDT / IDT / TSS initialization (Ring-0 + Ring-3 segments, IST1 trap stack).
+ *   2. 64-slot PCID LRU shadow root cache (mov cr3 | NOFLUSH, ~15 cycles; INVPCID type 0/1/2).
+ *   3. Ring-0 #PF handler:
+ *        - Walks AArch64 Stage-1 page tables directly via PML4[259] 1:1 Guest RAM window
+ *          (exact port of p2.cpp 4K/16K/64K granules, L1/L2 blocks, AF/AP/UXN/PXN/PAN,
+ *          Apple SPRR 16-entry permission table & GXF guarded isolation).
+ *        - Batch-fills 4x4 KiB x86 PTEs (for 16 KiB guest page) or 16x2 MiB x86 huge PDEs
+ *          (for 32 MiB guest L2 block) and IRETQs directly back to Ring-3 (0 VM-Exit!).
+ *        - On MMIO / readonly ROM write / Data Abort / exclusive WP hit: binary-searches
+ *          HwMmuExTable and redirects IRETQ RIP to cold_abort_stub (0 hot code bloat!).
+ *   4. Ring-0 #GP handler: binary-searches HwMmuExTable for TBI non-canonical pointer
+ *      accesses and redirects IRETQ RIP to cold_abort_stub.
+ */
+
+#include "hwmmu_abi.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* ---- x86-64 PTE / CR3 / PF Error Bits --------------------------------------------- */
+#define PTE_P        (1ULL << 0)
+#define PTE_RW       (1ULL << 1)
+#define PTE_US       (1ULL << 2)
+#define PTE_PS       (1ULL << 7)
+#define PTE_EXCL_WP  (1ULL << 9)  /* OS-available bit: page write-protected for LDXR */
+#define PTE_NX       (1ULL << 63)
+#define PTE_ADDR_MASK 0x000ffffffffff000ULL
+
+#define CR3_NOFLUSH  (1ULL << 63)
+
+#define PF_ERR_P     (1ULL << 0)
+#define PF_ERR_W     (1ULL << 1)
+#define PF_ERR_U     (1ULL << 2)
+#define PF_ERR_I     (1ULL << 4)
+
+/* AArch64 PSTATE / TCR bits matching p2.cpp */
+#define AARCH64_PSTATE_PAN (1u << 22)
+#define AARCH64_TCR_DS     (1ULL << 59)
+
+/* ---- Assembly Trap Frame & Externs ------------------------------------------------ */
+typedef struct TrapFrame {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vec;
+    uint64_t err;
+    uint64_t rip, cs, rflags, rsp, ss;
+} TrapFrame;
+
+extern void monitor_load_gdt_tss(const void *gdtr, uint16_t tss_sel);
+extern void monitor_load_idt(const void *idtr);
+extern void monitor_enter_ring3(uint64_t *save_r0_rsp, uint64_t r3_rip, uint64_t r3_rsp,
+                                uint64_t r3_r15, uint64_t r3_arg0);
+extern void monitor_return_to_ring0(uint64_t saved_r0_rsp) __attribute__((noreturn));
+
+extern void isr_pf(void);
+extern void isr_gp(void);
+extern void isr_ud(void);
+extern void isr_df(void);
+extern void isr_unexpected(void);
+extern void isr_int80(void);
+
+/* ---- Low-level x86-64 Primitives -------------------------------------------------- */
+static inline void outb(uint16_t port, uint8_t val)
+{
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
+}
+
+static inline uint64_t read_cr3(void)
+{
+    uint64_t v;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(v));
+    return v;
+}
+
+static inline void write_cr3(uint64_t v)
+{
+    __asm__ volatile("mov %0, %%cr3" : : "r"(v) : "memory");
+}
+
+static inline void invlpg_va(uint64_t va)
+{
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+typedef struct InvpcidDesc {
+    uint64_t pcid;
+    uint64_t addr;
+} InvpcidDesc;
+
+/* type 0 = single address in pcid; type 1 = single pcid; type 2 = all pcids incl global */
+static inline void do_invpcid(uint64_t type, uint64_t pcid, uint64_t addr)
+{
+    InvpcidDesc desc = { pcid & 0xfffULL, addr };
+    __asm__ volatile("invpcid %1, %0" : : "r"(type), "m"(desc) : "memory");
+}
+
+static void mem_zero64(void *dst, size_t bytes)
+{
+    uint64_t *p = (uint64_t *)dst;
+    size_t n = bytes >> 3;
+    for (size_t i = 0; i < n; ++i)
+        p[i] = 0;
+}
+
+static inline KvmVcpuCtrl *cur_ctrl(void)
+{
+    return (KvmVcpuCtrl *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_CTRL);
+}
+
+static inline const KvmVmGlobal *vm_global(void)
+{
+    return (const KvmVmGlobal *)(uintptr_t)HWMMU_GLOBAL_VA_BASE;
+}
+
+static inline uint64_t *pt_gpa_to_va(uint64_t gpa)
+{
+    return (uint64_t *)(uintptr_t)(HWMMU_SHADOW_PT_VA_BASE + (gpa - HWMMU_SHADOW_PT_GPA_BASE));
+}
+
+static inline uint64_t pt_va_to_gpa(const void *va)
+{
+    return HWMMU_SHADOW_PT_GPA_BASE + ((uint64_t)(uintptr_t)va - HWMMU_SHADOW_PT_VA_BASE);
+}
+
+/* ---- Per-vCPU GDT / IDT / TSS & Shadow MMU State (in Ring-0 .bss) ----------------- */
+typedef struct __attribute__((packed)) DescPtr {
+    uint16_t limit;
+    uint64_t base;
+} DescPtr;
+
+typedef struct __attribute__((packed)) IdtEntry {
+    uint16_t off_lo;
+    uint16_t sel;
+    uint8_t  ist;
+    uint8_t  attr;
+    uint16_t off_mid;
+    uint32_t off_hi;
+    uint32_t zero;
+} IdtEntry;
+
+typedef struct __attribute__((packed)) Tss64 {
+    uint32_t rsv0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t rsv1;
+    uint64_t ist[7];
+    uint64_t rsv2;
+    uint16_t rsv3;
+    uint16_t iopb;
+} Tss64;
+
+typedef struct ShadowRootKey {
+    uint64_t ttbr0_key;   /* ttbr0 base + ASID (0 in flat mode) */
+    uint64_t ttbr1_key;   /* ttbr1 base + ASID (0 in flat/EL0 mode) */
+    uint64_t sprr_perm;   /* active EL's SPRR_UPERM (0 if SPRR off) */
+    uint64_t tcr_key;     /* T0SZ/T1SZ/TG0/TG1/EPD/E0PD/A1/TBI/DS bits */
+    uint32_t mode_flags;  /* bit0=el0, bit1=pan, bit2=sprr_en, bit3=guarded, bit4=flat, bit5=gl0_perm */
+    uint32_t pad;
+} ShadowRootKey;
+
+typedef struct ShadowRootSlot {
+    uint8_t       valid;
+    uint16_t      pcid;        /* 1 .. HWMMU_MAX_PCID_SLOTS */
+    uint32_t      pad;
+    uint64_t      lru_tick;
+    uint64_t      pml4_gpa;    /* fixed 4 KiB PML4 page owned by this slot */
+    ShadowRootKey key;
+} ShadowRootSlot;
+
+typedef struct __attribute__((aligned(64))) MonitorCpu {
+    uint32_t vcpu_id;
+    uint32_t initialized;
+    uint64_t ring0_resume_rsp;
+    uint64_t boot_pml4_gpa;    /* Fixed PML4[256..259] template built by host */
+
+    /* Fixed per-vCPU shadow PT pool slice (16 MiB = 4096 x 4K pages).
+     * Pages [0..7]     : host boot fixed tables (boot PML4 + PML4[256..259] sub-tables).
+     * Pages [16..79]   : 64 fixed PML4 root pages for PCID slots 1..64.
+     * Pages [80..4095] : bump-allocated PDPT/PD/PT pages for guest VA mappings. */
+    uint64_t pt_pool_base_gpa;
+    uint32_t pt_bump_next;
+    uint32_t pt_bump_limit;
+
+    uint64_t lru_clock;
+    int32_t  active_slot;
+    uint32_t pad1;
+    ShadowRootSlot slots[HWMMU_MAX_PCID_SLOTS];
+
+    /* Per-vCPU GDT (7 qwords: null, kcode, kdata, udata, ucode, tss_lo, tss_hi), TSS, stacks */
+    uint64_t gdt[8] __attribute__((aligned(16)));
+    Tss64    tss    __attribute__((aligned(16)));
+    uint8_t  rsp0_stack[16384] __attribute__((aligned(16)));
+    uint8_t  ist1_stack[16384] __attribute__((aligned(16)));
+} MonitorCpu;
+
+static IdtEntry   g_idt[256] __attribute__((aligned(16)));
+static MonitorCpu g_cpus[HWMMU_MAX_VCPUS];
+
+static inline MonitorCpu *cur_mcpu(void)
+{
+    uint32_t id = cur_ctrl()->vcpu_id;
+    if (id >= HWMMU_MAX_VCPUS)
+        id = 0;
+    return &g_cpus[id];
+}
+
+/* ---- IDT & Per-vCPU GDT/TSS Setup ------------------------------------------------- */
+static void set_idt_gate(unsigned vec, void (*fn)(void), uint8_t ist, uint8_t dpl)
+{
+    uint64_t addr = (uint64_t)(uintptr_t)fn;
+    g_idt[vec].off_lo  = (uint16_t)(addr & 0xffffu);
+    g_idt[vec].sel     = 0x08u; /* Ring-0 code */
+    g_idt[vec].ist     = ist & 7u;
+    g_idt[vec].attr    = (uint8_t)(0x8Eu | ((dpl & 3u) << 5)); /* P=1, 64-bit intr gate */
+    g_idt[vec].off_mid = (uint16_t)((addr >> 16) & 0xffffu);
+    g_idt[vec].off_hi  = (uint32_t)((addr >> 32) & 0xffffffffu);
+    g_idt[vec].zero    = 0;
+}
+
+static void init_idt_once(void)
+{
+    static volatile uint32_t state = 0; /* 0=uninit, 1=initing, 2=ready */
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1u, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+        for (unsigned v = 0; v < 256u; ++v)
+            set_idt_gate(v, isr_unexpected, 1u, 0u);
+        set_idt_gate(6u, isr_ud, 1u, 0u);
+        set_idt_gate(8u, isr_df, 1u, 0u);
+        set_idt_gate(13u, isr_gp, 1u, 0u);
+        set_idt_gate(14u, isr_pf, 1u, 0u);
+        set_idt_gate(0x80u, isr_int80, 0u, 3u); /* DPL=3: Ring-3 callable */
+        __atomic_store_n(&state, 2u, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2u)
+            __asm__ volatile("pause");
+    }
+}
+
+static void init_cpu_descriptors(MonitorCpu *c, uint32_t vcpu_id)
+{
+    init_idt_once();
+    c->vcpu_id = vcpu_id;
+    c->pt_pool_base_gpa = HWMMU_SHADOW_PT_GPA_BASE + (uint64_t)vcpu_id * HWMMU_SHADOW_PT_PER_VCPU;
+    c->boot_pml4_gpa = c->pt_pool_base_gpa; /* Page 0 built by host */
+    c->pt_bump_next = 80u;
+    c->pt_bump_limit = (uint32_t)(HWMMU_SHADOW_PT_PER_VCPU >> 12);
+    c->active_slot = -1;
+    c->lru_clock = 1;
+
+    /* Copy fixed PML4[256..259] template into all 64 PCID shadow PML4 roots (pages 16..79). */
+    const uint64_t *boot_pml4 = pt_gpa_to_va(c->boot_pml4_gpa);
+    for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
+        uint64_t root_gpa = c->pt_pool_base_gpa + ((uint64_t)(16u + s) << 12);
+        uint64_t *root_va = pt_gpa_to_va(root_gpa);
+        mem_zero64(root_va, 4096);
+        root_va[256] = boot_pml4[256];
+        root_va[257] = boot_pml4[257];
+        root_va[258] = boot_pml4[258];
+        root_va[259] = boot_pml4[259];
+        c->slots[s].valid = 0;
+        c->slots[s].pcid = (uint16_t)(s + 1u);
+        c->slots[s].lru_tick = 0;
+        c->slots[s].pml4_gpa = root_gpa;
+    }
+
+    /* Setup TSS */
+    mem_zero64(&c->tss, sizeof(c->tss));
+    c->tss.rsp0 = ((uint64_t)(uintptr_t)&c->rsp0_stack[sizeof(c->rsp0_stack)]) & ~15ULL;
+    c->tss.ist[0] = ((uint64_t)(uintptr_t)&c->ist1_stack[sizeof(c->ist1_stack)]) & ~15ULL;
+    c->tss.iopb = sizeof(Tss64);
+
+    /* Setup GDT:
+     *   0x00: null
+     *   0x08: Ring-0 64-bit code
+     *   0x10: Ring-0 data
+     *   0x18: Ring-3 data (RPL=3 -> 0x1B)
+     *   0x20: Ring-3 64-bit code (RPL=3 -> 0x23)
+     *   0x28: 64-bit TSS (16 bytes) */
+    c->gdt[0] = 0ULL;
+    c->gdt[1] = 0x00AF9A000000FFFFULL;
+    c->gdt[2] = 0x00CF92000000FFFFULL;
+    c->gdt[3] = 0x00CFF2000000FFFFULL;
+    c->gdt[4] = 0x00AFFA000000FFFFULL;
+
+    uint64_t tss_base = (uint64_t)(uintptr_t)&c->tss;
+    uint64_t tss_lim = sizeof(Tss64) - 1u;
+    c->gdt[5] = (tss_lim & 0xffffULL) |
+                ((tss_base & 0xffffffULL) << 16) |
+                (0x89ULL << 40) |
+                (((tss_lim >> 16) & 0xfULL) << 48) |
+                (((tss_base >> 24) & 0xffULL) << 56);
+    c->gdt[6] = (tss_base >> 32) & 0xffffffffULL;
+    c->gdt[7] = 0ULL;
+
+    DescPtr gdtr = { (uint16_t)(sizeof(c->gdt) - 1u), (uint64_t)(uintptr_t)c->gdt };
+    DescPtr idtr = { (uint16_t)(sizeof(g_idt) - 1u), (uint64_t)(uintptr_t)g_idt };
+    monitor_load_gdt_tss(&gdtr, 0x28u);
+    monitor_load_idt(&idtr);
+    c->initialized = 1u;
+}
+
+/* ---- Shadow PT Pool & PCID Shadow Root Management --------------------------------- */
+static void clear_guest_pml4_entries(uint64_t *pml4)
+{
+    for (unsigned i = 0; i < 256u; ++i)
+        pml4[i] = 0;
+    for (unsigned i = 384u; i < 512u; ++i)
+        pml4[i] = 0;
+}
+
+static void reset_all_shadow_roots(MonitorCpu *c, KvmVcpuCtrl *ctrl)
+{
+    for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
+        if (c->slots[s].valid) {
+            clear_guest_pml4_entries(pt_gpa_to_va(c->slots[s].pml4_gpa));
+            c->slots[s].valid = 0;
+        }
+    }
+    c->pt_bump_next = 80u;
+    c->active_slot = -1;
+    do_invpcid(2u, 0u, 0u);
+    ctrl->stat_invpcid_ops++;
+    ctrl->stat_pool_resets++;
+}
+
+static uint64_t alloc_pt_page(MonitorCpu *c, KvmVcpuCtrl *ctrl)
+{
+    if (c->pt_bump_next >= c->pt_bump_limit)
+        return 0;
+    uint64_t gpa = c->pt_pool_base_gpa + ((uint64_t)c->pt_bump_next << 12);
+    c->pt_bump_next++;
+    mem_zero64(pt_gpa_to_va(gpa), 4096);
+    (void)ctrl;
+    return gpa;
+}
+
+static ShadowRootKey build_root_key(const KvmVcpuCtrl *ctrl)
+{
+    ShadowRootKey k;
+    mem_zero64(&k, sizeof(k));
+    const uint32_t flat = (ctrl->sctlr_el1 & 1ULL) == 0 ? 1u : 0u;
+    if (flat) {
+        k.mode_flags = (1u << 4);
+        return k;
+    }
+    const uint32_t el0 = (ctrl->mmu_mode == 3u) ? 1u : 0u;
+    const uint32_t pan = (!el0 && (ctrl->pstate & AARCH64_PSTATE_PAN) != 0) ? 1u : 0u;
+    const uint32_t sprr_en = (ctrl->sprr_config_el1 & 1ULL) != 0 ? 1u : 0u;
+    const uint32_t guarded = el0 ? (ctrl->guarded_el0 ? 1u : 0u) : (ctrl->guarded_el1 ? 1u : 0u);
+    const uint32_t gl0p = (el0 && guarded && ctrl->gl0_permissive) ? 1u : 0u;
+
+    k.ttbr0_key = ctrl->ttbr0_el1;
+    k.ttbr1_key = el0 ? 0ULL : ctrl->ttbr1_el1;
+    k.sprr_perm = sprr_en ? (el0 ? ctrl->sprr_uperm_el0 : ctrl->sprr_uperm_el1) : 0ULL;
+    /* Keep all translation-affecting TCR bits (T0SZ, EPD0, TG0, T1SZ, A1, EPD1, TG1, IPS, TBI, E0PD, DS) */
+    k.tcr_key = ctrl->tcr_el1 & 0x09980077C0FFC0BFULL;
+    k.mode_flags = el0 | (pan << 1) | (sprr_en << 2) | (guarded << 3) | (gl0p << 5);
+    return k;
+}
+
+static int keys_equal(const ShadowRootKey *a, const ShadowRootKey *b)
+{
+    return a->ttbr0_key == b->ttbr0_key &&
+           a->ttbr1_key == b->ttbr1_key &&
+           a->sprr_perm == b->sprr_perm &&
+           a->tcr_key == b->tcr_key &&
+           a->mode_flags == b->mode_flags;
+}
+
+static void select_pcid_cr3(MonitorCpu *c, KvmVcpuCtrl *ctrl)
+{
+    ShadowRootKey key = build_root_key(ctrl);
+    c->lru_clock++;
+
+    /* Fast path: already active slot matches */
+    if (c->active_slot >= 0) {
+        ShadowRootSlot *as = &c->slots[c->active_slot];
+        if (as->valid && keys_equal(&as->key, &key)) {
+            as->lru_tick = c->lru_clock;
+            return;
+        }
+    }
+
+    int free_idx = -1;
+    int lru_idx = 0;
+    uint64_t lru_min = ~0ULL;
+    for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
+        ShadowRootSlot *sl = &c->slots[s];
+        if (sl->valid) {
+            if (keys_equal(&sl->key, &key)) {
+                sl->lru_tick = c->lru_clock;
+                c->active_slot = (int32_t)s;
+                write_cr3(sl->pml4_gpa | (uint64_t)sl->pcid | CR3_NOFLUSH);
+                ctrl->stat_pcid_switches++;
+                return;
+            }
+            if (sl->lru_tick < lru_min) {
+                lru_min = sl->lru_tick;
+                lru_idx = (int)s;
+            }
+        } else if (free_idx < 0) {
+            free_idx = (int)s;
+        }
+    }
+
+    int target = free_idx >= 0 ? free_idx : lru_idx;
+    ShadowRootSlot *sl = &c->slots[target];
+    if (sl->valid) {
+        clear_guest_pml4_entries(pt_gpa_to_va(sl->pml4_gpa));
+        do_invpcid(1u, sl->pcid, 0u);
+        ctrl->stat_invpcid_ops++;
+        ctrl->stat_pcid_evictions++;
+    }
+    sl->valid = 1;
+    sl->key = key;
+    sl->lru_tick = c->lru_clock;
+    c->active_slot = (int32_t)target;
+    /* Load CR3 without NOFLUSH when newly allocated/evicted to ensure clean TLB for this PCID */
+    write_cr3(sl->pml4_gpa | (uint64_t)sl->pcid);
+    ctrl->stat_pcid_switches++;
+}
+
+/* ---- Selective Shadow PTE Clearing (TLBI VAE1 / ASIDE1 / RANGE / EXCL_WP) --------- */
+static void clear_shadow_va_4k_in_root(uint64_t pml4_gpa, uint16_t pcid, uint64_t va,
+                                       KvmVcpuCtrl *ctrl)
+{
+    uint64_t *pml4 = pt_gpa_to_va(pml4_gpa);
+    unsigned i4 = (unsigned)((va >> 39) & 0x1ffu);
+    if (!(pml4[i4] & PTE_P)) return;
+    uint64_t *pdpt = pt_gpa_to_va(pml4[i4] & PTE_ADDR_MASK);
+    unsigned i3 = (unsigned)((va >> 30) & 0x1ffu);
+    if (!(pdpt[i3] & PTE_P)) return;
+    if (pdpt[i3] & PTE_PS) {
+        pdpt[i3] = 0;
+        do_invpcid(1u, pcid, 0u);
+        ctrl->stat_invpcid_ops++;
+        return;
+    }
+    uint64_t *pd = pt_gpa_to_va(pdpt[i3] & PTE_ADDR_MASK);
+    unsigned i2 = (unsigned)((va >> 21) & 0x1ffu);
+    if (!(pd[i2] & PTE_P)) return;
+    if (pd[i2] & PTE_PS) {
+        /* Drop 2 MiB huge PDE cleanly */
+        pd[i2] = 0;
+        do_invpcid(0u, pcid, va & ~0x1fffffULL);
+        ctrl->stat_invpcid_ops++;
+        return;
+    }
+    uint64_t *pt = pt_gpa_to_va(pd[i2] & PTE_ADDR_MASK);
+    unsigned i1 = (unsigned)((va >> 12) & 0x1ffu);
+    if (pt[i1] & PTE_P) {
+        pt[i1] = 0;
+        do_invpcid(0u, pcid, va & ~0xfffULL);
+        ctrl->stat_invpcid_ops++;
+    }
+}
+
+static uint16_t slot_asid_for_va(const ShadowRootSlot *sl, uint64_t va)
+{
+    if (((va >> 55) & 1ULL) != 0)
+        return (uint16_t)((sl->key.ttbr1_key >> 48) & 0xffffu);
+    const uint64_t ttbr = ((sl->key.tcr_key >> 22) & 1ULL) != 0
+                              ? sl->key.ttbr1_key
+                              : sl->key.ttbr0_key;
+    return (uint16_t)((ttbr >> 48) & 0xffffu);
+}
+
+static void apply_tlbi_va(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t va, unsigned page_shift,
+                          uint16_t asid)
+{
+    const uint64_t subpages = page_shift >= 12u ? (1ULL << (page_shift - 12u)) : 1ULL;
+    const uint64_t base_va = va & ~((subpages << 12) - 1ULL);
+    const int is_hi = ((base_va >> 55) & 1ULL) != 0;
+    for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
+        ShadowRootSlot *sl = &c->slots[s];
+        if (!sl->valid) continue;
+        if (sl->key.mode_flags & (1u << 4)) continue; /* flat mode */
+        if (is_hi && (sl->key.mode_flags & 1u)) continue; /* EL0 has no TTBR1 */
+        if (asid != 0xffffu && slot_asid_for_va(sl, base_va) != asid) continue;
+        for (uint64_t p = 0; p < subpages; ++p)
+            clear_shadow_va_4k_in_root(sl->pml4_gpa, sl->pcid, base_va + (p << 12), ctrl);
+    }
+}
+
+static void apply_tlbi_asid(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint16_t asid)
+{
+    for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
+        ShadowRootSlot *sl = &c->slots[s];
+        if (!sl->valid || (sl->key.mode_flags & (1u << 4))) continue;
+        uint16_t ttbr0_asid = (uint16_t)((sl->key.ttbr0_key >> 48) & 0xffffu);
+        if (ttbr0_asid == asid) {
+            /* Clear only TTBR0 half PML4[0..255] so kernel TTBR1 stays hot! */
+            uint64_t *pml4 = pt_gpa_to_va(sl->pml4_gpa);
+            for (unsigned i = 0; i < 256u; ++i)
+                pml4[i] = 0;
+            do_invpcid(1u, sl->pcid, 0u);
+            ctrl->stat_invpcid_ops++;
+        }
+    }
+}
+
+/* Write-protect any mapped 4K/2M shadow entry matching physical page pa_page (for LDXR). */
+static void apply_excl_wp_pa(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t pa_page)
+{
+    /* Fast safe strategy: if exclusive WP is armed on a PA, scan active slot(s) or drop
+     * writable bit on any shadow PTE mapping pa_page. Because LDXR conflicts are rare and
+     * active slots are small, walking valid PML4s is bounded, or if >4 slots active we can
+     * simply drop PTE_RW on matching entries across valid roots. */
+    const uint64_t target_pa = pa_page & ~0xfffULL;
+    const uint64_t target_2m = pa_page & ~0x1fffffULL;
+    for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
+        ShadowRootSlot *sl = &c->slots[s];
+        if (!sl->valid) continue;
+        uint64_t *pml4 = pt_gpa_to_va(sl->pml4_gpa);
+        int flushed_slot = 0;
+        for (unsigned i4 = 0; i4 < 512u; ++i4) {
+            if (i4 >= 256u && i4 < 384u) continue;
+            if (!(pml4[i4] & PTE_P)) continue;
+            uint64_t *pdpt = pt_gpa_to_va(pml4[i4] & PTE_ADDR_MASK);
+            for (unsigned i3 = 0; i3 < 512u; ++i3) {
+                if (!(pdpt[i3] & PTE_P) || (pdpt[i3] & PTE_PS)) continue;
+                uint64_t *pd = pt_gpa_to_va(pdpt[i3] & PTE_ADDR_MASK);
+                for (unsigned i2 = 0; i2 < 512u; ++i2) {
+                    uint64_t pde = pd[i2];
+                    if (!(pde & PTE_P)) continue;
+                    if (pde & PTE_PS) {
+                        if ((pde & PTE_ADDR_MASK) == target_2m && (pde & PTE_RW)) {
+                            /* Drop 2M huge PDE so next access splits into 4K with WP */
+                            pd[i2] = 0;
+                            flushed_slot = 1;
+                        }
+                        continue;
+                    }
+                    uint64_t *pt = pt_gpa_to_va(pde & PTE_ADDR_MASK);
+                    for (unsigned i1 = 0; i1 < 512u; ++i1) {
+                        uint64_t pte = pt[i1];
+                        if ((pte & PTE_P) && (pte & PTE_RW) &&
+                            (pte & PTE_ADDR_MASK) == target_pa) {
+                            pt[i1] = (pte & ~PTE_RW) | PTE_EXCL_WP;
+                            flushed_slot = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (flushed_slot) {
+            do_invpcid(1u, sl->pcid, 0u);
+            ctrl->stat_invpcid_ops++;
+        }
+    }
+}
+
+static void sync_mmu_commands(MonitorCpu *c, KvmVcpuCtrl *ctrl)
+{
+    if (ctrl->tlbi_full_pending) {
+        ctrl->tlbi_full_pending = 0;
+        ctrl->tlbi_cmd_count = 0;
+        reset_all_shadow_roots(c, ctrl);
+        return;
+    }
+    uint32_t n = ctrl->tlbi_cmd_count;
+    if (n == 0)
+        return;
+    if (n > HWMMU_MAX_TLBI_CMDS)
+        n = HWMMU_MAX_TLBI_CMDS;
+    for (uint32_t i = 0; i < n; ++i) {
+        const HwMmuTlbiCmd *cmd = &ctrl->tlbi_cmds[i];
+        switch (cmd->kind) {
+        case HWMMU_TLBI_FULL:
+            reset_all_shadow_roots(c, ctrl);
+            break;
+        case HWMMU_TLBI_VA:
+            apply_tlbi_va(c, ctrl, cmd->va, cmd->page_shift, cmd->asid);
+            break;
+        case HWMMU_TLBI_ASID:
+            apply_tlbi_asid(c, ctrl, cmd->asid);
+            break;
+        case HWMMU_TLBI_RANGE: {
+            uint32_t cnt = cmd->count;
+            if (cnt > 64u) {
+                reset_all_shadow_roots(c, ctrl);
+            } else {
+                uint64_t step = 1ULL << (cmd->page_shift >= 12u ? cmd->page_shift : 12u);
+                for (uint32_t k = 0; k < cnt; ++k)
+                    apply_tlbi_va(c, ctrl, cmd->va + (uint64_t)k * step, cmd->page_shift,
+                                  cmd->asid);
+            }
+            break;
+        }
+        case HWMMU_TLBI_WP_PA_ADD:
+            apply_excl_wp_pa(c, ctrl, cmd->va);
+            break;
+        default:
+            break;
+        }
+    }
+    ctrl->tlbi_cmd_count = 0;
+}
+
+/* ---- Guest RAM Region Lookup & Exclusive WP Check --------------------------------- */
+static int find_ram_region(const KvmVmGlobal *g, uint64_t pa, uint64_t size, int *readonly_out)
+{
+    uint32_t n = g->num_ram_regions;
+    if (n > HWMMU_MAX_RAM_REGIONS)
+        n = HWMMU_MAX_RAM_REGIONS;
+    for (uint32_t i = 0; i < n; ++i) {
+        const HwMmuRamRegion *r = &g->ram_regions[i];
+        if (pa >= r->base && (pa - r->base) + size <= r->size) {
+            if (readonly_out)
+                *readonly_out = r->readonly != 0 ? 1 : 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pa_is_excl_wp(const KvmVmGlobal *g, uint64_t pa_base, uint64_t size)
+{
+    if (!__atomic_load_n(&g->excl_wp_active, __ATOMIC_ACQUIRE))
+        return 0;
+    uint32_t n = __atomic_load_n(&g->excl_wp_count, __ATOMIC_ACQUIRE);
+    if (n > HWMMU_MAX_EXCL_WP_PAGES)
+        n = HWMMU_MAX_EXCL_WP_PAGES;
+    const uint64_t pa_end = pa_base + size;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint64_t wp = g->excl_wp_pa_pages[i] & ~0xfffULL;
+        if (wp >= pa_base && wp < pa_end)
+            return 1;
+    }
+    return 0;
+}
+
+static int read_guest_phys_u64(const KvmVmGlobal *g, uint64_t pa, uint64_t *out)
+{
+    if (pa + 8ULL > HWMMU_PHYS_IDENT_LIMIT)
+        return 0;
+    if (!find_ram_region(g, pa, 8ULL, NULL))
+        return 0;
+    const volatile uint64_t *p = (const volatile uint64_t *)(uintptr_t)(HWMMU_PHYS_IDENT_VA_BASE + pa);
+    *out = *p;
+    return 1;
+}
+
+/* ---- Exact AArch64 Stage-1 Page Table Walker + Apple SPRR / GXF ------------------- */
+/* Exact 1:1 port of P2Engine::Impl::sprr_decode_prot & eval_stage1_perms (p2.cpp:3153). */
+typedef struct SprrProt {
+    int read_ok;
+    int write_ok;
+    int exec_ok;
+} SprrProt;
+
+static SprrProt sprr_decode_prot(uint64_t sprr_perm, unsigned sprr_idx, int is_guarded)
+{
+    const unsigned attr = (unsigned)((sprr_perm >> ((sprr_idx & 0xfu) * 4u)) & 0xfu);
+    SprrProt prot = { 0, 0, 0 };
+    if (is_guarded) {
+        switch (attr >> 2) {
+        case 0: break;
+        case 1: prot.read_ok = 1; prot.exec_ok = 1; break;
+        case 2: prot.read_ok = 1; break;
+        case 3: prot.read_ok = 1; prot.write_ok = 1; break;
+        }
+    } else {
+        switch (attr & 3u) {
+        case 0: break;
+        case 1: prot.read_ok = ((attr >> 2) != 2u); prot.exec_ok = 1; break;
+        case 2: prot.read_ok = 1; break;
+        case 3:
+            if ((attr >> 2) != 1u) {
+                prot.read_ok = 1;
+                prot.write_ok = 1;
+            }
+            break;
+        }
+    }
+    return prot;
+}
+
+static void eval_stage1_perms(const KvmVcpuCtrl *ctrl, int af, int ap_readonly, int ap_user,
+                              int uxn, int pxn, int el0, int *read_ok, int *write_ok, int *exec_ok)
+{
+    const int guarded = el0 ? (ctrl->guarded_el0 != 0) : (ctrl->guarded_el1 != 0);
+    if (el0 && guarded && ctrl->gl0_permissive) {
+        *read_ok = af;
+        *write_ok = af;
+        *exec_ok = af;
+        return;
+    }
+    if ((ctrl->sprr_config_el1 & 1ULL) != 0) {
+        const unsigned ap = ((unsigned)ap_readonly << 1) | (unsigned)ap_user;
+        const unsigned sprr_idx = ((ap << 2) | ((unsigned)uxn << 1) | (unsigned)pxn) & 0xfu;
+        const uint64_t sprr_perm = el0 ? ctrl->sprr_uperm_el0 : ctrl->sprr_uperm_el1;
+        SprrProt sp = sprr_decode_prot(sprr_perm, sprr_idx, guarded);
+        *read_ok = af && sp.read_ok;
+        *write_ok = af && sp.write_ok;
+        *exec_ok = af && sp.exec_ok;
+        return;
+    }
+    const int user_rw = ap_user && !ap_readonly;
+    const int pan_denied = !el0 && ((ctrl->pstate & AARCH64_PSTATE_PAN) != 0) && ap_user;
+    *read_ok = af && (!el0 || ap_user) && !pan_denied;
+    *write_ok = af && !ap_readonly && (!el0 || ap_user) && !pan_denied;
+    const int xn = el0 ? uxn : (pxn || user_rw);
+    *exec_ok = af && !xn;
+}
+
+static uint64_t mask_width(unsigned bits)
+{
+    return bits >= 64u ? ~0ULL : ((1ULL << bits) - 1ULL);
+}
+
+static unsigned granule_shift_for(uint64_t tcr, int use_ttbr1)
+{
+    if (!use_ttbr1) {
+        unsigned tg0 = (unsigned)((tcr >> 14) & 3u);
+        if (tg0 == 2u) return 14u; /* 16 KiB */
+        if (tg0 == 1u) return 16u; /* 64 KiB */
+        return 12u;                /* 4 KiB */
+    }
+    unsigned tg1 = (unsigned)((tcr >> 30) & 3u);
+    if (tg1 == 1u) return 14u; /* 16 KiB */
+    if (tg1 == 3u) return 16u; /* 64 KiB */
+    return 12u;                /* 4 KiB */
+}
+
+static int start_level_for(unsigned va_bits, unsigned page_shift, unsigned index_bits)
+{
+    unsigned bits_above_page = va_bits - page_shift;
+    unsigned levels = (bits_above_page + index_bits - 1u) / index_bits;
+    int first = 4 - (int)levels;
+    return first < 0 ? 0 : first;
+}
+
+static uint64_t root_table_base_mask(unsigned va_bits, int first_level, unsigned page_shift,
+                                     unsigned index_bits)
+{
+    unsigned shift = page_shift + (unsigned)(3 - first_level) * index_bits;
+    unsigned top_bits = va_bits > shift ? va_bits - shift : 0u;
+    if (top_bits > index_bits) top_bits = index_bits;
+    unsigned align_shift = top_bits + 3u;
+    if (align_shift < 4u) align_shift = 4u;
+    return ~((1ULL << align_shift) - 1ULL);
+}
+
+typedef struct WalkResult {
+    uint64_t pa;
+    uint64_t map_size; /* 4K, 16K, 64K, 2M, 32M, 1G, etc. */
+    int      read_ok;
+    int      write_ok;
+    int      exec_ok;
+} WalkResult;
+
+static int walk_guest_stage1(const KvmVmGlobal *g, const KvmVcpuCtrl *ctrl, uint64_t va,
+                             int is_write, WalkResult *out)
+{
+    /* Flat mode (SCTLR_EL1.M == 0): 1:1 VA == PA */
+    if ((ctrl->sctlr_el1 & 1ULL) == 0) {
+        out->pa = va;
+        out->map_size = 4096ULL;
+        out->read_ok = 1;
+        out->write_ok = 1;
+        out->exec_ok = 1;
+        return 1;
+    }
+
+    const int use_ttbr1 = ((va >> 55) & 1ULL) != 0;
+    const uint64_t tcr = ctrl->tcr_el1;
+    const unsigned page_shift = granule_shift_for(tcr, use_ttbr1);
+    const unsigned raw_tsz = (unsigned)((tcr >> (use_ttbr1 ? 16 : 0)) & 0x3fu);
+    const unsigned min_tsz = (page_shift == 16u) ? 12u : 16u;
+    const unsigned max_tsz = (page_shift == 16u) ? 47u : 48u;
+    if (raw_tsz < min_tsz || raw_tsz > max_tsz)
+        return 0;
+    const int epd = ((tcr >> (use_ttbr1 ? 23 : 7)) & 1ULL) != 0;
+    const int e0pd = ((tcr >> (use_ttbr1 ? 56 : 55)) & 1ULL) != 0;
+    const int el0 = (ctrl->mmu_mode == 3u) ? 1 : 0;
+    if (epd || (e0pd && el0))
+        return 0;
+
+    const unsigned va_bits = 64u - raw_tsz;
+    if (va_bits < 64u && (va >> va_bits) != (use_ttbr1 ? mask_width(64u - va_bits) : 0ULL))
+        return 0;
+
+    static const unsigned kPamax[7] = { 32u, 36u, 40u, 42u, 44u, 48u, 52u };
+    unsigned ips = (unsigned)((tcr >> 32) & 7u);
+    unsigned outputsize = kPamax[ips > 6u ? 6u : ips];
+    if (page_shift != 16u && outputsize > 48u)
+        outputsize = 48u;
+
+    uint64_t table = (use_ttbr1 ? ctrl->ttbr1_el1 : ctrl->ttbr0_el1) & 0x0000ffffffffffffULL;
+    if (outputsize < 48u && (table >> outputsize) != 0ULL)
+        return 0;
+
+    const unsigned index_bits = page_shift - 3u;
+    const uint64_t page_mask = mask_width(page_shift);
+    const int first = start_level_for(va_bits, page_shift, index_bits);
+    table &= root_table_base_mask(va_bits, first, page_shift, index_bits);
+
+    for (int level = first; level <= 3; ++level) {
+        const unsigned shift = page_shift + (unsigned)(3 - level) * index_bits;
+        unsigned walk_bits = index_bits;
+        if (level == first && va_bits < shift + index_bits)
+            walk_bits = va_bits > shift ? va_bits - shift : 0u;
+        const uint64_t idx = (va >> shift) & mask_width(walk_bits);
+        uint64_t desc = 0;
+        if (!read_guest_phys_u64(g, table + idx * 8ULL, &desc))
+            return 0;
+        if ((desc & 1ULL) == 0)
+            return 0;
+        const int is_block = (desc & 3ULL) == 1ULL;
+        const int is_table = (desc & 3ULL) == 3ULL;
+        const int block_ok = (page_shift == 12u)
+                                 ? (level == 1 || level == 2)
+                                 : (level == 2 || (level == 1 && (tcr & AARCH64_TCR_DS) != 0));
+        int valid = 0;
+        uint64_t result_pa = 0;
+        uint64_t map_size = 1ULL << page_shift;
+        if (level == 3) {
+            if (!is_table) return 0;
+            result_pa = (desc & 0x0000ffffffffffffULL & ~page_mask) | (va & page_mask);
+            valid = 1;
+        } else if (is_block && block_ok) {
+            const uint64_t bmask = mask_width(shift);
+            result_pa = (desc & 0x0000ffffffffffffULL & ~bmask) | (va & bmask);
+            map_size = 1ULL << shift;
+            valid = 1;
+        } else if (!is_table) {
+            return 0;
+        }
+
+        if (valid) {
+            const int af = (desc & (1ULL << 10)) != 0;
+            const int ap_ro = (desc & (1ULL << 7)) != 0;
+            const int ap_u = (desc & (1ULL << 6)) != 0;
+            const int uxn = (desc & (1ULL << 54)) != 0;
+            const int pxn = (desc & (1ULL << 53)) != 0;
+            int rok = 0, wok = 0, xok = 0;
+            eval_stage1_perms(ctrl, af, ap_ro, ap_u, uxn, pxn, el0, &rok, &wok, &xok);
+            if (!af) return 0;
+            if (is_write && !wok) return 0;
+            if (!is_write && !rok) return 0;
+            out->pa = result_pa;
+            out->map_size = map_size;
+            out->read_ok = rok;
+            out->write_ok = wok;
+            out->exec_ok = xok;
+            return 1;
+        }
+        table = desc & 0x0000ffffffffffffULL & ~page_mask;
+    }
+    return 0;
+}
+
+/* ---- Shadow Page-Table Insertion (4x4K or 16x2M Huge PDEs) ------------------------ */
+static uint64_t *ensure_next_table(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t *parent_entry)
+{
+    uint64_t e = *parent_entry;
+    if ((e & PTE_P) && !(e & PTE_PS))
+        return pt_gpa_to_va(e & PTE_ADDR_MASK);
+    uint64_t new_gpa = alloc_pt_page(c, ctrl);
+    if (new_gpa == 0)
+        return NULL;
+    *parent_entry = new_gpa | PTE_P | PTE_RW | PTE_US;
+    return pt_gpa_to_va(new_gpa);
+}
+
+static int install_shadow_4k_batch(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t root_gpa,
+                                   uint64_t va_base, uint64_t pa_base, unsigned n_4k,
+                                   int write_ok, int is_present_pf, uint64_t fault_va)
+{
+    const KvmVmGlobal *g = vm_global();
+    uint64_t *pml4 = pt_gpa_to_va(root_gpa);
+    for (unsigned i = 0; i < n_4k; ++i) {
+        uint64_t va = va_base + ((uint64_t)i << 12);
+        uint64_t pa = pa_base + ((uint64_t)i << 12);
+        unsigned i4 = (unsigned)((va >> 39) & 0x1ffu);
+        unsigned i3 = (unsigned)((va >> 30) & 0x1ffu);
+        unsigned i2 = (unsigned)((va >> 21) & 0x1ffu);
+        unsigned i1 = (unsigned)((va >> 12) & 0x1ffu);
+
+        uint64_t *pdpt = ensure_next_table(c, ctrl, &pml4[i4]);
+        if (!pdpt) return 0;
+        uint64_t *pd = ensure_next_table(c, ctrl, &pdpt[i3]);
+        if (!pd) return 0;
+        /* If an existing 2M huge PDE occupies pd[i2], replace it with a 4K PT */
+        if ((pd[i2] & PTE_P) && (pd[i2] & PTE_PS)) {
+            pd[i2] = 0;
+            invlpg_va(va & ~0x1fffffULL);
+        }
+        uint64_t *pt = ensure_next_table(c, ctrl, &pd[i2]);
+        if (!pt) return 0;
+
+        int excl_wp = pa_is_excl_wp(g, pa, 4096ULL);
+        uint64_t flags = PTE_P | PTE_US | PTE_NX;
+        if (write_ok && !excl_wp)
+            flags |= PTE_RW;
+        else if (write_ok && excl_wp)
+            flags |= PTE_EXCL_WP;
+        pt[i1] = (pa & PTE_ADDR_MASK) | flags;
+    }
+    if (is_present_pf)
+        invlpg_va(fault_va);
+    ctrl->stat_pf_filled_4k += n_4k;
+    return 1;
+}
+
+static int install_shadow_2m_batch(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t root_gpa,
+                                   uint64_t va_base, uint64_t pa_base, unsigned n_2m,
+                                   int write_ok, int is_present_pf, uint64_t fault_va)
+{
+    uint64_t *pml4 = pt_gpa_to_va(root_gpa);
+    int mapped_fault_slice = 0;
+    uint64_t fault_2m = fault_va & ~0x1fffffULL;
+    for (unsigned i = 0; i < n_2m; ++i) {
+        uint64_t va = va_base + ((uint64_t)i << 21);
+        uint64_t pa = pa_base + ((uint64_t)i << 21);
+        unsigned i4 = (unsigned)((va >> 39) & 0x1ffu);
+        unsigned i3 = (unsigned)((va >> 30) & 0x1ffu);
+        unsigned i2 = (unsigned)((va >> 21) & 0x1ffu);
+
+        uint64_t *pdpt = ensure_next_table(c, ctrl, &pml4[i4]);
+        if (!pdpt) return 0;
+        uint64_t *pd = ensure_next_table(c, ctrl, &pdpt[i3]);
+        if (!pd) return 0;
+
+        /* Do not overwrite an existing 4K page table (e.g. split for exclusive WP) */
+        if ((pd[i2] & PTE_P) && !(pd[i2] & PTE_PS))
+            continue;
+        uint64_t flags = PTE_P | PTE_US | PTE_PS | PTE_NX | (write_ok ? PTE_RW : 0ULL);
+        pd[i2] = (pa & 0x000fffffffe00000ULL) | flags;
+        if (va == fault_2m)
+            mapped_fault_slice = 1;
+    }
+    if (!mapped_fault_slice)
+        return 0; /* Fall back to 4K fill for the already-split 2M slice */
+    if (is_present_pf)
+        invlpg_va(fault_va);
+    ctrl->stat_pf_filled_2m += n_2m;
+    return 1;
+}
+
+/* ---- HwMmuExTable Binary Search --------------------------------------------------- */
+static uint64_t lookup_ex_table(const KvmVmGlobal *g, uint64_t rip)
+{
+    if (rip < HWMMU_JIT_VA_BASE)
+        return 0;
+    uint64_t rel = rip - HWMMU_JIT_VA_BASE;
+    if (rel > 0xffffffffULL)
+        return 0;
+    uint32_t target = (uint32_t)rel;
+    uint32_t n = __atomic_load_n(&g->ex_table_count, __ATOMIC_ACQUIRE);
+    if (n > HWMMU_EXTABLE_MAX_ENTRIES)
+        n = (uint32_t)HWMMU_EXTABLE_MAX_ENTRIES;
+    const HwMmuExEntry *tbl = (const HwMmuExEntry *)(uintptr_t)HWMMU_EXTABLE_VA_BASE;
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (tbl[mid].hot_rip_off < target)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo < n && tbl[lo].hot_rip_off == target)
+        return HWMMU_JIT_VA_BASE + (uint64_t)tbl[lo].cold_stub_off;
+    return 0;
+}
+
+static void fatal_exit_to_host(MonitorCpu *c, KvmVcpuCtrl *ctrl, const TrapFrame *f, uint64_t cr2)
+{
+    ctrl->exit_reason = HWMMU_EXIT_FATAL;
+    ctrl->fault_kind = HWMMU_FAULT_UNHANDLED;
+    ctrl->fault_va = cr2;
+    ctrl->fault_rip = f->rip;
+    ctrl->fault_err = f->err;
+    ctrl->stat_last_vec = f->vec;
+    ctrl->stat_last_cr2 = cr2;
+    ctrl->stat_last_rip = f->rip;
+    ctrl->stat_last_err = f->err;
+    ctrl->stat_last_rsp = f->rsp;
+    monitor_return_to_ring0(c->ring0_resume_rsp);
+}
+
+static void redirect_or_fatal(MonitorCpu *c, KvmVcpuCtrl *ctrl, TrapFrame *f, uint64_t cr2,
+                              uint32_t fault_kind)
+{
+    const KvmVmGlobal *g = vm_global();
+    uint64_t cold_rip = lookup_ex_table(g, f->rip);
+    if (cold_rip != 0) {
+        ctrl->fault_va = cr2;
+        ctrl->fault_rip = f->rip;
+        ctrl->fault_err = f->err;
+        ctrl->fault_kind = fault_kind;
+        f->rip = cold_rip;
+        if (fault_kind == HWMMU_FAULT_GP_TBI)
+            ctrl->stat_gp_redirect++;
+        else
+            ctrl->stat_pf_redirect++;
+        return; /* IRETQ directly to cold_abort_stub! */
+    }
+    fatal_exit_to_host(c, ctrl, f, cr2);
+}
+
+/* Check if faulting PTE has PTE_EXCL_WP set. */
+static int check_pte_excl_wp(uint64_t root_gpa, uint64_t va)
+{
+    const uint64_t *pml4 = pt_gpa_to_va(root_gpa);
+    unsigned i4 = (unsigned)((va >> 39) & 0x1ffu);
+    if (!(pml4[i4] & PTE_P)) return 0;
+    const uint64_t *pdpt = pt_gpa_to_va(pml4[i4] & PTE_ADDR_MASK);
+    unsigned i3 = (unsigned)((va >> 30) & 0x1ffu);
+    if (!(pdpt[i3] & PTE_P) || (pdpt[i3] & PTE_PS)) return 0;
+    const uint64_t *pd = pt_gpa_to_va(pdpt[i3] & PTE_ADDR_MASK);
+    unsigned i2 = (unsigned)((va >> 21) & 0x1ffu);
+    if (!(pd[i2] & PTE_P) || (pd[i2] & PTE_PS)) return 0;
+    const uint64_t *pt = pt_gpa_to_va(pd[i2] & PTE_ADDR_MASK);
+    unsigned i1 = (unsigned)((va >> 12) & 0x1ffu);
+    return (pt[i1] & (PTE_P | PTE_EXCL_WP)) == (PTE_P | PTE_EXCL_WP);
+}
+
+/* ---- Trap Handlers (called from monitor_entry.S) ---------------------------------- */
+void monitor_handle_pf(TrapFrame *f, uint64_t cr2)
+{
+    MonitorCpu *c = cur_mcpu();
+    KvmVcpuCtrl *ctrl = cur_ctrl();
+    ctrl->stat_pf_total++;
+
+    /* Fault from Ring-0 or instruction fetch fault: always fatal */
+    if (!(f->err & PF_ERR_U) || (f->err & PF_ERR_I)) {
+        fatal_exit_to_host(c, ctrl, f, cr2);
+    }
+
+    const unsigned pml4_idx = (unsigned)((cr2 >> 39) & 0x1ffu);
+    if (pml4_idx >= 256u && pml4_idx < 384u) {
+        redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_RESERVED);
+        return;
+    }
+
+    const int is_write = (f->err & PF_ERR_W) != 0;
+    const int is_present = (f->err & PF_ERR_P) != 0;
+
+    if (c->active_slot < 0)
+        select_pcid_cr3(c, ctrl);
+    uint64_t root_gpa = c->slots[c->active_slot].pml4_gpa;
+
+    /* Exclusive monitor write-protect hit: redirect to cold_abort_stub so host runs
+     * exact xlt_excl_invalidate() and clears WP cleanly. */
+    if (is_present && is_write && check_pte_excl_wp(root_gpa, cr2)) {
+        redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_EXCL_WP);
+        return;
+    }
+
+    const KvmVmGlobal *g = vm_global();
+    WalkResult wr;
+    if (!walk_guest_stage1(g, ctrl, cr2, is_write, &wr)) {
+        redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_ABORT);
+        return;
+    }
+
+    /* Check host-backed RAM region (MMIO or unmapped PA must NOT be shadow-mapped!) */
+    int ro_ram = 0;
+    if (!find_ram_region(g, wr.pa & ~0xfffULL, 4096ULL, &ro_ram)) {
+        redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_MMIO);
+        return;
+    }
+    if (ro_ram) {
+        if (is_write) {
+            redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_RO_RAM);
+            return;
+        }
+        wr.write_ok = 0;
+    }
+
+    /* Attempt 2 MiB hugepage batch fill for 32 MiB (16K L2) or 2 MiB (4K L2) blocks */
+    int filled = 0;
+    for (int attempt = 0; attempt < 2 && !filled; ++attempt) {
+        root_gpa = c->slots[c->active_slot].pml4_gpa;
+        if (wr.map_size >= (2ULL << 20)) {
+            const uint64_t blk_sz = wr.map_size > (32ULL << 20) ? (32ULL << 20) : wr.map_size;
+            const uint64_t va_blk = cr2 & ~(blk_sz - 1ULL);
+            const uint64_t pa_blk = wr.pa & ~(blk_sz - 1ULL);
+            int blk_ro = 0;
+            if (find_ram_region(g, pa_blk, blk_sz, &blk_ro) && blk_ro == ro_ram &&
+                !pa_is_excl_wp(g, pa_blk, blk_sz)) {
+                unsigned n2m = (unsigned)(blk_sz >> 21);
+                filled = install_shadow_2m_batch(c, ctrl, root_gpa, va_blk, pa_blk, n2m,
+                                                 wr.write_ok, is_present, cr2);
+                if (filled)
+                    break;
+            }
+        }
+
+        /* Otherwise fill 4x4K (for 16K/64K page) or 1x4K (for 4K page / flat mode) */
+        unsigned batch_4k = (wr.map_size >= 16384ULL) ? 4u : 1u;
+        uint64_t batch_bytes = (uint64_t)batch_4k << 12;
+        uint64_t va_base = cr2 & ~(batch_bytes - 1ULL);
+        uint64_t pa_base = wr.pa & ~(batch_bytes - 1ULL);
+        int batch_ro = 0;
+        if (batch_4k > 1u &&
+            (!find_ram_region(g, pa_base, batch_bytes, &batch_ro) || batch_ro != ro_ram)) {
+            batch_4k = 1u;
+            va_base = cr2 & ~0xfffULL;
+            pa_base = wr.pa & ~0xfffULL;
+        }
+        /* If faulting 4K page itself is exclusive-WP and this is a write, redirect! */
+        if (is_write && pa_is_excl_wp(g, wr.pa & ~0xfffULL, 4096ULL)) {
+            redirect_or_fatal(c, ctrl, f, cr2, HWMMU_FAULT_PF_EXCL_WP);
+            return;
+        }
+        filled = install_shadow_4k_batch(c, ctrl, root_gpa, va_base, pa_base, batch_4k,
+                                         wr.write_ok, is_present, cr2);
+        if (!filled) {
+            /* Shadow PT pool full: reset & re-select active PCID root and retry once */
+            reset_all_shadow_roots(c, ctrl);
+            select_pcid_cr3(c, ctrl);
+        }
+    }
+
+    if (!filled)
+        fatal_exit_to_host(c, ctrl, f, cr2);
+}
+
+void monitor_handle_gp(TrapFrame *f)
+{
+    MonitorCpu *c = cur_mcpu();
+    KvmVcpuCtrl *ctrl = cur_ctrl();
+    /* Ring-3 #GP(0) on non-canonical TBI pointer: redirect via HwMmuExTable to cold stub! */
+    if ((f->cs & 3u) == 3u && f->err == 0ULL) {
+        redirect_or_fatal(c, ctrl, f, 0ULL, HWMMU_FAULT_GP_TBI);
+        return;
+    }
+    fatal_exit_to_host(c, ctrl, f, 0ULL);
+}
+
+void monitor_handle_unexpected(TrapFrame *f)
+{
+    MonitorCpu *c = cur_mcpu();
+    KvmVcpuCtrl *ctrl = cur_ctrl();
+    fatal_exit_to_host(c, ctrl, f, 0ULL);
+}
+
+void monitor_handle_int80(TrapFrame *f)
+{
+    MonitorCpu *c = cur_mcpu();
+    KvmVcpuCtrl *ctrl = cur_ctrl();
+    const uint32_t op = (uint32_t)f->rax;
+    if (op == HWMMU_SYS_EXIT_HOST) {
+        ctrl->exit_reason = f->rdi;
+        ctrl->exit_next_pc = f->rsi;
+        monitor_return_to_ring0(c->ring0_resume_rsp);
+    } else if (op == HWMMU_SYS_SWITCH_VIEW) {
+        select_pcid_cr3(c, ctrl);
+        return; /* IRETQ directly back to Ring-3 (0 VM-Exit!) */
+    } else if (op == HWMMU_SYS_INVPCID) {
+        const uint32_t kind = (uint32_t)f->rdi;
+        if (kind == HWMMU_TLBI_FULL) {
+            reset_all_shadow_roots(c, ctrl);
+            select_pcid_cr3(c, ctrl);
+        } else if (kind == HWMMU_TLBI_VA) {
+            apply_tlbi_va(c, ctrl, f->rsi, 14u, (uint16_t)f->rdx);
+        } else if (kind == HWMMU_TLBI_ASID) {
+            apply_tlbi_asid(c, ctrl, (uint16_t)f->rdx);
+        }
+        return; /* IRETQ directly back to Ring-3 (0 VM-Exit!) */
+    }
+    fatal_exit_to_host(c, ctrl, f, 0ULL);
+}
+
+/* ---- Main Ring-0 Loop (persists across KVM_EXIT_IO with 0 KVM_SET_REGS!) ---------- */
+void monitor_main(uint64_t vcpu_id_arg)
+{
+    uint32_t vcpu_id = (uint32_t)vcpu_id_arg;
+    if (vcpu_id >= HWMMU_MAX_VCPUS)
+        vcpu_id = 0;
+    KvmVcpuCtrl *ctrl = cur_ctrl();
+    ctrl->vcpu_id = vcpu_id;
+
+    MonitorCpu *c = &g_cpus[vcpu_id];
+    init_cpu_descriptors(c, vcpu_id);
+
+    /* Initial handshake to host: Ring-0 monitor is ready! */
+    ctrl->exit_reason = HWMMU_EXIT_READY;
+    outb(HWMMU_IO_EXIT_PORT, (uint8_t)HWMMU_EXIT_READY);
+
+    for (;;) {
+        sync_mmu_commands(c, ctrl);
+        select_pcid_cr3(c, ctrl);
+        ctrl->fault_kind = HWMMU_FAULT_NONE;
+        monitor_enter_ring3(&c->ring0_resume_rsp, ctrl->entry_rip, ctrl->entry_rsp,
+                            ctrl->entry_r15, ctrl->entry_arg0);
+        ctrl->stat_vm_exits++;
+        outb(HWMMU_IO_EXIT_PORT, (uint8_t)(ctrl->exit_reason & 0xffu));
+    }
+}

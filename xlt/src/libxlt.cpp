@@ -17,6 +17,8 @@
 #include "jit.h"
 #include "p2.h"
 #include "hwmmu_audit.h"
+#include "hwmmu/kvm_vcpu.h"
+#include "hwmmu/kvm_vm.h"
 #include "shared_direct_cache.h"
 
 #include <atomic>
@@ -889,6 +891,8 @@ struct RunEnvSnapshot {
     unsigned async_workers = 1;
     bool shared_before_tier0 = true;
     bool l2_skip_shared = false;
+    bool hw_mmu = false;
+    bool hw_mmu_ap_only = true;
 };
 
 static RunEnvSnapshot parse_run_env()
@@ -1003,6 +1007,10 @@ static RunEnvSnapshot parse_run_env()
     e.shared_before_tier0 = !(nonempty(v) && std::strcmp(v, "0") == 0);
     v = std::getenv("XLT_L2_SKIP_SHARED");
     e.l2_skip_shared = nonempty(v) && std::strcmp(v, "0") != 0;
+    v = std::getenv("XLT_HWMMU");
+    e.hw_mmu = nonempty(v) && std::strcmp(v, "0") != 0;
+    v = std::getenv("XLT_HWMMU_AP_ONLY");
+    e.hw_mmu_ap_only = !(nonempty(v) && std::strcmp(v, "0") == 0);
     return e;
 }
 
@@ -1137,6 +1145,9 @@ struct LibXlt::Impl {
          * first slice; the level must be latched here and applied when p2 is created. */
         int pending_irq_level = 0;
         int pending_fiq_level = 0;
+        /* M9.1: per-vCPU KVM hardware MMU handle (null when XLT_HWMMU=0 or SEP AP-only). */
+        std::unique_ptr<hwmmu::KvmVcpu> hwmmu_vcpu;
+        bool hwmmu_init_attempted = false;
     };
     std::vector<std::unique_ptr<Vcpu>> vcpus;
 
@@ -1538,6 +1549,33 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     set_host_ops(&impl_->host);
     if (impl_->p2 != nullptr) {
         impl_->p2->make_current();
+        if (impl_->run_env.hw_mmu && !vc.hwmmu_init_attempted) {
+            vc.hwmmu_init_attempted = true;
+            const unsigned cid = impl_->logical_vcpu_index(vcpu_index);
+            const bool is_sep = (cid >= 8u);
+            if (!impl_->run_env.hw_mmu_ap_only || !is_sep) {
+                void *arena_base = nullptr;
+                size_t arena_size = 0;
+                if (direct_jit_primary_arena(&arena_base, &arena_size)) {
+                    std::string kerr;
+                    auto vm = hwmmu::KvmVm::get_or_create_shared(impl_->host, arena_base,
+                                                                 arena_size, &kerr);
+                    if (vm) {
+                        vc.hwmmu_vcpu = hwmmu::KvmVcpu::create(vm, cid, &kerr);
+                        if (vc.hwmmu_vcpu) {
+                            impl_->p2->set_hwmmu_vcpu(vc.hwmmu_vcpu.get());
+                            impl_->p2->sync_hwmmu_state();
+                        } else if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
+                            std::fprintf(stderr, "xlt-hwmmu: vCPU %u KvmVcpu::create failed: %s\n",
+                                         cid, kerr.c_str());
+                        }
+                    } else if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
+                        std::fprintf(stderr, "xlt-hwmmu: vCPU %u KvmVm failed: %s\n", cid,
+                                     kerr.c_str());
+                    }
+                }
+            }
+        }
     }
     {
         /* M1.32bu: the first slice of two vCPU threads can race here.  Serialise creation and

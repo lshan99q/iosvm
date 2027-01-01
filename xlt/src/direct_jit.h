@@ -14,6 +14,8 @@ using DirectPicFn = uint64_t (*)(CpuRegs *regs, void *tlb_table);
 /* D1b: shared hot-arena trampoline entering fast_code directly (zero per-block prologue). */
 using DirectFastEnterFn = uint64_t (*)(CpuRegs *regs, void *tlb_table, void *fast_code);
 DirectFastEnterFn direct_jit_enter_pic_fn(unsigned mmu_mode);
+/* M9.1: expose primary 1.5 GiB DualArenaSegment for zero-copy KVM_SET_USER_MEMORY_REGION. */
+bool direct_jit_primary_arena(void **base_out, size_t *size_out);
 
 struct DirectJitResult {
     void *code = nullptr;

@@ -56,6 +56,11 @@ struct alignas(32) JitTlbEntry {
 static_assert(sizeof(JitTlbEntry) == 32, "JitTlbEntry must be 32 bytes for shift-indexed GEP");
 static_assert(std::is_standard_layout<JitTlbEntry>::value, "JIT computes offsets on JitTlbEntry");
 
+namespace hwmmu
+{
+class KvmVcpu;
+}
+
 struct JitChainState;
 
 struct JitTlbState {
@@ -220,6 +225,10 @@ class P2Engine
     void tlbi_op(uint32_t raw);
     void set_chain_state(JitChainState *chain_state);
     JitTlbState *soft_tlb() const;
+    /* M9.1: bind KVM hardware MMU vCPU for shadow TLBI forwarding & sysreg sync. */
+    void set_hwmmu_vcpu(hwmmu::KvmVcpu *vcpu);
+    hwmmu::KvmVcpu *hwmmu_vcpu() const;
+    void sync_hwmmu_state() const;
     void sync_remote_invalidations();
     void request_remote_tlbi();
     void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift);
