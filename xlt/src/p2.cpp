@@ -10,6 +10,7 @@
 #include "code_cache.h"
 #include "sampling.h"
 #include "p2.h"
+#include "hwmmu_audit.h"
 
 #include "fp.h"
 #include "vec.h"
@@ -3343,6 +3344,8 @@ struct P2Engine::Impl {
             if (slots[i].perm == perm && slots[i].flags == flags) {
                 if (cur_slot != i) {
                     cur_slot = i;
+                    if (hwmmu_audit_enabled())
+                        hwmmu_audit_sprr_switch(cpu_index >= 8u, for_el0);
                     publish_tlb_epoch();
                 }
                 return;
@@ -3352,6 +3355,8 @@ struct P2Engine::Impl {
             const unsigned idx = count++;
             slots[idx] = {perm, flags};
             cur_slot = idx;
+            if (hwmmu_audit_enabled())
+                hwmmu_audit_sprr_switch(cpu_index >= 8u, for_el0);
             publish_tlb_epoch();
             return;
         }
@@ -3920,6 +3925,8 @@ struct P2Engine::Impl {
     void invalidate_tlb_va(uint64_t va, uint64_t asid, bool all_asids)
     {
         P2DBG(drop_va);
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_tlbi(cpu_index >= 8u, 1u);
         epoch.fetch_add(1, std::memory_order_release);
         const bool use_ttbr1 = ((va >> 55) & 1ULL) != 0;
         const unsigned page_shift = granule_shift_for(use_ttbr1);
@@ -3977,6 +3984,8 @@ struct P2Engine::Impl {
     void invalidate_tlb_asid(uint64_t asid)
     {
         P2DBG(drop_asid);
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_tlbi(cpu_index >= 8u, 2u);
         bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         bool hit_hi = false;
@@ -4003,6 +4012,8 @@ struct P2Engine::Impl {
     void invalidate_tlb_range(uint64_t range_descriptor, uint64_t asid, bool all_asids)
     {
         P2DBG(drop_range);
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_tlbi(cpu_index >= 8u, 3u);
         const unsigned tg = static_cast<unsigned>((range_descriptor >> 46) & 3u);
         const unsigned shift = tg == 1u ? 12u : tg == 2u ? 14u : tg == 3u ? 16u : 0u;
         if (shift == 0u) {
@@ -4275,6 +4286,8 @@ struct P2Engine::Impl {
 
     void invalidate_tlb()
     {
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_tlbi(cpu_index >= 8u, 0u);
         bump_code_gen();
         generation++;
         bump_chain_epoch();
@@ -4354,6 +4367,8 @@ struct P2Engine::Impl {
             return;
         }
         soft_tlb->tlb_fills++;
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_soft_tlb_fill(cpu_index >= 8u);
     }
 
     unsigned va_bits_for(bool use_ttbr1) const
@@ -4550,6 +4565,8 @@ struct P2Engine::Impl {
         table &= root_table_base(va_bits, first, index_bits);
         uint32_t fault = 0;
         bool valid = false;
+        int valid_level = 3;
+        bool valid_is_block = false;
         uint64_t result = 0;
         bool read_ok = true;
         bool write_ok = true;
@@ -4588,11 +4605,15 @@ struct P2Engine::Impl {
                 }
                 result = (desc & 0x0000ffffffffffffULL & ~page_mask) | (tva & page_mask);
                 valid = true;
+                valid_level = level;
+                valid_is_block = false;
             } else if (is_block && block_allowed) {
                 const unsigned block_bits = shift;
                 const uint64_t block_mask = mask_width(block_bits);
                 result = (desc & 0x0000ffffffffffffULL & ~block_mask) | (tva & block_mask);
                 valid = true;
+                valid_level = level;
+                valid_is_block = true;
             } else if (!is_table) {
                 fault = 0x04 + static_cast<uint32_t>(level);
                 break;
@@ -4646,6 +4667,11 @@ struct P2Engine::Impl {
         if (!valid) {
             *fsc = fault != 0 ? fault : 0x04;
             return false;
+        }
+        if (hwmmu_audit_enabled()) {
+            hwmmu_audit_translate_ok(cpu_index, cpu_index >= 8u, va, tva, page_shift, valid_level,
+                                     valid_is_block, execute, write, va_bits, sprr_enabled(),
+                                     current_guarded());
         }
         *pa = result;
         *fsc = 0;
@@ -6078,6 +6104,9 @@ struct P2Engine::Impl {
 
     bool read_data(uint64_t address, unsigned size, uint64_t *value)
     {
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_data_access(cpu_index, cpu_index >= 8u, address, cur_pc, false, false,
+                                    current_el());
         uint64_t result = 0;
         /* Keep a device access as one transaction: splitting a 32-bit PL011 write into four
          * byte writes would enqueue three NUL characters after the real byte. */
@@ -6168,6 +6197,9 @@ struct P2Engine::Impl {
 
     bool write_data(uint64_t address, unsigned size, uint64_t value)
     {
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_data_access(cpu_index, cpu_index >= 8u, address, cur_pc, true, false,
+                                    current_el());
         store_trace(cur_pc, address, size, value);
         if (access_span_ok(address, size)) {
             uint64_t pa = 0;
@@ -6268,6 +6300,9 @@ struct P2Engine::Impl {
 
     int lse_host_target(uint64_t address, unsigned size, uint8_t **host_out, uint64_t *pa_out)
     {
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_data_access(cpu_index, cpu_index >= 8u, address, cur_pc, true,
+                                    lse_jit_caller, current_el());
         *host_out = nullptr;
         if (!access_span_ok(address, size))
             return 2;
@@ -8259,6 +8294,9 @@ struct P2Engine::Impl {
 
     bool mmu_slow_read(uint64_t address, unsigned size, uint64_t pc, uint64_t *value)
     {
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_data_access(cpu_index, cpu_index >= 8u, address, pc, false, true,
+                                    current_el());
         if (soft_tlb != nullptr)
             soft_tlb->tlb_misses++;
         uint64_t result = 0;
@@ -8318,6 +8356,9 @@ struct P2Engine::Impl {
 
     bool mmu_slow_write(uint64_t address, unsigned size, uint64_t pc, uint64_t value)
     {
+        if (hwmmu_audit_enabled())
+            hwmmu_audit_data_access(cpu_index, cpu_index >= 8u, address, pc, true, true,
+                                    current_el());
         StorePcHintScope pc_hint(&store_pc_hint, pc);
         if (soft_tlb != nullptr)
             soft_tlb->tlb_misses++;

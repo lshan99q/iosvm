@@ -16,6 +16,7 @@
 #include "flat_map.h"
 #include "jit.h"
 #include "p2.h"
+#include "hwmmu_audit.h"
 #include "shared_direct_cache.h"
 
 #include <atomic>
@@ -1436,6 +1437,7 @@ bool LibXlt::Impl::stats_atexit_registered = false;
 
 LibXlt::LibXlt(const HostOps &ops) : impl_(std::make_unique<Impl>())
 {
+    hwmmu_audit_init_once();
     impl_->host = ops;
     set_host_ops(&impl_->host);
     /* M1.5a: only the standalone CLI owns process signals. A QEMU accelerator kicks vCPU
@@ -4030,6 +4032,17 @@ int LibXlt::run_vcpu(std::size_t index, uint64_t budget, int *reason, std::strin
         *reason = kSliceHalted;
     }
     CpuRegs *regs = index < impl_->vcpus.size() ? impl_->vcpus[index]->regs : nullptr;
+    if (hwmmu_wfi_stats_enabled()) {
+        const unsigned cid = impl_->logical_vcpu_index(index);
+        const bool is_sep = (cid >= 8u);
+        const uint64_t insns_before = impl_->stats.instructions_executed;
+        hwmmu_audit_slice_enter(cid, is_sep);
+        const int rc = run_impl(index, regs, budget, false, nullptr, error, reason);
+        const uint64_t insns_delta = impl_->stats.instructions_executed - insns_before;
+        hwmmu_audit_slice_exit(cid, is_sep, reason != nullptr ? *reason : kSliceHalted,
+                               insns_delta);
+        return rc;
+    }
     return run_impl(index, regs, budget, false, nullptr, error, reason);
 }
 
