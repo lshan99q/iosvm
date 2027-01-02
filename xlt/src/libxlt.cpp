@@ -1720,7 +1720,9 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
     /* M1.6: per-thread dispatch cache — run_impl can execute on two host threads at once.
      * Cleared by generation bump instead of a per-slice memset: the accel calls run_vcpu
      * every slice, and wiping 8192 entries there cost ~19 us of every WFI slice. */
-    static thread_local DCacheEntry dc[1u << 13];
+    static thread_local std::unique_ptr<DCacheEntry[]> dc_storage;
+    if (!dc_storage) dc_storage = std::make_unique<DCacheEntry[]>(1u << 13);
+    DCacheEntry *const dc = dc_storage.get();
     static thread_local uint64_t dc_gen = 0;
     const uint64_t cur_dc_gen = ++dc_gen;
 
@@ -2629,9 +2631,15 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                               ? reinterpret_cast<HwMmuSharedSlot *>(
                                     vc.hwmmu_vcpu->shared_code_raw())
                               : nullptr;
-        static thread_local uint8_t hw_l1_rr[kChainBuckets] = {};
-        static thread_local uint8_t hw_chain_rr[kChainBuckets] = {};
-        static thread_local uint8_t hw_shared_rr[HWMMU_SHARED_SETS] = {};
+        static thread_local std::unique_ptr<uint8_t[]> hw_l1_rr_storage;
+        static thread_local std::unique_ptr<uint8_t[]> hw_chain_rr_storage;
+        static thread_local std::unique_ptr<uint8_t[]> hw_shared_rr_storage;
+        if (!hw_l1_rr_storage) hw_l1_rr_storage = std::make_unique<uint8_t[]>(kChainBuckets);
+        if (!hw_chain_rr_storage) hw_chain_rr_storage = std::make_unique<uint8_t[]>(kChainBuckets);
+        if (!hw_shared_rr_storage) hw_shared_rr_storage = std::make_unique<uint8_t[]>(HWMMU_SHARED_SETS);
+        uint8_t *const hw_l1_rr = hw_l1_rr_storage.get();
+        uint8_t *const hw_chain_rr = hw_chain_rr_storage.get();
+        uint8_t *const hw_shared_rr = hw_shared_rr_storage.get();
         static thread_local uint64_t tls_xnext = 0;
         static thread_local uint64_t tls_dbg_hot_pc = 0;
         static thread_local unsigned tls_dbg_hot_n = 0;
@@ -2640,8 +2648,12 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
         static thread_local std::unordered_set<uint64_t> tls_epoch_seen[4];
         static thread_local std::unordered_set<uint64_t> tls_demoted_pcs;
         /* COLD_ABORT hot spots: per-fault-PC hit counter for targeted host demotion. */
-        static thread_local uint64_t tls_cold_fp_pc[16384] = {};
-        static thread_local uint16_t tls_cold_fp_cnt[16384] = {};
+        static thread_local std::unique_ptr<uint64_t[]> tls_cold_fp_pc_storage;
+        static thread_local std::unique_ptr<uint16_t[]> tls_cold_fp_cnt_storage;
+        if (!tls_cold_fp_pc_storage) tls_cold_fp_pc_storage = std::make_unique<uint64_t[]>(16384);
+        if (!tls_cold_fp_cnt_storage) tls_cold_fp_cnt_storage = std::make_unique<uint16_t[]>(16384);
+        uint64_t *const tls_cold_fp_pc = tls_cold_fp_pc_storage.get();
+        uint16_t *const tls_cold_fp_cnt = tls_cold_fp_cnt_storage.get();
         /* Index of every PC this thread has ever inserted into the KVM chain/L1 tables,
          * grouped by 4 KiB page.  Page/range invalidations use it to retire only the
          * affected entries instead of scanning 1024 VAs x 10 slots per page. */
@@ -4578,7 +4590,9 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                  * If a block consistently exits KVM with 0 chained hops (e.g., 6-insn wrapper
                  * before SHA256/AES/SVC/LDXR/MMIO polling), demote it to Host SoftTLB after 16
                  * consecutive 0-hop exits (or 4 MMIO aborts) so ping-pong loops run at 0 VM-Exits! */
-                static thread_local uint8_t tls_hw_zstreak[kChainBuckets] = {};
+                static thread_local std::unique_ptr<uint8_t[]> tls_hw_zstreak_storage;
+                if (!tls_hw_zstreak_storage) tls_hw_zstreak_storage = std::make_unique<uint8_t[]>(kChainBuckets);
+                uint8_t *const tls_hw_zstreak = tls_hw_zstreak_storage.get();
                 static thread_local uint64_t tls_hw_demotes = 0;
                 static const uint32_t hwmmu_demote_max = []() -> uint32_t {
                     const char *v = std::getenv("XLT_HWMMU_DEMOTE_MAX");
