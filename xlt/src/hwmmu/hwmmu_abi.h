@@ -392,7 +392,7 @@ typedef struct KvmVcpuCtrl {
     /* Last ring-3 exception op in this KVM run: 0 none, 1 SVC taken, 2 ERET done.
      * Host import mirrors it into P2 in_exception/nested_exceptions/excl. */
     uint32_t hw_exc_state;
-    uint32_t _pad_hw_exc_state;
+    uint32_t hw_eret_seen;
     /* Ring-3 GENTER/GEXIT/SVC/ERET bookkeeping mirrored from the host. */
     uint32_t in_exception;
     uint32_t gxf_saved_in_exception;

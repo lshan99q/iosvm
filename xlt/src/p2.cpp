@@ -11017,6 +11017,7 @@ void P2Engine::sync_hwmmu_state() const
     c->cached_fpsr = static_cast<uint32_t>(impl_->fpsr);
     c->dirty_sysreg_mask = 0u;
     c->hw_exc_state = 0u;
+    c->hw_eret_seen = 0u;
     c->in_exception = impl_->in_exception ? 1u : 0u;
     c->gxf_saved_in_exception = impl_->gxf_inband_saved_in_exception ? 1u : 0u;
     c->event_flag = impl_->event_flag ? 1u : 0u;
@@ -11144,6 +11145,8 @@ void P2Engine::import_hwmmu_state(const void *ctrl_raw)
     impl_->pstate = c->pstate;
     impl_->guarded = c->guarded_el1 != 0u;
     impl_->guarded_el0 = c->guarded_el0 != 0u;
+    if (c->hw_eret_seen != 0u)
+        impl_->nested_exceptions = 0u;
     if (c->hw_exc_state != 0u) {
         /* Ring-3 SVC/ERET bypassed P2 take_exception()/eret(): mirror the
          * non-architectural host bookkeeping so a later host exception or ERET

@@ -994,6 +994,7 @@ extern "C" uint64_t hwmmu_eret_dispatch(KvmVcpuCtrl *c, uint64_t pc)
         reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL);
     c->excl_valid = 0;
     c->hw_exc_state = 2u;
+    c->hw_eret_seen = 1u;
     c->in_exception = 0u;
     const bool from_guarded = c->guarded_el1 != 0u;
     const uint64_t ret_elr = from_guarded ? c->gxf_regs[15] : c->elr_el1;
@@ -1011,7 +1012,7 @@ extern "C" uint64_t hwmmu_eret_dispatch(KvmVcpuCtrl *c, uint64_t pc)
         c->pstate = saved & 0x005013cfu;
         r->nzcv = saved & 0xf0000000u;
         if (target_el == 0u) c->guarded_el0 = from_guarded ? 1u : 0u;
-        if (target_el == 0u || (target_el == 1u && (saved & 1u) == 0u)) hwmmu_load_sp(c, r);
+        hwmmu_load_sp(c, r);
     }
     r->pc = target;
     hwmmu_sync_mode(c);
@@ -1028,6 +1029,7 @@ extern "C" uint64_t hwmmu_genter_dispatch(KvmVcpuCtrl *c, uint64_t pc, uint64_t 
         reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL);
     c->excl_valid = 0;
     c->hw_exc_state = 3u;
+    c->hw_eret_seen = 1u;
     hwmmu_save_sp(c, r);
     c->gxf_saved_in_exception = c->in_exception;
     c->in_exception = 0u;
@@ -1064,6 +1066,7 @@ extern "C" uint64_t hwmmu_gexit_dispatch(KvmVcpuCtrl *c, uint64_t pc)
         reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL);
     c->excl_valid = 0;
     c->hw_exc_state = 4u;
+    c->hw_eret_seen = 1u;
     hwmmu_save_sp(c, r);
     c->gxf_regs[2] = (c->gxf_regs[2] & ~1ULL) | (c->gxf_regs[9] & 1ULL);
     const uint32_t saved = static_cast<uint32_t>(c->gxf_regs[13]);
