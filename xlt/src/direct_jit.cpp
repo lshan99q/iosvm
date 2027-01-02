@@ -942,12 +942,12 @@ struct DualArenaSegment {
         a.alu_rr(6, false, R10, R11);
         {
             const int lNoKick = a.label();
-            a.jcc(4, lNoKick);
-            a.mov_ri(false, R10, 3);
-            a.mov_mreg(false, R15, static_cast<int>(HWMMU_OFF_CTRL + offsetof(KvmVcpuCtrl, dbg_exit_cause)), R10);
-            a.jmp(lHwEpi);
-            a.bind(lNoKick);
-        }
+        a.jcc(4, lNoKick);
+        a.mov_ri(false, R10, 3);
+        a.mov_mreg(false, R15, static_cast<int>(HWMMU_OFF_CTRL + offsetof(KvmVcpuCtrl, dbg_exit_cause)), R10);
+        a.jmp(lHwEpi);
+        a.bind(lNoKick);
+    }
         /* Select the active epoch for the target VA half (bit55): low half
          * uses active_epoch_mode (+0), high half active_epoch_mode_high (+56). */
         a.mov_rmem(true, R9, RSI, 0);
@@ -1005,7 +1005,7 @@ struct DualArenaSegment {
             a.alu_ri(5, true, R11, 1);
             a.jmp_reg(R11);
 
-            /* Stage 2: 8-way HwMmuL1 at R15 + HWMMU_OFF_COMPACT_L1 + (RCX << 8) */
+            /* Stage 2: HWMMU_L1_WAYS-way HwMmuL1 at R15 + HWMMU_OFF_COMPACT_L1 + (RCX << stride) */
             a.bind(lTryL1);
             a.mov_rr(true, RCX, RAX);
             a.shift_ri(5, true, RCX, 2);
@@ -1013,7 +1013,7 @@ struct DualArenaSegment {
             a.shift_ri(5, true, R10, 16);
             a.alu_rr(6, true, RCX, R10);
             a.alu_ri(4, false, RCX, 8191);
-            a.shift_ri(4, true, RCX, 8);
+            a.shift_ri(4, true, RCX, static_cast<int64_t>(HWMMU_L1_STRIDE_SHIFT));
             a.alu_ri(0, true, RCX, static_cast<int64_t>(HWMMU_OFF_COMPACT_L1));
             a.alu_rr(0, true, RCX, R15);
             const int lL1Hit = a.label();
@@ -1048,8 +1048,83 @@ struct DualArenaSegment {
             a.jmp_reg(R11);
 
             a.bind(lL1Miss);
-            a.alu_rmem_imm8(0, false, RSI, 32, 1);
-            a.jmp(lHwChainMiss);
+            {
+                const int shoff = static_cast<int>(HWMMU_OFF_CTRL +
+                    offsetof(KvmVcpuCtrl, dbg_sh_l1miss));
+                a.mov_rmem(true, RDX, R15, shoff);
+                a.alu_ri(0, true, RDX, 1);
+                a.mov_mreg(true, R15, shoff, RDX);
+            }
+            /* Stage 3: cross-ASID shared code cache.  The host records every
+             * KVM-compiled block keyed by (pc, shared epoch) with the expected
+             * guest physical page.  On an L1 miss scan the 8-way shared table;
+             * on a tag match ask Ring-0 (INT 0x80) to validate the live stage-1
+             * mapping and install the block into the current epoch's L1. */
+            {
+                const int lSharedHit = a.label();
+                const int lChainMissInc = a.label();
+                const int lValOk = a.label();
+                a.mov_rmem(true, R9, R15,
+                           static_cast<int>(HWMMU_OFF_CTRL +
+                                            offsetof(KvmVcpuCtrl, active_shared_epoch)));
+                a.mov_rr(true, R10, RAX);
+                a.shift_ri(5, true, R10, 2);
+                a.mov_rr(true, R11, RAX);
+                a.shift_ri(5, true, R11, 16);
+                a.alu_rr(6, true, R10, R11);
+                a.alu_ri(4, false, R10, 8191);
+                a.shift_ri(4, true, R10, static_cast<int64_t>(HWMMU_SHARED_STRIDE_SHIFT));
+                a.alu_ri(0, true, R10, static_cast<int64_t>(HWMMU_OFF_SHARED_CODE));
+                a.alu_rr(0, true, R10, R15);
+                for (int w = 0; w < static_cast<int>(HWMMU_SHARED_WAYS); ++w) {
+                    if (w > 0) a.alu_ri(0, true, R10, 32);
+                    a.mov_rmem(true, R11, R10, 0);
+                    a.alu_rr(6, true, R11, RAX);
+                    a.mov_rmem(true, RDX, R10, 8);
+                    a.alu_rr(6, true, RDX, R9);
+                    a.alu_rr(1, true, R11, RDX);
+                    a.jcc(4, lSharedHit);
+                }
+                a.jmp(lChainMissInc);
+                a.bind(lSharedHit);
+                {
+                    const int shoff = static_cast<int>(HWMMU_OFF_CTRL +
+                        offsetof(KvmVcpuCtrl, dbg_sh_taghit));
+                    a.mov_rmem(true, R11, R15, shoff);
+                    a.alu_ri(0, true, R11, 1);
+                    a.mov_mreg(true, R15, shoff, R11);
+                }
+                a.mov_rmem(true, RDX, R10, 24); /* kvm_fast_va */
+                a.mov_rmem(true, RCX, R10, 16); /* packed PA page + insns */
+                a.mov_rr(true, R11, RCX);
+                a.shift_ri(4, true, R11, 24);
+                a.shift_ri(5, true, R11, 24);
+                a.shift_ri(4, true, R11, 12); /* low 40 bits = PA page number */
+                a.mov_rr(true, RSI, R11);
+                a.shift_ri(5, true, RCX, 40); /* high 24 bits = insns */
+                a.mov_rr(true, R10, RCX);     /* insns preserved across int80 */
+                a.mov_rr(true, RDI, RAX);       /* guest PC */
+                a.mov_ri(false, RAX, HWMMU_SYS_VALIDATE_CODE);
+                a.int80();
+                a.test_rr(true, RAX, RAX);
+                a.jcc(5, lValOk);
+                a.mov_rr(true, RAX, RDI); /* restore target PC on validation miss */
+                a.jmp(lChainMissInc);
+                a.bind(lValOk);
+                a.mov_rr(true, R11, RAX);
+                a.lea(RSI, R15, static_cast<int64_t>(HWMMU_OFF_CHAIN_STATE));
+                a.alu_ri(5, true, R8, 1);
+                a.mov_mreg(true, RSI, 8, R8);
+                a.mov_rmem(true, RDX, RSI, 24);
+                a.alu_rr(0, true, RDX, R10);
+                a.mov_mreg(true, RSI, 24, RDX);
+                a.jmp_reg(R11);
+
+                a.bind(lChainMissInc);
+                a.lea(RSI, R15, static_cast<int64_t>(HWMMU_OFF_CHAIN_STATE));
+                a.alu_rmem_imm8(0, false, RSI, 32, 1);
+                a.jmp(lHwChainMiss);
+            }
         }
 
         /* Cold shared slow_ld / slow_st trampolines (first 4 KiB of g_cold_arena). */
@@ -2002,7 +2077,8 @@ private:
     }
     bool hwmmuMsrInline(const Insn &in) const
     {
-        if (std::getenv("XLT_HWMMU_NO_INLINE_SYS") != nullptr) return false;
+        static const bool no_inline_sys = std::getenv("XLT_HWMMU_NO_INLINE_SYS") != nullptr;
+        if (no_inline_sys) return false;
         static const bool no_spsel_b1 = std::getenv("XLT_HWMMU_NO_SPSEL") != nullptr;
         static const bool no_ssbs_b1 = std::getenv("XLT_HWMMU_NO_SSBS") != nullptr;
         static const bool no_f7d_b1 = std::getenv("XLT_HWMMU_NO_F7D") != nullptr;
@@ -2044,7 +2120,10 @@ private:
     }
     bool hwmmuMrsInline(const Insn &in) const
     {
-        if (std::getenv("XLT_HWMMU_NO_INLINE_SYS") != nullptr) return false;
+        static const bool no_inline_sys = std::getenv("XLT_HWMMU_NO_INLINE_SYS") != nullptr;
+        if (no_inline_sys) return false;
+        static const bool no_da16_b1 = std::getenv("XLT_HWMMU_NO_DA16") != nullptr;
+        static const bool no_ssbs_b1 = std::getenv("XLT_HWMMU_NO_SSBS") != nullptr;
         static const bool no_inl_cntvct = std::getenv("XLT_HWMMU_NO_CNTVCT") != nullptr;
         static const bool no_inl_cntvctl = std::getenv("XLT_HWMMU_NO_CNTVCTL") != nullptr;
         static const bool no_inl_dit = std::getenv("XLT_HWMMU_NO_DIT") != nullptr;
@@ -2055,8 +2134,7 @@ private:
         switch (sr) {
         case 0xda10u: case 0xde82u: case 0xde83u: case 0xdf00u:
         case 0xd801u: case 0xd807u: case 0xda20u: case 0xda21u: case 0xda16u:
-            if (std::getenv("XLT_HWMMU_NO_DA16") != nullptr ||
-                std::getenv("XLT_HWMMU_NO_SSBS") != nullptr) return false;
+            if (no_da16_b1 || no_ssbs_b1) return false;
             return true;
         case 0xdf02u: return !no_inl_cntvct;
         case 0xdf19u: return !no_inl_cntvctl;
@@ -2102,7 +2180,7 @@ private:
         case Opcode::kAt:
             return !P.hw_mmu;
         case Opcode::kIc:
-            return !P.hw_mmu;
+            return true; /* hw_mmu: helper queues deferred invalidation; end block before continuing */
         case Opcode::kTlbi:
             return !P.hw_mmu;
         default:
@@ -2243,7 +2321,8 @@ private:
             default:
                 break;
             }
-            if (std::getenv("XLT_HWMMU_NO_VEC") != nullptr) {
+            static const bool no_vec_b1 = std::getenv("XLT_HWMMU_NO_VEC") != nullptr;
+            if (no_vec_b1) {
                 switch (in.opcode) {
                 case Opcode::kVecLdrLit:
                 case Opcode::kVecAdd: case Opcode::kVecSub:
@@ -2859,8 +2938,9 @@ private:
                                          ? p + 4
                                          : p;
                         bb.exit_chainable =
-                            P.hw_mmu && P.mmu_on && in.opcode == Opcode::kMsr &&
-                            hwmmuMsrInline(in);
+                            P.hw_mmu && P.mmu_on &&
+                            (in.opcode == Opcode::kIc ||
+                             (in.opcode == Opcode::kMsr && hwmmuMsrInline(in)));
                         done = true;
                         break;
                     }

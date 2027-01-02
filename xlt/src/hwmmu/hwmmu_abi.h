@@ -42,7 +42,7 @@ extern "C" {
 
 #define HWMMU_MAX_VCPUS          16u
 #define HWMMU_MAX_RAM_REGIONS    128u
-#define HWMMU_VCPU_SHARED_BYTES  (4ULL << 20)          /* 4 MiB per vCPU */
+#define HWMMU_VCPU_SHARED_BYTES  (8ULL << 20)          /* 8 MiB per vCPU */
 #define HWMMU_MONITOR_BYTES      (2ULL << 20)          /* 2 MiB */
 #define HWMMU_GLOBAL_BYTES       (2ULL << 20)          /* 2 MiB */
 #define HWMMU_EXTABLE_BYTES      (16ULL << 20)         /* 16 MiB -> 2M entries */
@@ -61,7 +61,14 @@ extern "C" {
 #define HWMMU_OFF_R3_STACK_TOP   0x0FFFF0u /* Ring-3 stack top (16B aligned) */
 #define HWMMU_OFF_COMPACT_L1     0x100000u /* 2 MiB CompactL1 (8192 x 256B L1Set) */
 #define HWMMU_OFF_PENDING_TLBI   0x300000u /* Ring-3 -> host TLBI batch queue (8192 x 16B) */
+#define HWMMU_OFF_SHARED_CODE    0x320000u /* 4 MiB cross-ASID shared code cache (8192 x 16 x 32B) */
 #define HWMMU_L1_WAYS            8u        /* ways per CompactL1 bucket */
+#define HWMMU_L1_STRIDE_SHIFT    8u        /* log2(HWMMU_L1_WAYS * sizeof(HwMmuL1Slot)) */
+#define HWMMU_SHARED_WAYS        16u       /* ways per shared-code bucket */
+#define HWMMU_SHARED_STRIDE_SHIFT 9u       /* log2(16 ways * 32B) = 9 */
+#define HWMMU_SHARED_SETS        8192u     /* hash buckets in shared-code table */
+#define HWMMU_SHARED_PA_PAGE_MASK 0x000000ffffffffffULL /* bits 0..39: pa_page >> 12 */
+#define HWMMU_SHARED_INSN_MASK    0x0000000000ffffffULL /* bits 40..63: instruction count */
 #define HWMMU_OFF_VEC_SCRATCH    0x000320u /* 224B scratch between CpuRegs (792B) and CTRL */
 /* Per-vCPU callable helper table (U/S=1, filled by monitor_main) + struct ld/st temp buffer. */
 #define HWMMU_OFF_HCALL_TABLE    0x083000u /* uint64_t helper function pointers */
@@ -76,6 +83,8 @@ extern "C" {
 #define HWMMU_SYS_INVPCID        2u /* RDI=kind, RSI=va, RDX=asid, IRETQ (0 VM-Exit) */
 #define HWMMU_SYS_VEC            3u /* RDI=family, scratch at CpuRegs+0x320, IRETQ */
 #define HWMMU_SYS_AT             4u /* RSI=va, RDX=sel; Ring-0 AT translation -> PAR_EL1 */
+#define HWMMU_SYS_VALIDATE_CODE  5u /* RDI=pc, RSI=expected PA page, RDX=fn, RCX=insns; validate+insert L1 */
+#define HWMMU_SYS_TRANSLATE      6u /* RDI=va; Ring-0 stage-1 walk, returns RAX=PA page or ~0 */
 
 /* Ring-3 -> Ring-0 vector helper scratch layout (qwords at HWMMU_OFF_VEC_SCRATCH). */
 enum HwMmuVecField {
@@ -173,13 +182,24 @@ enum HwMmuVecFamily {
 #define HWMMU_TLBI_WP_PA_CLR     5u /* Clear write-protect on physical 4K page `va` (PA) */
 #define HWMMU_TLBI_RANGE_SPAN    6u /* Ring-3 INVPCID span: va=base, asid_field=end, ps=asid */
 
-/* 32-byte 4-way Ring-3 inline block lookup slot (8192 sets x 4 ways x 32B = 1 MiB at HWMMU_OFF_COMPACT_L1). */
+/* 32-byte Ring-3 inline block lookup slot (8192 sets x HWMMU_L1_WAYS x 32B at HWMMU_OFF_COMPACT_L1). */
 typedef struct HwMmuL1Slot {
     uint64_t key_va;       /* exact guest next_pc */
     uint64_t key_epoch;    /* active_epoch_mode (ASID + mmu_mode + code_epoch + SPRR) */
     uint64_t kvm_fast_va;  /* target HWMMU fast_code VA in PML4[256] */
     uint64_t insns;        /* guest instruction count */
 } HwMmuL1Slot;
+
+/* 32-byte Ring-3 cross-ASID shared code slot (8192 sets x 8 ways x 32B at
+ * HWMMU_OFF_SHARED_CODE).  The host inserts blocks compiled for KVM; Ring-3
+ * validates the current guest stage-1 mapping of key_va via Ring-0 before
+ * reusing the native fast_code pointer under the current ASID/epoch. */
+typedef struct HwMmuSharedSlot {
+    uint64_t key_va;       /* exact guest next_pc */
+    uint64_t key_epoch;    /* shared epoch (code gen + mmu_mode, no ASID) */
+    uint64_t packed;       /* bits 0..39 = expected PA page >> 12; bits 40..63 = insns */
+    uint64_t kvm_fast_va;  /* target HWMMU fast_code VA (untagged) */
+} HwMmuSharedSlot;
 
 /* Sorted exception table entry: 8 bytes (0 bytes in hot JIT code!).
  * Both offsets are relative to HWMMU_JIT_VA_BASE. */
@@ -356,6 +376,11 @@ typedef struct KvmVcpuCtrl {
     uint32_t pending_ic_count;
     uint32_t pending_ic_overflow;
     uint64_t pending_ic_vas[16];
+    uint64_t pending_ic_pas[16];
+    /* Deferred IC IVAU poison: Ring-3 sets the page bit and keeps running;
+     * the next chain dispatch that touches a poisoned page exits to the host,
+     * which replays pending_ic_vas and clears this bitmap. */
+    uint64_t ic_poison_bloom[128];
     /* Precomputed KVM chain epochs for zero-exit SVC/ERET mode switches:
      * [0]=EL1 low, [1]=EL1 high, [2]=EL0 low, [3]=EL0 high.  The host fills
      * these after sync_hwmmu_state() on every KVM entry; the ring-3 SVC/ERET
@@ -412,6 +437,22 @@ typedef struct KvmVcpuCtrl {
     uint64_t stat_kvm_intr;
     uint64_t stat_mon_ring3_tsc;
     /* dirty_sysreg_mask bit 32768 = PAR_EL1 written by Ring-3 AT helper. */
+    /* Cross-ASID shared code cache epoch state (per mmu_mode index). */
+    uint64_t active_shared_epoch;
+    uint64_t shared_epochs[4];
+    /* Deferred (non-broadcast) TLBI tokenization sequence; host clears at entry. */
+    uint64_t deferred_tlbi_seq;
+    /* Shared code cache diagnostics. */
+    uint64_t dbg_sh_l1miss;
+    uint64_t dbg_sh_taghit;
+    uint64_t dbg_sh_attempts;
+    uint64_t dbg_sh_ok;
+    uint64_t dbg_sh_fail_fn;
+    uint64_t dbg_sh_fail_walk;
+    uint64_t dbg_sh_fail_exec;
+    uint64_t dbg_sh_fail_pa;
+    uint64_t dbg_sh_fail_epoch;
+    uint64_t dbg_sh_fail_l1;
 } KvmVcpuCtrl;
 
 #ifdef __cplusplus

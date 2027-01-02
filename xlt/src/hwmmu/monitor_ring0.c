@@ -1073,6 +1073,79 @@ static int walk_guest_stage1(const KvmVmGlobal *g, const KvmVcpuCtrl *ctrl, uint
     return 0;
 }
 
+/* Validate and insert a cross-ASID shared code entry into the current epoch's
+ * CompactL1.  Called from Ring-3 via INT 0x80 HWMMU_SYS_VALIDATE_CODE with the
+ * target pc, the cached expected guest physical page and the native fast_code
+ * pointer/instruction count.  The live guest stage-1 mapping must still be
+ * executable and map pc to the same physical page; only then is the L1 slot
+ * installed under the current active epoch.  Returns fn on success, 0 on miss. */
+static uint64_t hwmmu_validate_shared_code(KvmVcpuCtrl *ctrl, uint64_t pc,
+                                           uint64_t expected_pa_page,
+                                           uint64_t fn, uint64_t insns)
+{
+    ctrl->dbg_sh_attempts++;
+    if (fn == 0 || (pc & 3ULL) != 0) {
+        ctrl->dbg_sh_fail_fn++;
+        return 0;
+    }
+    WalkResult wr;
+    if (!walk_guest_stage1(vm_global(), ctrl, pc & ~0xfffULL, 0, &wr)) {
+        ctrl->dbg_sh_fail_walk++;
+        return 0;
+    }
+    if (!wr.exec_ok) {
+        ctrl->dbg_sh_fail_exec++;
+        return 0;
+    }
+    if ((wr.pa & ~0xfffULL) != (expected_pa_page & ~0xfffULL)) {
+        ctrl->dbg_sh_fail_pa++;
+        return 0;
+    }
+    uint8_t *base = (uint8_t *)ctrl - HWMMU_OFF_CTRL;
+    uint64_t ep = *(volatile uint64_t *)(base + HWMMU_OFF_CHAIN_STATE);
+    if (((pc >> 55) & 1ULL) != 0)
+        ep = *(volatile uint64_t *)(base + HWMMU_OFF_CHAIN_STATE + 56u);
+    {
+        const unsigned high = ((pc >> 55) & 1ULL) != 0 ? 1u : 0u;
+        const unsigned grp = (ctrl->mmu_mode == 3u) ? 2u : 0u;
+        const uint64_t allowed = ctrl->chain_epochs[grp + high];
+        if (ep == 0 || ep == 0x9E3779B97F4A7C15ULL || ep != allowed) {
+            ctrl->dbg_sh_fail_epoch++;
+            return 0;
+        }
+    }
+    const uint64_t idx = ((pc >> 2) ^ (pc >> 16)) & (HWMMU_SHARED_SETS - 1u);
+    HwMmuL1Slot *set = (HwMmuL1Slot *)(base + HWMMU_OFF_COMPACT_L1 +
+                                       (idx << HWMMU_L1_STRIDE_SHIFT));
+    HwMmuL1Slot *slot = NULL;
+    HwMmuL1Slot *empty = NULL;
+    HwMmuL1Slot *other = NULL;
+    for (unsigned w = 0; w < HWMMU_L1_WAYS; ++w) {
+        HwMmuL1Slot *s = &set[w];
+        if (s->key_va == pc && s->key_epoch == ep) {
+            slot = s;
+            break;
+        }
+        if (empty == NULL && (s->key_epoch == 0 || s->key_va == 0))
+            empty = s;
+        else if (other == NULL && s->key_epoch != ep)
+            other = s;
+    }
+    if (slot == NULL) {
+        slot = (empty != NULL) ? empty : other;
+        if (slot == NULL) {
+            ctrl->dbg_sh_fail_l1++;
+            return fn;
+        }
+        slot->key_va = pc;
+        slot->key_epoch = ep;
+    }
+    slot->kvm_fast_va = fn;
+    slot->insns = insns;
+    ctrl->dbg_sh_ok++;
+    return fn;
+}
+
 /* ---- Shadow Page-Table Insertion (4x4K or 16x2M Huge PDEs) ------------------------ */
 static uint64_t *ensure_next_table(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t *parent_entry)
 {
@@ -1576,6 +1649,20 @@ void monitor_handle_int80(TrapFrame *f)
         return; /* IRETQ directly back to Ring-3 (0 VM-Exit!) */
     } else if (op == HWMMU_SYS_AT) {
         hwmmu_at_dispatch(ctrl, f->rsi, f->rdx);
+        ctrl->dbg_int80_cnt++;
+        ctrl->dbg_int80_tsc += mon_rdtsc() - t0;
+        return; /* IRETQ directly back to Ring-3 (0 VM-Exit!) */
+    } else if (op == HWMMU_SYS_VALIDATE_CODE) {
+        f->rax = hwmmu_validate_shared_code(ctrl, f->rdi, f->rsi, f->rdx, f->rcx);
+        ctrl->dbg_int80_cnt++;
+        ctrl->dbg_int80_tsc += mon_rdtsc() - t0;
+        return; /* IRETQ directly back to Ring-3 (0 VM-Exit!) */
+    } else if (op == HWMMU_SYS_TRANSLATE) {
+        WalkResult wr;
+        uint64_t pa = ~0ULL;
+        if (walk_guest_stage1(vm_global(), ctrl, f->rdi & ~0xfffULL, 0, &wr))
+            pa = wr.pa & ~0xfffULL;
+        f->rax = pa;
         ctrl->dbg_int80_cnt++;
         ctrl->dbg_int80_tsc += mon_rdtsc() - t0;
         return; /* IRETQ directly back to Ring-3 (0 VM-Exit!) */

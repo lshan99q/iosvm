@@ -214,12 +214,17 @@ class P2Engine
     void bump_code_epoch();
     void register_compiled_page(uint64_t va_page, uint64_t pa_page);
     bool ic_ivau(uint64_t va);
+    bool ic_ivau_at(uint64_t va, uint64_t pa_page);
     bool ic_iallu();
     bool has_pending_invalid_pages() const;
     void take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64_t>> *out);
     bool has_pending_chain_inval_ranges() const;
     void take_pending_chain_inval_ranges(std::vector<std::pair<uint64_t, uint64_t>> *out);
     void invalidate_chain_va_range(uint64_t base, uint64_t end);
+    /* Notify the host-JIT chain table's page bloom when a chain slot is filled, so
+     * selective TLBI of data pages with no compiled host chain entries can skip the
+     * 2048-PC bucket probe. */
+    void note_host_chain_va(uint64_t va);
     void tlbi();
     /* Stage 2A-1 selective invalidation (TLBI VAE1/VALE1/ASIDE1). */
     uint64_t tlb_flushes() const;

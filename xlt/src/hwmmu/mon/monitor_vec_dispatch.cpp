@@ -668,30 +668,52 @@ extern "C" void hwmmu_at_dispatch(KvmVcpuCtrl *c, uint64_t va, uint64_t sel)
 }
 
 
+static inline uint64_t hwmmu_mon_translate_pa(uint64_t va)
+{
+    register uint64_t rax __asm__("rax") = static_cast<uint64_t>(HWMMU_SYS_TRANSLATE);
+    register uint64_t rdi __asm__("rdi") = va;
+    __asm__ volatile("int $0x80"
+                     : "+r"(rax)
+                     : "r"(rdi)
+                     : "rcx", "r11", "memory", "cc");
+    return rax;
+}
+
 extern "C" void hwmmu_ic_ivau_dispatch(KvmVcpuCtrl *c, uint64_t va)
 {
-    if (c->pending_ic_count < 16u)
+    /* Fast path: if no block has ever been chained at this VA page there is no
+     * translated code to retire, so skip the host round-trip entirely.  The
+     * code_page_bloom is a conservative superset set whenever the host inserts
+     * a block into this vCPU's KVM chain/L1 tables. */
+    const uint32_t bidx = static_cast<uint32_t>((va >> 12) & 8191ULL);
+    if ((c->code_page_bloom[bidx >> 6] & (1ULL << (bidx & 63ULL))) == 0ULL) {
+        c->dbg_tlbi_ops[4]++;
+        return;
+    }
+    c->dbg_tlbi_ops[4]++;
+    if (c->pending_ic_count < 16u) {
+        const uint64_t pa_page = hwmmu_mon_translate_pa(va & ~0xfffULL);
         c->pending_ic_vas[c->pending_ic_count++] = va;
-    else
+        c->pending_ic_pas[c->pending_ic_count - 1u] = pa_page;
+        c->dirty_sysreg_mask |= 4096u;
+        c->sync_tlbi_pending = 1u;
+        return;
+    } else {
         c->pending_ic_overflow = 1u;
+        for (uint32_t i = 0; i < 128u; ++i) c->ic_poison_bloom[i] = ~0ULL;
+    }
     c->dirty_sysreg_mask |= 4096u;
-    /* Propagate to peers synchronously before subsequent code executes: the JIT
-     * checks sync_tlbi_pending and exits to host to broadcast and wait for acks. */
+    /* Queue overflow: synchronously exit so the host retires all compiled
+     * pages before the guest resumes. */
     c->sync_tlbi_pending = 1u;
-    uint8_t *base = reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL;
-    const unsigned ps = hwmmu_mon_granule_shift(c, va);
-    const uint64_t page = va & ~((1ULL << ps) - 1ULL);
-    hwmmu_mon_clear_code_range(c, base, page, page + (1ULL << ps));
 }
 
 extern "C" void hwmmu_ic_iallu_dispatch(KvmVcpuCtrl *c)
 {
     c->pending_ic_overflow = 1u;
     c->dirty_sysreg_mask |= 4096u;
-    c->sync_tlbi_pending = 1u;
     c->dbg_tlbi_ops[5]++;
-    uint8_t *base = reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL;
-    hwmmu_mon_poison_epoch(c, base);
+    c->sync_tlbi_pending = 1u;
 }
 
 /* KVM-native TLBI dispatch.  The helper applies the architectural TLB invalidation to the
@@ -717,10 +739,13 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
         overflow = true;
     }
     c->dirty_sysreg_mask |= 16384u;
+    /* Broadcast/full TLBI variants synchronously exit to the host so peer
+     * shadow invalidation completes before any compiled block resumes.  Local
+     * variants only need to retire the current epoch: mix a fresh generation
+     * into chain_epochs so stale chain/L1 slots stop matching, while the
+     * cross-ASID shared cache still validates live mappings via Ring-0. */
     if (overflow) {
-        c->sync_tlbi_pending = 1u;
         hwmmu_mon_invpcid(HWMMU_TLBI_FULL, 0u, 0u, 0u);
-        hwmmu_mon_poison_epoch(c, base);
         return;
     }
     const uint32_t op = static_cast<uint32_t>(raw) & 0xffffffe0u;
@@ -775,21 +800,35 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
         bcast = (op != 0xd5088700u);
         break;
     }
+    if (overflow || bcast || is_full) {
+        c->sync_tlbi_pending = 1u;
+    } else {
+        const uint64_t seq = ++c->deferred_tlbi_seq;
+        const uint64_t killer = (seq * 0xD6E8FEB86659FD93ULL) ^ 0xA5A55A5AF00DF00DULL;
+        for (unsigned i = 0; i < 4u; ++i) {
+            uint64_t e = c->chain_epochs[i];
+            if (e == 0 || e == 0x9E3779B97F4A7C15ULL) continue;
+            e = (e * 0x9E3779B97F4A7C15ULL) ^ killer;
+            if (e == 0 || e == 0x9E3779B97F4A7C15ULL) e ^= 0x5A5A5A5A5A5A5A5AULL;
+            c->chain_epochs[i] = e;
+        }
+        volatile uint64_t *cs =
+            reinterpret_cast<volatile uint64_t *>(base + HWMMU_OFF_CHAIN_STATE);
+        const unsigned grp = (c->mmu_mode == 3u) ? 2u : 0u;
+        cs[0] = c->chain_epochs[grp];
+        cs[7] = c->chain_epochs[grp + 1u];
+    }
     if (is_va) {
         c->dbg_tlbi_ops[6]++;
         const unsigned ps = hwmmu_mon_granule_shift(c, va);
         const uint64_t mask = (1ULL << ps) - 1ULL;
         const uint64_t vbase = va & ~mask;
         hwmmu_mon_invpcid(HWMMU_TLBI_VA, vbase, all_asids ? 0xffffULL : asid, ps);
-        hwmmu_mon_clear_code_range(c, base, vbase, vbase + (1ULL << ps));
-        if (bcast) c->sync_tlbi_pending = 1u;
         return;
     }
     if (is_asid) {
         c->dbg_tlbi_ops[7]++;
         hwmmu_mon_invpcid(HWMMU_TLBI_ASID, 0u, asid, 0u);
-        hwmmu_mon_poison_epoch(c, base);
-        if (bcast) c->sync_tlbi_pending = 1u;
         return;
     }
     if (is_range) {
@@ -814,14 +853,10 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
                     /* Range invalidation is ASID-agnostic (matches P2 invalidate_tlb_range). */
                     hwmmu_mon_invpcid(HWMMU_TLBI_VA, v, 0xffffULL, shift);
                 }
-                hwmmu_mon_clear_code_range(c, base, rbase, rend);
-                if (bcast) c->sync_tlbi_pending = 1u;
                 return;
             }
             if (rend > rbase && length < (1ULL << 47)) {
                 hwmmu_mon_invpcid_range(rbase, rend, 0xffffULL);
-                hwmmu_mon_poison_epoch(c, base);
-                if (bcast) c->sync_tlbi_pending = 1u;
                 return;
             }
         }
@@ -834,8 +869,6 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
     else c->dbg_tlbi_ops[2]++;
     c->dbg_tlbi_ops[3] = op;
     hwmmu_mon_invpcid(HWMMU_TLBI_FULL, 0u, 0u, 0u);
-    hwmmu_mon_poison_epoch(c, base);
-    if (bcast) c->sync_tlbi_pending = 1u;
 }
 
 /* KVM-native SVC / ERET exception entry and return.  These mirror P2Engine's
@@ -891,6 +924,7 @@ static inline uint64_t hwmmu_publish_epoch(KvmVcpuCtrl *c, uint64_t target)
     const uint64_t ep_high = c->chain_epochs[group + 1u];
     *reinterpret_cast<volatile uint64_t *>(base + HWMMU_OFF_CHAIN_STATE) = ep_low;
     *reinterpret_cast<volatile uint64_t *>(base + HWMMU_OFF_CHAIN_STATE + 56u) = ep_high;
+    c->active_shared_epoch = c->shared_epochs[c->mmu_mode & 3u];
     return ((target >> 55) & 1u) ? ep_high : ep_low;
 }
 }

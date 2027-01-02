@@ -42,6 +42,7 @@ class KvmVcpu
     }
     uint8_t *chain_state_raw() const noexcept { return shared_base_ + HWMMU_OFF_CHAIN_STATE; }
     uint8_t *compact_l1_raw() const noexcept { return shared_base_ + HWMMU_OFF_COMPACT_L1; }
+    uint8_t *shared_code_raw() const noexcept { return shared_base_ + HWMMU_OFF_SHARED_CODE; }
 
     /* Queue shadow MMU invalidations (drained by Ring-0 on next run_ring3). */
     void queue_tlbi_full();

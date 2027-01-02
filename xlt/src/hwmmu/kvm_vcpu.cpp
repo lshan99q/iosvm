@@ -178,7 +178,7 @@ bool KvmVcpu::init_boot_page_tables(std::string *error)
         }
     }
 
-    /* 2. PML4[257]: Per-vCPU 2 MiB KvmVcpuShared (U/S=1, R/W=1, NX=1) */
+    /* 2. PML4[257]: Per-vCPU KvmVcpuShared slab (U/S=1, R/W=1, NX=1) */
     const uint64_t vcpu_shared_gpa =
         HWMMU_VCPU_SHARED_GPA + static_cast<uint64_t>(slot_id_) * HWMMU_VCPU_SHARED_BYTES;
     if (!b.map_2m_range(HWMMU_VCPU_SHARED_VA, vcpu_shared_gpa, HWMMU_VCPU_SHARED_BYTES,

@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -441,6 +442,20 @@ void JitDirectEdgeRegistry::invalidate_range(uint64_t base, uint64_t end)
         vec.resize(w);
         return vec.empty();
     };
+    if (last_page - first_page <= 64ULL) {
+        /* Small invalidation (typical TLBI VA): lock only the shards owning the
+         * affected pages instead of all 64 shards. */
+        for (uint64_t p = first_page;; ++p) {
+            Shard &sh = shards[p & (kShards - 1)];
+            std::lock_guard<std::mutex> lock(sh.mu);
+            auto it = sh.by_page.find(p);
+            if (it != sh.by_page.end() && scrub(it->second))
+                sh.by_page.erase(it);
+            if (p == last_page)
+                break;
+        }
+        return;
+    }
     for (size_t s = 0; s < kShards; ++s) {
         Shard &sh = shards[s];
         std::lock_guard<std::mutex> lock(sh.mu);
@@ -1619,6 +1634,10 @@ struct P2Engine::Impl {
     std::unordered_set<uint64_t> &compiled_pa_pages = ic_state.pa_pages;
     std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = ic_state.pending;
     std::vector<std::pair<uint64_t, uint64_t>> pending_chain_inval_ranges;
+    /* Content hash of each compiled code page (keyed by PA page).  IC IVAU on a
+     * page whose bytes did not change since compilation must not retire its
+     * translated blocks (guest often invalidates I-cache conservatively). */
+    std::unordered_map<uint64_t, uint64_t> compiled_pa_hash;
 
     /* Per-ASID last-seen TTBR0 page-table root cache so switching TTBR0 between distinct
      * user ASIDs preserves hot ASID-tagged SoftTLB/P2-TLB entries without scanning 12K slots,
@@ -1664,6 +1683,25 @@ struct P2Engine::Impl {
          * page must also retire regions starting in the preceding page. */
         const uint64_t lo = base > 4096ULL ? base - 4096ULL : 0ULL;
         P2DBG(chain_va_inval);
+        if (host_chain_bloom_active) {
+            const uint64_t p0 = lo >> 12;
+            const uint64_t p1 = (end - 1ULL) >> 12;
+            if (p1 - p0 <= 2ULL) {
+                bool any = false;
+                for (uint64_t p = p0; p <= p1; ++p) {
+                    const uint64_t b = p & 8191ULL;
+                    if (host_chain_page_bloom[b >> 6] & (1ULL << (b & 63ULL))) {
+                        any = true;
+                        break;
+                    }
+                }
+                if (!any) {
+                    if (chain_state->direct_edges != nullptr)
+                        chain_state->direct_edges->invalidate_range(lo, end);
+                    return;
+                }
+            }
+        }
         /* Small range (<= 2 pages = <= 2048 4-byte PCs): probe only the exact 2-way buckets
          * instead of scanning all 16,384 entries (512 KiB). */
         if (end > lo && (end - lo) <= 8192ULL) {
@@ -1731,8 +1769,12 @@ struct P2Engine::Impl {
         uint64_t va_page = 0;
         uint64_t pa_page = 0;
         uint8_t mode = 0;
+        uint32_t asid = 0;
     };
     std::unordered_map<uint32_t, std::vector<CompiledAsidPage>> compiled_asid_pages;
+    /* VA -> compiled records for selective TLBI VA/range mapping validation.  A TLBI
+     * only needs to retire compiled code when a recorded VA's translation changed. */
+    std::map<uint64_t, std::vector<CompiledAsidPage>> compiled_va_index;
     uint64_t dbg_aside_keep = 0, dbg_aside_bump = 0, dbg_aside_other = 0, dbg_aside_mismatch = 0;
 
     uint64_t chain_space_token(uint64_t va, uint8_t mode = 3) const
@@ -1836,6 +1878,77 @@ struct P2Engine::Impl {
         return true;
     }
 
+    bool validate_compiled_code_record(const CompiledAsidPage &rec)
+    {
+        if (hwmmu_vcpu == nullptr)
+            return true;
+        const uint64_t cur_asid = asid_for_va(rec.va_page) & 0xffffULL;
+        if (static_cast<uint32_t>(cur_asid) != rec.asid)
+            return false;
+        uint64_t xpa = 0;
+        uint32_t fsc = 0;
+        const int el0 = rec.mode == 3 ? 1 : 0;
+        if (!translate(rec.va_page, false, true, &xpa, &fsc, el0, nullptr, false))
+            return false;
+        return (xpa & ~0xfffULL) == (rec.pa_page & ~0xfffULL);
+    }
+
+    bool validate_va_code_pages(uint64_t va_base, unsigned page_shift, uint64_t asid, bool all_asids)
+    {
+        if (hwmmu_vcpu == nullptr)
+            return true;
+        const uint64_t end = va_base + (1ULL << page_shift);
+        auto it = compiled_va_index.lower_bound(va_base);
+        for (; it != compiled_va_index.end() && it->first < end; ++it) {
+            for (const auto &rec : it->second) {
+                if (!all_asids && rec.asid != static_cast<uint32_t>(asid & 0xffffULL))
+                    continue;
+                if (!validate_compiled_code_record(rec))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool validate_range_code_pages(uint64_t base, uint64_t end, uint64_t asid, bool all_asids)
+    {
+        if (hwmmu_vcpu == nullptr || end <= base)
+            return true;
+        auto it = compiled_va_index.lower_bound(base);
+        for (; it != compiled_va_index.end() && it->first < end; ++it) {
+            for (const auto &rec : it->second) {
+                if (!all_asids && rec.asid != static_cast<uint32_t>(asid & 0xffffULL))
+                    continue;
+                if (!validate_compiled_code_record(rec))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    /* Collect only the compiled VA pages in [base,end) whose current translation no longer
+     * matches the recorded PA.  Callers retire chain/L1 entries for just these pages instead
+     * of every hot block in a large TLBI range (which caused a CM-exit storm after pmap
+     * shootdowns). */
+    void collect_changed_va_pages(uint64_t base, uint64_t end, uint64_t asid, bool all_asids,
+                                  std::vector<uint64_t> &out)
+    {
+        out.clear();
+        if (hwmmu_vcpu == nullptr || end <= base)
+            return;
+        auto it = compiled_va_index.lower_bound(base);
+        for (; it != compiled_va_index.end() && it->first < end; ++it) {
+            for (const auto &rec : it->second) {
+                if (!all_asids && rec.asid != static_cast<uint32_t>(asid & 0xffffULL))
+                    continue;
+                if (!validate_compiled_code_record(rec)) {
+                    out.push_back(it->first);
+                    break;
+                }
+            }
+        }
+    }
+
     void bump_asid_space(uint64_t asid)
     {
         dbg_asid_bumps++;
@@ -1865,6 +1978,8 @@ struct P2Engine::Impl {
     };
     static constexpr unsigned kRemoteTlbiQueueCap = 1024u;
     JitChainState *chain_state = nullptr;
+    bool host_chain_bloom_active = false;
+    uint64_t host_chain_page_bloom[128] = {};
     std::mutex remote_tlbi_mu;
     RemoteTlbiOp remote_tlbi_q[kRemoteTlbiQueueCap] = {};
     unsigned remote_tlbi_count = 0;
@@ -2021,10 +2136,59 @@ struct P2Engine::Impl {
         return false;
     }
 
+    static uint64_t hash_code_page(const uint8_t *code)
+    {
+        uint64_t h0 = 0x9e3779b97f4a7c15ULL;
+        uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+        uint64_t h2 = 0x94d049bb133111ebULL;
+        uint64_t h3 = 0x2545f4914f6cdd1dULL;
+        for (unsigned i = 0; i < 4096u; i += 32u) {
+            uint64_t w0, w1, w2, w3;
+            std::memcpy(&w0, code + i + 0, 8);
+            std::memcpy(&w1, code + i + 8, 8);
+            std::memcpy(&w2, code + i + 16, 8);
+            std::memcpy(&w3, code + i + 24, 8);
+            h0 = (h0 ^ w0) * 0x100000001b3ULL;
+            h1 = (h1 ^ w1) * 0x100000001b3ULL;
+            h2 = (h2 ^ w2) * 0x100000001b3ULL;
+            h3 = (h3 ^ w3) * 0x100000001b3ULL;
+        }
+        uint64_t h = h0 ^ (h1 * 0x9e3779b97f4a7c15ULL) ^ (h2 >> 17) ^ (h3 << 13);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return h == 0 ? 1ULL : h;
+    }
+
+    bool hash_pa_page(uint64_t pa_page, uint64_t *out) const
+    {
+        const uint8_t *code = nullptr;
+        if (!ram_window_ptr(pa_page & ~0xfffULL, 4096u, &code) || code == nullptr)
+            return false;
+        *out = hash_code_page(code);
+        return true;
+    }
+
+    bool pa_content_unchanged(uint64_t pa_page) const
+    {
+        auto it = compiled_pa_hash.find(pa_page & ~0xfffULL);
+        if (it == compiled_pa_hash.end() || it->second == 0ULL)
+            return false;
+        uint64_t h = 0;
+        if (!hash_pa_page(pa_page, &h))
+            return false;
+        return h == it->second;
+    }
+
     void register_compiled_page(uint64_t va_page, uint64_t pa_page)
     {
         va_page &= ~0xfffULL;
         pa_page &= ~0xfffULL;
+        if (compiled_pa_hash.find(pa_page) == compiled_pa_hash.end()) {
+            uint64_t h = 0;
+            if (hash_pa_page(pa_page, &h))
+                compiled_pa_hash[pa_page] = h;
+        }
         const uint64_t vh1 = bloom_h1(va_page);
         const uint64_t vh2 = bloom_h2(va_page);
         const uint64_t ph1 = bloom_h1(pa_page);
@@ -2044,6 +2208,22 @@ struct P2Engine::Impl {
         remote_pa_bloom[ph2 >> 6].fetch_or(1ULL << (ph2 & 63ULL), std::memory_order_release);
         compiled_va_pages.insert(va_page);
         compiled_pa_pages.insert(pa_page);
+        {
+            const uint8_t md = mmu_mode();
+            const uint32_t asid = static_cast<uint32_t>(asid_for_va(va_page) & 0xffffULL);
+            auto &ivec = compiled_va_index[va_page];
+            bool ifound = false;
+            for (auto &rec : ivec) {
+                if (rec.asid == asid) {
+                    rec.pa_page = pa_page;
+                    rec.mode = md;
+                    ifound = true;
+                    break;
+                }
+            }
+            if (!ifound)
+                ivec.push_back(CompiledAsidPage{va_page, pa_page, md, asid});
+        }
         if (hwmmu_vcpu != nullptr) {
             const uint8_t md = mmu_mode();
             const uint32_t asid = static_cast<uint32_t>(asid_for_va(va_page) & 0xffffULL);
@@ -2058,12 +2238,13 @@ struct P2Engine::Impl {
                     if ((rec.va_page & ~0xfffULL) == va_page) {
                         rec.pa_page = pa_page;
                         rec.mode = md;
+                        rec.asid = asid;
                         found = true;
                         break;
                     }
                 }
                 if (!found)
-                    vec.push_back(CompiledAsidPage{va_page, pa_page, md});
+                    vec.push_back(CompiledAsidPage{va_page, pa_page, md, asid});
             }
         }
     }
@@ -2081,6 +2262,8 @@ struct P2Engine::Impl {
         compiled_va_pages.clear();
         compiled_pa_pages.clear();
         compiled_asid_pages.clear();
+        compiled_va_index.clear();
+        compiled_pa_hash.clear();
         pending_invalid_pages.clear();
         pending_chain_inval_ranges.clear();
     }
@@ -2159,10 +2342,19 @@ struct P2Engine::Impl {
         }
         if (!va_hit && !pa_hit)
             return false;
-        if (va_hit)
+        /* IC IVAU is often issued conservatively (e.g. after data writes).  If the
+         * 4 KiB code page bytes are identical to the content the blocks were compiled
+         * from, no translated block needs to be retired. */
+        if (pa_page != kNoInvalidPage && pa_content_unchanged(pa_page))
+            return false;
+        if (va_hit) {
             compiled_va_pages.erase(va_page);
-        if (pa_hit && pa_page != kNoInvalidPage)
+            compiled_va_index.erase(va_page);
+        }
+        if (pa_hit && pa_page != kNoInvalidPage) {
             compiled_pa_pages.erase(pa_page);
+            compiled_pa_hash.erase(pa_page);
+        }
         pending_invalid_pages.push_back(
             {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
         return true;
@@ -2195,13 +2387,65 @@ struct P2Engine::Impl {
                             compiled_pa_pages.find(pa_page) != compiled_pa_pages.end();
         if (!va_hit && !pa_hit)
             return false;
-        if (va_hit)
+        uint64_t eff_pa = (pa_page != kNoInvalidPage) ? pa_page : kNoInvalidPage;
+        if (eff_pa == kNoInvalidPage && va_hit) {
+            uint64_t pa = 0;
+            uint32_t fsc = 0;
+            if ((sctlr & 1ULL) != 0) {
+                if (translate(va_page, false, false, &pa, &fsc))
+                    eff_pa = pa & ~0xfffULL;
+            } else {
+                eff_pa = va_page;
+            }
+        }
+        if (eff_pa != kNoInvalidPage && pa_content_unchanged(eff_pa))
+            return false;
+        if (va_hit) {
             compiled_va_pages.erase(va_page);
-        if (pa_hit)
+            compiled_va_index.erase(va_page);
+        }
+        if (pa_hit) {
             compiled_pa_pages.erase(pa_page);
+            compiled_pa_hash.erase(pa_page);
+        }
         pending_invalid_pages.push_back(
             {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
         return true;
+    }
+
+    /* Local IC IVAU replay using the VA/PA captured in the guest context that
+     * issued the invalidation.  Does not re-translate with the (possibly
+     * switched) current context.  Peers are still notified conservatively. */
+    bool ic_ivau_at(uint64_t va, uint64_t pa_page)
+    {
+        const uint64_t va_page = va & ~0xfffULL;
+        pa_page &= ~0xfffULL;
+        bool hit = false;
+        if (!compiled_va_pages.empty() || !compiled_pa_pages.empty()) {
+            const bool va_hit = va_bloom_test(va_page) &&
+                                compiled_va_pages.find(va_page) != compiled_va_pages.end();
+            const bool pa_hit = pa_bloom_test(pa_page) &&
+                                compiled_pa_pages.find(pa_page) != compiled_pa_pages.end();
+            if (va_hit || pa_hit) {
+                if (pa_content_unchanged(pa_page)) {
+                    hit = false;
+                } else {
+                    if (va_hit) {
+                        compiled_va_pages.erase(va_page);
+                        compiled_va_index.erase(va_page);
+                    }
+                    if (pa_hit) {
+                        compiled_pa_pages.erase(pa_page);
+                        compiled_pa_hash.erase(pa_page);
+                    }
+                    pending_invalid_pages.push_back(
+                        {va_hit ? va_page : kNoInvalidPage, pa_hit ? pa_page : kNoInvalidPage});
+                    hit = true;
+                }
+            }
+        }
+        if (g_isolated_engines) broadcast_remote_ic_va_peers(va_page, pa_page);
+        return hit;
     }
 
     bool ic_iallu()
@@ -3862,18 +4106,18 @@ struct P2Engine::Impl {
             if ((entry.va_page & align_mask) == (va_base & align_mask))
                 entry.valid = false;
         }
-        /* Close any sub-microsecond compile-time race where this vCPU compiled a block
-         * right as the peer's TLBI VAE1IS arrived before remote_va_bloom was set. */
-        const unsigned subpages = 1u << ((page_shift >= 12u && page_shift <= 16u) ? (page_shift - 12u) : 0u);
-        for (unsigned sub = 0; sub < subpages; ++sub) {
-            if (is_compiled_va_page(va_base + (static_cast<uint64_t>(sub) << 12))) {
-                bump_code_gen();
-                P2DBG(codehit_chain);
-                const unsigned pshift =
-                    (page_shift >= 12u && page_shift <= 16u) ? page_shift : 12u;
-                invalidate_chain_va_range(va_base, va_base + (1ULL << pshift));
-                note_code_inval_range(va_base, va_base + (1ULL << pshift));
-                break;
+        /* Validate the affected compiled pages against the current translation: only
+         * pages whose VA->PA mapping actually changed need code/chain invalidation. */
+        const unsigned pshift = (page_shift >= 12u && page_shift <= 16u) ? page_shift : 12u;
+        std::vector<uint64_t> changed_pages;
+        collect_changed_va_pages(va_base, va_base + (1ULL << pshift), asid, all_asids,
+                                 changed_pages);
+        if (!changed_pages.empty()) {
+            bump_code_gen();
+            P2DBG(codehit_chain);
+            for (const uint64_t page : changed_pages) {
+                invalidate_chain_va_range(page, page + 0x1000ULL);
+                note_code_inval_page(page);
             }
         }
     }
@@ -3918,25 +4162,17 @@ struct P2Engine::Impl {
             if (entry.va_page < end && base < entry.va_page + page)
                 entry.valid = false;
         }
-        if (length <= (64ULL << 12) && end > base) {
-            for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
-                if (is_compiled_va_page(sub_va)) {
-                    bump_code_gen();
-                    P2DBG(codehit_chain);
-                    invalidate_chain_va_range(base, end);
-                    note_code_inval_range(base, end);
-                    break;
+        if (end > base && (length <= (64ULL << 12) || remote_region_bloom_range_hit(base, end))) {
+            std::vector<uint64_t> changed_pages;
+            collect_changed_va_pages(base, end, asid, all_asids, changed_pages);
+            if (!changed_pages.empty()) {
+                bump_code_gen();
+                P2DBG(codehit_chain);
+                for (const uint64_t page : changed_pages) {
+                    invalidate_chain_va_range(page, page + 0x1000ULL);
+                    note_code_inval_page(page);
                 }
-                if (end - sub_va <= 4096ULL)
-                    break;
             }
-        } else if (end > base && remote_region_bloom_range_hit(base, end)) {
-            /* Large range drained on the owning thread: mirror the eager code_gen /
-             * chain invalidation that used to run in request_remote_tlbi_range(). */
-            bump_code_gen();
-            P2DBG(codehit_chain);
-            invalidate_chain_va_range(base, end);
-            note_code_inval_range(base, end);
         }
     }
 
@@ -4219,7 +4455,7 @@ struct P2Engine::Impl {
         bool code_hit = false;
         for (unsigned sub = 0; sub < subpages; sub++) {
             const uint64_t sub_va = va_base + (static_cast<uint64_t>(sub) << 12);
-            if (is_compiled_va_page(sub_va))
+            if (is_compiled_va_page(sub_va) && hwmmu_vcpu == nullptr)
                 code_hit = true;
             if (soft_tlb == nullptr)
                 continue;
@@ -4244,11 +4480,24 @@ struct P2Engine::Impl {
                 drop(e.tag_w);
             }
         }
+        std::vector<uint64_t> changed_pages;
+        if (hwmmu_vcpu != nullptr) {
+            collect_changed_va_pages(va_base, va_base + (1ULL << page_shift), asid, all_asids,
+                                     changed_pages);
+            code_hit = !changed_pages.empty();
+        }
         if (code_hit) {
             bump_code_gen();
             P2DBG(codehit_chain);
-            invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
-            note_code_inval_range(va_base, va_base + (1ULL << page_shift));
+            if (!changed_pages.empty()) {
+                for (const uint64_t page : changed_pages) {
+                    invalidate_chain_va_range(page, page + 0x1000ULL);
+                    note_code_inval_page(page);
+                }
+            } else {
+                invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
+                note_code_inval_range(va_base, va_base + (1ULL << page_shift));
+            }
         }
     }
 
@@ -4327,7 +4576,7 @@ struct P2Engine::Impl {
         if (length <= (64ULL << 12) && end > base) {
             bool code_hit = false;
             for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
-                if (is_compiled_va_page(sub_va))
+                if (is_compiled_va_page(sub_va) && hwmmu_vcpu == nullptr)
                     code_hit = true;
                 if (soft_tlb != nullptr) {
                     const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
@@ -4354,19 +4603,47 @@ struct P2Engine::Impl {
                 if (end - sub_va <= 4096ULL)
                     break;
             }
+            std::vector<uint64_t> changed_pages;
+            if (hwmmu_vcpu != nullptr) {
+                collect_changed_va_pages(base, end, asid, all_asids, changed_pages);
+                code_hit = !changed_pages.empty();
+            }
             if (code_hit) {
                 bump_code_gen();
                 P2DBG(codehit_chain);
-                invalidate_chain_va_range(base, end);
-                note_code_inval_range(base, end);
+                if (!changed_pages.empty()) {
+                    for (const uint64_t page : changed_pages) {
+                        invalidate_chain_va_range(page, page + 0x1000ULL);
+                        note_code_inval_page(page);
+                    }
+                } else {
+                    invalidate_chain_va_range(base, end);
+                    note_code_inval_range(base, end);
+                }
             }
             return;
         }
-        if (remote_region_bloom_range_hit(base, end)) {
+        bool big_code_hit = false;
+        std::vector<uint64_t> big_changed_pages;
+        if (hwmmu_vcpu != nullptr) {
+            if (remote_region_bloom_range_hit(base, end))
+                collect_changed_va_pages(base, end, asid, all_asids, big_changed_pages);
+            big_code_hit = !big_changed_pages.empty();
+        } else {
+            big_code_hit = remote_region_bloom_range_hit(base, end);
+        }
+        if (big_code_hit) {
             bump_code_gen();
             P2DBG(codehit_chain);
-            invalidate_chain_va_range(base, end);
-            note_code_inval_range(base, end);
+            if (!big_changed_pages.empty()) {
+                for (const uint64_t page : big_changed_pages) {
+                    invalidate_chain_va_range(page, page + 0x1000ULL);
+                    note_code_inval_page(page);
+                }
+            } else {
+                invalidate_chain_va_range(base, end);
+                note_code_inval_range(base, end);
+            }
         }
         if (soft_tlb != nullptr)
             bump_tlb_epoch();
@@ -10557,6 +10834,11 @@ bool P2Engine::ic_ivau(uint64_t va)
     return impl_->ic_ivau_broadcast(va);
 }
 
+bool P2Engine::ic_ivau_at(uint64_t va, uint64_t pa_page)
+{
+    return impl_->ic_ivau_at(va, pa_page);
+}
+
 bool P2Engine::ic_iallu()
 {
     return impl_->ic_iallu();
@@ -10598,6 +10880,14 @@ void P2Engine::take_pending_chain_inval_ranges(
 void P2Engine::invalidate_chain_va_range(uint64_t base, uint64_t end)
 {
     impl_->invalidate_chain_va_range(base, end);
+}
+
+void P2Engine::note_host_chain_va(uint64_t va)
+{
+    Impl &im = *impl_;
+    im.host_chain_bloom_active = true;
+    const uint64_t b = (va >> 12) & 8191ULL;
+    im.host_chain_page_bloom[b >> 6] |= 1ULL << (b & 63ULL);
 }
 
 void P2Engine::tlbi()
