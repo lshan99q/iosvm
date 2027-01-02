@@ -176,7 +176,7 @@ struct alignas(64) JitChainState {
     uint64_t chain_misses = 0;
     JitDirectEdge *pending_patch_edge = nullptr;
     JitDirectEdgeRegistry *direct_edges = nullptr;
-    uint64_t pad = 0;
+    uint64_t active_epoch_mode_high = 0;
     JitChainEntry slots[kChainEntries];
     /* WP0 diagnostic counters (populated only when XLT_CHAIN_MISS_STATS=1):
      * 0=direct_RET, 1=direct_BR, 2=direct_BLR, 3=direct_static_xpage,
@@ -204,6 +204,8 @@ class P2Engine
     int watch_reg() const;
     /* Guest PSTATE (M1.22): EL/DAIF as the engine models them; useful to assert world switches. */
     uint32_t pstate() const;
+    uint32_t hwmmu_dbg_ext() const;
+    uint64_t hwmmu_dbg_irq_seq() const;
     bool mmu_on() const;
     bool jit_mmu_enabled() const;
     uint8_t mmu_mode() const;
@@ -215,6 +217,9 @@ class P2Engine
     bool ic_iallu();
     bool has_pending_invalid_pages() const;
     void take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64_t>> *out);
+    bool has_pending_chain_inval_ranges() const;
+    void take_pending_chain_inval_ranges(std::vector<std::pair<uint64_t, uint64_t>> *out);
+    void invalidate_chain_va_range(uint64_t base, uint64_t end);
     void tlbi();
     /* Stage 2A-1 selective invalidation (TLBI VAE1/VALE1/ASIDE1). */
     uint64_t tlb_flushes() const;
@@ -223,12 +228,19 @@ class P2Engine
     void tlbi_asid(uint64_t asid);
     void tlbi_range(uint64_t range_descriptor, uint64_t asid, bool all_asids);
     void tlbi_op(uint32_t raw);
+    void tlbi_op_operand(uint32_t raw, uint64_t operand);
     void set_chain_state(JitChainState *chain_state);
     JitTlbState *soft_tlb() const;
     /* M9.1: bind KVM hardware MMU vCPU for shadow TLBI forwarding & sysreg sync. */
     void set_hwmmu_vcpu(hwmmu::KvmVcpu *vcpu);
     hwmmu::KvmVcpu *hwmmu_vcpu() const;
     void sync_hwmmu_state() const;
+    void apply_hwmmu_timer_cval(uint64_t cval);
+    void sync_hwmmu_active_sp();
+    void set_hwmmu_pstate(uint32_t pstate);
+    void import_hwmmu_state(const void *ctrl_raw);
+    void set_hwmmu_event_flag(bool v);
+    void set_hwmmu_par_el1(uint64_t v);
     void sync_remote_invalidations();
     void request_remote_tlbi();
     void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift);
@@ -246,7 +258,9 @@ class P2Engine
     uint64_t epoch() const;
     uint64_t chain_epoch() const;
     /* Address-space generation token (TTBR0/TTBR1 ASID + per-space invalidation gen). */
-    uint64_t chain_space_token(uint64_t va) const;
+    uint64_t chain_space_token(uint64_t va, uint8_t mode = 3) const;
+    void chain_space_debug(uint64_t va, uint64_t *base, uint64_t *asid, uint32_t *gen,
+                           uint16_t *asid_gen, uint64_t *bumps) const;
 
     /* P3.1 JIT-MMU safety net: slow-path translation that records a pending fault instead of
      * mutating architectural exception state mid-block, plus exact fault/step handoff. */

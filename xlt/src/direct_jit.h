@@ -22,6 +22,8 @@ DirectFastEnterFn direct_jit_enter_pic_fn(unsigned mmu_mode);
 bool direct_jit_primary_arena(void **base_out, size_t *size_out);
 /* M9.2: KVM Ring-3 entry trampoline VA in PML4[256] (HWMMU_JIT_VA_BASE + off). */
 uint64_t direct_jit_hwmmu_enter_tramp_kvm_va();
+bool direct_jit_hwmmu_debug_lookup(uint64_t kvm_rip, uint64_t *insn_pc, uint64_t *insn_off,
+                                   uint64_t *block_off, uint64_t *block_pc);
 
 struct DirectJitResult {
     void *code = nullptr;

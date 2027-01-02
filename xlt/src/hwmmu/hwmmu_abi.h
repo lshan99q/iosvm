@@ -37,12 +37,12 @@ extern "C" {
 #define HWMMU_MONITOR_GPA_BASE   0x0000018000000000ULL /* 2 MiB */
 #define HWMMU_GLOBAL_GPA_BASE    0x0000018000200000ULL /* 2 MiB */
 #define HWMMU_EXTABLE_GPA_BASE   0x0000018200000000ULL /* 16 MiB */
-#define HWMMU_VCPU_SHARED_GPA    0x0000018400000000ULL /* 16 * 2 MiB = 32 MiB */
+#define HWMMU_VCPU_SHARED_GPA    0x0000018400000000ULL /* 16 * 4 MiB = 64 MiB */
 #define HWMMU_SHADOW_PT_GPA_BASE 0x0000019000000000ULL /* 256 MiB */
 
 #define HWMMU_MAX_VCPUS          16u
 #define HWMMU_MAX_RAM_REGIONS    128u
-#define HWMMU_VCPU_SHARED_BYTES  (2ULL << 20)          /* 2 MiB per vCPU */
+#define HWMMU_VCPU_SHARED_BYTES  (4ULL << 20)          /* 4 MiB per vCPU */
 #define HWMMU_MONITOR_BYTES      (2ULL << 20)          /* 2 MiB */
 #define HWMMU_GLOBAL_BYTES       (2ULL << 20)          /* 2 MiB */
 #define HWMMU_EXTABLE_BYTES      (16ULL << 20)         /* 16 MiB -> 2M entries */
@@ -56,10 +56,16 @@ extern "C" {
 /* Offsets inside the 2 MiB KvmVcpuShared slab (mapped at HWMMU_VCPU_SHARED_VA). */
 #define HWMMU_OFF_CPU_REGS       0x000000u /* CpuRegs (800 B) — R15 points here! */
 #define HWMMU_OFF_CTRL           0x000400u /* KvmVcpuCtrl (<= 3 KiB) */
-#define HWMMU_OFF_CHAIN_STATE    0x001000u /* JitChainState (~513 KiB, 64B aligned) */
+#define HWMMU_OFF_CHAIN_STATE    0x002000u /* JitChainState (~513 KiB, 64B aligned) */
 #define HWMMU_OFF_R3_STACK_BASE  0x084000u /* Ring-3 stack bottom */
 #define HWMMU_OFF_R3_STACK_TOP   0x0FFFF0u /* Ring-3 stack top (16B aligned) */
-#define HWMMU_OFF_COMPACT_L1     0x100000u /* 1 MiB CompactL1 (8192 x 128B L1Set) */
+#define HWMMU_OFF_COMPACT_L1     0x100000u /* 2 MiB CompactL1 (8192 x 256B L1Set) */
+#define HWMMU_OFF_PENDING_TLBI   0x300000u /* Ring-3 -> host TLBI batch queue (8192 x 16B) */
+#define HWMMU_L1_WAYS            8u        /* ways per CompactL1 bucket */
+#define HWMMU_OFF_VEC_SCRATCH    0x000320u /* 224B scratch between CpuRegs (792B) and CTRL */
+/* Per-vCPU callable helper table (U/S=1, filled by monitor_main) + struct ld/st temp buffer. */
+#define HWMMU_OFF_HCALL_TABLE    0x083000u /* uint64_t helper function pointers */
+#define HWMMU_OFF_VEC_MEMBUF     0x083100u /* 64B structured vector ld/st scratch */
 
 /* KVM_EXIT_IO port used by Ring-0 monitor to hand control back to host userspace. */
 #define HWMMU_IO_EXIT_PORT       0xE0u
@@ -68,6 +74,77 @@ extern "C" {
 #define HWMMU_SYS_EXIT_HOST      0u /* RDI=exit_reason, RSI=exit_next_pc */
 #define HWMMU_SYS_SWITCH_VIEW    1u /* reload shadow CR3/PCID from ctrl, IRETQ (0 VM-Exit) */
 #define HWMMU_SYS_INVPCID        2u /* RDI=kind, RSI=va, RDX=asid, IRETQ (0 VM-Exit) */
+#define HWMMU_SYS_VEC            3u /* RDI=family, scratch at CpuRegs+0x320, IRETQ */
+#define HWMMU_SYS_AT             4u /* RSI=va, RDX=sel; Ring-0 AT translation -> PAR_EL1 */
+
+/* Ring-3 -> Ring-0 vector helper scratch layout (qwords at HWMMU_OFF_VEC_SCRATCH). */
+enum HwMmuVecField {
+    HWMMU_VF_FAMILY = 0,
+    HWMMU_VF_OP,
+    HWMMU_VF_EB,
+    HWMMU_VF_LANES,
+    HWMMU_VF_ELEM,
+    HWMMU_VF_FLAGS,
+    HWMMU_VF_ALO,
+    HWMMU_VF_AHI,
+    HWMMU_VF_BLO,
+    HWMMU_VF_BHI,
+    HWMMU_VF_CLO,
+    HWMMU_VF_CHI,
+    HWMMU_VF_DLO,
+    HWMMU_VF_DHI,
+    HWMMU_VF_OLDLO,
+    HWMMU_VF_OLDHI,
+    HWMMU_VF_X0,
+    HWMMU_VF_X1,
+    HWMMU_VF_X2,
+    HWMMU_VF_X3,
+    HWMMU_VF_X4,
+    HWMMU_VF_X5,
+    HWMMU_VF_X6,
+    HWMMU_VF_X7,
+    HWMMU_VF_OUTLO,
+    HWMMU_VF_OUTHI,
+    HWMMU_VF_OUT2LO,
+    HWMMU_VF_OUT2HI,
+    HWMMU_VF_COUNT
+};
+
+enum HwMmuVecFamily {
+    HWMMU_VEC_REDUCE = 0,
+    HWMMU_VEC_CMP = 1,
+    HWMMU_VEC_ARITH = 2,
+    HWMMU_VEC_UNARY = 3,
+    HWMMU_VEC_MINMAX = 4,
+    HWMMU_VEC_BSL = 5,
+    HWMMU_VEC_EXT = 6,
+    HWMMU_VEC_SHIFT_IMM = 7,
+    HWMMU_VEC_SHIFT_REG = 8,
+    HWMMU_VEC_SAT = 9,
+    HWMMU_VEC_MUL = 10,
+    HWMMU_VEC_MUL_WIDE = 11,
+    HWMMU_VEC_WIDE_ADDSUB = 12,
+    HWMMU_VEC_WIDEN_SHIFT = 13,
+    HWMMU_VEC_NARROW = 14,
+    HWMMU_VEC_ADDHN = 15,
+    HWMMU_VEC_TBL = 16,
+    HWMMU_VEC_ZIP = 17,
+    HWMMU_VEC_REV = 18,
+    HWMMU_VEC_CNT_RBIT = 19,
+    HWMMU_VEC_ADALP = 20,
+    HWMMU_VEC_ABD = 21,
+    HWMMU_VEC_ADDP = 22,
+    HWMMU_VEC_CRYPTO = 23,
+    HWMMU_VEC_CRYPTO4 = 24,
+    HWMMU_VEC_PMULL = 25,
+    HWMMU_VEC_ORR_IMM = 26,
+    HWMMU_VEC_BIC_IMM = 27,
+    HWMMU_VEC_DUP_ELEM = 28,
+    HWMMU_VEC_SQ_UNARY = 29,
+    HWMMU_VEC_LDSTRUCT = 30,
+    HWMMU_VEC_STSTRUCT = 31,
+    HWMMU_VEC_MAX = 32
+};
 
 /* Exit reasons reported in KvmVcpuCtrl::exit_reason and IO port byte. */
 #define HWMMU_EXIT_READY         0u /* Initial monitor_init_cpu() handshake done */
@@ -75,6 +152,7 @@ extern "C" {
 #define HWMMU_EXIT_COLD_ABORT    2u /* Cold abort stub: MMIO / Data Abort / TBI #GP / Excl WP */
 #define HWMMU_EXIT_HELPER        3u /* Cold helper call (sysreg / HVC / vec / fp / etc.) */
 #define HWMMU_EXIT_FATAL         4u /* Unhandled Ring-0/Ring-3 exception (debug dump in ctrl) */
+#define HWMMU_EXIT_CHAIN_MISS    5u /* Chain/L1 target miss in ring-3 (host compiles target) */
 
 /* Fault kinds recorded in KvmVcpuCtrl::fault_kind before redirecting to cold_abort_stub. */
 #define HWMMU_FAULT_NONE         0u
@@ -93,6 +171,7 @@ extern "C" {
 #define HWMMU_TLBI_RANGE         3u /* Range flush: va, page_shift, count, asid */
 #define HWMMU_TLBI_WP_PA_ADD     4u /* Write-protect physical 4K page `va` (PA) for LDXR */
 #define HWMMU_TLBI_WP_PA_CLR     5u /* Clear write-protect on physical 4K page `va` (PA) */
+#define HWMMU_TLBI_RANGE_SPAN    6u /* Ring-3 INVPCID span: va=base, asid_field=end, ps=asid */
 
 /* 32-byte 4-way Ring-3 inline block lookup slot (8192 sets x 4 ways x 32B = 1 MiB at HWMMU_OFF_COMPACT_L1). */
 typedef struct HwMmuL1Slot {
@@ -128,12 +207,17 @@ typedef struct HwMmuTlbiCmd {
 typedef struct KvmVmGlobal {
     uint32_t num_ram_regions;
     uint32_t ex_table_count;
+    uint32_t ex_table_seq;
+    uint32_t _pad_ex_seq;
     uint64_t jit_seg_size;
     uint32_t excl_wp_active;
     uint32_t excl_wp_count;
     uint64_t excl_wp_pa_pages[HWMMU_MAX_EXCL_WP_PAGES];
     HwMmuRamRegion ram_regions[HWMMU_MAX_RAM_REGIONS];
 } KvmVmGlobal;
+
+/* Max Ring-3 TLBI commands batched per KVM exit before overflow reports a full IS. */
+#define HWMMU_MAX_PENDING_TLBI 8192u
 
 /* Per-vCPU control block at HWMMU_VCPU_SHARED_VA + HWMMU_OFF_CTRL (0x400). */
 typedef struct KvmVcpuCtrl {
@@ -215,6 +299,109 @@ typedef struct KvmVcpuCtrl {
     uint64_t stat_last_rip;
     uint64_t stat_last_err;
     uint64_t stat_last_rsp;
+    /* Fatal diagnostics (host prints on HWMMU_EXIT_FATAL) */
+    uint64_t stat_fatal_dbg0;
+    uint64_t stat_fatal_dbg1;
+    uint64_t stat_fatal_dbg2;
+    uint64_t stat_fatal_dbg3;
+    uint64_t stat_fatal_dbg4;
+    /* KVM_EXIT breakdown for route A/B decisions (exit_reason x mmu_mode) */
+    uint64_t stat_exit_normal_mode[4];
+    uint64_t stat_exit_cold_mode[4];
+    uint64_t stat_exit_other;
+    uint64_t stat_vec_calls;
+    uint64_t stat_vec_family[32];
+    /* Route-B (full EL1+EL0 in KVM) mirror state for guarded/SPRR world + virtual counter. */
+    uint64_t sp_el1;
+    uint64_t gxf_regs[32];
+    uint32_t cur_guarded;
+    uint32_t _pad_guarded;
+    uint64_t cntvct_base_ticks;
+    uint64_t tsc_base;
+    uint64_t tsc_per_sec;
+    uint64_t cntvct_hz;
+    uint64_t cntvct_last_ticks;
+    /* Per-vCPU exclusive monitor reservation for inline LDXR/STXR in Ring-3. */
+    uint64_t excl_addr;
+    uint64_t excl_val;
+    uint32_t excl_size;
+    uint32_t excl_valid;
+    /* Virtual timer control mirror for inline MRS CNTV_CTL_EL0 (df19) helper. */
+    uint64_t cntv_ctl_el0;
+    uint64_t cntv_cval_el0;
+    /* Host<->guest TSC domain calibration for inline CNTVCT/CNTV_CTL helpers.
+     * KVM's guest rdtsc is offset (and possibly scaled) from host rdtsc; the
+     * host samples KVM_GET_MSRS(MSR_IA32_TSC) once and caches the offset. */
+    uint64_t tsc_guest_offset;
+    uint64_t tsc_cal_host;
+    uint64_t tsc_cal_guest;
+    uint64_t tsc_cal_host2;
+    uint64_t tsc_cal_guest2;
+    uint32_t tsc_cal_state;
+    uint32_t _pad_tsc_cal;
+    uint64_t isr_el1;
+    /* Host-pending interrupt summary for the Ring-3 chain trampoline.
+     * bit0 = FIQ pending, bit1 = IRQ pending.  The trampoline exits to the
+     * host whenever (hw_irq_pending & ~pstate>>6) has a deliverable line, so
+     * guest DAIF updates inside KVM cannot hide an interrupt during an
+     * unmasked window. */
+    uint32_t hw_irq_pending;
+    uint32_t _pad_irq_pending;
+    /* Host-visible architectural mirrors and dirty bits appended for KVM-native
+     * sysreg writes.  dirty_sysreg_mask bits: 128=CONTEXTIDR_EL1 (c681),
+     * 256=TTBR1_EL1 (c101), 512=SPRR_EL0 table (f78d, gxf_regs[0]),
+     * 1024=SPRR_EL1 table (f78e, gxf_regs[6]), 2048=SPRR_CONFIG_EL1 (f788, gxf_regs[7]). */
+    uint64_t contextidr_el1;
+    /* KVM-native IC IVAU/IALLU -> host pending instruction-cache invalidation queue. */
+    uint32_t pending_ic_count;
+    uint32_t pending_ic_overflow;
+    uint64_t pending_ic_vas[16];
+    /* Precomputed KVM chain epochs for zero-exit SVC/ERET mode switches:
+     * [0]=EL1 low, [1]=EL1 high, [2]=EL0 low, [3]=EL0 high.  The host fills
+     * these after sync_hwmmu_state() on every KVM entry; the ring-3 SVC/ERET
+     * helpers publish the target epoch into chain_state->active_epoch_mode. */
+    uint64_t chain_epochs[4];
+    /* Last ring-3 exception op in this KVM run: 0 none, 1 SVC taken, 2 ERET done.
+     * Host import mirrors it into P2 in_exception/nested_exceptions/excl. */
+    uint32_t hw_exc_state;
+    uint32_t _pad_hw_exc_state;
+    /* Ring-3 GENTER/GEXIT/SVC/ERET bookkeeping mirrored from the host. */
+    uint32_t in_exception;
+    uint32_t gxf_saved_in_exception;
+    /* P2 event register mirror for Ring-3 WFE/SEVL/SEV zero-exit handling. */
+    uint32_t event_flag;
+    uint32_t _pad_event_flag;
+    /* Ring-3 TLBI -> host P2 pending queue (drained on the next KVM exit). */
+    uint32_t pending_tlbi_count;
+    uint32_t pending_tlbi_overflow;
+    /* Monotonic 8192-bit bloom of 4K code pages present in KVM chain/CompactL1.
+     * Set by the host whenever it populates a KVM chain/L1 entry; never cleared.
+     * Ring-3 IC/TLBI helpers consult it to skip eager code-slot scans for pages
+     * that were never compiled into KVM. */
+    uint64_t code_page_bloom[128];
+    /* Debug: last Ring-3 normal exit cause (1=budget0,2=irq,3=loop,4=nonchain). */
+    uint32_t dbg_exit_cause;
+    uint32_t _pad_dbg_exit_cause;
+    uint64_t stat_vec_tsc;
+    /* Debug: guest Ring-0 cost counters (rdtsc) for LPROF. */
+    uint64_t dbg_int80_cnt;
+    uint64_t dbg_int80_tsc;
+    uint64_t dbg_pf_cnt;
+    uint64_t dbg_pf_tsc;
+    uint64_t dbg_loop_tsc;
+    uint64_t dbg_exit_int80_cnt;
+    uint64_t dbg_rst_src[6];
+    /* Debug TLBI classification: [0]=vmalle1 [1]=vmalle1is [2]=other full [3]=last full op
+     * [4]=host queue_tlbi_full [5]=ic_iallu [6]=va ops [7]=asid ops */
+    uint64_t dbg_tlbi_ops[8];
+    /* Peer remote TLBI/IC kick generation.  Producers increment remote_kick_gen
+     * atomically after enqueueing into this vCPU's P2 remote queue; the owning
+     * host thread drains the queue into tlbi_cmds and stores remote_kick_ack.
+     * The ring-3 chain trampoline exits NORMAL while gen != ack so the shadow
+     * MMU applies remote invalidations before the guest continues. */
+    uint32_t remote_kick_gen;
+    uint32_t remote_kick_ack;
+    /* dirty_sysreg_mask bit 32768 = PAR_EL1 written by Ring-3 AT helper. */
 } KvmVcpuCtrl;
 
 #ifdef __cplusplus

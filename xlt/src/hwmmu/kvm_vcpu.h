@@ -55,6 +55,10 @@ class KvmVcpu
      * and RSI = arg0. Returns KvmVcpuCtrl::exit_reason (or HWMMU_EXIT_FATAL on KVM error). */
     uint64_t run_ring3(uint64_t entry_rip_kvm, uint64_t arg0 = 0, std::string *error = nullptr);
 
+    /* Query the guest's current TSC (KVM guest clock domain) via KVM_GET_MSRS.
+     * Returns false if the ioctl is unavailable. */
+    bool read_guest_tsc(uint64_t *out);
+
   private:
     KvmVcpu() = default;
     bool init_boot_page_tables(std::string *error);

@@ -64,7 +64,7 @@ class FlatMap
         if (cap == 0 || size_ == 0)
             return end();
         const size_t mask = cap - 1;
-        size_t idx = hash_(key) & mask;
+        size_t idx = mix_hash(key) & mask;
         for (;;) {
             Slot &s = slots_[idx];
             if (s.state == 0)
@@ -81,7 +81,7 @@ class FlatMap
         if (cap == 0 || size_ == 0)
             return nullptr;
         const size_t mask = cap - 1;
-        size_t idx = hash_(key) & mask;
+        size_t idx = mix_hash(key) & mask;
         for (;;) {
             const Slot &s = slots_[idx];
             if (s.state == 0)
@@ -96,7 +96,7 @@ class FlatMap
     {
         ensure_capacity();
         const size_t mask = slots_.size() - 1;
-        size_t idx = hash_(key) & mask;
+        size_t idx = mix_hash(key) & mask;
         size_t first_tomb = static_cast<size_t>(-1);
         for (;;) {
             Slot &s = slots_[idx];
@@ -148,6 +148,20 @@ class FlatMap
     }
 
   private:
+    size_t mix_hash(const K &key) const
+    {
+        /* Identity std::hash on page-aligned guest physical addresses (low 12+ bits
+         * zero) clusters every key into a handful of low-index buckets in a
+         * power-of-two table, turning find() into long linear probe walks.
+         * Always finish with one 64-bit avalanche step so page-aligned keys
+         * (and any other weak caller hash) distribute uniformly. */
+        uint64_t h = static_cast<uint64_t>(hash_(key));
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        return static_cast<size_t>(h);
+    }
+
     void ensure_capacity()
     {
         const size_t cap = slots_.size();
@@ -169,7 +183,7 @@ class FlatMap
         for (Slot &s : slots_) {
             if (s.state != 1)
                 continue;
-            size_t idx = hash_(s.kv.first) & mask;
+            size_t idx = mix_hash(s.kv.first) & mask;
             while (next[idx].state != 0)
                 idx = (idx + 1) & mask;
             next[idx].kv = std::move(s.kv);

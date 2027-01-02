@@ -977,6 +977,10 @@ struct P2Engine::Impl {
     P2Engine *owner = nullptr;
     CpuRegs *regs = nullptr;
     hwmmu::KvmVcpu *hwmmu_vcpu = nullptr;
+    /* Replay of KVM-native guest TLBI ops: the Ring-3 helper already invalidated
+     * the shadow roots inside KVM, so host P2 must not enqueue duplicate shadow
+     * TLBI commands (which for large ranges would reset all shadow roots). */
+    bool suppress_hwmmu_shadow_cmd = false;
     /* Environment knobs consulted on every interpreted instruction / block dispatch / eret /
      * guest store.  They are parsed once per engine at construction: the 2026-12 ignition
      * profile showed getenv+strncmp at ~25% of total boot CPU because these were re-read on
@@ -1496,6 +1500,9 @@ struct P2Engine::Impl {
     uint64_t cntp_cval = 0;
     uint32_t cntv_ctl = 0;
     uint64_t cntv_cval = 0;
+    mutable bool hw_timer_cache_valid = false;
+    mutable uint64_t hw_timer_cache_ctl = 0;
+    mutable uint64_t hw_timer_cache_cval = 0;
     /* CNTVOFF_EL2: architectural offset applied to the virtual counter (CNTVCT = CNTPCT -
      * CNTVOFF). Zero by default, so the standalone/16K/P1 paths stay bit-identical. */
     uint64_t cntv_off = 0;
@@ -1610,6 +1617,7 @@ struct P2Engine::Impl {
     std::unordered_set<uint64_t> &compiled_va_pages = ic_state.va_pages;
     std::unordered_set<uint64_t> &compiled_pa_pages = ic_state.pa_pages;
     std::vector<std::pair<uint64_t, uint64_t>> &pending_invalid_pages = ic_state.pending;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_chain_inval_ranges;
 
     /* Per-ASID last-seen TTBR0 page-table root cache so switching TTBR0 between distinct
      * user ASIDs preserves hot ASID-tagged SoftTLB/P2-TLB entries without scanning 12K slots,
@@ -1680,6 +1688,32 @@ struct P2Engine::Impl {
             chain_state->direct_edges->invalidate_range(lo, end);
     }
 
+    /* Queue code-page invalidations so the dispatcher can selectively retire only the
+     * affected host/KVM chain entries on the next dispatch instead of bumping the global
+     * chain epoch (which would evict every hot kernel block). */
+    void note_code_inval_page(uint64_t va_page)
+    {
+        va_page &= ~0xfffULL;
+        if (va_page == 0)
+            return;
+        pending_invalid_pages.push_back({va_page, kNoInvalidPage});
+    }
+
+    void note_code_inval_range(uint64_t base, uint64_t end)
+    {
+        if (end <= base)
+            return;
+        const uint64_t pages = (end - base + 0xfffULL) >> 12;
+        if (pages > 256ULL) {
+            /* Huge ranges: queue a single range so the dispatcher clears only the
+             * matching KVM chain/L1 entries instead of flushing every hot block. */
+            pending_chain_inval_ranges.push_back({base & ~0xfffULL, end});
+            return;
+        }
+        for (uint64_t va = base & ~0xfffULL; va < end; va += 0xfffULL + 1ULL)
+            note_code_inval_page(va);
+    }
+
     /* Per-ASID and per-half address-space generations folded into the JIT chain epoch
      * tags by the dispatcher.  TTBR0 context switches, TLBI ASIDE1 and TTBR base changes
      * only advance the affected generation, so chain entries of untouched spaces (notably
@@ -1687,14 +1721,46 @@ struct P2Engine::Impl {
     std::unique_ptr<uint16_t[]> asid_space_gen{new uint16_t[65536]()};
     uint32_t space_low_gen = 1;
     uint32_t space_high_gen = 1;
+    uint64_t dbg_asid_bumps = 0;
 
-    uint64_t chain_space_token(uint64_t va) const
+    /* Per-ASID record of guest pages that have compiled code.  TLBI ASIDE1 only needs to
+     * advance the ASID chain generation when a compiled code page's executable translation
+     * actually changed; data-only shootdowns leave all code mappings intact. */
+    struct CompiledAsidPage {
+        uint64_t va_page = 0;
+        uint64_t pa_page = 0;
+        uint8_t mode = 0;
+    };
+    std::unordered_map<uint32_t, std::vector<CompiledAsidPage>> compiled_asid_pages;
+    uint64_t dbg_aside_keep = 0, dbg_aside_bump = 0, dbg_aside_other = 0, dbg_aside_mismatch = 0;
+
+    uint64_t chain_space_token(uint64_t va, uint8_t mode = 3) const
     {
         const bool high = ((va >> 55) & 1ULL) != 0;
         const uint64_t asid = asid_for_va(va) & 0xffffULL;
         const uint64_t g = static_cast<uint64_t>(high ? space_high_gen : space_low_gen);
-        return (g << 33) | (static_cast<uint64_t>(high) << 32) | (asid << 16) |
-               asid_space_gen[asid];
+        /* Include the page-table base itself so switching between two TTBR0 bases
+         * (same ASID) returns to the same token instead of minting a fresh epoch and
+         * thrashing the chain cache.  Explicit TLB invalidations still bump the gens. */
+        uint64_t base = (high ? ttbr1 : ttbr0) & 0x0000ffffffffffffULL;
+        uint64_t x = base ^ (base >> 29);
+        x *= 0x9E3779B97F4A7C15ULL;
+        x ^= x >> 32;
+        if (hwmmu_vcpu == nullptr || (mode == 3 && !high)) {
+            /* EL0/user code chains are keyed by the per-ASID generation so a TLBI ASIDE1
+             * retires only that address space (the gen bump is skipped when every compiled
+             * code page of the ASID still translates to the same PA, see validate_asid_code_pages).
+             * EL1/EL2 kernel chains stay hot across ASID switches and user ASIDE1
+             * invalidations: their mappings live under the TTBR base, so the base/generation
+             * terms (and code_gen flushes) are enough. */
+            x ^= asid * 0xD6E8FEB86659FD93ULL;
+            x ^= static_cast<uint64_t>(asid_space_gen[asid]) * 0x9E3779B97F4A7C15ULL;
+        }
+        x ^= (g << 40) ^ (static_cast<uint64_t>(high) << 63);
+        x ^= x >> 31;
+        x *= 0xBF58476D1CE4E5B9ULL;
+        x ^= x >> 29;
+        return x != 0 ? x : 1ULL;
     }
 
     void bump_half_space(bool high_half)
@@ -1706,8 +1772,72 @@ struct P2Engine::Impl {
         }
     }
 
+    bool validate_asid_code_pages(uint64_t asid)
+    {
+        if (hwmmu_vcpu == nullptr)
+            return true;
+        const uint32_t a = static_cast<uint32_t>(asid & 0xffffULL);
+        static const bool aside_dbg = []() -> bool {
+            const char *v = std::getenv("XLT_HWMMU_STATS");
+            return v != nullptr && v[0] == '1';
+        }();
+        const auto dbg_log = [&]() {
+            if (!aside_dbg)
+                return;
+            const uint64_t n = dbg_aside_keep + dbg_aside_bump;
+            if (n <= 20u || (n % 1000u) == 0u)
+                std::fprintf(stderr, "[dbg-aside1] n=%llu keep=%llu bump=%llu other=%llu mismatch=%llu asids=%zu\n",
+                             (unsigned long long)n, (unsigned long long)dbg_aside_keep,
+                             (unsigned long long)dbg_aside_bump, (unsigned long long)dbg_aside_other,
+                             (unsigned long long)dbg_aside_mismatch, compiled_asid_pages.size());
+        };
+        auto it = compiled_asid_pages.find(a);
+        if (it == compiled_asid_pages.end() || it->second.empty()) {
+            dbg_aside_keep++;
+            dbg_log();
+            return true;
+        }
+        const bool match_low = (asid_for_va(0ULL) & 0xffffULL) == a;
+        const bool match_high = (asid_for_va(~0ULL) & 0xffffULL) == a;
+        if (!match_low && !match_high) {
+            dbg_aside_other++;
+            dbg_aside_bump++;
+            dbg_log();
+            for (const auto &rec : it->second)
+                note_code_inval_page(rec.va_page);
+            return false;
+        }
+        for (const auto &rec : it->second) {
+            const bool high = ((rec.va_page >> 55) & 1ULL) != 0;
+            if (high ? !match_high : !match_low) {
+                dbg_aside_other++;
+                dbg_aside_bump++;
+                dbg_log();
+                for (const auto &r : it->second)
+                    note_code_inval_page(r.va_page);
+                return false;
+            }
+            uint64_t xpa = 0;
+            uint32_t fsc = 0;
+            const int el0 = rec.mode == 3 ? 1 : 0;
+            if (!translate(rec.va_page, false, true, &xpa, &fsc, el0, nullptr, false) ||
+                (xpa & ~0xfffULL) != rec.pa_page) {
+                dbg_aside_mismatch++;
+                dbg_aside_bump++;
+                dbg_log();
+                for (const auto &r : it->second)
+                    note_code_inval_page(r.va_page);
+                return false;
+            }
+        }
+        dbg_aside_keep++;
+        dbg_log();
+        return true;
+    }
+
     void bump_asid_space(uint64_t asid)
     {
+        dbg_asid_bumps++;
         uint16_t &g = asid_space_gen[asid & 0xffffULL];
         if (++g == 0) {
             g = 1;
@@ -1912,6 +2042,28 @@ struct P2Engine::Impl {
         remote_pa_bloom[ph2 >> 6].fetch_or(1ULL << (ph2 & 63ULL), std::memory_order_release);
         compiled_va_pages.insert(va_page);
         compiled_pa_pages.insert(pa_page);
+        if (hwmmu_vcpu != nullptr) {
+            const uint8_t md = mmu_mode();
+            const uint32_t asid = static_cast<uint32_t>(asid_for_va(va_page) & 0xffffULL);
+            uint64_t xpa = 0;
+            uint32_t fsc = 0;
+            const int el0 = md == 3 ? 1 : 0;
+            if (translate(va_page, false, true, &xpa, &fsc, el0, nullptr, false) &&
+                (xpa & ~0xfffULL) == pa_page) {
+                auto &vec = compiled_asid_pages[asid];
+                bool found = false;
+                for (auto &rec : vec) {
+                    if ((rec.va_page & ~0xfffULL) == va_page) {
+                        rec.pa_page = pa_page;
+                        rec.mode = md;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    vec.push_back(CompiledAsidPage{va_page, pa_page, md});
+            }
+        }
     }
 
     void clear_compiled_pages()
@@ -1926,7 +2078,9 @@ struct P2Engine::Impl {
             w.store(0, std::memory_order_release);
         compiled_va_pages.clear();
         compiled_pa_pages.clear();
+        compiled_asid_pages.clear();
         pending_invalid_pages.clear();
+        pending_chain_inval_ranges.clear();
     }
 
     bool remote_bloom_test(uint64_t page) const
@@ -2817,6 +2971,14 @@ struct P2Engine::Impl {
             return false;
         }
         const bool handled = host->timer_write(host->opaque, reg, value);
+        if (handled) {
+            if (reg == 0xdf19u)
+                hw_timer_cache_ctl = value & 7u;
+            else if (reg == 0xdf1au)
+                hw_timer_cache_cval = value;
+            else if (reg == 0xdf18u)
+                hw_timer_cache_valid = false;
+        }
         if (timer_trace())
             std::fprintf(stderr,
                          "xlt: TIMER write reg=0x%04x value=0x%llx delegated=%d pc=0x%llx\n",
@@ -3475,6 +3637,17 @@ struct P2Engine::Impl {
             remote_tlbi_q[remote_tlbi_count++] = op;
         }
         remote_tlbi_seq.fetch_add(1, std::memory_order_release);
+        kick_remote_shadow();
+    }
+
+    /* Wake the owning vCPU out of KVM Ring-3 so its host loop drains the remote
+     * TLBI/IC queue into shadow-invalidation commands before the guest continues. */
+    void kick_remote_shadow()
+    {
+        if (hwmmu_vcpu != nullptr) {
+            KvmVcpuCtrl *kc = hwmmu_vcpu->ctrl();
+            __atomic_add_fetch(&kc->remote_kick_gen, 1u, __ATOMIC_RELEASE);
+        }
     }
 
     void invalidate_remote_code_chain()
@@ -3483,9 +3656,6 @@ struct P2Engine::Impl {
         if (soft_tlb != nullptr)
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
-                             __ATOMIC_RELEASE);
     }
 
     void request_remote_tlbi()
@@ -3498,8 +3668,11 @@ struct P2Engine::Impl {
         if (soft_tlb != nullptr) {
             const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
             (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
+            /* A data TLBI only retires translations; guest code bytes are invalidated by
+             * IC (request_remote_ic sets ForceInvalidEpoch).  Keep the conservative code
+             * digest bump but do not retire chained blocks across all vCPUs. */
+            __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         }
-        invalidate_remote_code_chain();
     }
 
     void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift)
@@ -3519,11 +3692,8 @@ struct P2Engine::Impl {
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         const unsigned subpages = 1u << (page_shift - 12u);
-        bool code_hit = false;
         for (unsigned sub = 0; sub < subpages; ++sub) {
             const uint64_t sub_va = va_base + (static_cast<uint64_t>(sub) << 12);
-            if (remote_bloom_test(sub_va))
-                code_hit = true;
             if (soft_tlb != nullptr) {
                 const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
                 const uint64_t va_mask = sub_va & kSoftTlbVaMask;
@@ -3536,12 +3706,9 @@ struct P2Engine::Impl {
                 }
             }
         }
-        if (code_hit) {
-            if (soft_tlb != nullptr)
-                __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
-            invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-        }
+        /* Code/chain invalidation happens on the owner vCPU in drop_p2_tlb_va() so that
+         * pending_invalid_pages / pending_chain_inval_ranges and the chain registry are
+         * only mutated by their owning thread. */
     }
 
     void request_remote_tlbi_asid(uint64_t asid)
@@ -3593,10 +3760,7 @@ struct P2Engine::Impl {
             enqueue_remote_tlbi_op(op);
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
-            bool code_hit = false;
             for (uint64_t sub_va = base; sub_va < end; sub_va += 4096ULL) {
-                if (remote_bloom_test(sub_va))
-                    code_hit = true;
                 if (soft_tlb != nullptr) {
                     const uint64_t slot = (sub_va >> 12) & kSoftTlbMask;
                     const uint64_t va_mask = sub_va & kSoftTlbVaMask;
@@ -3611,12 +3775,7 @@ struct P2Engine::Impl {
                 if (end - sub_va <= 4096ULL)
                     break;
             }
-            if (code_hit) {
-                if (soft_tlb != nullptr)
-                    __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
-                invalidate_chain_va_range(base, end);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-            }
+            /* Owner-side drop_p2_tlb_range() handles code/chain invalidation. */
             return;
         }
         /* Large range: keep the same eager code_gen/chain retirement as the local path
@@ -3635,24 +3794,18 @@ struct P2Engine::Impl {
                 const unsigned cidx = cpu_index_atomic.load(std::memory_order_acquire);
                 (void)advance_soft_tlb_epoch_atomic(soft_tlb, cidx);
             }
-            if (remote_region_bloom_range_hit(base, end)) {
-                if (soft_tlb != nullptr)
-                    __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
-                invalidate_chain_va_range(base, end);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-            }
+            /* Owner-side drop_p2_tlb_range() performs the code/chain invalidation
+             * once the target vCPU drains kRangeBig. */
         }
     }
 
     void request_remote_ic()
     {
         remote_ic_seq.fetch_add(1, std::memory_order_release);
+        kick_remote_shadow();
         if (soft_tlb != nullptr)
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
-                             __ATOMIC_RELEASE);
     }
 
     void request_remote_ic_va(uint64_t va_page, uint64_t pa_page)
@@ -3668,12 +3821,10 @@ struct P2Engine::Impl {
             }
         }
         remote_ic_va_seq.fetch_add(1, std::memory_order_release);
+        kick_remote_shadow();
         if (soft_tlb != nullptr)
             __atomic_fetch_add(&soft_tlb->code_gen, 1ULL, __ATOMIC_RELEASE);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (chain_state != nullptr)
-            __atomic_store_n(&chain_state->active_epoch_mode, kChainForceInvalidEpoch,
-                             __ATOMIC_RELEASE);
     }
 
     void drop_p2_tlb_va(uint64_t va_base, uint64_t asid, bool all_asids, unsigned page_shift)
@@ -3700,6 +3851,7 @@ struct P2Engine::Impl {
                 const unsigned pshift =
                     (page_shift >= 12u && page_shift <= 16u) ? page_shift : 12u;
                 invalidate_chain_va_range(va_base, va_base + (1ULL << pshift));
+                note_code_inval_range(va_base, va_base + (1ULL << pshift));
                 break;
             }
         }
@@ -3708,7 +3860,8 @@ struct P2Engine::Impl {
     void drop_p2_tlb_asid(uint64_t asid)
     {
         P2DBG(drop_asid);
-        bump_asid_space(asid);
+        if (!validate_asid_code_pages(asid))
+            bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         for (auto &entry : tlb) {
             if (entry.valid && entry.asid == static_cast<uint16_t>(asid))
@@ -3750,11 +3903,19 @@ struct P2Engine::Impl {
                     bump_code_gen();
                     P2DBG(codehit_chain);
                     invalidate_chain_va_range(base, end);
+                    note_code_inval_range(base, end);
                     break;
                 }
                 if (end - sub_va <= 4096ULL)
                     break;
             }
+        } else if (end > base && remote_region_bloom_range_hit(base, end)) {
+            /* Large range drained on the owning thread: mirror the eager code_gen /
+             * chain invalidation that used to run in request_remote_tlbi_range(). */
+            bump_code_gen();
+            P2DBG(codehit_chain);
+            invalidate_chain_va_range(base, end);
+            note_code_inval_range(base, end);
         }
     }
 
@@ -3915,8 +4076,15 @@ struct P2Engine::Impl {
 
     void sync_remote_invalidations()
     {
+        const uint32_t kick_before =
+            hwmmu_vcpu != nullptr
+                ? __atomic_load_n(&hwmmu_vcpu->ctrl()->remote_kick_gen, __ATOMIC_ACQUIRE)
+                : 0u;
         drain_remote_tlbi();
         drain_remote_ic();
+        if (hwmmu_vcpu != nullptr)
+            __atomic_store_n(&hwmmu_vcpu->ctrl()->remote_kick_ack, kick_before,
+                             __ATOMIC_RELEASE);
     }
 
     /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
@@ -3924,10 +4092,9 @@ struct P2Engine::Impl {
     void invalidate_tlb_half(bool high_half, bool all_asids, uint64_t asid)
     {
         P2DBG(drop_half);
-        if (all_asids)
-            bump_half_space(high_half);
-        else
-            bump_asid_space(asid);
+        /* Chain epochs include the TTBR base (chain_space_token), so a base switch
+         * already selects a distinct epoch without retiring the previous base's
+         * cached blocks.  Only explicit TLB invalidations bump the space gens. */
         if (!high_half) {
             if (all_asids)
                 clear_ttbr0_asid_base();
@@ -3966,7 +4133,7 @@ struct P2Engine::Impl {
         P2DBG(drop_va);
         if (hwmmu_audit_enabled())
             hwmmu_audit_tlbi(cpu_index >= 8u, 1u);
-        if (hwmmu_vcpu != nullptr)
+        if (hwmmu_vcpu != nullptr && !suppress_hwmmu_shadow_cmd)
             hwmmu_vcpu->queue_tlbi_va(va, granule_shift_for(((va >> 55) & 1ULL) != 0),
                                       static_cast<uint16_t>(asid & 0xffffu), all_asids);
         epoch.fetch_add(1, std::memory_order_release);
@@ -4020,6 +4187,7 @@ struct P2Engine::Impl {
             bump_code_gen();
             P2DBG(codehit_chain);
             invalidate_chain_va_range(va_base, va_base + (1ULL << page_shift));
+            note_code_inval_range(va_base, va_base + (1ULL << page_shift));
         }
     }
 
@@ -4028,9 +4196,10 @@ struct P2Engine::Impl {
         P2DBG(drop_asid);
         if (hwmmu_audit_enabled())
             hwmmu_audit_tlbi(cpu_index >= 8u, 2u);
-        if (hwmmu_vcpu != nullptr)
+        if (hwmmu_vcpu != nullptr && !suppress_hwmmu_shadow_cmd)
             hwmmu_vcpu->queue_tlbi_asid(static_cast<uint16_t>(asid & 0xffffu));
-        bump_asid_space(asid);
+        if (!validate_asid_code_pages(asid))
+            bump_asid_space(asid);
         drop_ttbr0_asid_base(asid);
         bool hit_hi = false;
         for (auto &entry : tlb) {
@@ -4071,7 +4240,7 @@ struct P2Engine::Impl {
         if (high_half)
             base = static_cast<uint64_t>(static_cast<int64_t>(base << 27) >> 27); /* sext 36 */
         base <<= shift;
-        if (hwmmu_vcpu != nullptr) {
+        if (hwmmu_vcpu != nullptr && !suppress_hwmmu_shadow_cmd) {
             const uint64_t cnt = static_cast<uint64_t>(num + 1u) << (5u * scale + 1u);
             if (cnt > 512u)
                 hwmmu_vcpu->queue_tlbi_full();
@@ -4128,6 +4297,7 @@ struct P2Engine::Impl {
                 bump_code_gen();
                 P2DBG(codehit_chain);
                 invalidate_chain_va_range(base, end);
+                note_code_inval_range(base, end);
             }
             return;
         }
@@ -4135,6 +4305,7 @@ struct P2Engine::Impl {
             bump_code_gen();
             P2DBG(codehit_chain);
             invalidate_chain_va_range(base, end);
+            note_code_inval_range(base, end);
         }
         if (soft_tlb != nullptr)
             bump_tlb_epoch();
@@ -4209,9 +4380,14 @@ struct P2Engine::Impl {
      * full flush. */
     void tlbi_op(uint32_t raw)
     {
-        const uint32_t op = raw & 0xffffffe0u;
         const unsigned rt = raw & 0x1fu;
         const uint64_t operand = rt == 31u ? 0 : regs->x[rt];
+        tlbi_op_operand(raw, operand);
+    }
+
+    void tlbi_op_operand(uint32_t raw, uint64_t operand)
+    {
+        const uint32_t op = raw & 0xffffffe0u;
         const uint64_t va = decode_tlbi_va(operand);
         const uint64_t asid = (operand >> 48) & 0xffffULL;
         switch (op) {
@@ -4340,11 +4516,12 @@ struct P2Engine::Impl {
     {
         if (hwmmu_audit_enabled())
             hwmmu_audit_tlbi(cpu_index >= 8u, 0u);
-        if (hwmmu_vcpu != nullptr)
+        if (hwmmu_vcpu != nullptr && !suppress_hwmmu_shadow_cmd)
             hwmmu_vcpu->queue_tlbi_full();
         bump_code_gen();
         generation++;
-        bump_chain_epoch();
+        /* Data-only TLBI: shadow/SoftTLB translations are retired above; chained code
+         * blocks stay valid unless the guest also invalidates instruction caches. */
         clear_ttbr0_asid_base();
         for (auto &entry : tlb)
             entry.valid = false;
@@ -6073,6 +6250,14 @@ struct P2Engine::Impl {
             ext_fiq_line = level;
         else
             ext_irq_line = level;
+        if (hwmmu_vcpu != nullptr) {
+            KvmVcpuCtrl *c = hwmmu_vcpu->ctrl();
+            const uint32_t bit = fiq ? 1u : 2u;
+            if (level)
+                __atomic_fetch_or(&c->hw_irq_pending, bit, __ATOMIC_RELEASE);
+            else
+                __atomic_fetch_and(&c->hw_irq_pending, ~bit, __ATOMIC_RELEASE);
+        }
     }
 
     /* Take the highest-priority pending interrupt at this block boundary.  FIQ wins over IRQ,
@@ -7452,8 +7637,7 @@ struct P2Engine::Impl {
                     slot.base = new_base;
                     slot.asid = new_asid;
                     slot.valid = true;
-                    if (changed)
-                        bump_asid_space(new_asid);
+                    (void)changed;
                 } else if (slot.asid == new_asid) {
                     invalidate_tlb_half(false, false, new_asid);
                     slot.base = new_base;
@@ -7468,7 +7652,7 @@ struct P2Engine::Impl {
             } else if (base_changed) {
                 invalidate_tlb_half(false, true, 0);
             } else if (changed) {
-                bump_half_space(false);
+                /* base/ASID change is reflected by chain_space_token() itself */
             }
             publish_tlb_epoch();
             return true;
@@ -10098,6 +10282,7 @@ void P2Engine::reset_for_cpu_on()
     s.cntv_ctl = 0;
     s.cntp_cval = 0;
     s.cntv_cval = 0;
+    s.hw_timer_cache_valid = false;
     s.icc_rpr = 0xff;
     s.icc_igrpen1 = 0;
     s.gicr_igroupr0 = 0;
@@ -10113,6 +10298,7 @@ void P2Engine::reset_for_cpu_on()
     P2DBG(inv_reset);
     s.invalidate_tlb();
     s.pending_invalid_pages.clear();
+    s.pending_chain_inval_ranges.clear();
     s.exit_reason = JitExitReason::kNormal;
     s.pending_ec = 0;
     s.pending_iss = 0;
@@ -10142,6 +10328,24 @@ void P2Engine::reset_for_cpu_on()
 uint32_t P2Engine::pstate() const
 {
     return impl_->pstate;
+}
+
+uint32_t P2Engine::hwmmu_dbg_ext() const
+{
+    uint32_t v = 0;
+    if (impl_->ext_irq_line.load(std::memory_order_relaxed)) v |= 1u;
+    if (impl_->ext_fiq_line.load(std::memory_order_relaxed)) v |= 2u;
+    if (impl_->external_gic()) v |= 4u;
+    if (!impl_->external_gic()) {
+        uint32_t irq = 0;
+        if (impl_->gic_irq_pending(&irq)) v |= 8u;
+    }
+    return v;
+}
+
+uint64_t P2Engine::hwmmu_dbg_irq_seq() const
+{
+    return impl_->irq_seq;
 }
 
 bool P2Engine::mmu_on() const
@@ -10224,9 +10428,21 @@ uint64_t P2Engine::chain_epoch() const
     return impl_->chain_ep.load(std::memory_order_acquire);
 }
 
-uint64_t P2Engine::chain_space_token(uint64_t va) const
+uint64_t P2Engine::chain_space_token(uint64_t va, uint8_t mode) const
 {
-    return impl_->chain_space_token(va);
+    return impl_->chain_space_token(va, mode);
+}
+
+void P2Engine::chain_space_debug(uint64_t va, uint64_t *base, uint64_t *asid, uint32_t *gen,
+                                 uint16_t *asid_gen, uint64_t *bumps) const
+{
+    const bool high = ((va >> 55) & 1ULL) != 0;
+    const uint64_t a = impl_->asid_for_va(va) & 0xffffULL;
+    *base = (high ? impl_->ttbr1 : impl_->ttbr0) & 0x0000ffffffffffffULL;
+    *asid = a;
+    *gen = high ? impl_->space_high_gen : impl_->space_low_gen;
+    *asid_gen = impl_->asid_space_gen[a];
+    *bumps = impl_->dbg_asid_bumps;
 }
 
 bool P2Engine::jit_mmu_enabled() const
@@ -10281,6 +10497,23 @@ void P2Engine::take_pending_invalid_pages(std::vector<std::pair<uint64_t, uint64
     impl_->pending_invalid_pages.clear();
 }
 
+bool P2Engine::has_pending_chain_inval_ranges() const
+{
+    return !impl_->pending_chain_inval_ranges.empty();
+}
+
+void P2Engine::take_pending_chain_inval_ranges(
+    std::vector<std::pair<uint64_t, uint64_t>> *out)
+{
+    out->swap(impl_->pending_chain_inval_ranges);
+    impl_->pending_chain_inval_ranges.clear();
+}
+
+void P2Engine::invalidate_chain_va_range(uint64_t base, uint64_t end)
+{
+    impl_->invalidate_chain_va_range(base, end);
+}
+
 void P2Engine::tlbi()
 {
     P2DBG(inv_tlbi_api);
@@ -10317,6 +10550,14 @@ void P2Engine::tlbi_op(uint32_t raw)
     impl_->tlbi_op(raw);
 }
 
+void P2Engine::tlbi_op_operand(uint32_t raw, uint64_t operand)
+{
+    const bool prev = impl_->suppress_hwmmu_shadow_cmd;
+    impl_->suppress_hwmmu_shadow_cmd = true;
+    impl_->tlbi_op_operand(raw, operand);
+    impl_->suppress_hwmmu_shadow_cmd = prev;
+}
+
 void P2Engine::set_chain_state(JitChainState *chain_state)
 {
     impl_->chain_state = chain_state;
@@ -10346,6 +10587,15 @@ void P2Engine::sync_hwmmu_state() const
     c->sprr_uperm_el0 = impl_->sprr_perm_table(true);
     c->sprr_uperm_el1 = impl_->sprr_perm_table(false);
     c->pstate = impl_->pstate;
+    {
+        uint32_t pend = (impl_->ext_fiq_line ? 1u : 0u) | (impl_->ext_irq_line ? 2u : 0u);
+        if (!impl_->external_gic()) {
+            uint32_t irq = 0;
+            if (impl_->gic_irq_pending(&irq))
+                pend |= 2u;
+        }
+        c->hw_irq_pending = pend;
+    }
     c->guarded_el1 = impl_->guarded ? 1u : 0u;
     c->guarded_el0 = impl_->guarded_el0 ? 1u : 0u;
     c->mmu_mode = impl_->mmu_mode();
@@ -10353,6 +10603,11 @@ void P2Engine::sync_hwmmu_state() const
     c->tpidr_el0 = impl_->tpidr_el0;
     c->tpidrro_el0 = impl_->tpidrro_el0;
     c->tpidr_el1 = impl_->tpidr_el1;
+    c->contextidr_el1 = impl_->contextidr_el1;
+    c->pending_ic_count = 0;
+    c->pending_ic_overflow = 0;
+    c->pending_tlbi_count = 0;
+    c->pending_tlbi_overflow = 0;
     c->elr_el1 = impl_->elr;
     c->spsr_el1 = impl_->spsr;
     c->esr_el1 = impl_->esr;
@@ -10370,7 +10625,191 @@ void P2Engine::sync_hwmmu_state() const
     c->gxf_status_el1 = impl_->gxf_regs[kVregGxfStatus];
     c->cached_fpsr = static_cast<uint32_t>(impl_->fpsr);
     c->dirty_sysreg_mask = 0u;
+    c->hw_exc_state = 0u;
+    c->in_exception = impl_->in_exception ? 1u : 0u;
+    c->gxf_saved_in_exception = impl_->gxf_inband_saved_in_exception ? 1u : 0u;
+    c->event_flag = impl_->event_flag ? 1u : 0u;
     c->cached_fpcr = impl_->soft_tlb != nullptr ? impl_->soft_tlb->cached_fpcr : 0u;
+    c->sp_el1 = impl_->sp_el1;
+    for (unsigned i = 0; i < 32; i++) c->gxf_regs[i] = impl_->gxf_regs[i];
+    c->cur_guarded = impl_->current_guarded() ? 1u : 0u;
+    if (impl_->timer_delegated()) {
+        if (!impl_->hw_timer_cache_valid) {
+            uint64_t cv = 0;
+            impl_->hw_timer_cache_ctl = impl_->delegate_timer_read(0xdf19u, &cv)
+                                            ? (cv & 7u)
+                                            : static_cast<uint64_t>(impl_->cntv_ctl);
+            impl_->hw_timer_cache_cval = impl_->delegate_timer_read(0xdf1au, &cv)
+                                             ? cv
+                                             : impl_->cntv_cval;
+            impl_->hw_timer_cache_valid = true;
+        }
+        c->cntv_ctl_el0 = impl_->hw_timer_cache_ctl;
+        c->cntv_cval_el0 = impl_->hw_timer_cache_cval;
+    } else {
+        c->cntv_ctl_el0 = static_cast<uint64_t>(impl_->cntv_ctl & 7u);
+        c->cntv_cval_el0 = impl_->cntv_cval;
+    }
+    {
+        uint64_t isr = 0;
+        if (impl_->external_gic()) {
+            if (impl_->ext_irq_line.load(std::memory_order_relaxed)) isr |= 0x80ull;
+            if (impl_->ext_fiq_line.load(std::memory_order_relaxed)) isr |= 0x40ull;
+        } else {
+            uint32_t irq = 0;
+            if (impl_->gic_irq_pending(&irq)) isr |= 0x80ull;
+        }
+        c->isr_el1 = isr;
+    }
+    {
+        struct HwMmuClockAnchor {
+            uint64_t base_tsc;
+            uint64_t base_ticks;
+            uint64_t tsc_per_sec;
+            uint64_t hz;
+        };
+        static const HwMmuClockAnchor anchor = [this]() -> HwMmuClockAnchor {
+            HwMmuClockAnchor a{};
+            struct timespec ta {}, tb {};
+            clock_gettime(CLOCK_MONOTONIC, &ta);
+            uint32_t l0 = 0, h0 = 0, l1 = 0, h1 = 0;
+            __asm__ __volatile__("rdtsc" : "=a"(l0), "=d"(h0));
+            uint64_t ns = 0;
+            do {
+                clock_gettime(CLOCK_MONOTONIC, &tb);
+                ns = static_cast<uint64_t>(tb.tv_sec - ta.tv_sec) * 1000000000ull +
+                     static_cast<uint64_t>(tb.tv_nsec - ta.tv_nsec);
+            } while (ns < 100000000ull);
+            __asm__ __volatile__("rdtsc" : "=a"(l1), "=d"(h1));
+            const uint64_t dt = ((static_cast<uint64_t>(h1) << 32) | l1) -
+                                ((static_cast<uint64_t>(h0) << 32) | l0);
+            a.tsc_per_sec = dt * 1000000000ull / (ns != 0 ? ns : 1);
+            a.hz = impl_->timer_hz();
+            /* The monitor reads the guest TSC (host TSC + KVM TSC offset), so the
+               shared anchor must be expressed in the guest TSC domain. */
+            uint64_t g0 = 0, g1 = 0;
+            impl_->hwmmu_vcpu->read_guest_tsc(&g0);
+            uint64_t ctr = 0;
+            if (!impl_->delegate_timer_read(0xdf02u, &ctr))
+                ctr = impl_->virtual_ticks();
+            impl_->hwmmu_vcpu->read_guest_tsc(&g1);
+            if (g1 < g0) g1 = g0;
+            a.base_ticks = ctr;
+            a.base_tsc = g0 + (g1 - g0) / 2;
+            return a;
+        }();
+        c->tsc_base = anchor.base_tsc;
+        c->cntvct_base_ticks = anchor.base_ticks;
+        c->cntvct_hz = anchor.hz;
+        c->tsc_per_sec = anchor.tsc_per_sec;
+        c->tsc_guest_offset = 0;
+        c->tsc_cal_state = 0;
+        c->excl_valid = 0;
+        static int tsc_dbg = 0;
+        if (tsc_dbg < 8 && std::getenv("XLT_HWMMU_STATS") != nullptr) {
+            ++tsc_dbg;
+            std::fprintf(stderr,
+                         "[hwmmu-tsc] anchor base_tsc=%llu base_ticks=%llu hz=%llu tsc_per_sec=%llu virt=%llu\n",
+                         (unsigned long long)c->tsc_base,
+                         (unsigned long long)c->cntvct_base_ticks,
+                         (unsigned long long)c->cntvct_hz,
+                         (unsigned long long)c->tsc_per_sec,
+                         (unsigned long long)impl_->virtual_ticks());
+        }
+    }
+}
+
+void P2Engine::set_hwmmu_pstate(uint32_t pstate)
+{
+    impl_->pstate = pstate;
+}
+
+void P2Engine::set_hwmmu_event_flag(bool v)
+{
+    impl_->event_flag = v;
+}
+
+void P2Engine::set_hwmmu_par_el1(uint64_t v)
+{
+    impl_->par_el1 = v;
+}
+
+void P2Engine::import_hwmmu_state(const void *ctrl_raw)
+{
+    const KvmVcpuCtrl *c = static_cast<const KvmVcpuCtrl *>(ctrl_raw);
+    static const bool skip_fpsr = std::getenv("XLT_HWMMU_IMPORT_NO_FPSR") != nullptr;
+    static const bool skip_misc = std::getenv("XLT_HWMMU_IMPORT_NO_MISC") != nullptr;
+    static const bool skip_sp = std::getenv("XLT_HWMMU_IMPORT_NO_SP") != nullptr;
+    static const bool skip_gxf = std::getenv("XLT_HWMMU_IMPORT_NO_GXF") != nullptr;
+    static int dbg = 0;
+    if (dbg < 8 && std::getenv("XLT_HWMMU_STATS") != nullptr) {
+        ++dbg;
+        std::fprintf(stderr, "[hwmmu-imp] dirty=0x%x pstate=0x%x fpsr=0x%x sp0=0x%llx sp1=0x%llx g0=%llx elr=0x%llx spsr=0x%llx\n",
+            c->dirty_sysreg_mask, c->pstate, c->cached_fpsr,
+            (unsigned long long)c->sp_el0, (unsigned long long)c->sp_el1,
+            (unsigned long long)c->cur_guarded,
+            (unsigned long long)c->elr_el1, (unsigned long long)c->spsr_el1);
+    }
+    impl_->pstate = c->pstate;
+    impl_->guarded = c->guarded_el1 != 0u;
+    impl_->guarded_el0 = c->guarded_el0 != 0u;
+    if (c->hw_exc_state != 0u) {
+        /* Ring-3 SVC/ERET bypassed P2 take_exception()/eret(): mirror the
+         * non-architectural host bookkeeping so a later host exception or ERET
+         * does not see a stale in_exception flag (nested-exception parking). */
+        impl_->excl.clear();
+        if (c->hw_exc_state == 1u) {
+            impl_->in_exception = true;
+            impl_->has_exception = true;
+            impl_->sync_sprr_slot(false);
+        } else if (c->hw_exc_state == 2u) {
+            impl_->in_exception = false;
+            impl_->nested_exceptions = 0;
+            if (((c->pstate >> 2) & 3u) == 0u) impl_->sync_sprr_slot(true);
+        } else if (c->hw_exc_state == 3u) {
+            impl_->in_exception = false;
+            impl_->has_exception = true;
+            impl_->nested_exceptions = 0;
+            impl_->sync_sprr_slot(false);
+        } else {
+            impl_->in_exception = false;
+            impl_->nested_exceptions = 0;
+            impl_->sync_sprr_slot(false);
+        }
+    }
+    impl_->in_exception = c->in_exception != 0u;
+    impl_->gxf_inband_saved_in_exception = c->gxf_saved_in_exception != 0u;
+    if (!skip_sp) {
+        impl_->sp_el0 = c->sp_el0;
+        impl_->sp_el1 = c->sp_el1;
+    }
+    if (!skip_gxf) {
+        for (unsigned i = 0; i < 32; i++) impl_->gxf_regs[i] = c->gxf_regs[i];
+    }
+    if (!skip_misc) {
+        impl_->elr = c->elr_el1;
+        impl_->spsr = c->spsr_el1 & P2Engine::Impl::kSpsrMask;
+        impl_->esr = c->esr_el1;
+        impl_->far = c->far_el1;
+        impl_->vbar = c->vbar_el1;
+        impl_->tpidr_el0 = c->tpidr_el0;
+        impl_->tpidrro_el0 = c->tpidrro_el0;
+        impl_->tpidr_el1 = c->tpidr_el1;
+    }
+    if (!skip_fpsr) impl_->fpsr = c->cached_fpsr;
+}
+
+void P2Engine::apply_hwmmu_timer_cval(uint64_t cval)
+{
+    if (impl_->delegate_timer_write(0xdf1au, cval)) return;
+    impl_->cntv_cval = cval;
+    impl_->timer_rearm(27);
+}
+
+void P2Engine::sync_hwmmu_active_sp()
+{
+    impl_->save_active_sp();
+    impl_->sync_active_sp_slot();
 }
 
 void P2Engine::sync_remote_invalidations()

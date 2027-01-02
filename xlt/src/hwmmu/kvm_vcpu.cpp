@@ -16,6 +16,23 @@ namespace xlt
 namespace hwmmu
 {
 
+bool KvmVcpu::read_guest_tsc(uint64_t *out)
+{
+    if (vcpu_fd_ < 0 || out == nullptr)
+        return false;
+    struct {
+        struct kvm_msrs hdr;
+        struct kvm_msr_entry ent;
+    } buf;
+    std::memset(&buf, 0, sizeof(buf));
+    buf.hdr.nmsrs = 1;
+    buf.ent.index = 0x10u; /* MSR_IA32_TSC */
+    if (::ioctl(vcpu_fd_, KVM_GET_MSRS, &buf) < 0)
+        return false;
+    *out = buf.ent.data;
+    return true;
+}
+
 namespace
 {
 
@@ -170,10 +187,11 @@ bool KvmVcpu::init_boot_page_tables(std::string *error)
         return false;
     }
 
-    /* 3. PML4[258]: Ring-0 Monitor (RWX, U/S=0), Global (RW NX, U/S=0),
+    /* 3. PML4[258]: Monitor (RWX, U/S=1 so Ring-3 JIT can CALL vector helpers directly;
+     *    guest CR4 has SMEP off), Global (RW NX, U/S=0),
      *    ExTable (RO NX, U/S=0), Shadow PT Pool (RW NX, U/S=0) */
-    if (!b.map_2m_range(HWMMU_MONITOR_VA_BASE, HWMMU_MONITOR_GPA_BASE, HWMMU_MONITOR_BYTES, kPteRw,
-                        kPteRw /* executable */) ||
+    if (!b.map_2m_range(HWMMU_MONITOR_VA_BASE, HWMMU_MONITOR_GPA_BASE, HWMMU_MONITOR_BYTES,
+                        kPteRw | kPteUs, kPteRw | kPteUs /* executable */) ||
         !b.map_2m_range(HWMMU_GLOBAL_VA_BASE, HWMMU_GLOBAL_GPA_BASE, HWMMU_GLOBAL_BYTES, kPteRw,
                         kPteRw | kPteNx) ||
         !b.map_2m_range(HWMMU_EXTABLE_VA_BASE, HWMMU_EXTABLE_GPA_BASE, HWMMU_EXTABLE_BYTES, kPteRw,
@@ -375,6 +393,7 @@ std::unique_ptr<KvmVcpu> KvmVcpu::create(std::shared_ptr<KvmVm> vm, unsigned pre
 void KvmVcpu::queue_tlbi_full()
 {
     KvmVcpuCtrl *c = ctrl();
+    c->dbg_tlbi_ops[4]++;
     c->tlbi_full_pending = 1u;
     c->tlbi_cmd_count = 0u;
 }
@@ -467,8 +486,18 @@ uint64_t KvmVcpu::run_ring3(uint64_t entry_rip_kvm, uint64_t arg0, std::string *
         }
         if (run_->exit_reason == KVM_EXIT_INTR)
             continue;
-        if (run_->exit_reason == KVM_EXIT_IO && run_->io.port == HWMMU_IO_EXIT_PORT)
+        if (run_->exit_reason == KVM_EXIT_IO && run_->io.port == HWMMU_IO_EXIT_PORT) {
+            const uint32_t er = c->exit_reason;
+            const uint32_t m = c->mmu_mode & 3u;
+            if (er == HWMMU_EXIT_NORMAL || er == HWMMU_EXIT_CHAIN_MISS)
+                c->stat_exit_normal_mode[m]++;
+            else if (er == HWMMU_EXIT_COLD_ABORT)
+                c->stat_exit_cold_mode[m]++;
+            else
+                c->stat_exit_other++;
             return c->exit_reason;
+        }
+        c->stat_exit_other++;
         if (error) {
             *error = "KVM_RUN unexpected exit_reason=" + std::to_string(run_->exit_reason);
         }

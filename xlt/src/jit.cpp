@@ -86,6 +86,8 @@ uint64_t xlt_pacga(uint64_t data, uint64_t modifier);
 namespace xlt
 
 {
+static std::mutex g_hwmmu_rej_by_pc_mu;
+static std::unordered_map<uint64_t, std::string> g_hwmmu_rej_by_pc;
 namespace
 {
 
@@ -1204,6 +1206,16 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                                  (!mmu_on && ram != nullptr && ram_region_index < 0);
         const bool debug_split = opts.stop_split_pc != ~0ULL || opts.dump_split_pc != ~0ULL ||
                                  opts.regs_split_lo != ~0ULL || opts.regs_split_hi != ~0ULL;
+        if (std::getenv("XLT_HWMMU_DEBUG") != nullptr && opts.mmu_on) {
+            static int dbg_direct_n = 0;
+            if (dbg_direct_n++ < 50)
+                std::fprintf(stderr,
+                             "[dbg-direct] pc=%016llx en=%d off=%d mmu=%d stlb=%d tls=%p tlt=%p mode=%d split=%d hw_mmu=%d hwvm=%p\n",
+                             (unsigned long long)pc, (int)direct_enabled, (int)direct_off,
+                             (int)opts.mmu_on, (int)opts.soft_tlb, (void *)opts.tlb_state,
+                             (void *)opts.tlb_table, (int)opts.mmu_mode, (int)debug_split,
+                             (int)opts.hw_mmu, (void *)opts.hwmmu_vm);
+        }
         static const bool trace_env = std::getenv("XLT_BLOCK_TRACE") != nullptr ||
                                       std::getenv("XLT_CALL_TRACE") != nullptr ||
                                       std::getenv("XLT_STORE_TRACE") != nullptr ||
@@ -1296,6 +1308,16 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                     p2_register_compiled_page(pc & ~0xfffULL, opts.pa_page & ~0xfffULL);
                     return reinterpret_cast<BlockFn>(hdres.fast_code);
                 } else {
+                    if (std::getenv("XLT_HWMMU_DEBUG") != nullptr) {
+                        static int rej_n = 0;
+                        if (rej_n++ < 4)
+                            std::fprintf(stderr, "[hwmmu-rej] pc=%016llx mode=%u err=%s\n",
+                                         (unsigned long long)pc, (unsigned)opts.mmu_mode, hderr.c_str());
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(g_hwmmu_rej_by_pc_mu);
+                        g_hwmmu_rej_by_pc[pc] = std::to_string(opts.mmu_mode) + ":" + hderr;
+                    }
                     static const bool hw_dbg = []() -> bool {
                         const char *v = std::getenv("XLT_HWMMU_STATS");
                         return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -1307,6 +1329,25 @@ BlockFn Jit::get(uint64_t pc, uint8_t *ram, uint64_t ram_base, uint64_t ram_size
                             std::fprintf(stderr, "[hwmmu-rej #%llu] pc=0x%llx err=%s\n",
                                          (unsigned long long)n, (unsigned long long)pc,
                                          hderr.c_str());
+                        }
+                        static std::mutex rej_mu;
+                        static std::map<std::string, uint64_t> rej_hist;
+                        {
+                            std::lock_guard<std::mutex> lk(rej_mu);
+                            rej_hist[std::to_string(opts.mmu_mode) + ":" + hderr]++;
+                        }
+                        if (n == 59u || n == 199u || n == 2000u || n == 20000u) {
+                            std::lock_guard<std::mutex> lk(rej_mu);
+                            std::vector<std::pair<uint64_t, std::string>> v;
+                            for (const auto &kv : rej_hist) v.emplace_back(kv.second, kv.first);
+                            std::sort(v.begin(), v.end(),
+                                      [](const auto &a, const auto &b) { return a.first > b.first; });
+                            std::fprintf(stderr, "=== hwmmu-rej hist at %llu (unique=%zu) ===\n",
+                                         (unsigned long long)n, rej_hist.size());
+                            for (size_t i = 0; i < v.size() && i < 40u; ++i)
+                                std::fprintf(stderr, "  %7llu  %s\n",
+                                             (unsigned long long)v[i].first,
+                                             v[i].second.c_str());
                         }
                     }
                 }
@@ -1697,6 +1738,16 @@ Jit::Timing Jit::timing() const
 {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->timing;
+}
+
+bool hwmmu_reject_reason_for_pc(uint64_t pc, std::string *out)
+{
+    std::lock_guard<std::mutex> lk(g_hwmmu_rej_by_pc_mu);
+    auto it = g_hwmmu_rej_by_pc.find(pc);
+    if (it == g_hwmmu_rej_by_pc.end())
+        return false;
+    if (out != nullptr) *out = it->second;
+    return true;
 }
 
 } // namespace xlt

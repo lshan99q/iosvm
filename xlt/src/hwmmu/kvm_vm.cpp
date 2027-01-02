@@ -325,12 +325,14 @@ bool KvmVm::register_ex_entries(const HwMmuExEntry *entries, size_t count)
     }
 
     /* Slow path (out-of-order insert, e.g. unit tests): insert and keep sorted. */
+    __atomic_add_fetch(&g->ex_table_seq, 1u, __ATOMIC_ACQ_REL);
     std::memcpy(tbl + cur, entries, count * sizeof(HwMmuExEntry));
     uint32_t total = cur + static_cast<uint32_t>(count);
     std::sort(tbl, tbl + total, [](const HwMmuExEntry &a, const HwMmuExEntry &b) {
         return a.hot_rip_off < b.hot_rip_off;
     });
     __atomic_store_n(&g->ex_table_count, total, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g->ex_table_seq, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
