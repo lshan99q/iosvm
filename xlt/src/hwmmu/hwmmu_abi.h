@@ -45,7 +45,7 @@ extern "C" {
 #define HWMMU_VCPU_SHARED_BYTES  (8ULL << 20)          /* 8 MiB per vCPU */
 #define HWMMU_MONITOR_BYTES      (2ULL << 20)          /* 2 MiB */
 #define HWMMU_GLOBAL_BYTES       (2ULL << 20)          /* 2 MiB */
-#define HWMMU_EXTABLE_BYTES      (16ULL << 20)         /* 16 MiB -> 2M entries */
+#define HWMMU_EXTABLE_BYTES      (256ULL << 20)        /* 256 MiB -> 33.5M entries; demand-paged */
 #define HWMMU_EXTABLE_MAX_ENTRIES (HWMMU_EXTABLE_BYTES / 8ULL)
 #define HWMMU_SHADOW_PT_BYTES    (512ULL << 20)        /* 512 MiB total */
 #define HWMMU_SHADOW_PT_PER_VCPU (32ULL << 20)         /* 32 MiB = 8192 x 4K pages per vCPU */

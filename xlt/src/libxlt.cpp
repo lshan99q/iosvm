@@ -4524,6 +4524,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                     if (dm & 512u) impl_->p2->sysreg_write(0xf78du, hctrl->gxf_regs[0]);
                     if (dm & 1024u) impl_->p2->sysreg_write(0xf78eu, hctrl->gxf_regs[6]);
                     if (dm & 2048u) impl_->p2->sysreg_write(0xf788u, hctrl->gxf_regs[7]);
+                    if (dm & 65536u) impl_->p2->sysreg_write(0xf798u, hctrl->gxf_regs[5]);
                     if (dm & 4096u) {
                         const uint32_t nic = hctrl->pending_ic_count < HWMMU_MAX_PENDING_IC
                                                  ? hctrl->pending_ic_count

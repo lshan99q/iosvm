@@ -324,13 +324,29 @@ bool KvmVm::register_ex_entries(const HwMmuExEntry *entries, size_t count)
         return true;
     }
 
-    /* Slow path (out-of-order insert, e.g. unit tests): insert and keep sorted. */
+    /* Slow path (out-of-order insert, e.g. concurrent bump-allocated blocks or unit tests):
+     * binary-search the first affected slot so typical concurrent appends only sort the tail. */
+    uint32_t min_off = entries[0].hot_rip_off;
+    for (size_t i = 1; i < count; ++i) {
+        if (entries[i].hot_rip_off < min_off)
+            min_off = entries[i].hot_rip_off;
+    }
+    const HwMmuExEntry *pos_ptr = std::lower_bound(
+        tbl, tbl + cur, min_off,
+        [](const HwMmuExEntry &e, uint32_t v) { return e.hot_rip_off < v; });
+    const uint32_t pos = static_cast<uint32_t>(pos_ptr - tbl);
     __atomic_add_fetch(&g->ex_table_seq, 1u, __ATOMIC_ACQ_REL);
     std::memcpy(tbl + cur, entries, count * sizeof(HwMmuExEntry));
     uint32_t total = cur + static_cast<uint32_t>(count);
-    std::sort(tbl, tbl + total, [](const HwMmuExEntry &a, const HwMmuExEntry &b) {
-        return a.hot_rip_off < b.hot_rip_off;
-    });
+    if (cur - pos <= 4096u) {
+        std::sort(tbl + pos, tbl + total, [](const HwMmuExEntry &a, const HwMmuExEntry &b) {
+            return a.hot_rip_off < b.hot_rip_off;
+        });
+    } else {
+        std::sort(tbl, tbl + total, [](const HwMmuExEntry &a, const HwMmuExEntry &b) {
+            return a.hot_rip_off < b.hot_rip_off;
+        });
+    }
     __atomic_store_n(&g->ex_table_count, total, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g->ex_table_seq, 1u, __ATOMIC_RELEASE);
     return true;

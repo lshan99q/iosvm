@@ -2114,7 +2114,7 @@ private:
             return true;
         if (P.mmu_mode != 3u &&
             (sr == 0xc101u || sr == 0xc681u || sr == 0xf788u ||
-             sr == 0xf78du || sr == 0xf78eu))
+             sr == 0xf78du || sr == 0xf78eu || sr == 0xf798u || sr == 0xf799u))
             return true;
         return false;
     }
@@ -2352,7 +2352,11 @@ private:
         case Opcode::kCmp:
         case Opcode::kCmn:
         case Opcode::kNeg:
+            return opReg(in, 0) && opRegOrImm(in, 1);
         case Opcode::kMvn:
+            if (in.operand_count == 2 && in.operands[0].kind == OperandKind::kVec &&
+                in.operands[1].kind == OperandKind::kVec)
+                return true;
             return opReg(in, 0) && opRegOrImm(in, 1);
         case Opcode::kTst:
             return opReg(in, 0) && opRegOrImm(in, 1);
@@ -2631,6 +2635,13 @@ private:
             return !in.vec_lanes && in.operand_count == 2 && fpVecOk(in, 0) && fpVecOk(in, 1);
         case Opcode::kFabs:
         case Opcode::kFneg:
+            if (in.vec_lanes) {
+                if (in.operand_count != 2 || !fpVecOk(in, 0) || !fpVecOk(in, 1))
+                    return false;
+                const unsigned eb = in.operands[0].vec_width;
+                return eb == 2u || eb == 4u || eb == 8u;
+            }
+            return in.operand_count == 2 && fpVecOk(in, 0) && fpVecOk(in, 1);
         case Opcode::kFsqrt:
         case Opcode::kFrinta:
         case Opcode::kFrintn:
@@ -4453,6 +4464,27 @@ void Builder::emitFp(const Insn &in)
     }
     case Opcode::kFabs: {
         const uint32_t w = in.operands[0].vec_width;
+        if (in.vec_lanes) {
+            const uint64_t mask = w == 8 ? 0x7fffffffffffffffULL
+                                         : (w == 4 ? 0x7fffffff7fffffffULL
+                                                   : 0x7fff7fff7fff7fffULL);
+            const bool is128 = ((in.raw >> 30) & 1u) != 0;
+            const int soff = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            const int doff = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            E.mov_ri(true, RCX, mask);
+            E.mov_rmem(true, RAX, R15, soff);
+            E.alu_rr(4, true, RAX, RCX);
+            E.mov_mreg(true, R15, doff, RAX);
+            if (is128) {
+                E.mov_rmem(true, RAX, R15, soff + 8);
+                E.alu_rr(4, true, RAX, RCX);
+                E.mov_mreg(true, R15, doff + 8, RAX);
+            } else {
+                E.mov_ri(true, RAX, 0);
+                E.mov_mreg(true, R15, doff + 8, RAX);
+            }
+            return;
+        }
         const uint64_t mask = w == 8 ? 0x7fffffffffffffffULL
                                      : (w == 4 ? 0x7fffffffULL : 0x7fffULL);
         readFp(in.operands[1], RAX);
@@ -4462,6 +4494,27 @@ void Builder::emitFp(const Insn &in)
     }
     case Opcode::kFneg: {
         const uint32_t w = in.operands[0].vec_width;
+        if (in.vec_lanes) {
+            const uint64_t sign = w == 8 ? 0x8000000000000000ULL
+                                         : (w == 4 ? 0x8000000080000000ULL
+                                                   : 0x8000800080008000ULL);
+            const bool is128 = ((in.raw >> 30) & 1u) != 0;
+            const int soff = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            const int doff = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            E.mov_ri(true, RCX, sign);
+            E.mov_rmem(true, RAX, R15, soff);
+            E.alu_rr(6, true, RAX, RCX);
+            E.mov_mreg(true, R15, doff, RAX);
+            if (is128) {
+                E.mov_rmem(true, RAX, R15, soff + 8);
+                E.alu_rr(6, true, RAX, RCX);
+                E.mov_mreg(true, R15, doff + 8, RAX);
+            } else {
+                E.mov_ri(true, RAX, 0);
+                E.mov_mreg(true, R15, doff + 8, RAX);
+            }
+            return;
+        }
         const uint64_t sign = w == 8 ? (1ULL << 63) : (w == 4 ? (1ULL << 31) : (1ULL << 15));
         readFp(in.operands[1], RAX);
         E.mov_ri(true, RCX, sign);
@@ -6243,6 +6296,17 @@ void Builder::emitSystem(const Insn &in)
             E.bind(lSame);
             return;
         }
+        if (sr == 0xf798u || sr == 0xf799u) {
+            readRegRef(in.operands[1].reg, RAX);
+            E.mov_mreg(true, R15,
+                       static_cast<int>(HWMMU_OFF_CTRL + offsetof(KvmVcpuCtrl, gxf_regs) + 5 * 8),
+                       RAX);
+            E.alu_rmem_imm32(1, false, R15,
+                             static_cast<int>(HWMMU_OFF_CTRL +
+                                              offsetof(KvmVcpuCtrl, dirty_sysreg_mask)),
+                             65536);
+            return;
+        }
         if (sr == 0xf78du || sr == 0xf78eu || sr == 0xf788u) {
             const int idx = (sr == 0xf78du) ? 0 : ((sr == 0xf78eu) ? 6 : 7);
             const int32_t dbit = (sr == 0xf78du) ? 512 : ((sr == 0xf78eu) ? 1024 : 2048);
@@ -7409,6 +7473,24 @@ void Builder::emitInst(const Insn &in)
         return;
     }
     case Opcode::kMvn: {
+        if (in.operands[0].kind == OperandKind::kVec &&
+            in.operands[1].kind == OperandKind::kVec) {
+            const bool is128 = ((in.raw >> 30) & 1u) != 0;
+            const int soff = static_cast<int>(kCpuVecOff) + 16 * in.operands[1].vec;
+            const int doff = static_cast<int>(kCpuVecOff) + 16 * in.operands[0].vec;
+            E.mov_rmem(true, RAX, R15, soff);
+            E.not_r(true, RAX);
+            E.mov_mreg(true, R15, doff, RAX);
+            if (is128) {
+                E.mov_rmem(true, RAX, R15, soff + 8);
+                E.not_r(true, RAX);
+                E.mov_mreg(true, R15, doff + 8, RAX);
+            } else {
+                E.mov_ri(true, RAX, 0);
+                E.mov_mreg(true, R15, doff + 8, RAX);
+            }
+            return;
+        }
         const bool w = in.operands[0].reg.width == 32;
         const bool is64 = !w;
         readRegRef(in.operands[1].reg, RAX);
