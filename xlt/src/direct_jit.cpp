@@ -1072,7 +1072,7 @@ struct DualArenaSegment {
                 a.mov_rr(true, R11, RAX);
                 a.shift_ri(5, true, R11, 16);
                 a.alu_rr(6, true, R10, R11);
-                a.alu_ri(4, false, R10, 8191);
+                a.alu_ri(4, false, R10, static_cast<int64_t>(HWMMU_SHARED_SET_MASK));
                 a.shift_ri(4, true, R10, static_cast<int64_t>(HWMMU_SHARED_STRIDE_SHIFT));
                 a.alu_ri(0, true, R10, static_cast<int64_t>(HWMMU_OFF_SHARED_CODE));
                 a.alu_rr(0, true, R10, R15);

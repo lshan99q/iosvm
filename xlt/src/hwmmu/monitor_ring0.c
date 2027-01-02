@@ -1128,7 +1128,7 @@ static uint64_t hwmmu_validate_shared_code(KvmVcpuCtrl *ctrl, uint64_t pc,
             return 0;
         }
     }
-    const uint64_t idx = ((pc >> 2) ^ (pc >> 16)) & (HWMMU_SHARED_SETS - 1u);
+    const uint64_t idx = ((pc >> 2) ^ (pc >> 16)) & (HWMMU_L1_SETS - 1u);
     HwMmuL1Slot *set = (HwMmuL1Slot *)(base + HWMMU_OFF_COMPACT_L1 +
                                        (idx << HWMMU_L1_STRIDE_SHIFT));
     HwMmuL1Slot *slot = NULL;

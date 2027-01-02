@@ -2503,7 +2503,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
             if (sh == nullptr)
                 return;
             const uint32_t sidx = static_cast<uint32_t>(
-                ((va >> 2) ^ (va >> 16)) & kChainBucketMask);
+                ((va >> 2) ^ (va >> 16)) & HWMMU_SHARED_SET_MASK);
             HwMmuSharedSlot *sset = &sh[sidx * HWMMU_SHARED_WAYS];
             for (uint32_t w = 0; w < HWMMU_SHARED_WAYS; ++w) {
                 if (__atomic_load_n(&sset[w].key_va, __ATOMIC_RELAXED) == va) {
@@ -3975,8 +3975,10 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                     l1set[l1w].insns = insns;
                     l1set[l1w].key_epoch = active_chain_ep;
                     if (hw_shared != nullptr) {
+                        const uint32_t sh_idx = static_cast<uint32_t>(
+                            ((pc >> 2) ^ (pc >> 16)) & HWMMU_SHARED_SET_MASK);
                         HwMmuSharedSlot *sset =
-                            &hw_shared[chain_idx * HWMMU_SHARED_WAYS];
+                            &hw_shared[sh_idx * HWMMU_SHARED_WAYS];
                         const uint64_t sep = shared_epoch_for(mode);
                         int sw = -1;
                         int why = 0;
@@ -4007,18 +4009,8 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                             }
                         }
                         if (sw < 0) {
-                            /* Prefer evicting a stale-epoch entry over a live one. */
-                            for (int w = 0; w < static_cast<int>(HWMMU_SHARED_WAYS); ++w) {
-                                if (sset[w].key_epoch != sep) {
-                                    sw = w;
-                                    why = 3;
-                                    break;
-                                }
-                            }
-                        }
-                        if (sw < 0) {
-                            sw = hw_shared_rr[chain_idx] & (HWMMU_SHARED_WAYS - 1u);
-                            hw_shared_rr[chain_idx] = static_cast<uint8_t>(
+                            sw = hw_shared_rr[sh_idx] & (HWMMU_SHARED_WAYS - 1u);
+                            hw_shared_rr[sh_idx] = static_cast<uint8_t>(
                                 (sw + 1) & (HWMMU_SHARED_WAYS - 1u));
                             why = 4;
                         }
@@ -4718,7 +4710,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                             tls_cmiss++;
                             if (hw_shared != nullptr && hctrl->exit_next_pc != 0u) {
                                 const uint64_t nxv = hctrl->exit_next_pc;
-                                const uint32_t idx = static_cast<uint32_t>(((nxv >> 2) ^ (nxv >> 16)) & kChainBucketMask);
+                                const uint32_t idx = static_cast<uint32_t>(((nxv >> 2) ^ (nxv >> 16)) & HWMMU_SHARED_SET_MASK);
                                 const HwMmuSharedSlot *sset = &hw_shared[idx * HWMMU_SHARED_WAYS];
                                 int cat = 0;
                                 for (uint32_t wi = 0; wi < HWMMU_SHARED_WAYS; ++wi) {
@@ -5435,8 +5427,11 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                                                          __ATOMIC_RELEASE);
                                 }
                                 if (hw_shared != nullptr) {
+                                    const uint32_t sh_cidx = static_cast<uint32_t>(
+                                        ((blk_pc >> 2) ^ (blk_pc >> 16)) &
+                                        HWMMU_SHARED_SET_MASK);
                                     HwMmuSharedSlot *ss =
-                                        &hw_shared[cidx * HWMMU_SHARED_WAYS];
+                                        &hw_shared[sh_cidx * HWMMU_SHARED_WAYS];
                                     for (unsigned w = 0; w < HWMMU_SHARED_WAYS; ++w) {
                                         if (ss[w].key_va == blk_pc)
                                             __atomic_store_n(&ss[w].key_epoch, 0ULL,

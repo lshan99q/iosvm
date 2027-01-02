@@ -42,7 +42,7 @@ extern "C" {
 
 #define HWMMU_MAX_VCPUS          16u
 #define HWMMU_MAX_RAM_REGIONS    128u
-#define HWMMU_VCPU_SHARED_BYTES  (8ULL << 20)          /* 8 MiB per vCPU */
+#define HWMMU_VCPU_SHARED_BYTES  (20ULL << 20)          /* 20 MiB per vCPU */
 #define HWMMU_MONITOR_BYTES      (2ULL << 20)          /* 2 MiB */
 #define HWMMU_GLOBAL_BYTES       (2ULL << 20)          /* 2 MiB */
 #define HWMMU_EXTABLE_BYTES      (256ULL << 20)        /* 256 MiB -> 33.5M entries; demand-paged */
@@ -61,12 +61,14 @@ extern "C" {
 #define HWMMU_OFF_R3_STACK_TOP   0x0FFFF0u /* Ring-3 stack top (16B aligned) */
 #define HWMMU_OFF_COMPACT_L1     0x100000u /* 2 MiB CompactL1 (8192 x 256B L1Set) */
 #define HWMMU_OFF_PENDING_TLBI   0x300000u /* Ring-3 -> host TLBI batch queue (8192 x 16B) */
-#define HWMMU_OFF_SHARED_CODE    0x320000u /* 4 MiB cross-ASID shared code cache (8192 x 16 x 32B) */
+#define HWMMU_OFF_SHARED_CODE    0x400000u /* 16 MiB cross-ASID shared code cache (32768 x 16 x 32B) */
+#define HWMMU_L1_SETS            8192u     /* hash buckets in CompactL1 */
 #define HWMMU_L1_WAYS            8u        /* ways per CompactL1 bucket */
 #define HWMMU_L1_STRIDE_SHIFT    8u        /* log2(HWMMU_L1_WAYS * sizeof(HwMmuL1Slot)) */
 #define HWMMU_SHARED_WAYS        16u       /* ways per shared-code bucket */
 #define HWMMU_SHARED_STRIDE_SHIFT 9u       /* log2(16 ways * 32B) = 9 */
-#define HWMMU_SHARED_SETS        8192u     /* hash buckets in shared-code table */
+#define HWMMU_SHARED_SETS        32768u    /* hash buckets in shared-code table */
+#define HWMMU_SHARED_SET_MASK    (HWMMU_SHARED_SETS - 1u)
 #define HWMMU_SHARED_PA_PAGE_MASK 0x000000ffffffffffULL /* bits 0..39: pa_page >> 12 */
 #define HWMMU_SHARED_INSN_MASK    0x0000000000ffffffULL /* bits 40..63: instruction count */
 #define HWMMU_OFF_VEC_SCRATCH    0x000320u /* 224B scratch between CpuRegs (792B) and CTRL */
