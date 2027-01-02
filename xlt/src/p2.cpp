@@ -1934,8 +1934,23 @@ struct P2Engine::Impl {
                                   std::vector<uint64_t> &out)
     {
         out.clear();
-        if (hwmmu_vcpu == nullptr || end <= base)
+        if (end <= base)
             return;
+        if (hwmmu_vcpu == nullptr) {
+            /* Non-hwmmu isolated SMP engines cannot cheaply validate the live PTE
+             * translation from the owner thread; conservatively retire every compiled
+             * page recorded in the affected window for the matching ASID. */
+            auto it = compiled_va_index.lower_bound(base);
+            for (; it != compiled_va_index.end() && it->first < end; ++it) {
+                for (const auto &rec : it->second) {
+                    if (!all_asids && rec.asid != static_cast<uint32_t>(asid & 0xffffULL))
+                        continue;
+                    out.push_back(it->first);
+                    break;
+                }
+            }
+            return;
+        }
         auto it = compiled_va_index.lower_bound(base);
         for (; it != compiled_va_index.end() && it->first < end; ++it) {
             for (const auto &rec : it->second) {

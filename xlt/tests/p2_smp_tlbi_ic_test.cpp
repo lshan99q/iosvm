@@ -287,7 +287,9 @@ void test_isolated_ic_broadcast()
 
     /* IC IVAU on kTestVa from vCPU 0 MUST deliver a per-page invalidation to vCPU 1
      * without bumping code_epoch or ic_verify_gen (no full ORC JIT reclaim).  The peer's
-     * dispatcher retires chains from the queued page invalidation, not an epoch poison. */
+     * dispatcher retires chains from the queued page invalidation, not an epoch poison.
+     * Modify the compiled code bytes first: unchanged-code IC IVAU is a no-op by design. */
+    write_u64_atomic(g.ram.data(), kPageAPa, 0xdeadbeef11111199ULL);
     (void)p2_ic_ivau(kTestVa);
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > c1_cg_before);
     CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
