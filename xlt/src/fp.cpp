@@ -1,6 +1,91 @@
 // SPDX-License-Identifier: MIT
 #include "fp.h"
 
+#ifdef XLT_FP_MONITOR
+#include <stddef.h>
+#include <stdint.h>
+extern "C" {
+void *malloc(size_t);
+void free(void *);
+void *memcpy(void *, const void *, size_t);
+int strcmp(const char *, const char *);
+char *getenv(const char *);
+double sqrt(double);
+double nearbyint(double);
+double round(double);
+double ldexp(double, int);
+float ldexpf(float, int);
+float nextafterf(float, float);
+double fmod(double, double);
+double fma(double, double, double);
+float fmaf(float, float, float);
+}
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+#ifndef FP_ZERO
+#define FP_NAN       0
+#define FP_INFINITE  1
+#define FP_ZERO      2
+#define FP_SUBNORMAL 3
+#define FP_NORMAL    4
+#endif
+namespace std {
+using ::memcpy;
+using ::strcmp;
+using ::getenv;
+using ::sqrt;
+using ::nearbyint;
+using ::round;
+using ::fmod;
+using ::fma;
+using ::fmaf;
+using ::nextafterf;
+inline double ldexp(double x, int e) { return ::ldexp(x, e); }
+inline float ldexp(float x, int e) { return ::ldexpf(x, e); }
+inline double fabs(double x) { return __builtin_fabs(x); }
+inline float fabs(float x) { return __builtin_fabsf(x); }
+inline bool isnan(double x) { return __builtin_isnan(x); }
+inline bool isnan(float x) { return __builtin_isnanf(x); }
+inline bool isfinite(double x) { return __builtin_isfinite(x); }
+inline bool isfinite(float x) { return __builtin_isfinite(x); }
+inline float copysignf(float x, float y) { return __builtin_copysignf(x, y); }
+inline double ceil(double x) {
+    double r; __asm__("roundsd $0x0a, %1, %0" : "=x"(r) : "x"(x)); return r;
+}
+inline double floor(double x) {
+    double r; __asm__("roundsd $0x09, %1, %0" : "=x"(r) : "x"(x)); return r;
+}
+inline double trunc(double x) {
+    double r; __asm__("roundsd $0x0b, %1, %0" : "=x"(r) : "x"(x)); return r;
+}
+inline int fpclassify(double x) {
+    uint64_t u; ::memcpy(&u, &x, 8);
+    uint64_t e = (u >> 52) & 0x7ffULL;
+    uint64_t m = u & 0x000fffffffffffffULL;
+    if (e == 0x7ffULL) return m ? FP_NAN : FP_INFINITE;
+    if (e == 0ULL) return m ? FP_SUBNORMAL : FP_ZERO;
+    return FP_NORMAL;
+}
+inline int fpclassify(float x) {
+    uint32_t u; ::memcpy(&u, &x, 4);
+    uint32_t e = (u >> 23) & 0xffu;
+    uint32_t m = u & 0x007fffffu;
+    if (e == 0xffu) return m ? FP_NAN : FP_INFINITE;
+    if (e == 0u) return m ? FP_SUBNORMAL : FP_ZERO;
+    return FP_NORMAL;
+}
+template <typename T> struct numeric_limits;
+template <> struct numeric_limits<double> {
+    static constexpr double infinity() { return __builtin_huge_val(); }
+    static constexpr double quiet_NaN() { return __builtin_nan(""); }
+};
+template <> struct numeric_limits<float> {
+    static constexpr float infinity() { return __builtin_huge_valf(); }
+    static constexpr float quiet_NaN() { return __builtin_nanf(""); }
+};
+} // namespace std
+#else
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -8,13 +93,25 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#endif
 
 namespace xlt
 {
 namespace
 {
 
+#ifdef XLT_FP_MONITOR
+#include "hwmmu/hwmmu_abi.h"
+static inline uint32_t &mon_fp_flags_ref()
+{
+    return reinterpret_cast<KvmVcpuCtrl *>(
+               static_cast<uintptr_t>(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_CTRL))
+        ->mon_fp_flags;
+}
+#define g_flags (mon_fp_flags_ref())
+#else
 thread_local uint32_t g_flags;
+#endif
 
 double bits_to_double(uint64_t bits)
 {

@@ -80,6 +80,20 @@ extern uint64_t hwmmu_svc_dispatch(KvmVcpuCtrl *c, uint64_t pc, uint64_t imm);
 extern uint64_t hwmmu_eret_dispatch(KvmVcpuCtrl *c, uint64_t pc);
 extern void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t operand);
 extern void hwmmu_at_dispatch(KvmVcpuCtrl *c, uint64_t va, uint64_t sel);
+extern uint64_t xlt_fp_binary(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double, uint32_t fpcr);
+extern uint64_t xlt_fp_unary(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr);
+extern uint64_t xlt_fp_minmax(uint32_t op, uint64_t a, uint64_t b, uint32_t is_double, uint32_t fpcr);
+extern uint64_t xlt_fp_round(uint32_t op, uint64_t a, uint32_t is_double, uint32_t fpcr);
+extern uint64_t xlt_fp_compare(uint64_t a, uint64_t b, uint32_t is_double);
+extern uint64_t xlt_fp_fma(uint64_t a, uint64_t b, uint64_t c, uint32_t is_double, uint32_t op, uint32_t fpcr);
+extern uint64_t xlt_fp_from_fixed(uint64_t value, uint32_t is_signed, uint32_t width, uint32_t to_double, uint32_t fbits);
+extern uint64_t xlt_fp_to_fixed(uint64_t bits, uint32_t is_double, uint32_t is_signed, uint32_t width, uint32_t fbits);
+extern uint64_t xlt_fp_to_int_rmode(uint64_t bits, uint32_t is_double, uint32_t is_signed, uint32_t width, uint32_t rmode);
+extern uint64_t xlt_fp_fjcvtzs(uint64_t bits);
+extern uint64_t xlt_fp_convert(uint64_t bits, uint32_t from_double, uint32_t to_double, uint32_t fpcr);
+extern uint64_t xlt_fp_fmov_imm(uint64_t imm, uint32_t to_double);
+extern uint32_t xlt_fp_take_flags(void);
+extern void hwmmu_fpsr_or(uint32_t bits);
 
 /* ---- Low-level x86-64 Primitives -------------------------------------------------- */
 static inline void outb(uint16_t port, uint8_t val)
@@ -1705,6 +1719,34 @@ void monitor_main(uint64_t vcpu_id_arg)
         (uint64_t)(uintptr_t)&hwmmu_gexit_dispatch;
     *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 96u) =
         (uint64_t)(uintptr_t)&hwmmu_tlbi_dispatch;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 104u) =
+        (uint64_t)(uintptr_t)&xlt_fp_binary;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 112u) =
+        (uint64_t)(uintptr_t)&xlt_fp_unary;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 120u) =
+        (uint64_t)(uintptr_t)&xlt_fp_minmax;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 128u) =
+        (uint64_t)(uintptr_t)&xlt_fp_round;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 136u) =
+        (uint64_t)(uintptr_t)&xlt_fp_compare;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 144u) =
+        (uint64_t)(uintptr_t)&xlt_fp_fma;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 152u) =
+        (uint64_t)(uintptr_t)&xlt_fp_from_fixed;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 160u) =
+        (uint64_t)(uintptr_t)&xlt_fp_to_fixed;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 168u) =
+        (uint64_t)(uintptr_t)&xlt_fp_to_int_rmode;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 176u) =
+        (uint64_t)(uintptr_t)&xlt_fp_fjcvtzs;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 184u) =
+        (uint64_t)(uintptr_t)&xlt_fp_convert;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 192u) =
+        (uint64_t)(uintptr_t)&xlt_fp_fmov_imm;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 200u) =
+        (uint64_t)(uintptr_t)&xlt_fp_take_flags;
+    *(uint64_t *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_HCALL_TABLE + 208u) =
+        (uint64_t)(uintptr_t)&hwmmu_fpsr_or;
 
     MonitorCpu *c = &g_cpus[vcpu_id];
     init_cpu_descriptors(c, vcpu_id);

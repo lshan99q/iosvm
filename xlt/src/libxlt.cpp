@@ -1810,29 +1810,6 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
         }
     }
-    /* M9.2: advertise that this vCPU is actively executing guest memory so a peer
-     * issuing a broadcast TLBI/IC waits for our shadow/P2 invalidation to be applied
-     * before it can reuse the affected pages.  Cleared on every return path. */
-    struct HwMmuRemoteActiveGuard {
-        P2Engine *p2 = nullptr;
-        KvmVcpuCtrl *ctrl = nullptr;
-        HwMmuRemoteActiveGuard(P2Engine *p, hwmmu::KvmVcpu *cpu) : p2(p)
-        {
-            if (cpu != nullptr) {
-                ctrl = cpu->ctrl();
-                __atomic_store_n(&ctrl->remote_active, 1u, __ATOMIC_SEQ_CST);
-            }
-        }
-        ~HwMmuRemoteActiveGuard()
-        {
-            if (ctrl != nullptr) {
-                if (p2 != nullptr)
-                    p2->sync_remote_invalidations();
-                __atomic_store_n(&ctrl->remote_active, 0u, __ATOMIC_SEQ_CST);
-            }
-        }
-    } hwmmu_remote_active_guard(impl_->p2,
-                                vc.hwmmu_vcpu ? vc.hwmmu_vcpu.get() : nullptr);
     if (slice_reason != nullptr) {
         impl_->slice_end = budget_instructions == 0
                                ? std::numeric_limits<uint64_t>::max()
@@ -3091,7 +3068,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                             }
                         }
                     }
-                    if (tls_hw_rg_inv <= 60)
+                    if (hwmmu_debug_enabled() && tls_hw_rg_inv <= 60)
                         std::fprintf(stderr, "[rgdbg] #%llu lo=%016llx hi=%016llx chain=%u l1=%u\n",
                                      (unsigned long long)tls_hw_rg_inv,
                                      (unsigned long long)lo, (unsigned long long)hi,
@@ -4322,10 +4299,21 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                 vc.hwmmu_vcpu->ctrl()->dbg_exit_cause = 0u;
                 const uint64_t hw_cinsns_before = hw_chain->chained_insns;
                 const uint64_t lf_tt2 = g_lprof_en ? now_ns() : 0;
+                static const bool ic_sync_immediate_env = []() -> bool {
+                    const char *v = std::getenv("XLT_HWMMU_IC_SYNC");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                {
+                    KvmVcpuCtrl *hctl = vc.hwmmu_vcpu->ctrl();
+                    hctl->ic_sync_immediate = ic_sync_immediate_env ? 1u : 0u;
+                    __atomic_store_n(&hctl->remote_active, 1u, __ATOMIC_SEQ_CST);
+                    impl_->p2->sync_remote_invalidations();
+                }
                 const uint64_t hw_t0 = now_ns();
                 const uint64_t hw_exit = vc.hwmmu_vcpu->run_ring3(
                     hwmmu_enter_va, reinterpret_cast<uint64_t>(fast_fn), error);
                 const uint64_t hw_t1 = now_ns();
+                __atomic_store_n(&vc.hwmmu_vcpu->ctrl()->remote_active, 0u, __ATOMIC_SEQ_CST);
                 const uint64_t lf_tt3 = hw_t1;
                 hw_slab_exit_ep = hw_chain->active_epoch_mode;
                 hw_dm_exit = vc.hwmmu_vcpu->ctrl()->dirty_sysreg_mask;
@@ -4537,7 +4525,9 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                     if (dm & 1024u) impl_->p2->sysreg_write(0xf78eu, hctrl->gxf_regs[6]);
                     if (dm & 2048u) impl_->p2->sysreg_write(0xf788u, hctrl->gxf_regs[7]);
                     if (dm & 4096u) {
-                        const uint32_t nic = hctrl->pending_ic_count < 16u ? hctrl->pending_ic_count : 16u;
+                        const uint32_t nic = hctrl->pending_ic_count < HWMMU_MAX_PENDING_IC
+                                                 ? hctrl->pending_ic_count
+                                                 : HWMMU_MAX_PENDING_IC;
                         tls_hw_ic_ops += nic + (hctrl->pending_ic_overflow ? 1u : 0u);
                         for (uint32_t i = 0; i < nic; ++i)
                             impl_->p2->ic_ivau_at(hctrl->pending_ic_vas[i],
@@ -4580,8 +4570,6 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                         hctrl->pending_tlbi_overflow = 0;
                     }
                 }
-                if (hw_dm_exit & 16384u)
-                    impl_->p2->wait_remote_shadow_acks();
                 if (impl_->p2->take_remote_bcast_pending())
                     impl_->p2->wait_remote_shadow_acks();
                 impl_->p2->sync_hwmmu_active_sp();

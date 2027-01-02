@@ -2180,7 +2180,9 @@ private:
         case Opcode::kAt:
             return !P.hw_mmu;
         case Opcode::kIc:
-            return true; /* hw_mmu: helper queues deferred invalidation; end block before continuing */
+            /* hw_mmu: IC IVAU batches deduplicated 4K pages in Ring-3 and flushes
+             * on DSB/ISB/SVC/ERET/GENTER/GEXIT or queue full. IC IALLU stays block-ending. */
+            return !(P.hw_mmu && (in.raw & 0xffffffe0u) == 0xd50b7520u);
         case Opcode::kTlbi:
             return !P.hw_mmu;
         default:
@@ -2250,71 +2252,11 @@ private:
             case Opcode::kLdaxp:
             case Opcode::kStxp:
             case Opcode::kStlxp:
-            case Opcode::kScvtf:
-            case Opcode::kUcvtf:
-            case Opcode::kFcvtzs:
-            case Opcode::kFcvtzu:
-            case Opcode::kFrinta:
-            case Opcode::kFrintn:
-            case Opcode::kFrintp:
-            case Opcode::kFrintm:
-            case Opcode::kFrintz:
-            case Opcode::kFrintx:
-            case Opcode::kFrinti:
-            case Opcode::kFrint32z:
-            case Opcode::kFrint32x:
-            case Opcode::kFrint64z:
-            case Opcode::kFrint64x:
-            case Opcode::kFmin:
-            case Opcode::kFmax:
-            case Opcode::kFminnm:
-            case Opcode::kFmaxnm:
-            case Opcode::kFnmul:
-            case Opcode::kFmadd:
-            case Opcode::kFmsub:
-            case Opcode::kFnmadd:
-            case Opcode::kFnmsub:
-            case Opcode::kFjcvtzs:
                 return false;
-            case Opcode::kFcmp:
-            case Opcode::kFcmpe: {
-                const unsigned vw = in.operands[0].vec_width;
-                if (!fp_fast_en || (vw != 4u && vw != 8u) || in.operands[0].vec_index != 0)
-                    return false;
-                if (fpVecOk(in, 1) && in.operands[1].vec_index != 0)
-                    return false;
-                break;
-            }
-            case Opcode::kFccmp:
-            case Opcode::kFccmpe: {
-                const unsigned vw = in.operands[0].vec_width;
-                if (!fp_fast_en || (vw != 4u && vw != 8u) || in.operands[0].vec_index != 0 ||
-                    in.operands[1].vec_index != 0)
-                    return false;
-                break;
-            }
             case Opcode::kMrs: {
                 if (!hwmmuSysregFormOk(in)) return false;
                 return true; /* inline, or cold-abort terminator -> host P2 */
             }
-            case Opcode::kFmov:
-                if (in.operand_count == 2 && in.operands[1].kind == OperandKind::kImm &&
-                    in.operands[1].imm != 0)
-                    return false;
-                break;
-            case Opcode::kFadd:
-            case Opcode::kFsub:
-            case Opcode::kFmul:
-            case Opcode::kFdiv:
-            case Opcode::kFsqrt:
-            case Opcode::kFcvt:
-                if (!fp_sse_en || in.vec_lanes || in.operands[0].vec_index != 0 ||
-                    in.operands[1].vec_index != 0)
-                    return false;
-                if (in.operand_count >= 3 && in.operands[2].vec_index != 0) return false;
-                if (in.operands[0].vec_width != 4 && in.operands[0].vec_width != 8) return false;
-                if (in.operands[1].vec_width != 4 && in.operands[1].vec_width != 8) return false;
-                break;
             case Opcode::kLseAt:
                 if (in.lse_op > 8u) return false;
                 break;
@@ -3369,14 +3311,58 @@ private:
         E.mov_ri(true, R11, addr);
         E.call_reg(R11);
     }
+    static int hwmmuFpHcallOffset(const char *nm)
+    {
+        if (nm == nullptr) return -1;
+        if (std::strcmp(nm, "xlt_fp_binary") == 0) return 104;
+        if (std::strcmp(nm, "xlt_fp_unary") == 0) return 112;
+        if (std::strcmp(nm, "xlt_fp_minmax") == 0) return 120;
+        if (std::strcmp(nm, "xlt_fp_round") == 0) return 128;
+        if (std::strcmp(nm, "xlt_fp_compare") == 0) return 136;
+        if (std::strcmp(nm, "xlt_fp_fma") == 0) return 144;
+        if (std::strcmp(nm, "xlt_fp_from_fixed") == 0) return 152;
+        if (std::strcmp(nm, "xlt_fp_to_fixed") == 0) return 160;
+        if (std::strcmp(nm, "xlt_fp_to_int_rmode") == 0) return 168;
+        if (std::strcmp(nm, "xlt_fp_fjcvtzs") == 0) return 176;
+        if (std::strcmp(nm, "xlt_fp_convert") == 0) return 184;
+        if (std::strcmp(nm, "xlt_fp_fmov_imm") == 0) return 192;
+        if (std::strcmp(nm, "xlt_fp_take_flags") == 0) return 200;
+        if (std::strcmp(nm, "xlt_fpsr_or") == 0) return 208;
+        return -1;
+    }
     void callHelperName(const char *nm)
     {
         if (P.hw_mmu) {
+            const int fp_off = hwmmuFpHcallOffset(nm);
+            if (fp_off >= 0) {
+                E.mov_rmem(true, R11, R15,
+                           static_cast<int64_t>(HWMMU_OFF_HCALL_TABLE + fp_off));
+                E.alu_ri(5, true, RSP, 8);
+                E.call_reg(R11);
+                E.alu_ri(0, true, RSP, 8);
+                return;
+            }
             fail(std::string("hwmmu block cannot call host helper: ") + nm);
             return;
         }
         uint64_t a = 0;
         if (helper(nm, a)) callHelper(a);
+    }
+    void emitHwmmuFlushPendingIc(uint64_t next_pc)
+    {
+        rcFlushAll();
+        const int lNoIc = E.label();
+        const int ic_off = static_cast<int>(HWMMU_OFF_CTRL +
+                                            offsetof(KvmVcpuCtrl, pending_ic_count));
+        E.mov_rmem(false, R10, R15, ic_off);
+        E.test_rr(false, R10, R10);
+        E.jcc(4, lNoIc);
+        E.mov_mreg(false, R15, static_cast<int>(kCpuNzcvOff), R14);
+        E.mov_ri(true, RSI, next_pc);
+        E.mov_ri(false, RDI, HWMMU_EXIT_NORMAL);
+        E.mov_ri(false, RAX, HWMMU_SYS_EXIT_HOST);
+        E.int80();
+        E.bind(lNoIc);
     }
     void emitMmuProbe(bool isWrite, bool notifyExcl, unsigned span, int slowLbl)
     {
@@ -3951,12 +3937,6 @@ void Builder::emitFpSlowStubs()
     };
     for (const FpSlowOp &fo : fp_slow_ops) {
         E.bind(fo.slow_lbl);
-        if (P.hw_mmu) {
-            emitFlushSnap(fo.dirty_snap);
-            E.mov_ri(true, RAX, fo.pc);
-            E.jmp(lab_hwmmu_abort_tramp);
-            continue;
-        }
         if (fo.kind == 0) {
             readVecReg(fo.vn, fo.prec, RSI);
             readVecReg(fo.vm, fo.prec, RDX);
@@ -4310,6 +4290,12 @@ static uint32_t fpPrecWidth(uint32_t w)
 
 void Builder::emitFpFlushNow()
 {
+    if (P.hw_mmu) {
+        callHelperName("xlt_fp_take_flags");
+        E.mov_rr(false, RDI, RAX);
+        callHelperName("xlt_fpsr_or");
+        return;
+    }
     uint64_t take = 0;
     uint64_t orf = 0;
     if (!helper("xlt_fp_take_flags", take) || !helper("xlt_fpsr_or", orf)) return;
@@ -5762,6 +5748,21 @@ void Builder::emitHwmmuSvcEret(const Insn &in)
     E.int80();
     E.mov_rmem(true, RAX, RSP, SLOT_WB);
     E.mov_rmem(false, R14, R15, static_cast<int>(kCpuNzcvOff));
+    {
+        const int lNoSync = E.label();
+        const int off = static_cast<int>(HWMMU_OFF_CTRL +
+                                         offsetof(KvmVcpuCtrl, sync_tlbi_pending));
+        E.mov_rmem(false, R10, R15, off);
+        E.test_rr(false, R10, R10);
+        E.jcc(4, lNoSync);
+        E.mov_ri(false, R10, 0);
+        E.mov_mreg(false, R15, off, R10);
+        E.mov_rr(true, RSI, RAX);
+        E.mov_ri(false, RDI, HWMMU_EXIT_NORMAL);
+        E.mov_ri(false, RAX, HWMMU_SYS_EXIT_HOST);
+        E.int80();
+        E.bind(lNoSync);
+    }
     E.jmp(has_chain ? lab_chain : lab_ret);
     emitted_term_jump = true;
 }
@@ -6870,6 +6871,8 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kDmb: {
         const unsigned crm = (in.raw >> 8) & 3;
         if (crm != 1 && crm != 2) E.mfence();
+        if (P.hw_mmu && in.opcode == Opcode::kDsb)
+            emitHwmmuFlushPendingIc(in.pc + 4);
         return;
     }
     case Opcode::kWfe:
@@ -7660,7 +7663,10 @@ void Builder::emitInst(const Insn &in)
     case Opcode::kCbnz:
     case Opcode::kTbz:
     case Opcode::kTbnz:
+        return;
     case Opcode::kIsb:
+        if (P.hw_mmu)
+            emitHwmmuFlushPendingIc(in.pc + 4);
         return;
     case Opcode::kLdr:
     case Opcode::kStr:
@@ -7889,8 +7895,6 @@ void Builder::emitGoEdge(const Edge &e, uint64_t from_pc)
             E.mov_ri(true, RAX, e.target);
             E.jmp(lab_ret);
         } else {
-            E.mov_ri(false, R10, 3);
-            E.mov_mreg(false, R15, static_cast<int>(HWMMU_OFF_CTRL + offsetof(KvmVcpuCtrl, dbg_exit_cause)), R10);
             E.mov_ri(true, RAX, e.target);
             E.jmp(lab_ret);
         }

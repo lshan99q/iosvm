@@ -238,6 +238,7 @@ typedef struct KvmVmGlobal {
 
 /* Max Ring-3 TLBI commands batched per KVM exit before overflow reports a full IS. */
 #define HWMMU_MAX_PENDING_TLBI 8192u
+#define HWMMU_MAX_PENDING_IC   64u
 
 /* Per-vCPU control block at HWMMU_VCPU_SHARED_VA + HWMMU_OFF_CTRL (0x400). */
 typedef struct KvmVcpuCtrl {
@@ -375,8 +376,8 @@ typedef struct KvmVcpuCtrl {
     /* KVM-native IC IVAU/IALLU -> host pending instruction-cache invalidation queue. */
     uint32_t pending_ic_count;
     uint32_t pending_ic_overflow;
-    uint64_t pending_ic_vas[16];
-    uint64_t pending_ic_pas[16];
+    uint64_t pending_ic_vas[HWMMU_MAX_PENDING_IC];
+    uint64_t pending_ic_pas[HWMMU_MAX_PENDING_IC];
     /* Deferred IC IVAU poison: Ring-3 sets the page bit and keeps running;
      * the next chain dispatch that touches a poisoned page exits to the host,
      * which replays pending_ic_vas and clears this bitmap. */
@@ -453,6 +454,8 @@ typedef struct KvmVcpuCtrl {
     uint64_t dbg_sh_fail_pa;
     uint64_t dbg_sh_fail_epoch;
     uint64_t dbg_sh_fail_l1;
+    uint32_t ic_sync_immediate; /* 1 when XLT_HWMMU_IC_SYNC=1 escape hatch is set */
+    uint32_t mon_fp_flags;      /* per-vCPU FP exception flags for Ring-3 fp_monitor.o */
 } KvmVcpuCtrl;
 
 #ifdef __cplusplus

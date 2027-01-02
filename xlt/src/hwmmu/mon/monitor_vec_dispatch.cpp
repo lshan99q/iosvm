@@ -685,23 +685,33 @@ extern "C" void hwmmu_ic_ivau_dispatch(KvmVcpuCtrl *c, uint64_t va)
      * translated code to retire, so skip the host round-trip entirely.  The
      * code_page_bloom is a conservative superset set whenever the host inserts
      * a block into this vCPU's KVM chain/L1 tables. */
-    const uint32_t bidx = static_cast<uint32_t>((va >> 12) & 8191ULL);
+    const uint64_t va_page = va & ~0xfffULL;
+    const uint32_t bidx = static_cast<uint32_t>((va_page >> 12) & 8191ULL);
     if ((c->code_page_bloom[bidx >> 6] & (1ULL << (bidx & 63ULL))) == 0ULL) {
         c->dbg_tlbi_ops[4]++;
         return;
     }
     c->dbg_tlbi_ops[4]++;
-    if (c->pending_ic_count < 16u) {
-        const uint64_t pa_page = hwmmu_mon_translate_pa(va & ~0xfffULL);
-        c->pending_ic_vas[c->pending_ic_count++] = va;
-        c->pending_ic_pas[c->pending_ic_count - 1u] = pa_page;
-        c->dirty_sysreg_mask |= 4096u;
-        c->sync_tlbi_pending = 1u;
-        return;
-    } else {
-        c->pending_ic_overflow = 1u;
-        for (uint32_t i = 0; i < 128u; ++i) c->ic_poison_bloom[i] = ~0ULL;
+    const uint32_t count = c->pending_ic_count;
+    if (!c->ic_sync_immediate) {
+        /* Deduplicate consecutive 64B cache-line IC IVAU ops hitting the same 4 KiB page. */
+        for (uint32_t i = count; i > 0u; --i) {
+            if (c->pending_ic_vas[i - 1u] == va_page)
+                return;
+        }
     }
+    if (count < HWMMU_MAX_PENDING_IC) {
+        const uint64_t pa_page = hwmmu_mon_translate_pa(va_page);
+        c->pending_ic_vas[count] = va_page;
+        c->pending_ic_pas[count] = pa_page;
+        c->pending_ic_count = count + 1u;
+        c->dirty_sysreg_mask |= 4096u;
+        if (c->ic_sync_immediate != 0u || count + 1u >= HWMMU_MAX_PENDING_IC)
+            c->sync_tlbi_pending = 1u;
+        return;
+    }
+    c->pending_ic_overflow = 1u;
+    for (uint32_t i = 0; i < 128u; ++i) c->ic_poison_bloom[i] = ~0ULL;
     c->dirty_sysreg_mask |= 4096u;
     /* Queue overflow: synchronously exit so the host retires all compiled
      * pages before the guest resumes. */
@@ -971,6 +981,8 @@ extern "C" uint64_t hwmmu_svc_dispatch(KvmVcpuCtrl *c, uint64_t pc, uint64_t imm
     r->pc = target;
     hwmmu_sync_mode(c);
     c->dirty_sysreg_mask |= 16u;
+    if (c->pending_ic_count != 0u || c->pending_ic_overflow != 0u)
+        c->sync_tlbi_pending = 1u;
     hwmmu_publish_epoch(c, target);
     return target;
 }
@@ -1004,6 +1016,8 @@ extern "C" uint64_t hwmmu_eret_dispatch(KvmVcpuCtrl *c, uint64_t pc)
     r->pc = target;
     hwmmu_sync_mode(c);
     c->dirty_sysreg_mask |= 16u;
+    if (c->pending_ic_count != 0u || c->pending_ic_overflow != 0u)
+        c->sync_tlbi_pending = 1u;
     hwmmu_publish_epoch(c, target);
     return target;
 }
@@ -1037,6 +1051,8 @@ extern "C" uint64_t hwmmu_genter_dispatch(KvmVcpuCtrl *c, uint64_t pc, uint64_t 
     r->pc = target;
     hwmmu_sync_mode(c);
     c->dirty_sysreg_mask |= 16u;
+    if (c->pending_ic_count != 0u || c->pending_ic_overflow != 0u)
+        c->sync_tlbi_pending = 1u;
     hwmmu_publish_epoch(c, target);
     return target;
 }
@@ -1061,6 +1077,8 @@ extern "C" uint64_t hwmmu_gexit_dispatch(KvmVcpuCtrl *c, uint64_t pc)
     r->pc = target;
     hwmmu_sync_mode(c);
     c->dirty_sysreg_mask |= 16u;
+    if (c->pending_ic_count != 0u || c->pending_ic_overflow != 0u)
+        c->sync_tlbi_pending = 1u;
     hwmmu_publish_epoch(c, target);
     return target;
 }

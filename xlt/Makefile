@@ -41,7 +41,7 @@ OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRCS))
 MON_DIR  := $(BUILD)/hwmmu
 MON_CFLAGS := -O2 -ffreestanding -fno-stack-protector -fPIE -fno-plt -fvisibility=hidden -mno-sse -mno-sse2 -mno-mmx -mno-avx -mno-red-zone -Wall -Wextra -Isrc/hwmmu
 MON_VEC_CFLAGS := $(MON_CFLAGS) -std=c++17 -mstackrealign -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables
-MON_OBJS := $(MON_DIR)/monitor_entry.o $(MON_DIR)/monitor_ring0.o $(MON_DIR)/monitor_vec_dispatch.o $(MON_DIR)/monitor_vec_stubs.o $(MON_DIR)/vec_monitor.o
+MON_OBJS := $(MON_DIR)/monitor_entry.o $(MON_DIR)/monitor_ring0.o $(MON_DIR)/monitor_vec_dispatch.o $(MON_DIR)/monitor_vec_stubs.o $(MON_DIR)/monitor_fp_math.o $(MON_DIR)/vec_monitor.o $(MON_DIR)/fp_monitor.o
 MON_ELF  := $(MON_DIR)/monitor_ring0.elf
 MON_BIN  := $(MON_DIR)/monitor_ring0.bin
 MON_BLOB_C := $(MON_DIR)/monitor_blob.c
@@ -76,6 +76,12 @@ $(MON_DIR)/monitor_vec_stubs.o: src/hwmmu/mon/monitor_vec_stubs.c | $(MON_DIR)
 
 $(MON_DIR)/vec_monitor.o: src/vec.cpp src/vec.h src/hwmmu/mon/vec_monitor_shim.h | $(MON_DIR)
 	$(CXX) -O2 -ffreestanding -fno-stack-protector -fno-exceptions -fno-rtti -fPIE -fno-plt -fvisibility=hidden -msse4.2 -mno-avx -mno-avx2 -mno-red-zone -mstackrealign -fno-asynchronous-unwind-tables -fno-unwind-tables -std=c++17 -Wall -Wextra -Isrc -Isrc/hwmmu -include src/hwmmu/mon/vec_monitor_shim.h -c -o $@ $<
+
+$(MON_DIR)/monitor_fp_math.o: src/hwmmu/mon/monitor_fp_math.c src/hwmmu/hwmmu_abi.h | $(MON_DIR)
+	$(CC) -O2 -ffreestanding -fno-stack-protector -fPIE -fno-plt -fvisibility=hidden -msse4.2 -mno-avx -mno-avx2 -mno-red-zone -mstackrealign -Wall -Wextra -Isrc/hwmmu -c -o $@ $<
+
+$(MON_DIR)/fp_monitor.o: src/fp.cpp src/fp.h src/hwmmu/hwmmu_abi.h | $(MON_DIR)
+	$(CXX) -O2 -ffreestanding -fno-stack-protector -fno-exceptions -fno-rtti -fPIE -fno-plt -fvisibility=hidden -msse4.2 -mno-avx -mno-avx2 -mno-red-zone -mstackrealign -fno-asynchronous-unwind-tables -fno-unwind-tables -std=c++17 -Wall -Wextra -DXLT_FP_MONITOR -Isrc -Isrc/hwmmu -c -o $@ $<
 
 $(MON_ELF): $(MON_OBJS) src/hwmmu/monitor.ld | $(MON_DIR)
 	$(LD) -T src/hwmmu/monitor.ld -nostdlib -static --no-relax -z max-page-size=0x1000 -o $@ $(MON_OBJS)
