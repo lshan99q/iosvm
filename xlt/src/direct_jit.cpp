@@ -2002,6 +2002,7 @@ private:
     }
     bool hwmmuMsrInline(const Insn &in) const
     {
+        if (std::getenv("XLT_HWMMU_NO_INLINE_SYS") != nullptr) return false;
         static const bool no_spsel_b1 = std::getenv("XLT_HWMMU_NO_SPSEL") != nullptr;
         static const bool no_ssbs_b1 = std::getenv("XLT_HWMMU_NO_SSBS") != nullptr;
         static const bool no_f7d_b1 = std::getenv("XLT_HWMMU_NO_F7D") != nullptr;
@@ -2043,6 +2044,7 @@ private:
     }
     bool hwmmuMrsInline(const Insn &in) const
     {
+        if (std::getenv("XLT_HWMMU_NO_INLINE_SYS") != nullptr) return false;
         static const bool no_inl_cntvct = std::getenv("XLT_HWMMU_NO_CNTVCT") != nullptr;
         static const bool no_inl_cntvctl = std::getenv("XLT_HWMMU_NO_CNTVCTL") != nullptr;
         static const bool no_inl_dit = std::getenv("XLT_HWMMU_NO_DIT") != nullptr;
@@ -2122,6 +2124,10 @@ private:
             static const bool no_inl_pan = std::getenv("XLT_HWMMU_NO_PAN") != nullptr;
             static const bool no_inl_uao = std::getenv("XLT_HWMMU_NO_UAO") != nullptr;
             static const bool no_inl_elr = std::getenv("XLT_HWMMU_NO_ELR") != nullptr;
+            static const bool no_lse_b1 = std::getenv("XLT_HWMMU_NO_LSE") != nullptr;
+            if (no_lse_b1 && (in.opcode == Opcode::kLseAt || in.opcode == Opcode::kLseCas ||
+                              in.opcode == Opcode::kLseCasP))
+                return false;
             /* M9.2: KVM Ring-3 blocks must contain ONLY pure Ring-3-native instructions
              * (zero host C++ helper calls). Any instruction requiring host C++ runtime
              * cleanly terminates/defers so host handles it with zero wasted VM-Exits. */
@@ -6868,6 +6874,22 @@ void Builder::emitInst(const Insn &in)
             E.alu_ri(5, true, RSP, 8);
             E.call_reg(R11);
             E.alu_ri(0, true, RSP, 8);
+            {
+                const int lNoSync = E.label();
+                const int off = static_cast<int>(HWMMU_OFF_CTRL +
+                                                 offsetof(KvmVcpuCtrl, sync_tlbi_pending));
+                E.mov_rmem(false, R10, R15, off);
+                E.test_rr(false, R10, R10);
+                E.jcc(4, lNoSync);
+                E.mov_ri(false, R10, 0);
+                E.mov_mreg(false, R15, off, R10);
+                E.mov_mreg(false, R15, static_cast<int>(kCpuNzcvOff), R14);
+                E.mov_ri(true, RSI, in.pc + 4);
+                E.mov_ri(false, RDI, HWMMU_EXIT_NORMAL);
+                E.mov_ri(false, RAX, HWMMU_SYS_EXIT_HOST);
+                E.int80();
+                E.bind(lNoSync);
+            }
             return;
         }
         rcFlushAll();
@@ -6894,6 +6916,22 @@ void Builder::emitInst(const Insn &in)
             E.alu_ri(5, true, RSP, 8);
             E.call_reg(R11);
             E.alu_ri(0, true, RSP, 8);
+            {
+                const int lNoSync = E.label();
+                const int off = static_cast<int>(HWMMU_OFF_CTRL +
+                                                 offsetof(KvmVcpuCtrl, sync_tlbi_pending));
+                E.mov_rmem(false, R10, R15, off);
+                E.test_rr(false, R10, R10);
+                E.jcc(4, lNoSync);
+                E.mov_ri(false, R10, 0);
+                E.mov_mreg(false, R15, off, R10);
+                E.mov_mreg(false, R15, static_cast<int>(kCpuNzcvOff), R14);
+                E.mov_ri(true, RSI, in.pc + 4);
+                E.mov_ri(false, RDI, HWMMU_EXIT_NORMAL);
+                E.mov_ri(false, RAX, HWMMU_SYS_EXIT_HOST);
+                E.int80();
+                E.bind(lNoSync);
+            }
             return;
         }
         if ((in.raw & 0xffffffe0u) == 0xd50b7520u) {

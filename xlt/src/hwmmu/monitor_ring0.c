@@ -496,8 +496,10 @@ static void select_pcid_cr3(MonitorCpu *c, KvmVcpuCtrl *ctrl)
     sl->key = key;
     sl->lru_tick = c->lru_clock;
     c->active_slot = (int32_t)target;
-    /* Load CR3 without NOFLUSH when newly allocated/evicted to ensure clean TLB for this PCID */
-    write_cr3(sl->pml4_gpa | (uint64_t)sl->pcid);
+    /* Reused PCID slots were already invalidated via INVPCID type 1 above; fresh PCIDs have no
+     * TLB entries.  Load CR3 with PCID NOFLUSH so unrelated PCID views keep their TLB entries
+     * (a full CR3 flush on every eviction destroys the whole hardware TLB). */
+    write_cr3(sl->pml4_gpa | (uint64_t)sl->pcid | CR3_NOFLUSH);
     ctrl->stat_pcid_switches++;
 }
 
@@ -523,7 +525,7 @@ static void clear_shadow_va_4k_in_root(uint64_t pml4_gpa, uint16_t pcid, uint64_
     if (pd[i2] & PTE_PS) {
         /* Drop 2 MiB huge PDE cleanly */
         pd[i2] = 0;
-        do_invpcid(0u, pcid, va & ~0x1fffffULL);
+        do_invpcid(1u, pcid, 0u);
         ctrl->stat_invpcid_ops++;
         return;
     }
@@ -536,14 +538,19 @@ static void clear_shadow_va_4k_in_root(uint64_t pml4_gpa, uint16_t pcid, uint64_
     }
 }
 
-static uint16_t slot_asid_for_va(const ShadowRootSlot *sl, uint64_t va)
+static uint16_t slot_asid_for_half(const ShadowRootSlot *sl, int high)
 {
-    if (((va >> 55) & 1ULL) != 0)
+    if (high)
         return (uint16_t)((sl->key.ttbr1_key >> 48) & 0xffffu);
     const uint64_t ttbr = ((sl->key.tcr_key >> 22) & 1ULL) != 0
                               ? sl->key.ttbr1_key
                               : sl->key.ttbr0_key;
     return (uint16_t)((ttbr >> 48) & 0xffffu);
+}
+
+static uint16_t slot_asid_for_va(const ShadowRootSlot *sl, uint64_t va)
+{
+    return slot_asid_for_half(sl, (int)((va >> 55) & 1ULL));
 }
 
 static void free_shadow_subtree(MonitorCpu *c, uint64_t table_gpa, int level)
@@ -563,11 +570,12 @@ static void clear_shadow_range_table(MonitorCpu *c, uint64_t table_gpa, int leve
                                      uint64_t base, uint64_t end, int *changed)
 {
     const unsigned shift = (unsigned)(12 + 9 * level);
+    const uint64_t prefix = base & ~((1ULL << (shift + 9)) - 1ULL);
     uint64_t *t = pt_gpa_to_va(table_gpa);
     unsigned lo = (unsigned)((base >> shift) & 0x1ffu);
     unsigned hi = (unsigned)(((end - 1ULL) >> shift) & 0x1ffu);
     for (unsigned idx = lo; idx <= hi; ++idx) {
-        const uint64_t estart = (uint64_t)idx << shift;
+        const uint64_t estart = prefix + ((uint64_t)idx << shift);
         const uint64_t eend = estart + (1ULL << shift);
         if (estart >= end || eend <= base)
             continue;
@@ -620,13 +628,21 @@ static void apply_tlbi_range(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t base, ui
     if (b >= e)
         return;
     const int cross_half = (b < (1ULL << 47)) && (e > (1ULL << 47));
+    const int high_b = (int)((b >> 47) & 1ULL);
     int touched = 0;
     for (unsigned s = 0; s < HWMMU_MAX_PCID_SLOTS; ++s) {
         ShadowRootSlot *sl = &c->slots[s];
         if (!sl->valid || (sl->key.mode_flags & (1u << 4)))
             continue;
-        if (asid != 0xffffu && !cross_half && slot_asid_for_va(sl, base) != asid)
-            continue;
+        if (asid != 0xffffu) {
+            if (!cross_half) {
+                if (slot_asid_for_half(sl, high_b) != asid)
+                    continue;
+            } else if (slot_asid_for_half(sl, 0) != asid &&
+                       slot_asid_for_half(sl, 1) != asid) {
+                continue;
+            }
+        }
         int changed = 0;
         clear_shadow_range_table(c, sl->pml4_gpa, 3, b, e, &changed);
         if (changed)
@@ -941,6 +957,10 @@ typedef struct WalkResult {
     int      read_ok;
     int      write_ok;
     int      exec_ok;
+    uint64_t leaf_table_pa; /* L3 table GPA when leaf_level == 3 */
+    int      leaf_level;
+    unsigned leaf_ps;
+    int      leaf_el0;
 } WalkResult;
 
 static int walk_guest_stage1(const KvmVmGlobal *g, const KvmVcpuCtrl *ctrl, uint64_t va,
@@ -953,6 +973,10 @@ static int walk_guest_stage1(const KvmVmGlobal *g, const KvmVcpuCtrl *ctrl, uint
         out->read_ok = 1;
         out->write_ok = 1;
         out->exec_ok = 1;
+        out->leaf_table_pa = 0;
+        out->leaf_level = 0;
+        out->leaf_ps = 12u;
+        out->leaf_el0 = (ctrl->mmu_mode == 3u) ? 1 : 0;
         return 1;
     }
 
@@ -1012,6 +1036,7 @@ static int walk_guest_stage1(const KvmVmGlobal *g, const KvmVcpuCtrl *ctrl, uint
             if (!is_table) return 0;
             result_pa = (desc & 0x0000ffffffffffffULL & ~page_mask) | (va & page_mask);
             valid = 1;
+            out->leaf_table_pa = table;
         } else if (is_block && block_ok) {
             const uint64_t bmask = mask_width(shift);
             result_pa = (desc & 0x0000ffffffffffffULL & ~bmask) | (va & bmask);
@@ -1037,6 +1062,10 @@ static int walk_guest_stage1(const KvmVmGlobal *g, const KvmVcpuCtrl *ctrl, uint
             out->read_ok = rok;
             out->write_ok = wok;
             out->exec_ok = xok;
+            out->leaf_level = level;
+            out->leaf_ps = page_shift;
+            out->leaf_el0 = el0;
+            if (level != 3) out->leaf_table_pa = 0;
             return 1;
         }
         table = desc & 0x0000ffffffffffffULL & ~page_mask;
@@ -1054,6 +1083,10 @@ static uint64_t *ensure_next_table(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t *p
     if (new_gpa == 0)
         return NULL;
     *parent_entry = new_gpa | PTE_P | PTE_RW | PTE_US;
+    if ((e & PTE_P) && (e & PTE_PS) && c->active_slot >= 0) {
+        do_invpcid(1u, c->slots[c->active_slot].pcid, 0u);
+        ctrl->stat_invpcid_ops++;
+    }
     return pt_gpa_to_va(new_gpa);
 }
 
@@ -1062,6 +1095,7 @@ static int install_shadow_4k_batch(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t ro
                                    int write_ok, int is_present_pf, uint64_t fault_va)
 {
     const KvmVmGlobal *g = vm_global();
+    const uint16_t active_pcid = c->slots[c->active_slot].pcid;
     uint64_t *pml4 = pt_gpa_to_va(root_gpa);
     for (unsigned i = 0; i < n_4k; ++i) {
         uint64_t va = va_base + ((uint64_t)i << 12);
@@ -1078,7 +1112,10 @@ static int install_shadow_4k_batch(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t ro
         /* If an existing 2M huge PDE occupies pd[i2], replace it with a 4K PT */
         if ((pd[i2] & PTE_P) && (pd[i2] & PTE_PS)) {
             pd[i2] = 0;
-            invlpg_va(va & ~0x1fffffULL);
+            if (c->active_slot >= 0) {
+                do_invpcid(1u, active_pcid, 0u);
+                ctrl->stat_invpcid_ops++;
+            }
         }
         uint64_t *pt = ensure_next_table(c, ctrl, &pd[i2]);
         if (!pt) return 0;
@@ -1089,7 +1126,11 @@ static int install_shadow_4k_batch(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t ro
             flags |= PTE_RW;
         else if (write_ok && excl_wp)
             flags |= PTE_EXCL_WP;
-        pt[i1] = (pa & PTE_ADDR_MASK) | flags;
+        const uint64_t old_pte = pt[i1];
+        const uint64_t new_pte = (pa & PTE_ADDR_MASK) | flags;
+        pt[i1] = new_pte;
+        if ((old_pte & PTE_P) && old_pte != new_pte)
+            invlpg_va(va);
     }
     if (is_present_pf)
         invlpg_va(fault_va);
@@ -1120,7 +1161,11 @@ static int install_shadow_2m_batch(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t ro
         if ((pd[i2] & PTE_P) && !(pd[i2] & PTE_PS))
             continue;
         uint64_t flags = PTE_P | PTE_US | PTE_PS | PTE_NX | (write_ok ? PTE_RW : 0ULL);
-        pd[i2] = (pa & 0x000fffffffe00000ULL) | flags;
+        const uint64_t old_pde = pd[i2];
+        const uint64_t new_pde = (pa & 0x000fffffffe00000ULL) | flags;
+        pd[i2] = new_pde;
+        if ((old_pde & PTE_P) && old_pde != new_pde)
+            invlpg_va(va);
         if (va == fault_2m)
             mapped_fault_slice = 1;
     }
@@ -1243,6 +1288,73 @@ static int handle_pte_excl_wp(const KvmVmGlobal *g, uint64_t root_gpa, uint64_t 
     return 1;
 }
 
+/* Aggregate 2M-aligned contiguous uniform 16K/4K/64K L3 pages into one 2M shadow PDE. */
+static int install_shadow_2m_aggregate(MonitorCpu *c, KvmVcpuCtrl *ctrl, uint64_t root_gpa,
+                                       uint64_t fault_va, const WalkResult *wr, int ro_ram,
+                                       int is_present_pf)
+{
+    const KvmVmGlobal *g = vm_global();
+    if (wr->leaf_level != 3 || wr->leaf_table_pa == 0) return 0;
+    const unsigned ps = wr->leaf_ps;
+    if (ps != 12u && ps != 14u && ps != 16u) return 0;
+    const uint64_t page_mask = (1ULL << ps) - 1ULL;
+    if ((wr->pa & 0x1fffffULL) != (fault_va & 0x1fffffULL)) return 0;
+    const uint64_t va2m = fault_va & ~0x1fffffULL;
+    const uint64_t pa2m = wr->pa & ~0x1fffffULL;
+    const unsigned entries = (unsigned)((2ULL << 20) >> ps);
+    const unsigned index_bits = ps - 3u;
+    const unsigned idx0 = (unsigned)((va2m >> ps) & ((1ULL << index_bits) - 1ULL));
+    if ((idx0 & (entries - 1u)) != 0 || idx0 + entries > (1u << index_bits)) return 0;
+    const int want_w = wr->write_ok ? 1 : 0;
+    for (unsigned i = 0; i < entries; ++i) {
+        const uint64_t va_i = va2m + ((uint64_t)i << ps);
+        uint64_t desc = 0;
+        if (!read_guest_phys_u64(g, wr->leaf_table_pa + ((uint64_t)(idx0 + i) << 3), &desc))
+            return 0;
+        if ((desc & 3ULL) != 3ULL) return 0;
+        const int af = (desc & (1ULL << 10)) != 0;
+        if (!af) return 0;
+        const uint64_t pa_i = (desc & 0x0000ffffffffffffULL & ~page_mask) | (va_i & page_mask);
+        if (pa_i != pa2m + ((uint64_t)i << ps)) return 0;
+        int rok = 0, wok = 0, xok = 0;
+        eval_stage1_perms(ctrl, af, (int)((desc >> 7) & 1ULL), (int)((desc >> 6) & 1ULL),
+                          (int)((desc >> 54) & 1ULL), (int)((desc >> 53) & 1ULL),
+                          wr->leaf_el0, &rok, &wok, &xok);
+        if (!rok) return 0;
+        if ((wok ? 1 : 0) != want_w) return 0;
+    }
+    int blk_ro = 0;
+    if (!find_ram_region(g, pa2m, 2ULL << 20, &blk_ro)) return 0;
+    if ((blk_ro ? 1 : 0) != (ro_ram ? 1 : 0)) return 0;
+    if (pa_is_excl_wp(g, pa2m, 2ULL << 20)) return 0;
+
+    uint64_t *pml4 = pt_gpa_to_va(root_gpa);
+    const unsigned i4 = (unsigned)((va2m >> 39) & 0x1ffu);
+    const unsigned i3 = (unsigned)((va2m >> 30) & 0x1ffu);
+    const unsigned i2 = (unsigned)((va2m >> 21) & 0x1ffu);
+    uint64_t *pdpt = ensure_next_table(c, ctrl, &pml4[i4]);
+    if (!pdpt) return 0;
+    uint64_t *pd = ensure_next_table(c, ctrl, &pdpt[i3]);
+    if (!pd) return 0;
+    const uint64_t old = pd[i2];
+    const int old_present = (old & PTE_P) != 0;
+    const int old_4k_pt = old_present && !(old & PTE_PS);
+    const uint64_t new_pde = (pa2m & 0x000fffffffe00000ULL) |
+                             PTE_P | PTE_US | PTE_PS | PTE_NX | (want_w ? PTE_RW : 0ULL);
+    pd[i2] = new_pde;
+    if (old_4k_pt) {
+        /* The old 4K PT may have up to 512 distinct TLB entries; drop the whole PCID. */
+        do_invpcid(1u, c->slots[c->active_slot].pcid, 0u);
+        ctrl->stat_invpcid_ops++;
+        free_pt_page(c, old & PTE_ADDR_MASK);
+    } else {
+        if (is_present_pf) invlpg_va(fault_va);
+        if (old_present && old != new_pde) invlpg_va(va2m);
+    }
+    ctrl->stat_pf_filled_2m += 1;
+    return 1;
+}
+
 /* ---- Trap Handlers (called from monitor_entry.S) ---------------------------------- */
 static void monitor_handle_pf_impl(TrapFrame *f, uint64_t cr2)
 {
@@ -1342,6 +1454,12 @@ static void monitor_handle_pf_impl(TrapFrame *f, uint64_t cr2)
                 if (filled)
                     break;
             }
+        }
+        if (!filled) {
+            filled = install_shadow_2m_aggregate(c, ctrl, root_gpa, cr2, &wr, ro_ram,
+                                                 is_present);
+            if (filled)
+                break;
         }
 
         /* Otherwise fill 4x4K (for 16K/64K page) or 1x4K (for 4K page / flat mode) */
@@ -1516,8 +1634,10 @@ void monitor_main(uint64_t vcpu_id_arg)
         ctrl->fault_kind = HWMMU_FAULT_NONE;
         c->same_pf_streak = 0u;
         c->in_ring3 = 1u;
+        const uint64_t r3_t0 = mon_rdtsc();
         monitor_enter_ring3(&c->ring0_resume_rsp, ctrl->entry_rip, ctrl->entry_rsp,
                             ctrl->entry_r15, ctrl->entry_arg0);
+        ctrl->stat_mon_ring3_tsc += mon_rdtsc() - r3_t0;
         c->in_ring3 = 0u;
         ctrl->stat_vm_exits++;
         outb(HWMMU_IO_EXIT_PORT, (uint8_t)(ctrl->exit_reason & 0xffu));

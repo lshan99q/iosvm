@@ -32,6 +32,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 namespace xlt
@@ -1862,7 +1863,7 @@ struct P2Engine::Impl {
         uint64_t a = 0; /* va_base or range_descriptor */
         uint64_t b = 0; /* asid */
     };
-    static constexpr unsigned kRemoteTlbiQueueCap = 64u;
+    static constexpr unsigned kRemoteTlbiQueueCap = 1024u;
     JitChainState *chain_state = nullptr;
     std::mutex remote_tlbi_mu;
     RemoteTlbiOp remote_tlbi_q[kRemoteTlbiQueueCap] = {};
@@ -1876,13 +1877,14 @@ struct P2Engine::Impl {
         uint64_t va_page = kNoInvalidPage;
         uint64_t pa_page = kNoInvalidPage;
     };
-    static constexpr unsigned kRemoteIcVaQueueCap = 64u;
+    static constexpr unsigned kRemoteIcVaQueueCap = 1024u;
     std::mutex remote_ic_va_mu;
     RemoteIcVaOp remote_ic_va_q[kRemoteIcVaQueueCap] = {};
     unsigned remote_ic_va_count = 0;
     bool remote_ic_va_overflow = false;
     std::atomic<uint64_t> remote_ic_va_seq{0};
     uint64_t applied_ic_va_seq = 0;
+    std::atomic<bool> remote_bcast_pending{false};
     std::atomic<unsigned> cpu_index_atomic{0};
 
     /* Cooperative SMP state. */
@@ -2211,6 +2213,25 @@ struct P2Engine::Impl {
          * unchanged ORC JIT modules across all vCPUs. */
         ic_verify_gen++;
         return true;
+    }
+
+    /* Broadcast IC IALLU from host-side dirty replay: invalidate local compiled-page
+     * verification and notify every peer engine so their lazy verification runs too. */
+    void ic_iallu_broadcast()
+    {
+        if (!g_isolated_engines) {
+            for_each_engine([](P2Engine *engine) { (void)engine->ic_iallu(); });
+            return;
+        }
+        if (g_engine == nullptr)
+            return;
+        (void)g_engine->ic_iallu();
+        std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
+        for (P2Engine *peer : g_excl_engines) {
+            if (peer != g_engine)
+                peer->request_remote_ic();
+            remote_bcast_pending.store(true, std::memory_order_release);
+        }
     }
 
     /* P3.1 unified JIT-to-P2 exit/fault handoff state. Populated by slow paths without
@@ -3646,7 +3667,7 @@ struct P2Engine::Impl {
     {
         if (hwmmu_vcpu != nullptr) {
             KvmVcpuCtrl *kc = hwmmu_vcpu->ctrl();
-            __atomic_add_fetch(&kc->remote_kick_gen, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&kc->remote_kick_gen, 1u, __ATOMIC_SEQ_CST);
         }
     }
 
@@ -4078,13 +4099,53 @@ struct P2Engine::Impl {
     {
         const uint32_t kick_before =
             hwmmu_vcpu != nullptr
-                ? __atomic_load_n(&hwmmu_vcpu->ctrl()->remote_kick_gen, __ATOMIC_ACQUIRE)
+                ? __atomic_load_n(&hwmmu_vcpu->ctrl()->remote_kick_gen, __ATOMIC_SEQ_CST)
                 : 0u;
         drain_remote_tlbi();
         drain_remote_ic();
         if (hwmmu_vcpu != nullptr)
             __atomic_store_n(&hwmmu_vcpu->ctrl()->remote_kick_ack, kick_before,
-                             __ATOMIC_RELEASE);
+                             __ATOMIC_SEQ_CST);
+    }
+
+    /* Wait until every peer that is currently active in guest execution has drained
+     * all broadcast TLB/IC invalidations queued before this call.  Peers acknowledge
+     * inside sync_remote_invalidations(); inactive peers sync before their next KVM
+     * entry, so they need not be waited on here. */
+    void wait_remote_shadow_acks()
+    {
+        if (!g_isolated_engines || hwmmu_vcpu == nullptr)
+            return;
+        for (;;) {
+            sync_remote_invalidations();
+            bool pending = false;
+            {
+                std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
+                for (P2Engine *peer : g_excl_engines) {
+                    if (peer == g_engine)
+                        continue;
+                    hwmmu::KvmVcpu *pv = peer->hwmmu_vcpu();
+                    if (pv == nullptr)
+                        continue;
+                    KvmVcpuCtrl *pc = pv->ctrl();
+                    const uint32_t act =
+                        __atomic_load_n(&pc->remote_active, __ATOMIC_SEQ_CST);
+                    if (!act)
+                        continue;
+                    const uint32_t gen =
+                        __atomic_load_n(&pc->remote_kick_gen, __ATOMIC_SEQ_CST);
+                    const uint32_t ack =
+                        __atomic_load_n(&pc->remote_kick_ack, __ATOMIC_SEQ_CST);
+                    if (gen != ack) {
+                        pending = true;
+                        break;
+                    }
+                }
+            }
+            if (!pending)
+                return;
+            std::this_thread::yield();
+        }
     }
 
     /* Drop every entry of one VA half (TTBR0 low / TTBR1 high). Used when a TTBR base
@@ -4319,8 +4380,10 @@ struct P2Engine::Impl {
     {
         std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
-            if (peer != owner)
+            if (peer != owner) {
                 peer->request_remote_tlbi();
+                remote_bcast_pending.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -4329,8 +4392,10 @@ struct P2Engine::Impl {
     {
         std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
-            if (peer != owner)
+            if (peer != owner) {
                 peer->request_remote_tlbi_va(va, asid, all_asids, page_shift);
+                remote_bcast_pending.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -4338,8 +4403,10 @@ struct P2Engine::Impl {
     {
         std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
-            if (peer != owner)
+            if (peer != owner) {
                 peer->request_remote_tlbi_asid(asid);
+                remote_bcast_pending.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -4348,8 +4415,10 @@ struct P2Engine::Impl {
     {
         std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
-            if (peer != owner)
+            if (peer != owner) {
                 peer->request_remote_tlbi_range(range_descriptor, asid, all_asids);
+                remote_bcast_pending.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -4357,8 +4426,10 @@ struct P2Engine::Impl {
     {
         std::shared_lock<std::shared_mutex> lock(g_engines_mutex);
         for (P2Engine *peer : g_excl_engines) {
-            if (peer != owner)
+            if (peer != owner) {
                 peer->request_remote_ic();
+                remote_bcast_pending.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -4371,6 +4442,7 @@ struct P2Engine::Impl {
             if (peer->remote_bloom_test(va_page) ||
                 (pa_page != kNoInvalidPage && peer->remote_pa_bloom_test(pa_page))) {
                 peer->request_remote_ic_va(va_page, pa_page);
+                remote_bcast_pending.store(true, std::memory_order_release);
             }
         }
     }
@@ -4520,6 +4592,10 @@ struct P2Engine::Impl {
             hwmmu_vcpu->queue_tlbi_full();
         bump_code_gen();
         generation++;
+        /* Full local TLBI: retire every chain space token as well.  Remote kFull
+         * drains already call bump_all_space(); the issuer must do the same so host
+         * chain entries for this vCPU are not kept across a full shootdown. */
+        bump_all_space();
         /* Data-only TLBI: shadow/SoftTLB translations are retired above; chained code
          * blocks stay valid unless the guest also invalidates instruction caches. */
         clear_ttbr0_asid_base();
@@ -10486,6 +10562,16 @@ bool P2Engine::ic_iallu()
     return impl_->ic_iallu();
 }
 
+void P2Engine::ic_iallu_broadcast()
+{
+    impl_->ic_iallu_broadcast();
+}
+
+bool P2Engine::take_remote_bcast_pending()
+{
+    return impl_->remote_bcast_pending.exchange(false, std::memory_order_acq_rel);
+}
+
 bool P2Engine::has_pending_invalid_pages() const
 {
     return !impl_->pending_invalid_pages.empty();
@@ -10815,6 +10901,11 @@ void P2Engine::sync_hwmmu_active_sp()
 void P2Engine::sync_remote_invalidations()
 {
     impl_->sync_remote_invalidations();
+}
+
+void P2Engine::wait_remote_shadow_acks()
+{
+    impl_->wait_remote_shadow_acks();
 }
 
 void P2Engine::request_remote_tlbi()

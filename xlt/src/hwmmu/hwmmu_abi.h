@@ -401,6 +401,16 @@ typedef struct KvmVcpuCtrl {
      * MMU applies remote invalidations before the guest continues. */
     uint32_t remote_kick_gen;
     uint32_t remote_kick_ack;
+    /* Synchronous broadcast invalidation handshake.  Ring-3 TLBI/IC helpers set
+     * sync_tlbi_pending when the op must broadcast to peers; the JIT exits NORMAL
+     * right after the helper so the host replays the queued op and waits for every
+     * active peer to drain the kick and queue the shadow invalidation. */
+    uint32_t sync_tlbi_pending;
+    uint32_t remote_active;
+    uint64_t stat_kvm_runs;
+    uint64_t stat_kvm_eintr;
+    uint64_t stat_kvm_intr;
+    uint64_t stat_mon_ring3_tsc;
     /* dirty_sysreg_mask bit 32768 = PAR_EL1 written by Ring-3 AT helper. */
 } KvmVcpuCtrl;
 

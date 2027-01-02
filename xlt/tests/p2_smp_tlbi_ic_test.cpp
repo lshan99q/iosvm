@@ -211,6 +211,9 @@ void test_isolated_tlbi_is_selective_and_full()
     g.map_va(kPageBPa);
     c0.regs.x[0] = (7ULL << 48) | (kTestVa >> 12);
     c0.p2->tlbi_op(0xd5088320u); /* tlbi vae1is, x0 */
+    /* Peer code/chain invalidation is applied by the owner vCPU when it drains its
+     * queued remote TLBI (drop_p2_tlb_va), not eagerly from the issuer thread. */
+    c1.p2->sync_remote_invalidations();
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > cg_before);
     CHECK(c1.p2->chain_epoch() == c1_cep_before);
     CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 42ULL);
@@ -221,8 +224,9 @@ void test_isolated_tlbi_is_selective_and_full()
     CHECK(val == 0xcafebabe22222222ULL);
 
     /* 5. TLBI ASIDE1IS bumps tlb_epoch/code_gen and relies on the ASID space token
-     * (leaving active_epoch_mode alone); TLBI VMALLE1IS is a full flush and also
-     * clears active_epoch_mode. */
+     * (leaving active_epoch_mode alone); TLBI VMALLE1IS is a full flush that bumps the
+     * per-engine space tokens, while active_epoch_mode is owned and refreshed by the
+     * dispatcher from those tokens rather than poisoned by P2. */
     const uint32_t full_ops[] = {
         0xd5088340u, /* tlbi aside1is, x0 */
         0xd5088300u, /* tlbi vmalle1is */
@@ -241,7 +245,7 @@ void test_isolated_tlbi_is_selective_and_full()
 
         CHECK(__atomic_load_n(&c1.soft_tlb.tlb_epoch, __ATOMIC_ACQUIRE) > prev_ep);
         CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > prev_cg);
-        const uint64_t expect_ae = round == 0 ? 100ULL : kChainForceInvalidEpoch;
+        const uint64_t expect_ae = 100ULL + round;
         CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
               expect_ae);
         CHECK(c1.p2->mmu_slow_read(kTestVa, 8, 0x1000, &val));
@@ -282,11 +286,12 @@ void test_isolated_ic_broadcast()
     CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) == 55ULL);
 
     /* IC IVAU on kTestVa from vCPU 0 MUST deliver a per-page invalidation to vCPU 1
-     * without bumping code_epoch or ic_verify_gen (no full ORC JIT reclaim). */
+     * without bumping code_epoch or ic_verify_gen (no full ORC JIT reclaim).  The peer's
+     * dispatcher retires chains from the queued page invalidation, not an epoch poison. */
     (void)p2_ic_ivau(kTestVa);
     CHECK(__atomic_load_n(&c1.soft_tlb.code_gen, __ATOMIC_ACQUIRE) > c1_cg_before);
     CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
-          kChainForceInvalidEpoch);
+          55ULL);
     c0.p2->clear_current();
 
     c1.p2->sync_remote_invalidations();
@@ -307,7 +312,7 @@ void test_isolated_ic_broadcast()
     p2_ic_invalidate();
     c0.p2->clear_current();
     CHECK(__atomic_load_n(&c1.chain_state->active_epoch_mode, __ATOMIC_ACQUIRE) ==
-          kChainForceInvalidEpoch);
+          77ULL);
     c1.p2->sync_remote_invalidations();
     CHECK(c1.p2->ic_verify_gen() == c1_ig2 + 1);
     CHECK(c1.p2->code_epoch() == c1_ce2);

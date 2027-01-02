@@ -675,6 +675,9 @@ extern "C" void hwmmu_ic_ivau_dispatch(KvmVcpuCtrl *c, uint64_t va)
     else
         c->pending_ic_overflow = 1u;
     c->dirty_sysreg_mask |= 4096u;
+    /* Propagate to peers synchronously before subsequent code executes: the JIT
+     * checks sync_tlbi_pending and exits to host to broadcast and wait for acks. */
+    c->sync_tlbi_pending = 1u;
     uint8_t *base = reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL;
     const unsigned ps = hwmmu_mon_granule_shift(c, va);
     const uint64_t page = va & ~((1ULL << ps) - 1ULL);
@@ -685,6 +688,7 @@ extern "C" void hwmmu_ic_iallu_dispatch(KvmVcpuCtrl *c)
 {
     c->pending_ic_overflow = 1u;
     c->dirty_sysreg_mask |= 4096u;
+    c->sync_tlbi_pending = 1u;
     c->dbg_tlbi_ops[5]++;
     uint8_t *base = reinterpret_cast<uint8_t *>(c) - HWMMU_OFF_CTRL;
     hwmmu_mon_poison_epoch(c, base);
@@ -714,6 +718,7 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
     }
     c->dirty_sysreg_mask |= 16384u;
     if (overflow) {
+        c->sync_tlbi_pending = 1u;
         hwmmu_mon_invpcid(HWMMU_TLBI_FULL, 0u, 0u, 0u);
         hwmmu_mon_poison_epoch(c, base);
         return;
@@ -723,36 +728,51 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
     const uint64_t va = (shifted & (1ULL << 55)) ? (shifted | 0xff00000000000000ULL) : shifted;
     const uint64_t asid = (operand >> 48) & 0xffffULL;
     bool is_va = false, all_asids = false, is_asid = false, is_range = false, is_full = false;
+    bool bcast = false;
     switch (op) {
     case 0xd5088720u: /* VAE1 */
     case 0xd50887a0u: /* VALE1 */
+        is_va = true;
+        break;
     case 0xd5088320u: /* VAE1IS */
     case 0xd50883a0u: /* VALE1IS */
         is_va = true;
+        bcast = true;
         break;
     case 0xd5088760u: /* VAAE1 */
     case 0xd50887e0u: /* VAALE1 */
+        is_va = true;
+        all_asids = true;
+        break;
     case 0xd5088360u: /* VAAE1IS */
     case 0xd50883e0u: /* VAALE1IS */
         is_va = true;
         all_asids = true;
+        bcast = true;
         break;
     case 0xd5088740u: /* ASIDE1 */
+        is_asid = true;
+        break;
     case 0xd5088340u: /* ASIDE1IS */
         is_asid = true;
+        bcast = true;
         break;
     case 0xd5088620u: /* RVAE1 */
     case 0xd5088660u: /* RVAAE1 */
     case 0xd50886a0u: /* RVALE1 */
     case 0xd50886e0u: /* RVAALE1 */
+        is_range = true;
+        break;
     case 0xd5088220u: /* RVAE1IS */
     case 0xd5088260u: /* RVAAE1IS */
     case 0xd50882a0u: /* RVALE1IS */
     case 0xd50882e0u: /* RVAALE1IS */
         is_range = true;
+        bcast = true;
         break;
     default:
         is_full = true;
+        bcast = (op != 0xd5088700u);
         break;
     }
     if (is_va) {
@@ -762,12 +782,14 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
         const uint64_t vbase = va & ~mask;
         hwmmu_mon_invpcid(HWMMU_TLBI_VA, vbase, all_asids ? 0xffffULL : asid, ps);
         hwmmu_mon_clear_code_range(c, base, vbase, vbase + (1ULL << ps));
+        if (bcast) c->sync_tlbi_pending = 1u;
         return;
     }
     if (is_asid) {
         c->dbg_tlbi_ops[7]++;
         hwmmu_mon_invpcid(HWMMU_TLBI_ASID, 0u, asid, 0u);
         hwmmu_mon_poison_epoch(c, base);
+        if (bcast) c->sync_tlbi_pending = 1u;
         return;
     }
     if (is_range) {
@@ -793,11 +815,13 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
                     hwmmu_mon_invpcid(HWMMU_TLBI_VA, v, 0xffffULL, shift);
                 }
                 hwmmu_mon_clear_code_range(c, base, rbase, rend);
+                if (bcast) c->sync_tlbi_pending = 1u;
                 return;
             }
             if (rend > rbase && length < (1ULL << 47)) {
                 hwmmu_mon_invpcid_range(rbase, rend, 0xffffULL);
                 hwmmu_mon_poison_epoch(c, base);
+                if (bcast) c->sync_tlbi_pending = 1u;
                 return;
             }
         }
@@ -811,6 +835,7 @@ extern "C" void hwmmu_tlbi_dispatch(KvmVcpuCtrl *c, uint64_t raw, uint64_t opera
     c->dbg_tlbi_ops[3] = op;
     hwmmu_mon_invpcid(HWMMU_TLBI_FULL, 0u, 0u, 0u);
     hwmmu_mon_poison_epoch(c, base);
+    if (bcast) c->sync_tlbi_pending = 1u;
 }
 
 /* KVM-native SVC / ERET exception entry and return.  These mirror P2Engine's

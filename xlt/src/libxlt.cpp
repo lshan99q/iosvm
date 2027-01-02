@@ -1800,6 +1800,29 @@ int LibXlt::run_impl(std::size_t vcpu_index, CpuRegs *regs, uint64_t budget_inst
             }
         }
     }
+    /* M9.2: advertise that this vCPU is actively executing guest memory so a peer
+     * issuing a broadcast TLBI/IC waits for our shadow/P2 invalidation to be applied
+     * before it can reuse the affected pages.  Cleared on every return path. */
+    struct HwMmuRemoteActiveGuard {
+        P2Engine *p2 = nullptr;
+        KvmVcpuCtrl *ctrl = nullptr;
+        HwMmuRemoteActiveGuard(P2Engine *p, hwmmu::KvmVcpu *cpu) : p2(p)
+        {
+            if (cpu != nullptr) {
+                ctrl = cpu->ctrl();
+                __atomic_store_n(&ctrl->remote_active, 1u, __ATOMIC_SEQ_CST);
+            }
+        }
+        ~HwMmuRemoteActiveGuard()
+        {
+            if (ctrl != nullptr) {
+                if (p2 != nullptr)
+                    p2->sync_remote_invalidations();
+                __atomic_store_n(&ctrl->remote_active, 0u, __ATOMIC_SEQ_CST);
+            }
+        }
+    } hwmmu_remote_active_guard(impl_->p2,
+                                vc.hwmmu_vcpu ? vc.hwmmu_vcpu.get() : nullptr);
     if (slice_reason != nullptr) {
         impl_->slice_end = budget_instructions == 0
                                ? std::numeric_limits<uint64_t>::max()
@@ -2554,7 +2577,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                 const unsigned long long n = std::strtoull(v, nullptr, 0);
                 if (n > 0) return static_cast<uint64_t>(n);
             }
-            return 16384ULL;
+            return 262144ULL;
         }();
         auto *hw_chain =
             hwmmu_active ? reinterpret_cast<JitChainState *>(vc.hwmmu_vcpu->chain_state_raw())
@@ -2648,6 +2671,8 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
         };
         while (regs->halted == 0) {
             const uint64_t lf_tt0 = g_lprof_en ? now_ns() : 0;
+            if (impl_->p2->take_remote_bcast_pending())
+                impl_->p2->wait_remote_shadow_acks();
             {
                 static const bool exec_prof_en = []() {
                     const char *v = std::getenv("XLT_EXEC_PROF");
@@ -4068,6 +4093,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
             uint32_t hw_dm_exit = 0;
             const uint64_t lf_tt1 = g_lprof_en ? now_ns() : 0;
             if (exec_in_kvm) {
+                impl_->p2->sync_remote_invalidations();
                 impl_->p2->sync_hwmmu_state();
                 {
                     auto epoch_for = [&](uint8_t m, uint64_t va) -> uint64_t {
@@ -4094,12 +4120,6 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                                 ? (max_instructions - impl_->stats.instructions_executed)
                                 : 0ULL;
                         hw_b_init = rem < 1024ULL ? 0ULL : std::min<uint64_t>(hw_b_init, rem / 256ULL);
-                    } else if (slice_reason != nullptr) {
-                        const uint64_t rem_s =
-                            impl_->slice_end > impl_->stats.instructions_executed
-                                ? (impl_->slice_end - impl_->stats.instructions_executed)
-                                : 0ULL;
-                        hw_b_init = std::min<uint64_t>(hw_b_init, rem_s / 8ULL + 1ULL);
                     }
                 }
                 hw_chain->budget = hw_b_init;
@@ -4138,8 +4158,16 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                         static thread_local uint64_t lf_tlbi[8] = {0,0,0,0,0,0,0,0}, lf_ptlbi[8] = {0,0,0,0,0,0,0,0};
                         static thread_local uint64_t lf_last_tlbi[8] = {0,0,0,0,0,0,0,0};
                         static thread_local uint64_t lf_lastop = 0;
+                        static thread_local uint64_t lf_cause[5] = {0,0,0,0,0};
+                        static thread_local uint64_t lf_pcause[5] = {0,0,0,0,0};
                         KvmVcpuCtrl *lctrl = vc.hwmmu_vcpu->ctrl();
                         static thread_local uint64_t lf_cg = 0, lf_pcg = 0, lf_last_cg = 0;
+                        static thread_local uint64_t lf_kr = 0, lf_ke = 0, lf_ki = 0, lf_pkr = 0, lf_pke = 0, lf_pki = 0, lf_lkr = 0, lf_lke = 0, lf_lki = 0;
+                        static thread_local uint64_t lf_r3 = 0, lf_pr3 = 0, lf_lr3 = 0;
+                        lf_kr += lctrl->stat_kvm_runs - lf_lkr; lf_lkr = lctrl->stat_kvm_runs;
+                        lf_ke += lctrl->stat_kvm_eintr - lf_lke; lf_lke = lctrl->stat_kvm_eintr;
+                        lf_ki += lctrl->stat_kvm_intr - lf_lki; lf_lki = lctrl->stat_kvm_intr;
+                        lf_r3 += lctrl->stat_mon_ring3_tsc - lf_lr3; lf_lr3 = lctrl->stat_mon_ring3_tsc;
                         {
                             const uint64_t cg_now = impl_->codegen_ns_value;
                             lf_cg += cg_now - lf_last_cg;
@@ -4169,14 +4197,17 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                         lf_lastop = lctrl->dbg_tlbi_ops[3];
                         if (hw_exit == HWMMU_EXIT_CHAIN_MISS) lf_cm++;
                         else if (hw_exit == HWMMU_EXIT_COLD_ABORT) lf_cold++;
-                        else lf_norm++;
+                        else {
+                            lf_norm++;
+                            if (lctrl->dbg_exit_cause < 5u) lf_cause[lctrl->dbg_exit_cause]++;
+                        }
                         if ((lf_calls % 50000ULL) == 0ULL) {
                             const uint64_t pn = now_ns();
                             if (lf_wall != 0) {
                                 const double dt = (double)(pn - lf_wall) / 1e9;
                                 const double tscs = lctrl->tsc_per_sec != 0 ? (double)lctrl->tsc_per_sec : 2.0e9;
                                 std::fprintf(stderr,
-                                    "[hwmmu-lprof vcpu=%u] calls=%llu dt=%.2fs kvm=%.1f%% pre=%.1f%% prep=%.1f%% post=%.1f%% tail=%.1f%% cg=%.1f%% entries/s=%.0f insns/s=%.1fM norm=%llu cm=%llu cold=%llu i80=%.1f%% pf=%.1f%% loop=%.1f%% icnt=%llu pcnt=%llu rst=%llu/%llu/%llu/%llu/%llu tlbi=%llu/%llu/%llu/%llu hq=%llu ic=%llu va=%llu asid=%llu op=%llx\n",
+                                    "[hwmmu-lprof vcpu=%u] calls=%llu dt=%.2fs kvm=%.1f%% pre=%.1f%% prep=%.1f%% post=%.1f%% tail=%.1f%% cg=%.1f%% entries/s=%.0f insns/s=%.1fM norm=%llu(c=%llu/%llu/%llu/%llu/%llu) cm=%llu cold=%llu i80=%.1f%% pf=%.1f%% loop=%.1f%% icnt=%llu pcnt=%llu rst=%llu/%llu/%llu/%llu/%llu tlbi=%llu/%llu/%llu/%llu hq=%llu ic=%llu va=%llu asid=%llu op=%llx kr=%llu ke=%llu ki=%llu r3=%.1f%%\n",
                                     vc.hwmmu_vcpu->slot_id(), (unsigned long long)lf_calls, dt,
                                     100.0 * (double)(lf_kvm - lf_pkvm) / 1e9 / dt,
                                     100.0 * (double)tls_lf_pre / 1e9 / dt,
@@ -4187,6 +4218,11 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                                     50000.0 / dt,
                                     (double)(lf_insns - lf_pinsns) / 1e6 / dt,
                                     (unsigned long long)(lf_norm - lf_pnorm),
+                                    (unsigned long long)(lf_cause[0] - lf_pcause[0]),
+                                    (unsigned long long)(lf_cause[1] - lf_pcause[1]),
+                                    (unsigned long long)(lf_cause[2] - lf_pcause[2]),
+                                    (unsigned long long)(lf_cause[3] - lf_pcause[3]),
+                                    (unsigned long long)(lf_cause[4] - lf_pcause[4]),
                                     (unsigned long long)(lf_cm - lf_pcm),
                                     (unsigned long long)(lf_cold - lf_pcold),
                                     100.0 * (double)(lf_int80 - lf_pint80) / tscs / dt,
@@ -4207,15 +4243,22 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                                     (unsigned long long)(lf_tlbi[5] - lf_ptlbi[5]),
                                     (unsigned long long)(lf_tlbi[6] - lf_ptlbi[6]),
                                     (unsigned long long)(lf_tlbi[7] - lf_ptlbi[7]),
-                                    (unsigned long long)lf_lastop);
+                                    (unsigned long long)lf_lastop,
+                                    (unsigned long long)(lf_kr - lf_pkr),
+                                    (unsigned long long)(lf_ke - lf_pke),
+                                    (unsigned long long)(lf_ki - lf_pki),
+                                    100.0 * (double)(lf_r3 - lf_pr3) / tscs / dt);
                                 tls_lf_pre = tls_lf_prep = tls_lf_post = tls_lf_tail = 0;
                                 lf_pcg = lf_cg;
                             }
                             lf_wall = pn;
                             lf_pkvm = lf_kvm; lf_pinsns = lf_insns;
                             lf_pnorm = lf_norm; lf_pcm = lf_cm; lf_pcold = lf_cold;
+                            for (int ci = 0; ci < 5; ++ci) lf_pcause[ci] = lf_cause[ci];
                             lf_pint80 = lf_int80; lf_ppf = lf_pf; lf_ploop = lf_loop;
                             lf_picnt = lf_icnt; lf_ppcnt = lf_pcnt;
+                            lf_pkr = lf_kr; lf_pke = lf_ke; lf_pki = lf_ki;
+                            lf_pr3 = lf_r3;
                             for (int ri = 0; ri < 6; ++ri) lf_prst[ri] = lf_rst[ri];
                             for (int ti = 0; ti < 8; ++ti) lf_ptlbi[ti] = lf_tlbi[ti];
                         }
@@ -4240,7 +4283,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                         tls_hw_ic_ops += nic + (hctrl->pending_ic_overflow ? 1u : 0u);
                         for (uint32_t i = 0; i < nic; ++i)
                             impl_->p2->ic_ivau(hctrl->pending_ic_vas[i]);
-                        if (hctrl->pending_ic_overflow) impl_->p2->ic_iallu();
+                        if (hctrl->pending_ic_overflow) impl_->p2->ic_iallu_broadcast();
                         hctrl->pending_ic_count = 0;
                         hctrl->pending_ic_overflow = 0;
                     }
@@ -4277,6 +4320,10 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                         hctrl->pending_tlbi_overflow = 0;
                     }
                 }
+                if (hw_dm_exit & 16384u)
+                    impl_->p2->wait_remote_shadow_acks();
+                if (impl_->p2->take_remote_bcast_pending())
+                    impl_->p2->wait_remote_shadow_acks();
                 impl_->p2->sync_hwmmu_active_sp();
                 /* M9.2 Zero-Ping-Pong Adaptive Demotion:
                  * On Haswell/Xeon, a KVM_RUN round-trip costs ~3.5-5K cycles (IBPB + L1D flush).

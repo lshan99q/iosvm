@@ -242,6 +242,9 @@ class P2Engine
     void set_hwmmu_event_flag(bool v);
     void set_hwmmu_par_el1(uint64_t v);
     void sync_remote_invalidations();
+    void wait_remote_shadow_acks();
+    bool take_remote_bcast_pending();
+    void ic_iallu_broadcast();
     void request_remote_tlbi();
     void request_remote_tlbi_va(uint64_t va, uint64_t asid, bool all_asids, unsigned page_shift);
     void request_remote_tlbi_asid(uint64_t asid);

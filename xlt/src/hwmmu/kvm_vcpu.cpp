@@ -475,17 +475,24 @@ uint64_t KvmVcpu::run_ring3(uint64_t entry_rip_kvm, uint64_t arg0, std::string *
     c->entry_r15 = HWMMU_VCPU_SHARED_VA + HWMMU_OFF_CPU_REGS;
     c->entry_arg0 = arg0;
     c->exit_reason = HWMMU_EXIT_FATAL;
+    uint64_t l_runs = 0, l_eintr = 0, l_intr = 0;
 
     for (;;) {
+        l_runs++;
         int rc = ::ioctl(vcpu_fd_, KVM_RUN, 0);
         if (rc < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR) {
+                l_eintr++;
                 continue;
+            }
             if (error) *error = std::string("KVM_RUN failed: ") + std::strerror(errno);
+            c->stat_kvm_runs += l_runs; c->stat_kvm_eintr += l_eintr; c->stat_kvm_intr += l_intr;
             return HWMMU_EXIT_FATAL;
         }
-        if (run_->exit_reason == KVM_EXIT_INTR)
+        if (run_->exit_reason == KVM_EXIT_INTR) {
+            l_intr++;
             continue;
+        }
         if (run_->exit_reason == KVM_EXIT_IO && run_->io.port == HWMMU_IO_EXIT_PORT) {
             const uint32_t er = c->exit_reason;
             const uint32_t m = c->mmu_mode & 3u;
@@ -495,12 +502,14 @@ uint64_t KvmVcpu::run_ring3(uint64_t entry_rip_kvm, uint64_t arg0, std::string *
                 c->stat_exit_cold_mode[m]++;
             else
                 c->stat_exit_other++;
+            c->stat_kvm_runs += l_runs; c->stat_kvm_eintr += l_eintr; c->stat_kvm_intr += l_intr;
             return c->exit_reason;
         }
         c->stat_exit_other++;
         if (error) {
             *error = "KVM_RUN unexpected exit_reason=" + std::to_string(run_->exit_reason);
         }
+        c->stat_kvm_runs += l_runs; c->stat_kvm_eintr += l_eintr; c->stat_kvm_intr += l_intr;
         return HWMMU_EXIT_FATAL;
     }
 }
