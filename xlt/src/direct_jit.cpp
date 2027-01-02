@@ -3584,7 +3584,7 @@ void Builder::emitMemStore(uint64_t pc, unsigned size, unsigned span, bool notif
 
 void Builder::emitReloadTlbEpochs()
 {
-    if (!P.mmu_on) return;
+    if (!P.mmu_on || P.hw_mmu) return;
     const uint64_t ep_lo_off = (P.mmu_mode == 3) ? kTlbEpochEl0Off : kTlbEpochOff;
     const uint64_t ep_hi_off = (P.mmu_mode == 3) ? kTlbEpochEl0HiOff : kTlbEpochHiOff;
     if (P.pic_mode) {
@@ -6087,6 +6087,8 @@ void Builder::emitSystem(const Insn &in)
                        static_cast<int>(HWMMU_OFF_CTRL) +
                            static_cast<int>(offsetof(KvmVcpuCtrl, cached_fpcr)),
                        RAX);
+            if (fp_needs_fpcr)
+                E.mov_mreg(false, RSP, SLOT_FPCR, RAX);
             E.alu_rmem_imm8(1, false, R15,
                             static_cast<int>(HWMMU_OFF_CTRL) +
                                 static_cast<int>(offsetof(KvmVcpuCtrl, dirty_sysreg_mask)),
@@ -6591,13 +6593,14 @@ void Builder::emitExclusiveLse(const Insn &in)
             const int cold_abort = E.label();
             const int done = E.label();
             computeAddr();
+            readRegRef(in.operands[1].reg, R8);
+            const std::vector<DirtyReg> snap = rcSnapshotDirty();
             if (size > 1) {
                 E.mov_rr(true, RAX, RDI);
                 E.alu_ri(4, false, RAX, static_cast<int32_t>(size - 1));
                 E.test_rr(false, RAX, RAX);
                 E.jcc(5, cold_abort);
             }
-            readRegRef(in.operands[1].reg, R8);
             E.mov_ri(false, RCX, 1);
             E.test_mem_imm32(R15,
                              static_cast<int>(HWMMU_OFF_CTRL) +
@@ -6633,7 +6636,7 @@ void Builder::emitExclusiveLse(const Insn &in)
                             static_cast<int>(HWMMU_OFF_CTRL) +
                                 static_cast<int>(offsetof(KvmVcpuCtrl, dirty_sysreg_mask)),
                             32);
-            hw_abort_stubs.push_back(HwAbortStub{cold_abort, in.pc, rcSnapshotDirty()});
+            hw_abort_stubs.push_back(HwAbortStub{cold_abort, in.pc, snap});
             writeRegRef(in.operands[0].reg, RCX);
             return;
         }
@@ -6696,14 +6699,14 @@ void Builder::emitExclusiveLse(const Insn &in)
         if (P.hw_mmu) {
             const int cold_abort = E.label();
             computeAddr();
+            readRegRef(in.operands[0].reg, R8);
+            const std::vector<DirtyReg> snap = rcSnapshotDirty();
             if (size > 1) {
                 E.mov_rr(true, RAX, RDI);
                 E.alu_ri(4, false, RAX, static_cast<int32_t>(size - 1));
                 E.test_rr(false, RAX, RAX);
                 E.jcc(5, cold_abort);
             }
-            readRegRef(in.operands[0].reg, R8);
-            const std::vector<DirtyReg> snap = rcSnapshotDirty();
             if (in.lse_op == 0u || in.lse_op == 8u) {
                 const size_t rip0 = E.cur_pos();
                 if (in.lse_op == 0u)
@@ -6783,18 +6786,19 @@ void Builder::emitExclusiveLse(const Insn &in)
         if (P.hw_mmu) {
             const int cold_abort = E.label();
             computeAddr();
-            if (size > 1) {
-                E.mov_rr(true, RAX, RDI);
-                E.alu_ri(4, false, RAX, static_cast<int32_t>(size - 1));
-                E.test_rr(false, RAX, RAX);
-                E.jcc(5, cold_abort);
-            }
             readRegRef(in.operands[0].reg, RAX);
             readRegRef(in.operands[1].reg, R8);
+            const std::vector<DirtyReg> snap = rcSnapshotDirty();
+            if (size > 1) {
+                E.mov_rr(true, RCX, RDI);
+                E.alu_ri(4, false, RCX, static_cast<int32_t>(size - 1));
+                E.test_rr(false, RCX, RCX);
+                E.jcc(5, cold_abort);
+            }
             const size_t rip0 = E.cur_pos();
             E.lock_cmpxchg(size, RDI, R8);
             hw_ex_recs.push_back(HwExRec{rip0, cold_abort});
-            hw_abort_stubs.push_back(HwAbortStub{cold_abort, in.pc, rcSnapshotDirty()});
+            hw_abort_stubs.push_back(HwAbortStub{cold_abort, in.pc, snap});
             extendLoadedReg(RAX, size, false);
             writeRegRef(in.operands[0].reg, RAX);
             return;
@@ -6823,14 +6827,19 @@ void Builder::emitExclusiveLse(const Insn &in)
         if (P.hw_mmu) {
             const int cold_abort = E.label();
             computeAddr();
+            rcFlushAndInvalidateAll();
+            /* Keep regcache disabled while loading the 4 CASP operands into fixed
+             * x86 registers (RAX/RDX/RBX/RCX): otherwise readRegRef() can allocate
+             * slot 3 (RBX) on the 4th operand and overwrite the low new value held
+             * in RBX for LOCK CMPXCHG16B (or let shift_ri clobber a live rc_slot). */
+            const bool saved_rc = regcache_active;
+            regcache_active = false;
             if (size * 2 > 1) {
                 E.mov_rr(true, RAX, RDI);
                 E.alu_ri(4, false, RAX, static_cast<int32_t>(size * 2 - 1));
                 E.test_rr(false, RAX, RAX);
                 E.jcc(5, cold_abort);
             }
-            const std::vector<DirtyReg> snap = rcSnapshotDirty();
-            rcFlushAndInvalidateAll();
             if (order != 0) E.mfence();
             auto loadGuest = [&](const RegRef &rr, int dst) {
                 /* Respect the operand width: W operands must be read as zero-extended
@@ -6844,11 +6853,11 @@ void Builder::emitExclusiveLse(const Insn &in)
             if (size == 4) {
                 /* m64 cmpxchg compares RAX, new in RCX; pack both 32-bit pairs. */
                 loadGuest(in.operands[2].reg, RCX);
-                loadGuest(in.operands[3].reg, RBX);
+                loadGuest(in.operands[3].reg, R9);
                 E.shift_ri(4, true, RDX, 32);
                 E.alu_rr(1, true, RAX, RDX);
-                E.shift_ri(4, true, RBX, 32);
-                E.alu_rr(1, true, RCX, RBX);
+                E.shift_ri(4, true, R9, 32);
+                E.alu_rr(1, true, RCX, R9);
             } else {
                 /* cmpxchg16b: new pair is RCX (high) : RBX (low). */
                 loadGuest(in.operands[2].reg, RBX);
@@ -6869,10 +6878,11 @@ void Builder::emitExclusiveLse(const Insn &in)
             } else {
                 E.mov_rr(true, R8, RDX);
             }
+            regcache_active = saved_rc;
             writeRegRef(in.operands[0].reg, RAX);
             writeRegRef(in.operands[1].reg, R8);
             if (order != 0) E.mfence();
-            hw_abort_stubs.push_back(HwAbortStub{cold_abort, in.pc, snap});
+            hw_abort_stubs.push_back(HwAbortStub{cold_abort, in.pc, {}});
             return;
         }
         computeAddr();

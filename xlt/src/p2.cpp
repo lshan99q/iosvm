@@ -1519,6 +1519,10 @@ struct P2Engine::Impl {
     mutable bool hw_timer_cache_valid = false;
     mutable uint64_t hw_timer_cache_ctl = 0;
     mutable uint64_t hw_timer_cache_cval = 0;
+    mutable uint64_t hwmmu_excl_va = 0;
+    mutable uint64_t hwmmu_excl_pa = 0;
+    mutable uint64_t hwmmu_excl_val = 0;
+    mutable uint32_t hwmmu_excl_size = 0;
     /* CNTVOFF_EL2: architectural offset applied to the virtual counter (CNTVCT = CNTPCT -
      * CNTVOFF). Zero by default, so the standalone/16K/P1 paths stay bit-identical. */
     uint64_t cntv_off = 0;
@@ -11096,7 +11100,19 @@ void P2Engine::sync_hwmmu_state() const
         c->tsc_per_sec = anchor.tsc_per_sec;
         c->tsc_guest_offset = 0;
         c->tsc_cal_state = 0;
-        c->excl_valid = 0;
+        if (impl_->hwmmu_excl_size != 0u && impl_->excl.valid() &&
+            impl_->excl.reserved_addr() == impl_->hwmmu_excl_pa &&
+            impl_->excl.reserved_size() == impl_->hwmmu_excl_size) {
+            c->excl_addr = impl_->hwmmu_excl_va;
+            c->excl_size = impl_->hwmmu_excl_size;
+            c->excl_val = impl_->hwmmu_excl_val;
+            c->excl_valid = 1u;
+            impl_->excl.clear();
+            impl_->hwmmu_excl_size = 0u;
+        } else {
+            c->excl_valid = 0;
+            impl_->hwmmu_excl_size = 0u;
+        }
         static int tsc_dbg = 0;
         if (tsc_dbg < 8 && std::getenv("XLT_HWMMU_STATS") != nullptr) {
             ++tsc_dbg;
@@ -11152,6 +11168,7 @@ void P2Engine::import_hwmmu_state(const void *ctrl_raw)
          * non-architectural host bookkeeping so a later host exception or ERET
          * does not see a stale in_exception flag (nested-exception parking). */
         impl_->excl.clear();
+        impl_->hwmmu_excl_size = 0u;
         if (c->hw_exc_state == 1u) {
             impl_->in_exception = true;
             impl_->has_exception = true;
@@ -11191,6 +11208,21 @@ void P2Engine::import_hwmmu_state(const void *ctrl_raw)
         impl_->tpidr_el1 = c->tpidr_el1;
     }
     if (!skip_fpsr) impl_->fpsr = c->cached_fpsr;
+}
+
+void P2Engine::import_hwmmu_excl(uint64_t va, uint32_t size, uint64_t val)
+{
+    uint64_t pa = va;
+    if ((impl_->sctlr & 1) != 0 && !impl_->mmu_excl_pa(va, &pa)) {
+        impl_->excl.clear();
+        impl_->hwmmu_excl_size = 0u;
+        return;
+    }
+    impl_->excl.reserve_val(pa, size, val, 0);
+    impl_->hwmmu_excl_va = va;
+    impl_->hwmmu_excl_pa = pa;
+    impl_->hwmmu_excl_val = val;
+    impl_->hwmmu_excl_size = size;
 }
 
 void P2Engine::apply_hwmmu_timer_cval(uint64_t cval)

@@ -244,6 +244,7 @@ class P2Engine
     void sync_hwmmu_active_sp();
     void set_hwmmu_pstate(uint32_t pstate);
     void import_hwmmu_state(const void *ctrl_raw);
+    void import_hwmmu_excl(uint64_t va, uint32_t size, uint64_t val);
     void set_hwmmu_event_flag(bool v);
     void set_hwmmu_par_el1(uint64_t v);
     void sync_remote_invalidations();

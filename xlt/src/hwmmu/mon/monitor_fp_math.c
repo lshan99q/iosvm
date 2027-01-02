@@ -10,8 +10,10 @@ static inline float u2f(uint32_t u) { float x; __builtin_memcpy(&x, &u, 4); retu
 
 void hwmmu_fpsr_or(uint32_t bits)
 {
+    if (bits == 0u) return;
     KvmVcpuCtrl *c = (KvmVcpuCtrl *)(uintptr_t)(HWMMU_VCPU_SHARED_VA + HWMMU_OFF_CTRL);
     c->cached_fpsr |= bits;
+    c->dirty_sysreg_mask |= 131072u;
 }
 
 double sqrt(double x)

@@ -512,6 +512,65 @@ void test_all()
     test_one("st1_d3", 0x0c006016u, true);
     test_one("ld1_8h2_post", 0x4cdfa419u, true);
     test_one("st1_s_lane", 0x4d00801bu, true);
+
+    /* Gate A regressions: 4-slot RegCache + CASP RBX clobber, and inline MSR FPCR */
+    auto test_seq = [](const char *name, const std::vector<uint32_t> &seq, bool mem_check) {
+        MmuFixture f_p2, f_jit;
+        std::vector<uint32_t> c;
+        f_p2.emit_enable_mmu(c);
+        c.push_back(0x14000001u); /* b +4: start fresh KVM block */
+        for (uint32_t w : seq) c.push_back(w);
+        c.push_back(0x14000002u);
+        c.push_back(0xd503201fu);
+        c.push_back(kInsnHltSemi);
+        f_p2.write_code(MmuFixture::kCodeAddr, c);
+        f_jit.write_code(MmuFixture::kCodeAddr, c);
+        CpuRegs r_p2 = f_p2.run(false);
+        int before = g_failures;
+        CpuRegs r_jit = f_jit.run(true);
+        CHECK(r_p2.halted && r_jit.halted);
+        compare_regs(name, r_p2, r_jit);
+        if (mem_check) compare_mem(name, f_p2, f_jit);
+        if (g_failures != before) std::fprintf(stderr, "MISMATCH %s\n", name);
+    };
+    /* Warm x1,x2,x3,x4 into rc_slots[0..3]={RBP,R12,R13,RBX}, run CASP on [x0], reuse x1..x4 */
+    test_seq("casp128_rc4",
+             {
+                 0x91000421u, /* add x1, x1, #1 */
+                 0x91000842u, /* add x2, x2, #2 */
+                 0x91000c63u, /* add x3, x3, #3 */
+                 0x91001084u, /* add x4, x4, #4 */
+                 0xa9000c02u, /* stp x2, x3, [x0] */
+                 0x48247c02u, /* casp x2, x3, x4, x5, [x0] */
+                 0x8b020026u, /* add x6, x1, x2 */
+                 0x8b040067u, /* add x7, x3, x4 */
+                 0x8b050088u, /* add x8, x4, x5 */
+             },
+             true);
+    test_seq("casp64_rc4",
+             {
+                 0x91000421u, /* add x1, x1, #1 */
+                 0x91000842u, /* add x2, x2, #2 */
+                 0x91000c63u, /* add x3, x3, #3 */
+                 0x91001084u, /* add x4, x4, #4 */
+                 0x29000c02u, /* stp w2, w3, [x0] */
+                 0x08247c02u, /* casp w2, w3, w4, w5, [x0] */
+                 0x8b020026u, /* add x6, x1, x2 */
+                 0x8b040067u, /* add x7, x3, x4 */
+                 0x8b050088u, /* add x8, x4, x5 */
+             },
+             true);
+    /* Inline MSR FPCR (RZ rounding mode = 3<<22) immediately followed by FADD + MRS FPSR */
+    test_seq("msr_fpcr_multi",
+             {
+                 0xd2a01802u, /* movz x2, #0xc0, lsl #16 (0x00c00000 = RZ) */
+                 0xd51b4402u, /* msr fpcr, x2 */
+                 0x1e622820u, /* fadd d0, d1, d2 */
+                 0xd53b4423u, /* mrs x3, fpsr */
+                 0xd2800002u, /* movz x2, #0 */
+                 0xd51b4402u, /* msr fpcr, x2 */
+             },
+             false);
 }
 
 } // namespace

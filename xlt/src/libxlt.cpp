@@ -4503,7 +4503,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                     }
                 }
                 KvmVcpuCtrl *hctrl = vc.hwmmu_vcpu->ctrl();
-                if (__builtin_expect(hctrl->dirty_sysreg_mask != 0u, 0)) {
+                if (__builtin_expect(hctrl->dirty_sysreg_mask != 0u || hctrl->excl_valid != 0u, 0)) {
                     const uint32_t dm = hctrl->dirty_sysreg_mask;
                     hctrl->dirty_sysreg_mask = 0u;
                     tls_hw_dirty_ev++;
@@ -4511,6 +4511,7 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                     if (dm & 2u) impl_->p2->sysreg_write(0xde83u, hctrl->tpidrro_el0);
                     if (dm & 4u) impl_->p2->sysreg_write(0xc684u, hctrl->tpidr_el1);
                     if (dm & 8u) impl_->p2->sysreg_write(0xda20u, hctrl->cached_fpcr);
+                    if (dm & 131072u) impl_->p2->sysreg_write(0xda21u, hctrl->cached_fpsr);
                     if (dm & 128u) impl_->p2->sysreg_write(0xc681u, hctrl->contextidr_el1);
                     if (dm & 256u) impl_->p2->sysreg_write(0xc101u, hctrl->ttbr1_el1);
                     if (dm & 512u) impl_->p2->sysreg_write(0xf78du, hctrl->gxf_regs[0]);
@@ -4535,7 +4536,13 @@ static thread_local uint64_t tls_lf_prev_t4 = 0;
                         if (no_import) impl_->p2->set_hwmmu_pstate(hctrl->pstate);
                         else impl_->p2->import_hwmmu_state(hctrl);
                     }
-                    if (dm & 32u) xlt_excl_clrex();
+                    if (hctrl->excl_valid != 0u) {
+                        impl_->p2->import_hwmmu_excl(hctrl->excl_addr, hctrl->excl_size,
+                                                     hctrl->excl_val);
+                        hctrl->excl_valid = 0u;
+                    } else if (dm & 32u) {
+                        xlt_excl_clrex();
+                    }
                     if (dm & 64u) impl_->p2->apply_hwmmu_timer_cval(hctrl->cntv_cval_el0);
                     if (dm & 8192u) impl_->p2->set_hwmmu_event_flag(hctrl->event_flag != 0u);
                     if (dm & 32768u) impl_->p2->set_hwmmu_par_el1(hctrl->par_el1);

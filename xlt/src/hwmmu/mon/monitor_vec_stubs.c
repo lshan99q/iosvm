@@ -7,9 +7,28 @@
  * real SIMD fast paths inside the Ring-0 monitor (identical to the host VMX CPU). */
 int __cpu_model[8] = {0, 0, 0, (1 << 6) | (1 << 8) | (1 << 18) | (1 << 19), 0, 0, 0, 0};
 
-int __cxa_guard_acquire(long long *g) { return *(unsigned char *)g == 0; }
-void __cxa_guard_release(long long *g) { *(unsigned char *)g = 1; }
-void __cxa_guard_abort(long long *g) { (void)g; }
+int __cxa_guard_acquire(long long *g)
+{
+    volatile unsigned char *b = (volatile unsigned char *)g;
+    for (;;) {
+        unsigned char cur = __atomic_load_n(b, __ATOMIC_ACQUIRE);
+        if (cur == 1) return 0;
+        if (cur == 0) {
+            unsigned char exp = 0;
+            if (__atomic_compare_exchange_n(b, &exp, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return 1;
+        }
+        __asm__ volatile("pause");
+    }
+}
+void __cxa_guard_release(long long *g)
+{
+    __atomic_store_n((volatile unsigned char *)g, (unsigned char)1, __ATOMIC_RELEASE);
+}
+void __cxa_guard_abort(long long *g)
+{
+    __atomic_store_n((volatile unsigned char *)g, (unsigned char)0, __ATOMIC_RELEASE);
+}
 
 char *getenv(const char *name) { (void)name; return 0; }
 
